@@ -65,6 +65,7 @@ use uuid;
 
 const OPENCODE_REST_PROVIDER_ID: &str = "agent-harbor";
 const NATIVE_SESSION_TOOL_OUTPUT_MAX_CHARS: usize = 16 * 1024;
+const REMOTE_REST_HANDOFF_CLEANUP_POLL_INTERVAL: Duration = Duration::from_secs(5);
 
 #[cfg(unix)]
 fn rest_child_socket_dir(session_id: &str) -> PathBuf {
@@ -116,6 +117,14 @@ pub trait RemoteRestTaskDispatcher: Send + Sync {
         target_rest_url: &str,
         request: CreateTaskRequest,
     ) -> Result<CreateTaskResponse>;
+
+    async fn get_session_status(
+        &self,
+        _target_rest_url: &str,
+        _session_id: &str,
+    ) -> Result<SessionStatus> {
+        anyhow::bail!("remote REST session status reads are not supported by this dispatcher")
+    }
 }
 
 /// Production remote-task dispatcher backed by `ah-rest-client`.
@@ -145,6 +154,24 @@ impl RemoteRestTaskDispatcher for RestClientRemoteRestTaskDispatcher {
         client.create_task(&request).await.with_context(|| {
             format!("POST /api/v1/tasks to target access point '{target_rest_url}'")
         })
+    }
+
+    async fn get_session_status(
+        &self,
+        target_rest_url: &str,
+        session_id: &str,
+    ) -> Result<SessionStatus> {
+        let client =
+            ah_rest_client::RestClient::from_url(target_rest_url, self.auth_config.clone())
+                .with_context(|| {
+                    format!("create REST client for target access point '{target_rest_url}'")
+                })?;
+        let session = client.get_session(session_id).await.with_context(|| {
+            format!(
+                "GET /api/v1/sessions/{session_id} from target access point '{target_rest_url}'"
+            )
+        })?;
+        Ok(session.status)
     }
 }
 
@@ -797,6 +824,10 @@ pub struct TaskExecutor {
     /// Boundary for delegating task execution to a provider-native workspace
     /// exposed by another REST executor.
     remote_rest_task_dispatcher: Option<Arc<dyn RemoteRestTaskDispatcher>>,
+    /// Source sessions whose retained provider-native launches are owned by a
+    /// successful remote REST handoff cleanup monitor.
+    remote_rest_handoff_cleanup_sessions: Arc<RwLock<HashSet<String>>>,
+    remote_rest_handoff_cleanup_poll_interval: Duration,
     provisioning_lock: Arc<Mutex<()>>,
     agent_executor: Arc<AgentExecutor>,
     task_manager_listener: Arc<Mutex<Option<Arc<Mutex<IpcListener>>>>>,
@@ -927,6 +958,8 @@ impl TaskExecutor {
             remote_rest_task_dispatcher: Some(Arc::new(
                 RestClientRemoteRestTaskDispatcher::default(),
             )),
+            remote_rest_handoff_cleanup_sessions: Arc::new(RwLock::new(HashSet::new())),
+            remote_rest_handoff_cleanup_poll_interval: REMOTE_REST_HANDOFF_CLEANUP_POLL_INTERVAL,
             provisioning_lock: Arc::new(Mutex::new(())),
             agent_executor,
             task_manager_listener: Arc::new(Mutex::new(None)),
@@ -1006,9 +1039,49 @@ impl TaskExecutor {
     }
 
     #[cfg(test)]
+    fn with_remote_rest_handoff_cleanup_poll_interval(mut self, poll_interval: Duration) -> Self {
+        self.remote_rest_handoff_cleanup_poll_interval = poll_interval;
+        self
+    }
+
+    #[cfg(test)]
     fn without_remote_rest_task_dispatcher(mut self) -> Self {
         self.remote_rest_task_dispatcher = None;
         self
+    }
+
+    fn clone_for_background_task(&self) -> Arc<Self> {
+        Arc::new(Self {
+            db: Arc::clone(&self.db),
+            session_store: Arc::clone(&self.session_store),
+            running_tasks: Arc::clone(&self.running_tasks),
+            max_concurrent_tasks: self.max_concurrent_tasks,
+            starting_point_provider: Arc::clone(&self.starting_point_provider),
+            launch_layer4_build_service: self.launch_layer4_build_service.clone(),
+            provider_native_image_launcher: self.provider_native_image_launcher.clone(),
+            source_only_delta_applier: self.source_only_delta_applier.clone(),
+            remote_rest_task_dispatcher: self.remote_rest_task_dispatcher.clone(),
+            remote_rest_handoff_cleanup_sessions: Arc::clone(
+                &self.remote_rest_handoff_cleanup_sessions,
+            ),
+            remote_rest_handoff_cleanup_poll_interval: self
+                .remote_rest_handoff_cleanup_poll_interval,
+            provisioning_lock: Arc::clone(&self.provisioning_lock),
+            agent_executor: Arc::clone(&self.agent_executor),
+            task_manager_listener: Arc::clone(&self.task_manager_listener),
+            recorder_senders: Arc::clone(&self.recorder_senders),
+            accept_loop_running: Arc::clone(&self.accept_loop_running),
+            task_socket_hub: Arc::clone(&self.task_socket_hub),
+            task_manager_socket_path: self.task_manager_socket_path.clone(),
+            session_socket_paths: Arc::clone(&self.session_socket_paths),
+            enable_command_tracing: self.enable_command_tracing,
+            command_trace_bridges: Arc::clone(&self.command_trace_bridges),
+            shim_event_adapters: Arc::clone(&self.shim_event_adapters),
+            enable_filtered_snapshot_policy: self.enable_filtered_snapshot_policy,
+            filtered_snapshot_policies: Arc::clone(&self.filtered_snapshot_policies),
+            expected_events_socket_path: self.expected_events_socket_path.clone(),
+            agent_env_overrides: self.agent_env_overrides.clone(),
+        })
     }
 
     async fn resolve_session_starting_point_launch(
@@ -1318,6 +1391,191 @@ impl TaskExecutor {
         Ok(removed)
     }
 
+    async fn mark_remote_rest_handoff_cleanup_pending(&self, session_id: &str) {
+        self.remote_rest_handoff_cleanup_sessions
+            .write()
+            .await
+            .insert(session_id.to_string());
+    }
+
+    async fn clear_remote_rest_handoff_cleanup_pending(&self, session_id: &str) {
+        self.remote_rest_handoff_cleanup_sessions.write().await.remove(session_id);
+    }
+
+    async fn cleanup_provider_native_image_launch_unless_remote_handoff_pending(
+        &self,
+        session_id: &str,
+    ) -> Result<bool> {
+        if self.remote_rest_handoff_cleanup_sessions.read().await.contains(session_id) {
+            debug!(
+                session_id = %session_id,
+                "Deferring provider-native image launch cleanup while remote REST handoff cleanup is pending"
+            );
+            return Ok(false);
+        }
+
+        self.cleanup_provider_native_image_launch(session_id).await
+    }
+
+    async fn start_remote_rest_handoff_cleanup_monitor(
+        &self,
+        session_id: &str,
+        target_rest_url: String,
+        remote_task_id: String,
+        remote_session_ids: Vec<String>,
+        remote_status: SessionStatus,
+    ) {
+        let source_session_id = session_id.to_string();
+
+        if remote_session_ids.is_empty() {
+            if is_terminal_remote_rest_session_status(&remote_status) {
+                if let Err(error) =
+                    self.cleanup_provider_native_image_launch(&source_session_id).await
+                {
+                    warn!(
+                        session_id = %source_session_id,
+                        target_rest_url = %target_rest_url,
+                        remote_task_id = %remote_task_id,
+                        remote_status = %remote_status,
+                        error = %error,
+                        "Failed to clean up provider-native launch after terminal remote REST handoff without returned session IDs"
+                    );
+                }
+            } else {
+                self.mark_remote_rest_handoff_cleanup_pending(&source_session_id).await;
+                warn!(
+                    session_id = %source_session_id,
+                    target_rest_url = %target_rest_url,
+                    remote_task_id = %remote_task_id,
+                    remote_status = %remote_status,
+                    "Remote REST handoff returned no remote session IDs and is not terminal; retaining provider-native launch because cleanup cannot be monitored"
+                );
+            }
+            return;
+        }
+
+        self.mark_remote_rest_handoff_cleanup_pending(&source_session_id).await;
+        let executor = self.clone_for_background_task();
+        let Some(dispatcher) = self.remote_rest_task_dispatcher.clone() else {
+            warn!(
+                session_id = %source_session_id,
+                target_rest_url = %target_rest_url,
+                remote_task_id = %remote_task_id,
+                remote_session_count = remote_session_ids.len(),
+                "Remote REST handoff cleanup monitor cannot start without a dispatcher; retaining provider-native launch"
+            );
+            return;
+        };
+
+        let poll_interval = self.remote_rest_handoff_cleanup_poll_interval;
+        tokio::spawn(async move {
+            Self::monitor_remote_rest_handoff_cleanup(
+                executor,
+                dispatcher,
+                source_session_id,
+                target_rest_url,
+                remote_task_id,
+                remote_session_ids,
+                poll_interval,
+            )
+            .await;
+        });
+    }
+
+    async fn monitor_remote_rest_handoff_cleanup(
+        executor: Arc<Self>,
+        dispatcher: Arc<dyn RemoteRestTaskDispatcher>,
+        source_session_id: String,
+        target_rest_url: String,
+        remote_task_id: String,
+        remote_session_ids: Vec<String>,
+        poll_interval: Duration,
+    ) {
+        let mut status_read_failure_warned = false;
+
+        loop {
+            let mut all_terminal = true;
+            let mut status_read_failed = false;
+
+            for remote_session_id in &remote_session_ids {
+                match dispatcher.get_session_status(&target_rest_url, remote_session_id).await {
+                    Ok(status) if is_terminal_remote_rest_session_status(&status) => {
+                        debug!(
+                            session_id = %source_session_id,
+                            target_rest_url = %target_rest_url,
+                            remote_task_id = %remote_task_id,
+                            remote_session_id = %remote_session_id,
+                            remote_status = %status,
+                            "Observed terminal remote REST session for retained launch cleanup monitor"
+                        );
+                    }
+                    Ok(status) => {
+                        all_terminal = false;
+                        debug!(
+                            session_id = %source_session_id,
+                            target_rest_url = %target_rest_url,
+                            remote_task_id = %remote_task_id,
+                            remote_session_id = %remote_session_id,
+                            remote_status = %status,
+                            "Remote REST session is still non-terminal; retaining provider-native launch"
+                        );
+                    }
+                    Err(error) => {
+                        all_terminal = false;
+                        status_read_failed = true;
+                        if status_read_failure_warned {
+                            debug!(
+                                session_id = %source_session_id,
+                                target_rest_url = %target_rest_url,
+                                remote_task_id = %remote_task_id,
+                                remote_session_id = %remote_session_id,
+                                error = %error,
+                                "Remote REST session status read is still failing; retaining provider-native launch and retrying"
+                            );
+                        } else {
+                            warn!(
+                                session_id = %source_session_id,
+                                target_rest_url = %target_rest_url,
+                                remote_task_id = %remote_task_id,
+                                remote_session_id = %remote_session_id,
+                                error = %error,
+                                "Failed to read remote REST session status; retaining provider-native launch and retrying"
+                            );
+                            status_read_failure_warned = true;
+                        }
+                        break;
+                    }
+                }
+            }
+
+            if !status_read_failed {
+                status_read_failure_warned = false;
+            }
+
+            if all_terminal && !status_read_failed {
+                match executor.cleanup_provider_native_image_launch(&source_session_id).await {
+                    Ok(_) => {
+                        executor
+                            .clear_remote_rest_handoff_cleanup_pending(&source_session_id)
+                            .await;
+                        break;
+                    }
+                    Err(error) => {
+                        warn!(
+                            session_id = %source_session_id,
+                            target_rest_url = %target_rest_url,
+                            remote_task_id = %remote_task_id,
+                            error = %error,
+                            "Failed to clean up provider-native launch after terminal remote REST sessions; retrying"
+                        );
+                    }
+                }
+            }
+
+            sleep(poll_interval).await;
+        }
+    }
+
     async fn send_runtime_signal(&self, session_id: &str, signal: u32) -> anyhow::Result<bool> {
         let sender = {
             let guard = self.recorder_senders.lock().await;
@@ -1475,32 +1733,7 @@ impl TaskExecutor {
     /// This begins the background task processing loop.
     /// Returns an `AbortHandle` that can be used to stop the executor.
     pub fn start(&self) -> tokio::task::AbortHandle {
-        let executor = Arc::new(Self {
-            db: Arc::clone(&self.db),
-            session_store: Arc::clone(&self.session_store),
-            running_tasks: Arc::clone(&self.running_tasks),
-            max_concurrent_tasks: self.max_concurrent_tasks,
-            starting_point_provider: Arc::clone(&self.starting_point_provider),
-            launch_layer4_build_service: self.launch_layer4_build_service.clone(),
-            provider_native_image_launcher: self.provider_native_image_launcher.clone(),
-            source_only_delta_applier: self.source_only_delta_applier.clone(),
-            remote_rest_task_dispatcher: self.remote_rest_task_dispatcher.clone(),
-            provisioning_lock: Arc::clone(&self.provisioning_lock),
-            agent_executor: Arc::clone(&self.agent_executor),
-            task_manager_listener: Arc::clone(&self.task_manager_listener),
-            recorder_senders: Arc::clone(&self.recorder_senders),
-            accept_loop_running: Arc::clone(&self.accept_loop_running),
-            task_socket_hub: Arc::clone(&self.task_socket_hub),
-            task_manager_socket_path: self.task_manager_socket_path.clone(),
-            session_socket_paths: Arc::clone(&self.session_socket_paths),
-            enable_command_tracing: self.enable_command_tracing,
-            command_trace_bridges: Arc::clone(&self.command_trace_bridges),
-            shim_event_adapters: Arc::clone(&self.shim_event_adapters),
-            enable_filtered_snapshot_policy: self.enable_filtered_snapshot_policy,
-            filtered_snapshot_policies: Arc::clone(&self.filtered_snapshot_policies),
-            expected_events_socket_path: self.expected_events_socket_path.clone(),
-            agent_env_overrides: self.agent_env_overrides.clone(),
-        });
+        let executor = self.clone_for_background_task();
 
         tokio::spawn(async move {
             executor.run().await;
@@ -2145,6 +2378,10 @@ impl TaskExecutor {
         let remote_session_ids = response.session_ids;
         let remote_status = response.status;
         let remote_session_count = remote_session_ids.len() as u32;
+        let monitor_target_rest_url = target_rest_url.clone();
+        let monitor_remote_task_id = remote_task_id.clone();
+        let monitor_remote_session_ids = remote_session_ids.clone();
+        let monitor_remote_status = remote_status.clone();
         let payload = serde_json::json!({
             "targetRestUrl": target_rest_url,
             "targetWorkspaceIdentity": target_workspace_identity,
@@ -2193,6 +2430,14 @@ impl TaskExecutor {
             remote_task_id = %payload["remoteTaskId"],
             "Delegated task execution to remote REST executor"
         );
+        self.start_remote_rest_handoff_cleanup_monitor(
+            session_id,
+            monitor_target_rest_url,
+            monitor_remote_task_id,
+            monitor_remote_session_ids,
+            monitor_remote_status,
+        )
+        .await;
 
         Ok(())
     }
@@ -3215,7 +3460,8 @@ impl TaskExecutor {
                     .await;
             }
 
-            self.cleanup_provider_native_image_launch(&session_id).await?;
+            self.cleanup_provider_native_image_launch_unless_remote_handoff_pending(&session_id)
+                .await?;
 
             // TODO: Clean up workspace, logs, etc.
         }
@@ -3249,7 +3495,8 @@ impl TaskExecutor {
         if terminal {
             self.cleanup_session_socket(session_id).await;
             self.cleanup_command_trace_bridge(session_id).await;
-            self.cleanup_provider_native_image_launch(session_id).await?;
+            self.cleanup_provider_native_image_launch_unless_remote_handoff_pending(session_id)
+                .await?;
             return Ok(());
         }
 
@@ -3302,7 +3549,8 @@ impl TaskExecutor {
         if terminal {
             self.cleanup_session_socket(session_id).await;
             self.cleanup_command_trace_bridge(session_id).await;
-            self.cleanup_provider_native_image_launch(session_id).await?;
+            self.cleanup_provider_native_image_launch_unless_remote_handoff_pending(session_id)
+                .await?;
             return Ok(());
         }
 
@@ -3957,6 +4205,16 @@ impl TaskExecutor {
 
         Ok(())
     }
+}
+
+fn is_terminal_remote_rest_session_status(status: &SessionStatus) -> bool {
+    matches!(
+        status,
+        SessionStatus::Completed
+            | SessionStatus::Failed
+            | SessionStatus::Cancelled
+            | SessionStatus::Stopped
+    )
 }
 
 /// Pause a session through the runtime controller boundary — the shared core of
@@ -5657,7 +5915,7 @@ mod tests {
     };
     use async_trait::async_trait;
     use clap::Parser;
-    use std::collections::{HashMap, HashSet};
+    use std::collections::{HashMap, HashSet, VecDeque};
     use std::path::PathBuf;
     use std::process::Command;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -8644,6 +8902,11 @@ mod tests {
     struct M64FakeRemoteRestTaskDispatcher {
         result: Result<CreateTaskResponse, String>,
         requests: tokio::sync::Mutex<Vec<M64CapturedRemoteRestTaskDispatch>>,
+        status_defaults: tokio::sync::Mutex<HashMap<String, Result<SessionStatus, String>>>,
+        status_sequences:
+            tokio::sync::Mutex<HashMap<String, VecDeque<Result<SessionStatus, String>>>>,
+        status_read_counts: tokio::sync::Mutex<HashMap<String, usize>>,
+        status_read_notify: Notify,
     }
 
     impl M64FakeRemoteRestTaskDispatcher {
@@ -8664,6 +8927,10 @@ mod tests {
                     elapsed_ms: None,
                 }),
                 requests: tokio::sync::Mutex::new(Vec::new()),
+                status_defaults: tokio::sync::Mutex::new(HashMap::new()),
+                status_sequences: tokio::sync::Mutex::new(HashMap::new()),
+                status_read_counts: tokio::sync::Mutex::new(HashMap::new()),
+                status_read_notify: Notify::new(),
             })
         }
 
@@ -8671,11 +8938,58 @@ mod tests {
             Arc::new(Self {
                 result: Err(message.to_string()),
                 requests: tokio::sync::Mutex::new(Vec::new()),
+                status_defaults: tokio::sync::Mutex::new(HashMap::new()),
+                status_sequences: tokio::sync::Mutex::new(HashMap::new()),
+                status_read_counts: tokio::sync::Mutex::new(HashMap::new()),
+                status_read_notify: Notify::new(),
             })
         }
 
         async fn requests(&self) -> Vec<M64CapturedRemoteRestTaskDispatch> {
             self.requests.lock().await.clone()
+        }
+
+        async fn set_session_status(&self, session_id: &str, status: SessionStatus) {
+            self.status_defaults.lock().await.insert(session_id.to_string(), Ok(status));
+        }
+
+        async fn push_session_status_error(&self, session_id: &str, message: &str) {
+            self.status_sequences
+                .lock()
+                .await
+                .entry(session_id.to_string())
+                .or_default()
+                .push_back(Err(message.to_string()));
+        }
+
+        async fn status_read_count(&self, session_id: &str) -> usize {
+            self.status_read_counts
+                .lock()
+                .await
+                .get(session_id)
+                .copied()
+                .unwrap_or_default()
+        }
+
+        async fn wait_for_status_reads(
+            &self,
+            session_id: &str,
+            expected_reads: usize,
+        ) -> anyhow::Result<()> {
+            timeout(Duration::from_secs(2), async {
+                loop {
+                    if self.status_read_count(session_id).await >= expected_reads {
+                        return;
+                    }
+                    self.status_read_notify.notified().await;
+                }
+            })
+            .await
+            .with_context(|| {
+                format!(
+                    "remote session '{session_id}' status was not read {expected_reads} time(s)"
+                )
+            })
         }
     }
 
@@ -8691,6 +9005,37 @@ mod tests {
                 request,
             });
             self.result.clone().map_err(anyhow::Error::msg)
+        }
+
+        async fn get_session_status(
+            &self,
+            _target_rest_url: &str,
+            session_id: &str,
+        ) -> Result<SessionStatus> {
+            {
+                let mut counts = self.status_read_counts.lock().await;
+                *counts.entry(session_id.to_string()).or_default() += 1;
+            }
+            self.status_read_notify.notify_waiters();
+
+            if let Some(result) = {
+                let mut sequences = self.status_sequences.lock().await;
+                sequences.get_mut(session_id).and_then(|sequence| sequence.pop_front())
+            } {
+                return result.map_err(anyhow::Error::msg);
+            }
+
+            self.status_defaults
+                .lock()
+                .await
+                .get(session_id)
+                .cloned()
+                .unwrap_or_else(|| {
+                    Err(format!(
+                        "synthetic status for remote session '{session_id}' is not configured"
+                    ))
+                })
+                .map_err(anyhow::Error::msg)
         }
     }
 
@@ -8754,6 +9099,26 @@ mod tests {
 
         async fn cleanups(&self) -> Vec<String> {
             self.cleanups.lock().await.clone()
+        }
+
+        async fn wait_for_cleanup(&self, session_id: &str) -> anyhow::Result<()> {
+            timeout(Duration::from_secs(2), async {
+                loop {
+                    if self
+                        .cleanups()
+                        .await
+                        .iter()
+                        .any(|cleanup_session_id| cleanup_session_id == session_id)
+                    {
+                        return;
+                    }
+                    sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .with_context(|| {
+                format!("provider-native launch cleanup was not called for '{session_id}'")
+            })
         }
 
         fn launch_outcome_for(
@@ -8832,6 +9197,60 @@ mod tests {
             self.cleanups.lock().await.push(session_id.to_string());
             Ok(true)
         }
+    }
+
+    async fn start_m64_remote_rest_handoff_for_cleanup_monitor(
+        test_name: &str,
+        dispatcher: Arc<M64FakeRemoteRestTaskDispatcher>,
+    ) -> anyhow::Result<(TaskExecutor, Arc<M64FakeImageLauncher>, String, String)> {
+        let repo_url = format!("https://example.test/{test_name}.git");
+        let commit = format!("abc123{}", test_name.replace('_', ""));
+        let tenant = TenantContext::default();
+        let source_dir = tempfile::tempdir()?;
+        let db = Arc::new(Database::open_in_memory().await?);
+        let store = StartingPointStore::new(db.pool(), &tenant);
+        store
+            .record_layer4_branch_starting_point_artifact(
+                &layer4_params_created_at_for_environment(
+                    &repo_url,
+                    &commit,
+                    Some("refs/heads/main"),
+                    "clean",
+                    &format!("mock/layer4:{test_name}"),
+                    StartingPointExecutionEnvironment {
+                        kind: StartingPointExecutionEnvironmentKind::Devcontainer,
+                        name: "devcontainer".to_string(),
+                    },
+                    chrono::Utc::now(),
+                ),
+            )
+            .await?;
+
+        let target_rest_url = format!("http://127.0.0.1:65533/{test_name}");
+        let target_workspace_identity = format!("remote-workspace://{test_name}");
+        let launcher = M64FakeImageLauncher::remote_rest_access_point(
+            target_rest_url.clone(),
+            target_workspace_identity,
+        );
+        let session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+        let executor = TaskExecutor::new(Arc::clone(&db), Arc::clone(&session_store), None)
+            .with_provider_native_image_launcher(launcher.clone())
+            .with_remote_rest_task_dispatcher(dispatcher)
+            .with_remote_rest_handoff_cleanup_poll_interval(Duration::from_millis(25));
+        let mut request = m64_request_with_runtime(
+            &repo_url,
+            "main",
+            &commit,
+            Some("clean".to_string()),
+            RuntimeType::Devcontainer,
+        );
+        request.workspace_path = Some(source_dir.path().to_string_lossy().to_string());
+        let session_ids = session_store.create_session(&request).await?;
+        let session_id = session_ids[0].clone();
+
+        executor.start_task(&session_id).await?;
+
+        Ok((executor, launcher, session_id, target_rest_url))
     }
 
     struct M64CloningImageLauncher {
@@ -9678,6 +10097,262 @@ mod tests {
             format!(
                 "session_id={session_id}\ntarget_rest_url={target_rest_url}\ntarget_workspace_identity={target_workspace_identity}\nremote_task_id=remote-task-clean\nremote_session_id=remote-session-1\nevent_count={}\nlog_path={}\n",
                 events.len(),
+                log_path.display()
+            ),
+        )?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_start_task_clean_remote_rest_handoff_monitor_retains_until_remote_terminal()
+    -> anyhow::Result<()> {
+        let log_path = m64_log_path(
+            "test_start_task_clean_remote_rest_handoff_monitor_retains_until_remote_terminal",
+        )?;
+        std::fs::write(
+            &log_path,
+            b"starting M64 remote REST handoff cleanup monitor retention test\n",
+        )?;
+
+        let remote_session_id = "remote-session-running";
+        let dispatcher = M64FakeRemoteRestTaskDispatcher::success(
+            "remote-task-running",
+            vec![remote_session_id],
+        );
+        dispatcher.set_session_status(remote_session_id, SessionStatus::Running).await;
+
+        let (_executor, launcher, session_id, target_rest_url) =
+            start_m64_remote_rest_handoff_for_cleanup_monitor(
+                "remote_rest_cleanup_monitor_running",
+                dispatcher.clone(),
+            )
+            .await?;
+
+        dispatcher.wait_for_status_reads(remote_session_id, 1).await?;
+        assert_eq!(
+            launcher.cleanups().await,
+            Vec::<String>::new(),
+            "running remote session must keep provider-native launch retained"
+        );
+
+        dispatcher.set_session_status(remote_session_id, SessionStatus::Completed).await;
+        launcher.wait_for_cleanup(&session_id).await?;
+        assert_eq!(launcher.cleanups().await, vec![session_id.clone()]);
+
+        std::fs::write(
+            &log_path,
+            format!(
+                "session_id={session_id}\ntarget_rest_url={target_rest_url}\nremote_session_id={remote_session_id}\nstatus_reads={}\ncleanups={:?}\nlog_path={}\n",
+                dispatcher.status_read_count(remote_session_id).await,
+                launcher.cleanups().await,
+                log_path.display()
+            ),
+        )?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_start_task_clean_remote_rest_handoff_monitor_cleans_already_terminal_remote()
+    -> anyhow::Result<()> {
+        let log_path = m64_log_path(
+            "test_start_task_clean_remote_rest_handoff_monitor_cleans_already_terminal_remote",
+        )?;
+        std::fs::write(
+            &log_path,
+            b"starting M64 remote REST handoff cleanup monitor terminal test\n",
+        )?;
+
+        let remote_session_id = "remote-session-completed";
+        let dispatcher = M64FakeRemoteRestTaskDispatcher::success(
+            "remote-task-completed",
+            vec![remote_session_id],
+        );
+        dispatcher.set_session_status(remote_session_id, SessionStatus::Completed).await;
+
+        let (_executor, launcher, session_id, target_rest_url) =
+            start_m64_remote_rest_handoff_for_cleanup_monitor(
+                "remote_rest_cleanup_monitor_completed",
+                dispatcher.clone(),
+            )
+            .await?;
+
+        launcher.wait_for_cleanup(&session_id).await?;
+        assert_eq!(launcher.cleanups().await, vec![session_id.clone()]);
+        assert!(
+            dispatcher.status_read_count(remote_session_id).await >= 1,
+            "monitor should read the returned remote session before cleanup"
+        );
+
+        std::fs::write(
+            &log_path,
+            format!(
+                "session_id={session_id}\ntarget_rest_url={target_rest_url}\nremote_session_id={remote_session_id}\nstatus_reads={}\ncleanups={:?}\nlog_path={}\n",
+                dispatcher.status_read_count(remote_session_id).await,
+                launcher.cleanups().await,
+                log_path.display()
+            ),
+        )?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_start_task_clean_remote_rest_handoff_monitor_retries_status_read_errors()
+    -> anyhow::Result<()> {
+        let log_path = m64_log_path(
+            "test_start_task_clean_remote_rest_handoff_monitor_retries_status_read_errors",
+        )?;
+        std::fs::write(
+            &log_path,
+            b"starting M64 remote REST handoff cleanup monitor status retry test\n",
+        )?;
+
+        let remote_session_id = "remote-session-status-retry";
+        let dispatcher = M64FakeRemoteRestTaskDispatcher::success(
+            "remote-task-status-retry",
+            vec![remote_session_id],
+        );
+        dispatcher
+            .push_session_status_error(remote_session_id, "synthetic target status outage")
+            .await;
+
+        let (_executor, launcher, session_id, target_rest_url) =
+            start_m64_remote_rest_handoff_for_cleanup_monitor(
+                "remote_rest_cleanup_monitor_status_retry",
+                dispatcher.clone(),
+            )
+            .await?;
+
+        dispatcher.wait_for_status_reads(remote_session_id, 1).await?;
+        assert_eq!(
+            launcher.cleanups().await,
+            Vec::<String>::new(),
+            "status-read errors must not clean up a retained provider-native launch"
+        );
+
+        dispatcher.set_session_status(remote_session_id, SessionStatus::Completed).await;
+        launcher.wait_for_cleanup(&session_id).await?;
+        assert_eq!(launcher.cleanups().await, vec![session_id.clone()]);
+        assert!(
+            dispatcher.status_read_count(remote_session_id).await >= 2,
+            "monitor should retry after a status-read error"
+        );
+
+        std::fs::write(
+            &log_path,
+            format!(
+                "session_id={session_id}\ntarget_rest_url={target_rest_url}\nremote_session_id={remote_session_id}\nstatus_reads={}\ncleanups={:?}\nlog_path={}\n",
+                dispatcher.status_read_count(remote_session_id).await,
+                launcher.cleanups().await,
+                log_path.display()
+            ),
+        )?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_start_task_clean_remote_rest_handoff_terminal_stop_defers_cleanup_until_remote_terminal()
+    -> anyhow::Result<()> {
+        let log_path = m64_log_path(
+            "test_start_task_clean_remote_rest_handoff_terminal_stop_defers_cleanup_until_remote_terminal",
+        )?;
+        std::fs::write(
+            &log_path,
+            b"starting M64 remote REST handoff terminal stop cleanup deferral test\n",
+        )?;
+
+        let remote_session_id = "remote-session-stop-running";
+        let dispatcher = M64FakeRemoteRestTaskDispatcher::success(
+            "remote-task-stop-running",
+            vec![remote_session_id],
+        );
+        dispatcher.set_session_status(remote_session_id, SessionStatus::Running).await;
+
+        let (executor, launcher, session_id, target_rest_url) =
+            start_m64_remote_rest_handoff_for_cleanup_monitor(
+                "remote_rest_cleanup_terminal_stop",
+                dispatcher.clone(),
+            )
+            .await?;
+
+        dispatcher.wait_for_status_reads(remote_session_id, 1).await?;
+        executor.stop_task(&session_id).await?;
+        assert_eq!(
+            launcher.cleanups().await,
+            Vec::<String>::new(),
+            "terminal stop of a delegated source session must not clean up a running remote target"
+        );
+        let source = executor
+            .session_store
+            .get_session(&session_id)
+            .await?
+            .expect("source session should remain persisted after terminal stop");
+        assert_eq!(source.session.status, SessionStatus::Completed);
+
+        dispatcher.set_session_status(remote_session_id, SessionStatus::Completed).await;
+        launcher.wait_for_cleanup(&session_id).await?;
+        assert_eq!(launcher.cleanups().await, vec![session_id.clone()]);
+
+        std::fs::write(
+            &log_path,
+            format!(
+                "session_id={session_id}\ntarget_rest_url={target_rest_url}\nremote_session_id={remote_session_id}\nstatus_reads={}\ncleanups={:?}\nlog_path={}\n",
+                dispatcher.status_read_count(remote_session_id).await,
+                launcher.cleanups().await,
+                log_path.display()
+            ),
+        )?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_start_task_clean_remote_rest_handoff_terminal_cancel_defers_cleanup_until_remote_terminal()
+    -> anyhow::Result<()> {
+        let log_path = m64_log_path(
+            "test_start_task_clean_remote_rest_handoff_terminal_cancel_defers_cleanup_until_remote_terminal",
+        )?;
+        std::fs::write(
+            &log_path,
+            b"starting M64 remote REST handoff terminal cancel cleanup deferral test\n",
+        )?;
+
+        let remote_session_id = "remote-session-cancel-running";
+        let dispatcher = M64FakeRemoteRestTaskDispatcher::success(
+            "remote-task-cancel-running",
+            vec![remote_session_id],
+        );
+        dispatcher.set_session_status(remote_session_id, SessionStatus::Running).await;
+
+        let (executor, launcher, session_id, target_rest_url) =
+            start_m64_remote_rest_handoff_for_cleanup_monitor(
+                "remote_rest_cleanup_terminal_cancel",
+                dispatcher.clone(),
+            )
+            .await?;
+
+        dispatcher.wait_for_status_reads(remote_session_id, 1).await?;
+        executor.cancel_task(&session_id).await?;
+        assert_eq!(
+            launcher.cleanups().await,
+            Vec::<String>::new(),
+            "terminal cancel of a delegated source session must not clean up a running remote target"
+        );
+        let source = executor
+            .session_store
+            .get_session(&session_id)
+            .await?
+            .expect("source session should remain persisted after terminal cancel");
+        assert_eq!(source.session.status, SessionStatus::Completed);
+
+        dispatcher.set_session_status(remote_session_id, SessionStatus::Completed).await;
+        launcher.wait_for_cleanup(&session_id).await?;
+        assert_eq!(launcher.cleanups().await, vec![session_id.clone()]);
+
+        std::fs::write(
+            &log_path,
+            format!(
+                "session_id={session_id}\ntarget_rest_url={target_rest_url}\nremote_session_id={remote_session_id}\nstatus_reads={}\ncleanups={:?}\nlog_path={}\n",
+                dispatcher.status_read_count(remote_session_id).await,
+                launcher.cleanups().await,
                 log_path.display()
             ),
         )?;
