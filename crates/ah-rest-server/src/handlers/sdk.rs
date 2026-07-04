@@ -282,6 +282,7 @@ pub async fn spawn_sub_session(
         forked_from: None,
         agentfs_branch_id: None,
         base_snapshot: None,
+        starting_point_selection: None,
         starting_point_fallback_reason: None,
         head_snapshot: None,
         links: SessionLinks {
@@ -357,6 +358,7 @@ pub async fn spawn_sub_session(
             forked_from: None,
             agentfs_branch_id: None,
             base_snapshot: None,
+            starting_point_selection: None,
             starting_point_fallback_reason: None,
             head_snapshot: None,
             prompt: Some(prompt),

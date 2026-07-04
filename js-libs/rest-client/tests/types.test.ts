@@ -895,8 +895,14 @@ describe('test_typescript_types_match_rust_contract', () => {
     expect('skipped' in stage).toBe(true);
   });
 
-  it('Session and TaskSessionInfo expose starting-point fallback reasons', () => {
+  it('Session and TaskSessionInfo expose starting-point selection metadata', () => {
     const fallbackReason = 'no exact Layer-4 image artifact matched the requested starting point';
+    const startingPointSelection: NonNullable<Session['startingPointSelection']> = {
+      kind: 'image-backed',
+      startingPointId: 'sp-m64-selected',
+      selectedArtifactIdentity: 'sp-artifact-sha256-m64-selected',
+      fallbackReason,
+    };
     const session: Session = {
       id: 'session-123',
       status: 'running',
@@ -905,6 +911,7 @@ describe('test_typescript_types_match_rust_contract', () => {
       vcs: {},
       runtime: { type: 'local' },
       agent: { type: 'codex', version: 'latest' },
+      startingPointSelection,
       startingPointFallbackReason: fallbackReason,
       links: {
         self: '/api/v1/sessions/session-123',
@@ -916,11 +923,22 @@ describe('test_typescript_types_match_rust_contract', () => {
       id: session.id,
       status: session.status,
       started_at: session.createdAt,
+      startingPointSelection: session.startingPointSelection,
       startingPointFallbackReason: session.startingPointFallbackReason,
     };
 
+    expect(session.startingPointSelection).toEqual(startingPointSelection);
+    expect(taskSession.startingPointSelection).toEqual(startingPointSelection);
+    expect(taskSession.startingPointSelection?.kind).toBe('image-backed');
+    expect(taskSession.startingPointSelection?.startingPointId).toBe('sp-m64-selected');
+    expect(taskSession.startingPointSelection?.selectedArtifactIdentity).toBe(
+      'sp-artifact-sha256-m64-selected',
+    );
+    expect(taskSession.startingPointSelection?.fallbackReason).toBe(fallbackReason);
     expect(session.startingPointFallbackReason).toBe(fallbackReason);
     expect(taskSession.startingPointFallbackReason).toBe(fallbackReason);
+    expect('startingPointSelection' in session).toBe(true);
+    expect('startingPointSelection' in taskSession).toBe(true);
     expect('startingPointFallbackReason' in session).toBe(true);
     expect('startingPointFallbackReason' in taskSession).toBe(true);
   });

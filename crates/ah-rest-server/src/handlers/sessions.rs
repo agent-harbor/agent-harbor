@@ -1473,6 +1473,7 @@ fn legacy_internal_session_from_summary(
             forked_from: None,
             agentfs_branch_id: None,
             base_snapshot: None,
+            starting_point_selection: None,
             starting_point_fallback_reason: None,
             head_snapshot: None,
             links: SessionLinks {
@@ -2255,6 +2256,7 @@ pub async fn create_session(
         agentfs_branch_id: None,
         base_snapshot_id: None,
         head_snapshot_id: None,
+        starting_point_selection_kind: None,
         starting_point_artifact_identity: None,
         starting_point_fallback_reason: None,
     };
@@ -2330,6 +2332,7 @@ pub async fn create_session(
             forked_from: None,
             agentfs_branch_id: None,
             base_snapshot: None,
+            starting_point_selection: None,
             starting_point_fallback_reason: None,
             head_snapshot: None,
             links: SessionLinks {
@@ -2762,6 +2765,7 @@ async fn create_session_branch_from_request(
         }),
         agentfs_branch_id: Some(branch.id.clone()),
         base_snapshot: Some(base_snapshot.clone()),
+        starting_point_selection: None,
         starting_point_fallback_reason: None,
         head_snapshot: Some(head_snapshot.clone()),
         links: SessionLinks {
@@ -7545,6 +7549,7 @@ mod tests {
             forked_from: None,
             agentfs_branch_id: None,
             base_snapshot: None,
+            starting_point_selection: None,
             starting_point_fallback_reason: None,
             head_snapshot: None,
             links: SessionLinks {

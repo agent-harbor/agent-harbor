@@ -37,6 +37,8 @@ fn test_generated_openapi_output_validates_current_contract_types() {
         "CreateTaskResponse",
         "TaskSessionsResponse",
         "TaskSessionInfo",
+        "StartingPointSelection",
+        "StartingPointSelectionKind",
         "SessionPromptRequest",
         "SessionPromptResponse",
         "ConversationExportResponse",
@@ -178,6 +180,15 @@ fn test_codetracer_worktree_file_contract_openapi_fields() {
         !file_metadata.contains("agentFsOnly") && !file_metadata.contains("snapshotDaemon"),
         "CodeTracer changed-file schema must not rely on AgentFS-only fields"
     );
+
+    for schema_name in ["Session", "TaskSessionInfo"] {
+        let schema = serde_json::to_string(&schemas[schema_name])
+            .unwrap_or_else(|err| panic!("serialize {schema_name} schema: {err}"));
+        assert!(
+            schema.contains("startingPointSelection"),
+            "{schema_name} schema should expose first-class starting-point selection metadata"
+        );
+    }
 }
 
 #[test]

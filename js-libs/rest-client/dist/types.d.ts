@@ -453,6 +453,26 @@ export interface TaskResponse {
  */
 export type SessionStatus = 'queued' | 'provisioning' | 'running' | 'pausing' | 'paused' | 'resuming' | 'stopping' | 'stopped' | 'completed' | 'failed' | 'cancelled';
 /**
+ * Starting-point selection mode exposed by REST sessions.
+ */
+export type StartingPointSelectionKind = 'image-backed' | 'filesystem';
+/**
+ * First-class starting-point selection metadata for a session.
+ *
+ * This mirrors metadata already persisted on sessions and intentionally avoids
+ * provider-native runtime launch details that are not available yet.
+ */
+export interface StartingPointSelection {
+    /** Whether the selected starting point was image-backed or filesystem-backed. */
+    kind: StartingPointSelectionKind;
+    /** Starting-point ID selected for this session. */
+    startingPointId: string;
+    /** Artifact identity selected for image-backed starts, when known. */
+    selectedArtifactIdentity?: string;
+    /** Human-readable fallback reason, when image-backed resolution fell back. */
+    fallbackReason?: string;
+}
+/**
  * Version control system configuration for a session.
  *
  * Represents the VCS state that was used when creating the session.
@@ -522,6 +542,8 @@ export interface Session {
     agentfsBranchId?: string;
     /** Snapshot used as this session branch's base filesystem state. */
     baseSnapshot?: SnapshotReference;
+    /** First-class starting-point selection metadata, when this session used one. */
+    startingPointSelection?: StartingPointSelection;
     /** Current head snapshot for the backing AgentFS branch when known. */
     headSnapshot?: SnapshotReference;
     /** Reason the starting-point launch fell back from the selected artifact, when applicable. */
@@ -577,6 +599,8 @@ export interface TaskSessionInfo {
     agentfsBranchId?: string;
     /** Snapshot used as this session branch's base filesystem state. */
     baseSnapshot?: SnapshotReference;
+    /** First-class starting-point selection metadata, when this session used one. */
+    startingPointSelection?: StartingPointSelection;
     /** Current head snapshot for the backing AgentFS branch when known. */
     headSnapshot?: SnapshotReference;
     /** Reason the starting-point launch fell back from the selected artifact, when applicable. */

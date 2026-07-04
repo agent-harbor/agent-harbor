@@ -31,7 +31,7 @@ use ah_domain_types::{AcpLaunchCommand, AgentSoftware};
 use ah_local_db::{Database, StartingPointRecord, StartingPointStore, TenantContext, TenantId};
 use ah_rest_api_contract::{
     LlmProviderConfig, RuntimeType, Session, SessionEvent, SessionStatus, SessionToolStatus,
-    SnapshotReference,
+    SnapshotReference, StartingPointSelection,
 };
 use ah_snapshot_service::{SnapshotRequest, take_snapshot};
 use anyhow::{Context, Result};
@@ -1836,6 +1836,7 @@ impl TaskExecutor {
         let launch_starting_point = self.resolve_session_starting_point_launch(session).await?;
         session.starting_point_fallback_reason =
             launch_starting_point.fallback_reason().map(str::to_string);
+        session.starting_point_selection = None;
         let selected_filesystem_selector = match &launch_starting_point {
             ResolvedStartingPointLaunch::RepositoryBranch { fallback_reason } => {
                 if let Some(reason) = fallback_reason {
@@ -1857,6 +1858,11 @@ impl TaskExecutor {
                         id,
                         selected_artifact_id.as_deref(),
                     ));
+                    session.starting_point_selection = Some(StartingPointSelection::filesystem(
+                        id.to_string(),
+                        selected_artifact_id.clone(),
+                        fallback_reason.clone(),
+                    ));
                 }
                 info!(
                     selector = %selector,
@@ -1877,6 +1883,11 @@ impl TaskExecutor {
                 session.base_snapshot = Some(starting_point_image_snapshot_reference(
                     selected_starting_point_id,
                     selected_artifact_id,
+                ));
+                session.starting_point_selection = Some(StartingPointSelection::image_backed(
+                    selected_starting_point_id.clone(),
+                    selected_artifact_id.clone(),
+                    fallback_reason.clone(),
                 ));
                 info!(
                     selected_starting_point_id = %selected_starting_point_id,
@@ -1912,6 +1923,11 @@ impl TaskExecutor {
                 session.base_snapshot = Some(starting_point_image_snapshot_reference(
                     selected_starting_point_id,
                     selected_artifact_id,
+                ));
+                session.starting_point_selection = Some(StartingPointSelection::image_backed(
+                    selected_starting_point_id.clone(),
+                    selected_artifact_id.clone(),
+                    None,
                 ));
                 error!(
                     selected_starting_point_id = %selected_starting_point_id,

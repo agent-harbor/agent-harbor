@@ -98,6 +98,80 @@ fn starting_point_snapshot_reference(id: &str) -> SnapshotReference {
     }
 }
 
+fn starting_point_selection_from_snapshot(
+    snapshot: &SnapshotReference,
+    fallback_reason: Option<String>,
+) -> Option<StartingPointSelection> {
+    let selected_artifact_identity =
+        (!snapshot.content_id.is_empty()).then(|| snapshot.content_id.clone());
+    match snapshot.kind.as_str() {
+        "starting-point-image" => Some(StartingPointSelection::image_backed(
+            snapshot.id.clone(),
+            snapshot.content_id.clone(),
+            fallback_reason,
+        )),
+        "starting-point" => Some(StartingPointSelection::filesystem(
+            snapshot.id.clone(),
+            selected_artifact_identity,
+            fallback_reason,
+        )),
+        _ => None,
+    }
+}
+
+fn starting_point_selection_kind_from_api_kind(kind: &StartingPointSelectionKind) -> &'static str {
+    match kind {
+        StartingPointSelectionKind::ImageBacked => "image-backed",
+        StartingPointSelectionKind::Filesystem => "filesystem",
+    }
+}
+
+fn starting_point_selection_kind_from_snapshot(snapshot: &SnapshotReference) -> Option<String> {
+    match snapshot.kind.as_str() {
+        "starting-point-image" => Some("image-backed".to_string()),
+        "starting-point" => Some("filesystem".to_string()),
+        _ => None,
+    }
+}
+
+fn starting_point_selection_from_persisted_parts(
+    starting_point_id: Option<&str>,
+    selection_kind: Option<&str>,
+    selected_artifact_identity: Option<&str>,
+    fallback_reason: Option<&str>,
+) -> Option<StartingPointSelection> {
+    let starting_point_id = starting_point_id?;
+    match selection_kind {
+        Some("image-backed") => {
+            return Some(StartingPointSelection::image_backed(
+                starting_point_id,
+                selected_artifact_identity.unwrap_or_default(),
+                fallback_reason.map(ToString::to_string),
+            ));
+        }
+        Some("filesystem") => {
+            return Some(StartingPointSelection::filesystem(
+                starting_point_id,
+                None,
+                fallback_reason.map(ToString::to_string),
+            ));
+        }
+        Some(_) => return None,
+        None => {}
+    }
+
+    if let Some(identity) = selected_artifact_identity.filter(|identity| !identity.is_empty()) {
+        return Some(StartingPointSelection::image_backed(
+            starting_point_id,
+            identity,
+            fallback_reason.map(ToString::to_string),
+        ));
+    }
+    fallback_reason.map(|reason| {
+        StartingPointSelection::filesystem(starting_point_id, None, Some(reason.to_string()))
+    })
+}
+
 #[derive(Debug, Default)]
 struct PersistedSessionRuntimeParts {
     runtime: Option<RuntimeConfig>,
@@ -428,6 +502,11 @@ impl SessionStore for InMemorySessionStore {
                     format!("{}-{}-{}", uuid::Uuid::new_v4(), agent_index, instance)
                 };
 
+                let base_snapshot =
+                    request.from_snapshot.as_deref().map(starting_point_snapshot_reference);
+                let starting_point_selection = base_snapshot
+                    .as_ref()
+                    .and_then(|snapshot| starting_point_selection_from_snapshot(snapshot, None));
                 let session = Session {
                     id: session_id.clone(),
                     tenant_id: request.tenant_id.clone(),
@@ -466,10 +545,8 @@ impl SessionStore for InMemorySessionStore {
                     continues_from: None,
                     forked_from: None,
                     agentfs_branch_id: None,
-                    base_snapshot: request
-                        .from_snapshot
-                        .as_deref()
-                        .map(starting_point_snapshot_reference),
+                    base_snapshot,
+                    starting_point_selection,
                     starting_point_fallback_reason: None,
                     head_snapshot: None,
                     links: SessionLinks {
@@ -986,6 +1063,33 @@ impl DatabaseSessionStore {
 
     /// Convert InternalSession to SessionRecord for database storage
     fn internal_session_to_record(session: &InternalSession) -> SessionRecord {
+        let starting_point_selection = session.session.starting_point_selection.as_ref();
+        let base_snapshot = session.session.base_snapshot.as_ref();
+        let base_snapshot_id = base_snapshot.map(|snapshot| snapshot.id.clone()).or_else(|| {
+            starting_point_selection.map(|selection| selection.starting_point_id.clone())
+        });
+        let starting_point_selection_kind =
+            base_snapshot.and_then(starting_point_selection_kind_from_snapshot).or_else(|| {
+                starting_point_selection.map(|selection| {
+                    starting_point_selection_kind_from_api_kind(&selection.kind).to_string()
+                })
+            });
+        let starting_point_artifact_identity = base_snapshot
+            .filter(|snapshot| snapshot.kind == "starting-point-image")
+            .map(|snapshot| snapshot.content_id.clone())
+            .filter(|content_id| !content_id.is_empty())
+            .or_else(|| {
+                starting_point_selection.and_then(|selection| {
+                    (selection.kind == StartingPointSelectionKind::ImageBacked)
+                        .then(|| selection.selected_artifact_identity.clone())
+                        .flatten()
+                })
+            });
+        let starting_point_fallback_reason =
+            session.session.starting_point_fallback_reason.clone().or_else(|| {
+                starting_point_selection.and_then(|selection| selection.fallback_reason.clone())
+            });
+
         SessionRecord {
             id: session.session.id.clone(),
             task_id: None,                              // TODO: Link to parent task
@@ -1029,24 +1133,15 @@ impl DatabaseSessionStore {
                 .as_ref()
                 .map(|fork| fork.snapshot.id.clone()),
             agentfs_branch_id: session.session.agentfs_branch_id.clone(),
-            base_snapshot_id: session
-                .session
-                .base_snapshot
-                .as_ref()
-                .map(|snapshot| snapshot.id.clone()),
+            base_snapshot_id,
             head_snapshot_id: session
                 .session
                 .head_snapshot
                 .as_ref()
                 .map(|snapshot| snapshot.id.clone()),
-            starting_point_artifact_identity: session
-                .session
-                .base_snapshot
-                .as_ref()
-                .filter(|snapshot| snapshot.kind == "starting-point-image")
-                .map(|snapshot| snapshot.content_id.clone())
-                .filter(|content_id| !content_id.is_empty()),
-            starting_point_fallback_reason: session.session.starting_point_fallback_reason.clone(),
+            starting_point_selection_kind,
+            starting_point_artifact_identity,
+            starting_point_fallback_reason,
         }
     }
 
@@ -1099,12 +1194,32 @@ impl DatabaseSessionStore {
             }),
             _ => None,
         };
+        let starting_point_selection = starting_point_selection_from_persisted_parts(
+            record.base_snapshot_id.as_deref(),
+            record.starting_point_selection_kind.as_deref(),
+            record.starting_point_artifact_identity.as_deref(),
+            record.starting_point_fallback_reason.as_deref(),
+        );
+        let is_filesystem_starting_point = matches!(
+            starting_point_selection.as_ref().map(|selection| &selection.kind),
+            Some(StartingPointSelectionKind::Filesystem)
+        );
+        let is_image_backed_starting_point = matches!(
+            starting_point_selection.as_ref().map(|selection| &selection.kind),
+            Some(StartingPointSelectionKind::ImageBacked)
+        );
         let base_snapshot = record.base_snapshot_id.as_ref().map(|snapshot_id| {
-            if let Some(artifact_identity) = record.starting_point_artifact_identity.as_ref() {
+            if is_image_backed_starting_point {
                 SnapshotReference {
                     kind: "starting-point-image".to_string(),
                     id: snapshot_id.clone(),
-                    content_id: artifact_identity.clone(),
+                    content_id: record.starting_point_artifact_identity.clone().unwrap_or_default(),
+                }
+            } else if is_filesystem_starting_point {
+                SnapshotReference {
+                    kind: "starting-point".to_string(),
+                    id: snapshot_id.clone(),
+                    content_id: String::new(),
                 }
             } else {
                 SnapshotReference {
@@ -1171,6 +1286,7 @@ impl DatabaseSessionStore {
                 forked_from,
                 agentfs_branch_id: record.agentfs_branch_id,
                 base_snapshot,
+                starting_point_selection,
                 starting_point_fallback_reason: record.starting_point_fallback_reason,
                 head_snapshot,
                 links: SessionLinks {
@@ -1331,6 +1447,11 @@ impl SessionStore for DatabaseSessionStore {
                 let now = Utc::now();
                 let now_ms = now.timestamp_millis() as u64;
                 let status_event = SessionEvent::status(SessionStatus::Queued, now_ms);
+                let base_snapshot =
+                    request.from_snapshot.as_deref().map(starting_point_snapshot_reference);
+                let starting_point_selection = base_snapshot
+                    .as_ref()
+                    .and_then(|snapshot| starting_point_selection_from_snapshot(snapshot, None));
                 let internal_session = InternalSession {
                     session: Session {
                         id: session_id.clone(),
@@ -1370,10 +1491,8 @@ impl SessionStore for DatabaseSessionStore {
                         continues_from: None,
                         forked_from: None,
                         agentfs_branch_id: None,
-                        base_snapshot: request
-                            .from_snapshot
-                            .as_deref()
-                            .map(starting_point_snapshot_reference),
+                        base_snapshot,
+                        starting_point_selection,
                         starting_point_fallback_reason: None,
                         head_snapshot: None,
                         links: SessionLinks {
@@ -1455,6 +1574,10 @@ impl SessionStore for DatabaseSessionStore {
                         agentfs_branch_id: None,
                         base_snapshot_id: request.from_snapshot.clone(),
                         head_snapshot_id: None,
+                        starting_point_selection_kind: request
+                            .from_snapshot
+                            .as_ref()
+                            .map(|_| "filesystem".to_string()),
                         starting_point_artifact_identity: None,
                         starting_point_fallback_reason: None,
                     };
@@ -2168,6 +2291,86 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn database_store_round_trips_filesystem_starting_point_selection_after_cold_reload()
+    -> anyhow::Result<()> {
+        let mut log = TestLog::new("filesystem-starting-point-selection-cold-reload")?;
+        let db = Arc::new(Database::open_in_memory().await?);
+        let store = DatabaseSessionStore::new(Arc::clone(&db));
+        let mut request = test_request(None);
+        request.from_snapshot = Some("clean".to_string());
+
+        let session_id = store.create_session(&request).await?.pop().expect("session id");
+        log.record(format!(
+            "created filesystem starting-point session {session_id}"
+        ))?;
+
+        let tenant = TenantContext::default();
+        let db_store = DbSessionStore::new(db.pool(), &tenant);
+        let record = db_store.get(&session_id).await?.expect("session record");
+        assert_eq!(record.base_snapshot_id.as_deref(), Some("clean"));
+        assert_eq!(
+            record.starting_point_selection_kind.as_deref(),
+            Some("filesystem"),
+            "filesystem starting-point selection kind must be durable without artifact/fallback fields"
+        );
+        assert!(
+            record.starting_point_artifact_identity.is_none(),
+            "filesystem starting points should not invent image artifact metadata"
+        );
+        assert!(
+            record.starting_point_fallback_reason.is_none(),
+            "clean filesystem starts should not require a fallback reason to be identifiable"
+        );
+
+        let cold_store = DatabaseSessionStore::new(Arc::clone(&db));
+        let restored = cold_store.get_session(&session_id).await?.expect("restored session");
+        let base = restored
+            .session
+            .base_snapshot
+            .as_ref()
+            .expect("cold reload should preserve baseSnapshot");
+        assert_eq!(base.kind, "starting-point");
+        assert_eq!(base.id, "clean");
+        assert_eq!(base.content_id, "");
+
+        let selection = restored
+            .session
+            .starting_point_selection
+            .as_ref()
+            .expect("cold reload should preserve startingPointSelection");
+        assert_eq!(selection.kind, StartingPointSelectionKind::Filesystem);
+        assert_eq!(selection.starting_point_id, "clean");
+        assert!(selection.selected_artifact_identity.is_none());
+        assert!(selection.fallback_reason.is_none());
+
+        let json = serde_json::to_value(&restored.session)?;
+        assert_eq!(
+            json.pointer("/baseSnapshot/kind").and_then(|value| value.as_str()),
+            Some("starting-point"),
+            "legacy baseSnapshot.kind should continue to identify filesystem starting points"
+        );
+        assert_eq!(
+            json.pointer("/startingPointSelection/kind").and_then(|value| value.as_str()),
+            Some("filesystem"),
+            "REST Session JSON must expose first-class filesystem selection metadata"
+        );
+        assert!(
+            json.pointer("/startingPointSelection/selectedArtifactIdentity").is_none(),
+            "filesystem selections without artifacts should omit selectedArtifactIdentity"
+        );
+        assert!(
+            json.pointer("/startingPointSelection/fallbackReason").is_none(),
+            "clean filesystem selections should not require fallbackReason"
+        );
+        assert!(
+            json.get("startingPointFallbackReason").is_none(),
+            "legacy fallback field should remain absent when no fallback occurred"
+        );
+
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn database_store_persists_starting_point_fallback_reason_to_rest_session()
     -> anyhow::Result<()> {
         let mut log = TestLog::new("starting-point-fallback-reason-rest-session")?;
@@ -2187,6 +2390,10 @@ mod tests {
         let db_store = DbSessionStore::new(db.pool(), &tenant);
         let record = db_store.get(&session_id).await?.expect("session record");
         assert_eq!(
+            record.starting_point_selection_kind.as_deref(),
+            Some("filesystem")
+        );
+        assert_eq!(
             record.starting_point_fallback_reason.as_deref(),
             Some(reason)
         );
@@ -2203,6 +2410,166 @@ mod tests {
             json.get("startingPointFallbackReason").and_then(|value| value.as_str()),
             Some(reason),
             "REST Session JSON must expose the first-class fallback reason field"
+        );
+        assert_eq!(
+            json.pointer("/startingPointSelection/kind").and_then(|value| value.as_str()),
+            Some("filesystem"),
+            "fallback-only persisted starting-point metadata should restore filesystem selection"
+        );
+        assert_eq!(
+            json.pointer("/startingPointSelection/fallbackReason")
+                .and_then(|value| value.as_str()),
+            Some(reason),
+            "REST Session JSON must expose fallback reason inside startingPointSelection"
+        );
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn database_store_round_trips_starting_point_selection_to_rest_session_after_cold_reload()
+    -> anyhow::Result<()> {
+        let mut log = TestLog::new("starting-point-selection-rest-session-cold-reload")?;
+        let db = Arc::new(Database::open_in_memory().await?);
+        let store = DatabaseSessionStore::new(Arc::clone(&db));
+        let starting_point_id = "sp-m64-image-selected";
+        let selected_artifact_identity = "sp-artifact-sha256-m64-selected";
+        let fallback_reason =
+            "selected image artifact came from fallback clean starting-point resolution";
+
+        let session_id =
+            store.create_session(&test_request(None)).await?.pop().expect("session id");
+        let mut cached = store.get_session(&session_id).await?.expect("cached session");
+        cached.session.base_snapshot = Some(SnapshotReference {
+            kind: "starting-point-image".to_string(),
+            id: starting_point_id.to_string(),
+            content_id: selected_artifact_identity.to_string(),
+        });
+        cached.session.starting_point_fallback_reason = Some(fallback_reason.to_string());
+        store.update_session(&session_id, &cached).await?;
+        log.record(format!(
+            "persisted image-backed starting-point selection for {session_id}"
+        ))?;
+
+        let tenant = TenantContext::default();
+        let db_store = DbSessionStore::new(db.pool(), &tenant);
+        let record = db_store.get(&session_id).await?.expect("session record");
+        assert_eq!(record.base_snapshot_id.as_deref(), Some(starting_point_id));
+        assert_eq!(
+            record.starting_point_selection_kind.as_deref(),
+            Some("image-backed")
+        );
+        assert_eq!(
+            record.starting_point_artifact_identity.as_deref(),
+            Some(selected_artifact_identity)
+        );
+        assert_eq!(
+            record.starting_point_fallback_reason.as_deref(),
+            Some(fallback_reason)
+        );
+
+        let cold_store = DatabaseSessionStore::new(Arc::clone(&db));
+        let restored = cold_store.get_session(&session_id).await?.expect("restored session");
+        let selection = restored
+            .session
+            .starting_point_selection
+            .as_ref()
+            .expect("cold reload should restore starting-point selection metadata");
+        assert_eq!(selection.kind, StartingPointSelectionKind::ImageBacked);
+        assert_eq!(selection.starting_point_id, starting_point_id);
+        assert_eq!(
+            selection.selected_artifact_identity.as_deref(),
+            Some(selected_artifact_identity)
+        );
+        assert_eq!(selection.fallback_reason.as_deref(), Some(fallback_reason));
+
+        let json = serde_json::to_value(&restored.session)?;
+        assert_eq!(
+            json.pointer("/baseSnapshot/contentId").and_then(|value| value.as_str()),
+            Some(selected_artifact_identity),
+            "legacy baseSnapshot.contentId should remain backward compatible"
+        );
+        assert_eq!(
+            json.get("startingPointFallbackReason").and_then(|value| value.as_str()),
+            Some(fallback_reason),
+            "legacy startingPointFallbackReason should remain backward compatible"
+        );
+        assert_eq!(
+            json.pointer("/startingPointSelection/kind").and_then(|value| value.as_str()),
+            Some("image-backed")
+        );
+        assert_eq!(
+            json.pointer("/startingPointSelection/startingPointId")
+                .and_then(|value| value.as_str()),
+            Some(starting_point_id)
+        );
+        assert_eq!(
+            json.pointer("/startingPointSelection/selectedArtifactIdentity")
+                .and_then(|value| value.as_str()),
+            Some(selected_artifact_identity)
+        );
+        assert_eq!(
+            json.pointer("/startingPointSelection/fallbackReason")
+                .and_then(|value| value.as_str()),
+            Some(fallback_reason)
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn task_session_info_serializes_starting_point_selection_metadata() -> anyhow::Result<()> {
+        let mut log = TestLog::new("task-session-info-starting-point-selection")?;
+        let starting_point_id = "sp-m64-task-session";
+        let selected_artifact_identity = "sp-artifact-sha256-task-session";
+        let fallback_reason = "task session list preserved starting-point fallback metadata";
+        let info = TaskSessionInfo {
+            id: "session-with-starting-point-selection".to_string(),
+            role: Some("implementation".to_string()),
+            iteration: Some(1),
+            status: "running".to_string(),
+            started_at: "2026-07-04T09:00:00Z".to_string(),
+            ended_at: None,
+            parent_session_ids: Vec::new(),
+            continues_from: None,
+            forked_from: None,
+            agentfs_branch_id: None,
+            base_snapshot: Some(SnapshotReference {
+                kind: "starting-point-image".to_string(),
+                id: starting_point_id.to_string(),
+                content_id: selected_artifact_identity.to_string(),
+            }),
+            starting_point_selection: Some(StartingPointSelection::image_backed(
+                starting_point_id,
+                selected_artifact_identity,
+                Some(fallback_reason.to_string()),
+            )),
+            starting_point_fallback_reason: Some(fallback_reason.to_string()),
+            head_snapshot: None,
+            prompt: Some("verify task session selection metadata".to_string()),
+            labels: HashMap::new(),
+        };
+        log.record("serialized TaskSessionInfo with startingPointSelection")?;
+
+        let json = serde_json::to_value(&info)?;
+        assert_eq!(
+            json.pointer("/startingPointSelection/kind").and_then(|value| value.as_str()),
+            Some("image-backed")
+        );
+        assert_eq!(
+            json.pointer("/startingPointSelection/startingPointId")
+                .and_then(|value| value.as_str()),
+            Some(starting_point_id)
+        );
+        assert_eq!(
+            json.pointer("/startingPointSelection/selectedArtifactIdentity")
+                .and_then(|value| value.as_str()),
+            Some(selected_artifact_identity)
+        );
+        assert_eq!(
+            json.pointer("/startingPointSelection/fallbackReason")
+                .and_then(|value| value.as_str()),
+            Some(fallback_reason)
         );
 
         Ok(())
@@ -2268,6 +2635,7 @@ mod tests {
                 forked_from: None,
                 agentfs_branch_id: None,
                 base_snapshot: None,
+                starting_point_selection: None,
                 starting_point_fallback_reason: None,
                 head_snapshot: None,
                 links: SessionLinks {

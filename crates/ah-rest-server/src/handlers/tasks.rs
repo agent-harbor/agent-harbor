@@ -1095,6 +1095,7 @@ pub async fn create_task(
             agentfs_branch_id: None,
             base_snapshot_id: None,
             head_snapshot_id: None,
+            starting_point_selection_kind: None,
             starting_point_artifact_identity: None,
             starting_point_fallback_reason: None,
         };
@@ -2495,6 +2496,7 @@ pub async fn get_task_sessions(
                 forked_from: s.forked_from,
                 agentfs_branch_id: s.agentfs_branch_id,
                 base_snapshot: s.base_snapshot,
+                starting_point_selection: s.starting_point_selection,
                 starting_point_fallback_reason: s.starting_point_fallback_reason,
                 head_snapshot: s.head_snapshot,
                 prompt: Some(s.task.prompt),

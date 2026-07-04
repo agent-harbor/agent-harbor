@@ -56,6 +56,19 @@ function startingPointImageBaseSnapshot(
   } as unknown as NonNullable<Session['baseSnapshot']>;
 }
 
+function startingPointImageSelection(
+  id: string,
+  selectedArtifactIdentity: string,
+  fallbackReason: string,
+): NonNullable<Session['startingPointSelection']> {
+  return {
+    kind: 'image-backed',
+    startingPointId: id,
+    selectedArtifactIdentity,
+    fallbackReason,
+  };
+}
+
 describe('test_task_details_selected_leaf_session_resolution', () => {
   it('uses the root session when the task only has one root session', () => {
     expect(
@@ -174,6 +187,11 @@ describe('test_task_details_selected_leaf_session_resolution', () => {
             'sp-m66-selected',
             'sp-artifact-sha256-m66-selected',
           ),
+          startingPointSelection: startingPointImageSelection(
+            'sp-m66-selected',
+            'sp-artifact-sha256-m66-selected',
+            'no exact Layer-4 image artifact matched the requested clean starting point',
+          ),
           startingPointFallbackReason:
             'no exact Layer-4 image artifact matched the requested clean starting point',
         }),
@@ -184,6 +202,11 @@ describe('test_task_details_selected_leaf_session_resolution', () => {
           baseSnapshot: startingPointImageBaseSnapshot(
             'sp-m66-child-selected',
             'sp-artifact-sha256-m66-child-selected',
+          ),
+          startingPointSelection: startingPointImageSelection(
+            'sp-m66-child-selected',
+            'sp-artifact-sha256-m66-child-selected',
+            'child launch rebuilt from Layer-3 because the cached child image was stale',
           ),
           startingPointFallbackReason:
             'child launch rebuilt from Layer-3 because the cached child image was stale',
@@ -200,6 +223,12 @@ describe('test_task_details_selected_leaf_session_resolution', () => {
     expect(dag[0]?.startingPointFallbackReason).toBe(
       'no exact Layer-4 image artifact matched the requested clean starting point',
     );
+    expect(dag[0]?.startingPointSelection).toEqual({
+      kind: 'image-backed',
+      startingPointId: 'sp-m66-selected',
+      selectedArtifactIdentity: 'sp-artifact-sha256-m66-selected',
+      fallbackReason: 'no exact Layer-4 image artifact matched the requested clean starting point',
+    });
     expect(dag[1]?.baseSnapshot).toEqual({
       kind: 'starting-point-image',
       id: 'sp-m66-child-selected',
@@ -208,5 +237,11 @@ describe('test_task_details_selected_leaf_session_resolution', () => {
     expect(dag[1]?.startingPointFallbackReason).toBe(
       'child launch rebuilt from Layer-3 because the cached child image was stale',
     );
+    expect(dag[1]?.startingPointSelection).toEqual({
+      kind: 'image-backed',
+      startingPointId: 'sp-m66-child-selected',
+      selectedArtifactIdentity: 'sp-artifact-sha256-m66-child-selected',
+      fallbackReason: 'child launch rebuilt from Layer-3 because the cached child image was stale',
+    });
   });
 });

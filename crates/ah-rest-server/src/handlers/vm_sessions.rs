@@ -971,6 +971,7 @@ async fn record_vm_session_state(
                     forked_from: None,
                     agentfs_branch_id: None,
                     base_snapshot: None,
+                    starting_point_selection: None,
                     starting_point_fallback_reason: None,
                     head_snapshot: None,
                     links: SessionLinks {

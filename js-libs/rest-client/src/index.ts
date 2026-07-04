@@ -82,6 +82,8 @@ export type {
   AppendContextFileRequest,
   // Session types
   SessionStatus,
+  StartingPointSelection,
+  StartingPointSelectionKind,
   Session,
   SessionsListResponse,
   VcsConfig,

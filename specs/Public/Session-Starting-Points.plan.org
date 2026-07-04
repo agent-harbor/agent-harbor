@@ -3658,10 +3658,12 @@
      - [ ] Wire `ah task`, `ah agent start`, and `ah review`
        - Partial: `ah task` preserves `auto`/`clean`/`dirty`/specific selectors through REST task creation; `ah review` continues to forward starting-point selectors to child launcher commands.
        - Missing: legacy `ah agent start` is not unified with the REST artifact resolver/artifact store.
-     - [ ] Expose selected artifact id and fallback reason in logs, REST, and session metadata
+     - [-] Expose selected artifact id and fallback reason in logs, REST, and session metadata
        - Partial: selected artifact ids are exposed as `baseSnapshot.contentId` for image-backed selections and in structured logs/errors.
        - Partial: fallback reasons are persisted on sessions and exposed as the optional `startingPointFallbackReason` REST/session metadata field.
-       - Missing: provider-native image launches are still not wired, so image-backed launch paths cannot yet expose runtime-specific successful launch metadata beyond the selected artifact id.
+       - Completed: REST `Session` and `TaskSessionInfo` now expose optional first-class `startingPointSelection` metadata with `kind`, `startingPointId`, `selectedArtifactIdentity`, and `fallbackReason`, so clients no longer need to decode `baseSnapshot` to read the selected starting point.
+       - Completed: DB-backed sessions restore `startingPointSelection` from persisted `base_snapshot_id`, `starting_point_selection_kind`, `starting_point_artifact_identity`, and `starting_point_fallback_reason` after a cold `DatabaseSessionStore` read; the durable selection-kind discriminator preserves filesystem starting points with no artifact/fallback metadata without confusing ordinary AgentFS snapshots for starting-point selections. Task-session list projections and standalone WebUI Task Details DAG conversion preserve the field.
+       - Missing: provider-native image launches are still not wired, so image-backed launch paths cannot yet expose runtime-specific successful launch metadata beyond the selected artifact identity and fallback reason.
      - [ ] Ensure multi-agent tasks share one built artifact and branch into isolated writable workspaces
        - Partial: multiple sessions querying the same existing artifact will select the same artifact id.
        - Missing: shared build-on-miss coordination and provider-native isolated writable workspace launch are not implemented.
@@ -3675,7 +3677,7 @@
        verification: `just test-rust-single test_launch_auto_selects_tracked_branch_image` passed 1 test, 0 ignored.
 
      - test_name: test_launch_specific_image_backed_starting_point
-       description: A specific image-backed starting-point ID launches a task from the expected provider-native image
+       description: A specific image-backed starting-point ID resolves the expected artifact and fails closed at runtime until provider-native image launch support is wired
        test_type: integration
        mocks: mock image backend
        status: passed
@@ -3708,6 +3710,72 @@
        mocks: in-memory database
        status: passed
        verification: `just test-rust-single database_store_persists_starting_point_fallback_reason_to_rest_session` passed 1 test, 0 ignored.
+
+     - test_name: database_store_round_trips_starting_point_selection_to_rest_session_after_cold_reload
+       description: Image-backed starting-point metadata round-trips through the local DB, cold reloads through `DatabaseSessionStore`, and serializes to REST `Session` JSON as `startingPointSelection` while preserving `baseSnapshot.contentId` and `startingPointFallbackReason`.
+       test_type: integration
+       mocks: in-memory database
+       status: passed
+       verification: `just test-rust-single database_store_round_trips_starting_point_selection_to_rest_session_after_cold_reload` passed 1 test, 0 ignored.
+
+     - test_name: database_store_round_trips_filesystem_starting_point_selection_after_cold_reload
+       description: Filesystem starting-point metadata with no artifact identity and no fallback reason cold-reloads through `DatabaseSessionStore` without losing `baseSnapshot.kind = starting-point` or `startingPointSelection.kind = filesystem`.
+       test_type: integration
+       mocks: in-memory database
+       status: passed
+       verification: `just test-rust-single database_store_round_trips_filesystem_starting_point_selection_after_cold_reload` passed 1 test, 0 ignored.
+
+     - test_name: task_session_info_serializes_starting_point_selection_metadata
+       description: `TaskSessionInfo` serializes first-class `startingPointSelection` metadata including selected artifact identity and fallback reason for task-session list responses.
+       test_type: unit/model serialization
+       mocks: none
+       status: passed
+       verification: `just test-rust-single task_session_info_serializes_starting_point_selection_metadata` passed 1 test, 0 ignored.
+
+     - test_name: test_generated_openapi_output_validates_current_contract_types
+       description: Generated OpenAPI output includes `StartingPointSelection` / `StartingPointSelectionKind` and matches the committed public OpenAPI JSON after regenerating the schema.
+       test_type: contract/schema
+       mocks: none
+       status: passed
+       verification: `just test-rust-single test_generated_openapi_output_validates_current_contract_types` passed 1 test, 0 ignored.
+
+     - test_name: m64_rest_client_types_starting_point_selection
+       description: TypeScript REST client `Session` and `TaskSessionInfo` contract types expose `startingPointSelection` with kind, starting-point id, selected artifact identity, and fallback reason.
+       test_type: REST client unit/type-contract
+       mocks: static contract fixtures
+       status: passed
+       verification: `yarn test:run tests/types.test.ts` from `js-libs/rest-client` passed 72 tests.
+
+     - test_name: m64_task_details_dag_preserves_starting_point_selection
+       description: WebUI Task Details standalone parent/child DAG conversion preserves `startingPointSelection` alongside legacy `baseSnapshot` and `startingPointFallbackReason`.
+       test_type: WebUI unit/ViewModel
+       mocks: REST session fixtures
+       status: passed
+       verification: `yarn test:run src/viewmodel/__tests__/task-details-session-resolution-vm.test.ts` from `webui/app` passed 7 tests.
+
+     - check_name: rest-client generated dist
+       command: `yarn workspace @agent-harbor/rest-client run build`
+       status: passed
+
+     - check_name: public OpenAPI generated schema
+       command: `cargo run --example dump_openapi -p ah-rest-api-contract --features utoipa > public-repo/api/openapi.json`
+       status: passed
+
+     - check_name: rest-client typecheck
+       command: `yarn typecheck` from `js-libs/rest-client`
+       status: passed
+
+     - check_name: webui app type-check
+       command: `yarn type-check` from `webui/app`
+       status: passed
+
+     - check_name: rustfmt
+       command: `cargo fmt --check`
+       status: passed
+
+     - check_name: whitespace
+       command: `git diff --check -- $(git diff --name-only | rg -v '^platform$')`
+       status: passed
 
      - test_name: test_launch_clean_sets_fallback_reason_when_image_artifact_missing
        description: `--starting-point clean` with no matching image-backed artifact falls back to the filesystem selector and sets first-class session fallback metadata without overloading snapshot IDs.
@@ -3743,14 +3811,21 @@
      - crates/ah-core/src/rest_task_manager.rs
      - crates/ah-cli/src/agent/start.rs
      - crates/ah-cli/src/review/
+     - crates/ah-local-db/src/models.rs
+     - crates/ah-local-db/migrations/20260704000001_add_session_starting_point_selection_kind.up.sql
+     - crates/ah-local-db/migrations/postgres/20260704000001_add_session_starting_point_selection_kind.up.sql
      - crates/ah-rest-server/src/executor.rs
+     - crates/ah-rest-api-contract/src/types.rs
+     - crates/ah-rest-server/src/models.rs
+     - js-libs/rest-client/src/types.ts
+     - webui/shared/src/viewmodel/task-details-session-resolution-vm.ts
 
 *** Outstanding Tasks
     - Add a launch-time Layer-4 builder dependency or service call so `--starting-point clean` can build on miss and multi-agent launches can coordinate one shared build.
     - Add a provider-native image launcher abstraction to materialize OCI/local VM/cloud VM artifacts into isolated writable workspaces; keep the current typed fail-closed behavior until then.
     - Wire legacy `ah agent start` through the same resolver or retire the divergent resolver so `auto`, specific image-backed IDs, and artifact metadata behave consistently.
     - Implement source-only dirty delta launch for cross-environment targets using `ah-workspace-delta` compute plus the remote `/delta/apply` endpoint.
-    - Extend the REST/session schema with first-class starting-point selection metadata, including fallback reason, instead of relying only on `baseSnapshot.contentId` and logs.
+    - Add provider-native successful launch metadata once image-backed starting points can be materialized into isolated writable runtime workspaces; current REST metadata stops at selected starting point id, selected artifact identity, and fallback reason.
     - Add an end-to-end multi-agent verification that proves one build is shared and each agent receives an isolated writable workspace.
 
 ** M65: Image GC, Safety Persistence, and Cost/Size Telemetry
@@ -4216,8 +4291,9 @@
      - [-] WebUI/TUI/API validation: artifact status, build progress, selected artifact, and GC status are visible
        - Partial: REST branch-maintenance status exposes the completed build
          result and artifact; the Task Details ViewModel preserves
-         `starting-point-image` base snapshot metadata and
-         `startingPointFallbackReason` for standalone parent/child session DAGs.
+         `startingPointSelection`, `starting-point-image` base snapshot
+         metadata, and `startingPointFallbackReason` for standalone
+         parent/child session DAGs.
          Full live WebUI/TUI and GC-status inspection are still outstanding.
 
 *** Verification

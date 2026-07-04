@@ -504,6 +504,7 @@ mod integration_tests {
             agentfs_branch_id: None,
             base_snapshot_id: None,
             head_snapshot_id: None,
+            starting_point_selection_kind: None,
             starting_point_artifact_identity: None,
             starting_point_fallback_reason: None,
         };

@@ -161,6 +161,9 @@ function toTaskSessionInfo(session: Session): TaskSessionInfo {
   if (session.baseSnapshot !== undefined) {
     info.baseSnapshot = session.baseSnapshot;
   }
+  if (session.startingPointSelection !== undefined) {
+    info.startingPointSelection = session.startingPointSelection;
+  }
   if (session.headSnapshot !== undefined) {
     info.headSnapshot = session.headSnapshot;
   }

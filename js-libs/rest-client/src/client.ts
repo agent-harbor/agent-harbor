@@ -449,6 +449,23 @@ function normalizeSession(value: unknown): Session {
     session.baseSnapshot = baseSnapshot as NonNullable<Session['baseSnapshot']>;
   }
 
+  const startingPointSelection = raw['startingPointSelection'] ?? raw['starting_point_selection'];
+  if (startingPointSelection !== undefined) {
+    session.startingPointSelection = startingPointSelection as NonNullable<
+      Session['startingPointSelection']
+    >;
+  }
+
+  const startingPointFallbackReason =
+    typeof raw['startingPointFallbackReason'] === 'string'
+      ? raw['startingPointFallbackReason']
+      : typeof raw['starting_point_fallback_reason'] === 'string'
+        ? raw['starting_point_fallback_reason']
+        : undefined;
+  if (startingPointFallbackReason !== undefined) {
+    session.startingPointFallbackReason = startingPointFallbackReason;
+  }
+
   const headSnapshot = raw['headSnapshot'] ?? raw['head_snapshot'];
   if (headSnapshot !== undefined) {
     session.headSnapshot = headSnapshot as NonNullable<Session['headSnapshot']>;

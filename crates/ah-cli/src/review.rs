@@ -6833,6 +6833,7 @@ mod tests {
             forked_from: None,
             agentfs_branch_id: None,
             base_snapshot: None,
+            starting_point_selection: None,
             starting_point_fallback_reason: None,
             head_snapshot: None,
             links: ah_rest_api_contract::SessionLinks {

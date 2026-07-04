@@ -459,6 +459,7 @@ pub struct SessionRecord {
     pub agentfs_branch_id: Option<String>,
     pub base_snapshot_id: Option<String>,
     pub head_snapshot_id: Option<String>,
+    pub starting_point_selection_kind: Option<String>,
     pub starting_point_artifact_identity: Option<String>,
     pub starting_point_fallback_reason: Option<String>,
 }
@@ -824,9 +825,10 @@ impl<'a> SessionStore<'a> {
                 log_path, workspace_path, started_at, ended_at, agent_config, runtime_config,
                 parent_session_ids, continues_from, forked_from_session_id, forked_from_moment_id,
                 forked_from_snapshot_id, agentfs_branch_id, base_snapshot_id, head_snapshot_id,
-                starting_point_artifact_identity, starting_point_fallback_reason
+                starting_point_selection_kind, starting_point_artifact_identity,
+                starting_point_fallback_reason
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             "#,
         )
         .bind(&record.id)
@@ -857,6 +859,7 @@ impl<'a> SessionStore<'a> {
         .bind(&record.agentfs_branch_id)
         .bind(&record.base_snapshot_id)
         .bind(&record.head_snapshot_id)
+        .bind(&record.starting_point_selection_kind)
         .bind(&record.starting_point_artifact_identity)
         .bind(&record.starting_point_fallback_reason)
         .execute(self.pool)
@@ -875,7 +878,8 @@ impl<'a> SessionStore<'a> {
                    log_path, workspace_path, started_at, ended_at, agent_config, runtime_config,
                    parent_session_ids, continues_from, forked_from_session_id, forked_from_moment_id,
                    forked_from_snapshot_id, agentfs_branch_id, base_snapshot_id, head_snapshot_id,
-                   starting_point_artifact_identity, starting_point_fallback_reason
+                   starting_point_selection_kind, starting_point_artifact_identity,
+                   starting_point_fallback_reason
             FROM sessions WHERE id = ? AND tenant_id = ?
             "#,
         )
@@ -901,7 +905,8 @@ impl<'a> SessionStore<'a> {
                    log_path, workspace_path, started_at, ended_at, agent_config, runtime_config,
                    parent_session_ids, continues_from, forked_from_session_id, forked_from_moment_id,
                    forked_from_snapshot_id, agentfs_branch_id, base_snapshot_id, head_snapshot_id,
-                   starting_point_artifact_identity, starting_point_fallback_reason
+                   starting_point_selection_kind, starting_point_artifact_identity,
+                   starting_point_fallback_reason
             FROM sessions WHERE task_id = ? AND tenant_id = ?
             ORDER BY started_at ASC
             "#,
@@ -948,8 +953,9 @@ impl<'a> SessionStore<'a> {
             agentfs_branch_id: row.try_get(24)?,
             base_snapshot_id: row.try_get(25)?,
             head_snapshot_id: row.try_get(26)?,
-            starting_point_artifact_identity: row.try_get(27)?,
-            starting_point_fallback_reason: row.try_get(28)?,
+            starting_point_selection_kind: row.try_get(27)?,
+            starting_point_artifact_identity: row.try_get(28)?,
+            starting_point_fallback_reason: row.try_get(29)?,
         })
     }
 
@@ -1037,6 +1043,7 @@ impl<'a> SessionStore<'a> {
                 parent_session_ids = ?, continues_from = ?, forked_from_session_id = ?,
                 forked_from_moment_id = ?, forked_from_snapshot_id = ?, agentfs_branch_id = ?,
                 base_snapshot_id = ?, head_snapshot_id = ?,
+                starting_point_selection_kind = ?,
                 starting_point_artifact_identity = ?,
                 starting_point_fallback_reason = ?
             WHERE id = ? AND tenant_id = ?
@@ -1068,6 +1075,7 @@ impl<'a> SessionStore<'a> {
         .bind(&record.agentfs_branch_id)
         .bind(&record.base_snapshot_id)
         .bind(&record.head_snapshot_id)
+        .bind(&record.starting_point_selection_kind)
         .bind(&record.starting_point_artifact_identity)
         .bind(&record.starting_point_fallback_reason)
         .bind(&record.id)
@@ -1100,7 +1108,8 @@ impl<'a> SessionStore<'a> {
                    log_path, workspace_path, started_at, ended_at, agent_config, runtime_config,
                    parent_session_ids, continues_from, forked_from_session_id, forked_from_moment_id,
                    forked_from_snapshot_id, agentfs_branch_id, base_snapshot_id, head_snapshot_id,
-                   starting_point_artifact_identity, starting_point_fallback_reason
+                   starting_point_selection_kind, starting_point_artifact_identity,
+                   starting_point_fallback_reason
             FROM sessions
             WHERE tenant_id = ?
             ORDER BY started_at DESC
@@ -1130,7 +1139,8 @@ impl<'a> SessionStore<'a> {
                    log_path, workspace_path, started_at, ended_at, agent_config, runtime_config,
                    parent_session_ids, continues_from, forked_from_session_id, forked_from_moment_id,
                    forked_from_snapshot_id, agentfs_branch_id, base_snapshot_id, head_snapshot_id,
-                   starting_point_artifact_identity, starting_point_fallback_reason
+                   starting_point_selection_kind, starting_point_artifact_identity,
+                   starting_point_fallback_reason
             FROM sessions
             WHERE tenant_id = ? AND status = ?
             ORDER BY started_at DESC

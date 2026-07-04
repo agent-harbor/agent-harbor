@@ -153,6 +153,7 @@ fn create_mock_session(mock_control: &MockControlState, prompt: &str) -> (String
         forked_from: None,
         agentfs_branch_id: None,
         base_snapshot: None,
+        starting_point_selection: None,
         starting_point_fallback_reason: None,
         head_snapshot: None,
         links: SessionLinks {
