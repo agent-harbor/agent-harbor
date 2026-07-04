@@ -106,16 +106,6 @@
 //!     guard from the agent's env so the agent's OWN command children remain
 //!     eligible for rewrite.
 //!
-//! **Remaining blocker (DEEPER than gap #1, root-caused, deferred):** the
-//! command-trace shim's exec hooks — and therefore the passthrough rewrite that
-//! forwards a launched command into `ah agent record --passthrough` →
-//! `AH_REMOTE_COMMAND_EXEC_SOCKET` (the daemon command-exec service, in-place →
-//! real remote FS) — only run when the shim is in `Ready` state, which requires a
-//! live `AH_CMDTRACE_SOCKET` capture bridge (`stackable_hooks::hooks_allowed()`
-//! gates the user callback). With `--task-manager-socket` set, acp-client's
-//! `setup_command_tracing` DOES start that bridge (the inner log shows "Command
-//! tracing enabled"), so the shim is active on the agent. But:
-//!
 //! **ACP-mode routing FIXED (gap #3 + fs-write).** In ACP mode the agent does not
 //! exec its command/edit directly — it asks the `ah` ACP client to do so (ACP
 //! `terminal/create`, `fs/write_text_file`), and WE execute it. Those client legs
@@ -156,19 +146,19 @@
 //! marker on the real remote disk, no local leak) by the always-on cell
 //! `remote_agent_matrix_codex_native_exec_lands_on_real_remote_fs`.
 //!
-//! The remaining real-agent blockers (updated with claude-agent-acp 0.52 /
-//! goose 1.28 ACP-frame evidence — see each cell's `#[ignore]` reason):
-//!   * **claude-agent-acp 0.52** now COMPLETES its turn (~38s, no hang) but does
-//!     NOT delegate: despite client capabilities advertising `terminal:true` +
-//!     `fs.writeTextFile:true`, it issues ZERO `terminal/create` and ZERO
-//!     `fs/write_text_file` frames and SELF-EXECS its Bash command internally
-//!     (reporting via `session/update` tool_call_update). The command-trace shim
-//!     is capture-only for claude (it forks many internal helpers); enabling the
-//!     passthrough rewrite over-captures those helpers and breaks claude's ACP
-//!     init. Design limitation with the current all-or-nothing binary shim
-//!     scoping — see `remote_agent_matrix_claude_real_agent_over_ssh`'s ignore
-//!     reason for the root cause + minimal-fix proposal (deferred to the
-//!     shim-owning task).
+//! **claude Bash-tool routing FIXED (M12).** claude-agent-acp 0.52 does NOT
+//! delegate to ACP `terminal/create` or `fs/write_text_file`; the embedded Claude
+//! Code CLI reports the Bash command in `session/update` and then executes it
+//! internally. The ACP session now installs a Claude Code `PreToolUse` Bash hook
+//! through `session/new` metadata for remote allowlist sessions. The hook rewrites
+//! the declared Bash command into `ah agent record --headless --passthrough`,
+//! preserving Claude's internal helper processes while routing the actual tool
+//! command to the remote command-exec service. The command-trace allowlist path
+//! also scrubs stale rewrite guards from denied helper execs so a helper cannot
+//! accidentally disable a later allowed tool command.
+//!
+//! The remaining real-agent blockers (updated with goose 1.28 ACP-frame evidence
+//! — see each cell's `#[ignore]` reason):
 //!   * **goose 1.28** DOES delegate (1 `terminal/create`) and our client DOES
 //!     route it to the remote command-exec service, but the remote leg fails to
 //!     spawn the command in a PTY (nested command-exec daemon exits during init
@@ -1680,6 +1670,16 @@ fn run_real_agent_recorded(
         child_env.push(("AH_LOG_FILE".into(), logf));
         child_env.push(("RUST_LOG".into(), "debug".into()));
     }
+    for key in [
+        "AH_CMDTRACE_CONNECT_REDIRECT_DEBUG",
+        "AH_CMDTRACE_CONNECT_REDIRECT_LOG",
+    ] {
+        if let Ok(value) = std::env::var(key) {
+            if !value.trim().is_empty() {
+                child_env.push((key.to_string(), value));
+            }
+        }
+    }
     // Decisiveness hatch (negative test only): disable the command-trace shim so
     // the agent's self-exec'd command bypasses the remote command-exec routing.
     // The marker then lacks the daemon-injected nonce, proving the positive
@@ -2098,16 +2098,18 @@ async fn assert_real_agent_lands_marker_on_remote(agent: AgentType) {
 /// shared helper).
 ///
 /// claude-agent-acp 0.52 does NOT delegate its shell tool over ACP
-/// `terminal/create`; the embedded Claude Code CLI SELF-EXECS the Bash command
-/// (and forks many internal helpers: its Node runtime, git, ripgrep, a persistent
-/// shell). Routing ALL of its execs to the remote breaks ACP init, so this cell
-/// relies on the per-command ALLOWLIST (SSH-Remote-Sessions §4.5): the ACP client
-/// learns the declared command from claude's `session/update` `tool_call` and
-/// writes it to `AH_CMDTRACE_ALLOWLIST_FILE`; the command-trace shim rewrite-routes
-/// ONLY that command (matched quote/space-insensitively against claude's
-/// `eval '…'`-wrapped exec) and leaves the helpers local. Requires the bumped
-/// devshell (claude-agent-acp 0.52 on PATH). See `agent_init::agent_uses_command_allowlist`
-/// and `passthrough::PassthroughConfig::command_is_allowed`.
+/// `terminal/create`; the embedded Claude Code CLI reports the Bash command via
+/// `session/update` and then executes it internally. Routing all Claude helper
+/// execs to the remote breaks ACP init, so remote Claude sessions use two narrow
+/// controls: the ACP client records declared commands in
+/// `AH_CMDTRACE_ALLOWLIST_FILE`, and `AcpAgentSession` injects a Claude Code
+/// `PreToolUse` Bash hook through `session/new` metadata. That hook rewrites only
+/// the Bash tool command into `ah agent record --headless --passthrough`, leaving
+/// Claude's Node/git/ripgrep/persistent-shell helpers local while the actual
+/// marker command runs through the remote command-exec daemon. Requires the
+/// bumped devshell (claude-agent-acp 0.52 on PATH). See
+/// `agent_init::agent_uses_command_allowlist` and
+/// `acp_session::write_claude_remote_bash_hook`.
 ///
 /// @tag ah-cli ssh-remote-sessions m12 test-a loopback layer3
 /// @spec specs/Public/SSH-Remote-Sessions.md

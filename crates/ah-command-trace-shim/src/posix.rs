@@ -8,7 +8,7 @@
 use crate::core::{self, ShimState};
 #[cfg(target_os = "macos")]
 use crate::hook_safe_io::HookSafeIO;
-use crate::passthrough::{PassthroughConfig, RewriteBuffers, SudoInterceptConfig};
+use crate::passthrough::{EnvBuffers, PassthroughConfig, RewriteBuffers, SudoInterceptConfig};
 use ah_command_trace_client::{ClientConfig, CommandTraceClient};
 use ah_command_trace_proto::{CommandChunk, CommandEnd, CommandStart};
 use std::cell::RefCell;
@@ -648,6 +648,9 @@ stackable_hooks::hook! {
                     buffers.argv_ptr(),
                     buffers.env_ptr()
                 );
+            } else if let Some(env_buffers) = unsafe { cfg.env_without_rewrite_skip(envp) } {
+                unsafe { emit_exec_command_start(path, argv, env_buffers.env_ptr()) };
+                return stackable_hooks::call_next!(path, argv, env_buffers.env_ptr());
             }
         }
         // Send CommandStart before exec replaces the process image
@@ -744,6 +747,9 @@ stackable_hooks::hook! {
                     buffers.env_ptr(),
                     flags
                 );
+            } else if let Some(env_buffers) = unsafe { cfg.env_without_rewrite_skip(envp) } {
+                unsafe { emit_exec_command_start(pathname, argv, env_buffers.env_ptr()) };
+                return stackable_hooks::call_next!(dirfd, pathname, argv, env_buffers.env_ptr(), flags);
             }
         }
         unsafe { emit_exec_command_start(pathname, argv, envp) };
@@ -772,6 +778,9 @@ stackable_hooks::hook! {
                     buffers.argv_ptr(),
                     buffers.env_ptr()
                 );
+            } else if let Some(env_buffers) = unsafe { cfg.env_without_rewrite_skip(envp) } {
+                unsafe { emit_exec_command_start(file, argv, env_buffers.env_ptr()) };
+                return stackable_hooks::call_next!(file, argv, env_buffers.env_ptr());
             }
         }
         unsafe { emit_exec_command_start(file, argv, envp) };
@@ -790,6 +799,7 @@ stackable_hooks::hook! {
         // `passthrough_config_for_spawn`).
         let rewrite_cfg = passthrough_config_for_spawn();
         let mut _rewrite_buffers: Option<RewriteBuffers> = None;
+        let mut _rewrite_env_buffers: Option<EnvBuffers> = None;
 
         // Note: SIP path rewriting is handled by stackable-hooks propagation layer
         let (exec_path, exec_argv, exec_envp) = if let Some(cfg) = sudo_cfg.as_ref() {
@@ -805,6 +815,10 @@ stackable_hooks::hook! {
                 _rewrite_buffers = Some(buffers);
                 let buf_ref = _rewrite_buffers.as_ref().unwrap();
                 (cfg.ah_path.as_ptr(), buf_ref.argv_ptr(), buf_ref.env_ptr())
+            } else if let Some(env_buffers) = unsafe { cfg.env_without_rewrite_skip(envp) } {
+                _rewrite_env_buffers = Some(env_buffers);
+                let buf_ref = _rewrite_env_buffers.as_ref().unwrap();
+                (path, argv, buf_ref.env_ptr())
             } else {
                 (path, argv, envp)
             }
@@ -893,6 +907,7 @@ stackable_hooks::hook! {
         // `passthrough_config_for_spawn`).
         let rewrite_cfg = passthrough_config_for_spawn();
         let mut _rewrite_buffers: Option<RewriteBuffers> = None;
+        let mut _rewrite_env_buffers: Option<EnvBuffers> = None;
 
         // Note: SIP path rewriting is handled by stackable-hooks propagation layer
         let (exec_path, exec_argv, exec_envp) = if let Some(cfg) = sudo_cfg.as_ref() {
@@ -908,6 +923,10 @@ stackable_hooks::hook! {
                 _rewrite_buffers = Some(buffers);
                 let buf_ref = _rewrite_buffers.as_ref().unwrap();
                 (cfg.ah_path.as_ptr(), buf_ref.argv_ptr(), buf_ref.env_ptr())
+            } else if let Some(env_buffers) = unsafe { cfg.env_without_rewrite_skip(envp) } {
+                _rewrite_env_buffers = Some(env_buffers);
+                let buf_ref = _rewrite_env_buffers.as_ref().unwrap();
+                (file, argv, buf_ref.env_ptr())
             } else {
                 (file, argv, envp)
             }

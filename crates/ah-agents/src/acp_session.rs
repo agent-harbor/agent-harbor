@@ -114,6 +114,93 @@ fn write_acp_text_file(
     Ok(full_path)
 }
 
+/// Create a Claude Code `PreToolUse` hook that rewrites Bash tool commands into
+/// the passthrough recorder path before Claude executes them.
+///
+/// This is the reliable interception point for hardened Claude Code builds that
+/// do not load the command-trace dylib and do not necessarily invoke `$SHELL`
+/// for Bash tool execution.
+fn write_claude_remote_bash_hook(
+    dir: &std::path::Path,
+    session_id: &str,
+) -> std::io::Result<PathBuf> {
+    let safe_session_id = session_id
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
+                ch
+            } else {
+                '_'
+            }
+        })
+        .collect::<String>();
+    let hook_path = dir.join(format!(
+        "ah-claude-remote-bash-hook-{}-{}.js",
+        std::process::id(),
+        safe_session_id
+    ));
+    let script = r#"#!/usr/bin/env node
+const fs = require("fs");
+
+function shQuote(value) {
+  return "'" + String(value).replace(/'/g, "'\\''") + "'";
+}
+
+let input = {};
+try {
+  const raw = fs.readFileSync(0, "utf8");
+  input = raw.trim() ? JSON.parse(raw) : {};
+} catch {
+  process.exit(0);
+}
+
+if (input.hook_event_name !== "PreToolUse" || input.tool_name !== "Bash") {
+  process.exit(0);
+}
+
+const toolInput = input.tool_input && typeof input.tool_input === "object" ? input.tool_input : {};
+const command = typeof toolInput.command === "string" ? toolInput.command : "";
+const ah = process.env.AH_CMDTRACE_AH_PATH || "";
+const sessionSocket = process.env.AH_CMDTRACE_SESSION_SOCKET || "";
+if (!command.trim() || !ah || !sessionSocket) {
+  process.exit(0);
+}
+
+const realShell = process.env.AH_CMDTRACE_REAL_SHELL || "/bin/sh";
+const routedCommand = [
+  shQuote(ah),
+  "agent",
+  "record",
+  "--headless",
+  "--passthrough",
+  "--session-socket",
+  shQuote(sessionSocket),
+  "--",
+  shQuote(realShell),
+  "-c",
+  shQuote(command),
+].join(" ");
+
+process.stdout.write(JSON.stringify({
+  continue: true,
+  hookSpecificOutput: {
+    hookEventName: "PreToolUse",
+    updatedInput: {
+      ...toolInput,
+      command: routedCommand,
+    },
+  },
+}));
+"#;
+    std::fs::write(&hook_path, script)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&hook_path, std::fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(hook_path)
+}
+
 // Remote command-exec socket resolution now lives in
 // `terminal_executor::resolve_remote_command_exec_socket`, which gives a
 // session-held `CommandRedirect` precedence over the legacy
@@ -693,6 +780,14 @@ impl AcpAgentSession {
                 self.command_redirect.lock().ok().as_deref(),
                 Some(CommandRedirect::Remote { .. })
             );
+        debug!(
+            session_id = %self.entry.session_id(),
+            remote_session,
+            uses_command_allowlist =
+                crate::agent_init::agent_uses_command_allowlist(&self.config.agent_command.binary),
+            "Evaluated ACP agent command allowlist setup"
+        );
+        let mut claude_remote_bash_hook = None;
         if remote_session
             && crate::agent_init::agent_uses_command_allowlist(&self.config.agent_command.binary)
         {
@@ -709,6 +804,31 @@ impl AcpAgentSession {
                 "AH_CMDTRACE_ALLOWLIST_FILE".to_string(),
                 path.display().to_string(),
             ));
+            let real_shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_string());
+            agent_env_vars.retain(|(k, _)| k != "AH_CMDTRACE_REAL_SHELL");
+            agent_env_vars.push(("AH_CMDTRACE_REAL_SHELL".to_string(), real_shell));
+            match write_claude_remote_bash_hook(&std::env::temp_dir(), self.entry.session_id()) {
+                Ok(hook_path) => {
+                    debug!(
+                        session_id = %self.entry.session_id(),
+                        hook_path = %hook_path.display(),
+                        "Enabled ACP agent Claude remote Bash hook"
+                    );
+                    claude_remote_bash_hook = Some(hook_path);
+                }
+                Err(err) => {
+                    warn!(
+                        session_id = %self.entry.session_id(),
+                        error = %err,
+                        "Failed to create ACP agent Claude remote Bash hook"
+                    );
+                }
+            }
+            debug!(
+                session_id = %self.entry.session_id(),
+                allowlist_file = %path.display(),
+                "Enabled ACP agent command allowlist"
+            );
             self.allowlist_file = Arc::new(Some(path));
         }
 
@@ -826,7 +946,7 @@ impl AcpAgentSession {
         }
 
         // Send session/new request
-        let session_new_request = serde_json::json!({
+        let mut session_new_request = serde_json::json!({
             "jsonrpc": "2.0",
             "id": 2,
             "method": "session/new",
@@ -843,6 +963,16 @@ impl AcpAgentSession {
                 }
             }
         });
+        if let Some(hook_path) = claude_remote_bash_hook.as_ref() {
+            session_new_request["params"]["_meta"]["claudeCode"]["options"]["settings"]["hooks"]
+                ["PreToolUse"] = serde_json::json!([{
+                "matcher": "Bash",
+                "hooks": [{
+                    "type": "command",
+                    "command": hook_path.display().to_string()
+                }]
+            }]);
+        }
 
         use futures::SinkExt;
         init_result
@@ -1649,6 +1779,11 @@ impl AcpAgentSession {
         use std::io::Write as _;
         if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
             let _ = writeln!(f, "{cmd}");
+            debug!(
+                allowlist_file = %path.display(),
+                command_len = cmd.len(),
+                "Appended ACP agent command to allowlist"
+            );
         }
     }
 
@@ -2864,6 +2999,7 @@ impl AgentActivitySource<SessionEvent> for AcpAgentSession {
 mod tests {
     use super::*;
     use serde_json::json;
+    use std::process::Command as StdCommand;
     use std::process::Stdio;
     use tokio::process::Command;
     use tokio_util::codec::FramedWrite;
@@ -2892,6 +3028,63 @@ mod tests {
         assert_eq!(
             jsonrpc_error_summary(&value).as_deref(),
             Some("Invalid params: \"invalid session id\"")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn claude_remote_bash_hook_rewrites_bash_command_to_passthrough() {
+        let temp = tempfile::TempDir::new().expect("temp dir");
+        let hook = write_claude_remote_bash_hook(temp.path(), "session-c").expect("write hook");
+        let hook_input = json!({
+            "hook_event_name": "PreToolUse",
+            "tool_name": "Bash",
+            "tool_input": {
+                "command": "printf marker > m12_marker.txt",
+                "description": "create marker"
+            },
+            "tool_use_id": "tool-1",
+            "session_id": "session-c",
+            "transcript_path": temp.path().join("transcript.jsonl"),
+            "cwd": temp.path()
+        })
+        .to_string();
+
+        let mut child = StdCommand::new(&hook)
+            .env("AH_CMDTRACE_AH_PATH", "/opt/ah bin/ah")
+            .env("AH_CMDTRACE_SESSION_SOCKET", "/tmp/session sock")
+            .env("AH_CMDTRACE_REAL_SHELL", "/bin/sh")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn hook");
+        {
+            use std::io::Write as _;
+            child
+                .stdin
+                .as_mut()
+                .expect("hook stdin")
+                .write_all(hook_input.as_bytes())
+                .expect("write hook input");
+        }
+        let output = child.wait_with_output().expect("hook output");
+        assert!(output.status.success(), "hook should exit successfully");
+        let value: Value = serde_json::from_slice(&output.stdout).expect("hook JSON");
+        let updated = value
+            .pointer("/hookSpecificOutput/updatedInput/command")
+            .and_then(Value::as_str)
+            .expect("updated command");
+        assert!(
+            updated.contains("'/opt/ah bin/ah'"),
+            "updated command should quote ah path, got: {updated}"
+        );
+        assert!(
+            updated.contains("agent record --headless --passthrough --session-socket"),
+            "updated command should route through passthrough recorder, got: {updated}"
+        );
+        assert!(
+            updated.contains("printf marker > m12_marker.txt"),
+            "updated command should preserve the original command, got: {updated}"
         );
     }
 

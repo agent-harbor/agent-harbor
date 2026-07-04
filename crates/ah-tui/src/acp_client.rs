@@ -585,6 +585,14 @@ const ACP_AGENT_ENV_PASSTHROUGH_KEYS: &[&str] = &[
     "ACP_LLM_API",
     "ACP_LLM_API_KEY",
     "ACP_SNAPSHOT_CMD",
+    "AH_CMDTRACE_AH_PATH",
+    "AH_CMDTRACE_CONNECT_REDIRECT_DEBUG",
+    "AH_CMDTRACE_CONNECT_REDIRECT_LOG",
+    "AH_CMDTRACE_DISABLE_SHIM",
+    "AH_CMDTRACE_PARENT_SOCKET",
+    "AH_CMDTRACE_PASSTHROUGH",
+    "AH_CMDTRACE_SESSION_SOCKET",
+    "AH_REMOTE_COMMAND_EXEC_SOCKET",
     "GROK_HOME",
     "GROK_CLI_CHAT_PROXY_BASE_URL",
     "XAI_API_KEY",
@@ -2393,6 +2401,21 @@ pub async fn run_acp_client(config: AcpClientConfig) -> anyhow::Result<()> {
 
     let agent_env_vars =
         agent_env_vars_with_session_home(shim_env_vars, config.session_home.as_deref());
+    tracing::debug!(
+        has_cmdtrace_passthrough = agent_env_vars
+            .iter()
+            .any(|(key, value)| key == "AH_CMDTRACE_PASSTHROUGH" && !value.is_empty()),
+        has_cmdtrace_session_socket = agent_env_vars
+            .iter()
+            .any(|(key, value)| key == "AH_CMDTRACE_SESSION_SOCKET" && !value.is_empty()),
+        has_cmdtrace_ah_path = agent_env_vars
+            .iter()
+            .any(|(key, value)| key == "AH_CMDTRACE_AH_PATH" && !value.is_empty()),
+        has_remote_command_exec_socket = agent_env_vars
+            .iter()
+            .any(|(key, value)| key == "AH_REMOTE_COMMAND_EXEC_SOCKET" && !value.is_empty()),
+        "Prepared ACP agent command-trace environment"
+    );
     if let Some(session_home) = &config.session_home {
         tracing::debug!(
             session_home = %session_home.display(),
@@ -3598,6 +3621,64 @@ mod tests {
                 .any(|(key, value)| key == "XAI_API_KEY" && value == "xai-test-key"),
             "expected XAI_API_KEY to be forwarded, got env_vars={env_vars:?}"
         );
+    }
+
+    #[test]
+    fn agent_env_vars_forward_remote_command_exec_socket_to_agent() {
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let socket = dir.path().join("cmd-exec.sock").to_string_lossy().to_string();
+
+        let env_vars = agent_env_vars_with_session_home_and_passthrough(
+            Vec::new(),
+            Some(dir.path()),
+            vec![("AH_REMOTE_COMMAND_EXEC_SOCKET".to_string(), socket.clone())],
+        );
+
+        assert!(
+            env_vars
+                .iter()
+                .any(|(key, value)| key == "AH_REMOTE_COMMAND_EXEC_SOCKET" && value == &socket),
+            "expected remote command-exec socket to be forwarded, got env_vars={env_vars:?}"
+        );
+    }
+
+    #[test]
+    fn agent_env_vars_forward_command_trace_rewrite_vars_to_agent() {
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let session_socket = dir.path().join("session.sock").to_string_lossy().to_string();
+        let parent_socket = dir.path().join("parent.sock").to_string_lossy().to_string();
+        let ah_path = dir.path().join("ah").to_string_lossy().to_string();
+
+        let env_vars = agent_env_vars_with_session_home_and_passthrough(
+            Vec::new(),
+            Some(dir.path()),
+            vec![
+                (
+                    "AH_CMDTRACE_SESSION_SOCKET".to_string(),
+                    session_socket.clone(),
+                ),
+                (
+                    "AH_CMDTRACE_PARENT_SOCKET".to_string(),
+                    parent_socket.clone(),
+                ),
+                ("AH_CMDTRACE_AH_PATH".to_string(), ah_path.clone()),
+                ("AH_CMDTRACE_PASSTHROUGH".to_string(), "1".to_string()),
+            ],
+        );
+
+        for (key, expected) in [
+            ("AH_CMDTRACE_SESSION_SOCKET", session_socket.as_str()),
+            ("AH_CMDTRACE_PARENT_SOCKET", parent_socket.as_str()),
+            ("AH_CMDTRACE_AH_PATH", ah_path.as_str()),
+            ("AH_CMDTRACE_PASSTHROUGH", "1"),
+        ] {
+            assert!(
+                env_vars
+                    .iter()
+                    .any(|(actual_key, value)| actual_key == key && value == expected),
+                "expected {key}={expected:?} to be forwarded, got env_vars={env_vars:?}"
+            );
+        }
     }
 
     #[test]

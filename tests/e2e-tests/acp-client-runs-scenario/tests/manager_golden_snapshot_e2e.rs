@@ -40,7 +40,7 @@
 //! `Completed`).
 //!
 //! ```text
-//!   REAL agent (Codex / ClaudeCode)
+//!   REAL agent (ClaudeCode)
 //!        │  asks a blocking agentQuestion(confirmation) → session/request_permission
 //!        ▼
 //!   RestAcpClient::request_permission  ── parks (BlockingQuestionPark) + HOLDS the RPC
@@ -64,9 +64,12 @@
 //! `RestAcpClient` parks and holds; the answer released through `Session::deliver`
 //! unblocks it and it continues to completion.
 //!
-//! **OpenCode** is the established env-explained tracked skip (`opencode-local`
-//! SIGILLs on hosts without the instruction set it was built for;
-//! `AH_TEST_OPENCODE_INCOMPATIBLE`, recorded via `ci_skip_tracker`).
+//! **OpenCode is excluded from the M8 blocking-question park** for the same
+//! reason as Codex: in the current hermetic ACP configuration it executes the
+//! gated deletion without surfacing a held `session/request_permission`, so the
+//! driver cannot exercise the park/hold/release path. OpenCode remains covered
+//! by the regular real-agent matrix tests, including approval-gate scenarios
+//! that verify successful tool completion.
 //!
 //! **Codex is excluded from the M8 blocking-question park** (a documented
 //! exclusion, like Goose/Grok): Codex's ACP writable `auto` session mode runs
@@ -136,12 +139,12 @@ fn init_logging() {
 }
 
 /// The agents this capstone drives with a real binary. ClaudeCode parks on the
-/// blocking question and passes the full pipe; OpenCode is the env-explained
-/// tracked skip. Codex is excluded from the M8 blocking-question park (its ACP
-/// `auto`-mode sandbox never surfaces a held `request_permission` for the gated
-/// operation — see the module docs), alongside Grok / Goose / MockAgent.
+/// blocking question and passes the full pipe. OpenCode and Codex are excluded
+/// from the M8 blocking-question park because their ACP modes do not surface a
+/// held `request_permission` for the gated operation (see the module docs),
+/// alongside Grok / Goose / MockAgent.
 fn matrix_agents() -> Vec<AgentType> {
-    vec![AgentType::OpenCode, AgentType::ClaudeCode]
+    vec![AgentType::ClaudeCode]
 }
 
 /// Path to the shared test scenarios directory (repo-root `tests/scenarios`).
@@ -983,14 +986,18 @@ mod tests {
         }
     }
 
-    /// The matrix set is the documented M8 set: ClaudeCode (parks + passes) and
-    /// OpenCode (tracked skip). Codex is excluded from the blocking-question park
-    /// (its `auto`-mode sandbox never surfaces a held `request_permission`), as
-    /// are Grok / Goose / MockAgent.
+    /// The matrix set is the documented M8 set: ClaudeCode, which parks and
+    /// passes. OpenCode and Codex are excluded from the blocking-question park
+    /// because their ACP modes do not surface a held `request_permission` for
+    /// this operation, as are Grok / Goose / MockAgent.
     #[test]
     fn matrix_agents_are_the_documented_set() {
         let agents = matrix_agents();
-        assert!(agents.contains(&AgentType::OpenCode));
+        assert_eq!(agents, vec![AgentType::ClaudeCode]);
+        assert!(
+            !agents.contains(&AgentType::OpenCode),
+            "OpenCode is excluded: its current ACP config completes this operation without a held request_permission"
+        );
         assert!(agents.contains(&AgentType::ClaudeCode));
         assert!(
             !agents.contains(&AgentType::Codex),
