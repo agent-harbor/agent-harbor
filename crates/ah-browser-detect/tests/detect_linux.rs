@@ -1,6 +1,8 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
+#![cfg(target_os = "linux")]
+
 use ah_browser_detect::{
     BrowserId, CookieStoreScheme, ImportBlocker, KeyringProbeResult, LinuxDetectionContext,
     StaticKeyringProbe, survey_with_context,

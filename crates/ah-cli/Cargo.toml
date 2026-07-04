@@ -61,6 +61,12 @@ ah-macos-launcher = { workspace = true }
 ah-sandbox-macos = { workspace = true }
 signal-hook = "0.3"
 
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+aes = "0.8"
+cbc = "0.1"
+pbkdf2 = "0.12"
+sha1 = "0.10"
+
 # Multiplexer support
 
 # Agent recording dependencies
@@ -192,8 +198,8 @@ test-mock = []
 # AH core dependencies
 agent-browser-profiles = { workspace = true }
 agent-browser-profiles-utils = { workspace = true }
-ah-browser-detect = { workspace = true }
 agent-client-protocol = { workspace = true }
+ah-browser-detect = { workspace = true }
 rookie = { workspace = true }
 
 # AgentFS dependencies
@@ -207,7 +213,6 @@ ah-agents = { workspace = true }
 # per-agent adapters drive a provider login through a bound browser profile.
 ah-ampa-ui-adapter-sdk = { workspace = true }
 ah-automation-sessions = { workspace = true }
-ah-running-agent = { workspace = true }
 ah-bot-manager = { workspace = true }
 # BI2 — `ah server bootstrap-from-carrier` reads the canonical
 # `BootstrapPayload` shape and reuses the NoCloud ISO parser.
@@ -237,6 +242,7 @@ ah-ipc = { workspace = true }
 ah-lib-loader = { workspace = true }
 ah-local-db = { workspace = true }
 ah-logging = { workspace = true }
+ah-running-agent = { workspace = true }
 ah-sandbox = { workspace = true }
 flate2 = "1"
 
@@ -414,12 +420,6 @@ tonic-prost = "0.14"
 tower = "0.5"
 tui-testing = { workspace = true }
 x509-parser = "0.16"
-
-[target.'cfg(target_os = "macos")'.dev-dependencies]
-aes = "0.8"
-cbc = "0.1"
-pbkdf2 = "0.12"
-sha1 = "0.10"
 
 # `cfg(feature = "clap")` is used as a no-op gate by an alias attribute on
 # `FsSnapshotsType::AgentfsFuse` that only matters for downstream re-export

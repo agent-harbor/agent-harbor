@@ -12,6 +12,7 @@ mod import;
 use crate::cloud_coding::{self, ChatService};
 #[cfg(target_os = "linux")]
 use crate::display_session::{LinuxLocalDesktopDetector, LinuxLoginSurface};
+#[cfg(target_os = "linux")]
 use crate::use_cmd::desktop::login_session_cmd::{
     LoginService, LoginSessionBrowser, LoginSessionSurface,
 };
@@ -536,6 +537,7 @@ impl LoginAcquisitionRuntime for DefaultLoginAcquisitionRuntime {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn login_service_for(service: ChatService) -> LoginService {
     match service {
         ChatService::ChatGpt => LoginService::Chatgpt,
@@ -545,6 +547,7 @@ fn login_service_for(service: ChatService) -> LoginService {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn login_session_surface_for(surface: LoginSurface) -> LoginSessionSurface {
     match surface {
         LoginSurface::LocalDesktop => LoginSessionSurface::LocalDesktop,
@@ -552,6 +555,7 @@ fn login_session_surface_for(surface: LoginSurface) -> LoginSessionSurface {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn login_session_browser_for(browser: InteractiveBrowser) -> LoginSessionBrowser {
     match browser {
         InteractiveBrowser::EmbeddedAutomation => LoginSessionBrowser::EmbeddedAutomation,

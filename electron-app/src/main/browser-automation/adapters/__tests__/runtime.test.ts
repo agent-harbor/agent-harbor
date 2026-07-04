@@ -77,9 +77,7 @@ test.describe('browser runtime awareness', () => {
     expect(() => parseBrowserVersion('Chromium 131..6778')).toThrow(
       'Unable to parse browser version',
     );
-    expect(() => parseBrowserVersion('Chromium stable')).toThrow(
-      'Unable to parse browser version',
-    );
+    expect(() => parseBrowserVersion('Chromium stable')).toThrow('Unable to parse browser version');
   });
 
   test('requires an actual Chromium version when not running under Electron', () => {

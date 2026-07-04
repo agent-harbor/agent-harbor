@@ -138,6 +138,6 @@ tooling. Report every infra fix you make.
 
 This is the fully-dynamic end of the spectrum. `rigid` hardcodes the phases;
 `smart` keeps a fixed loop but lets a Manager inject judgment; `program` has the
-Manager *author* a deterministic loop. All four close milestones through the same
+Manager _author_ a deterministic loop. All four close milestones through the same
 `ah milestone complete` gate (invoked here via `ah review`) and honor the same
 milestone-file contract.

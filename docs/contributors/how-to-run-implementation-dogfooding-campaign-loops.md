@@ -54,7 +54,7 @@ whose first shippable slice is **Phase 1 (Linux), milestones M2–M7**.
   worktree/overlay would hide the very behavior under test.
   - **Prerequisite infra fix:** at time of writing `ah implement` exposes **no**
     execution-mode flag (it shells out to the loop driver with no
-    sandbox/working-copy option), so the outer agent's *first* task is to add
+    sandbox/working-copy option), so the outer agent's _first_ task is to add
     explicit `--no-sandbox` and `--working-copy <auto|cow-overlay|worktree|in-place>`
     to `ah implement` and thread them through the loop driver to session creation,
     with tests. The `WorkingCopyMode` enum and `--no-sandbox` already exist in
@@ -63,7 +63,7 @@ whose first shippable slice is **Phase 1 (Linux), milestones M2–M7**.
     REST session record that each implementation/review session is actually
     running **in-place, no sandbox**. If a session is sandboxed or in a worktree,
     that is a defect to fix (add a regression test), not a default to accept.
-- **The inner implementation agent receives *nothing but the milestones file*.**
+- **The inner implementation agent receives _nothing but the milestones file_.**
   Its entire input is the Implementation-Agent prompt ("read the milestone file
   and implement the next incomplete milestone") — see
   `specs/Public/Implementation-Agent.md`. It is deliberately not told about REST,

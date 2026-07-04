@@ -2177,7 +2177,7 @@ mod electron_spawn_flag_tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod verify_display_session_tests {
     use super::resolve_verify_display_session;
     use crate::display_session::DisplaySession;

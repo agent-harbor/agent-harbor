@@ -50,10 +50,10 @@ members = [
   "crates/ah-automation-pacing",
   # Shared session-lifecycle primitives for `ah browser` and `ah desktop`
   "crates/ah-automation-sessions",
-  "crates/ah-browser-detect",
   # Interactive background process management for agent systems
   "crates/ah-background-proc",
   "crates/ah-bot-manager",
+  "crates/ah-browser-detect",
   "crates/ah-cli",
   "crates/ah-client-api",
   "crates/ah-cloud-adapter-noop",
@@ -323,9 +323,9 @@ ah-analytics = { path = "./crates/ah-analytics" }
 ah-authenticator = { path = "./crates/ah-authenticator" }
 ah-automation-pacing = { path = "./crates/ah-automation-pacing" }
 ah-automation-sessions = { path = "./crates/ah-automation-sessions" }
-ah-browser-detect = { path = "./crates/ah-browser-detect" }
 ah-background-proc = { path = "./crates/ah-background-proc" }
 ah-bot-manager = { path = "./crates/ah-bot-manager" }
+ah-browser-detect = { path = "./crates/ah-browser-detect" }
 ah-cli = { path = "./crates/ah-cli" }
 ah-client-api = { path = "./crates/ah-client-api" }
 ah-cloud-adapter-noop = { path = "./crates/ah-cloud-adapter-noop" }
