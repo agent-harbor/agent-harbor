@@ -37,6 +37,15 @@ impl Drop for EnvVarSnapshot {
     }
 }
 
+fn workspace_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("crate has parent directory")
+        .parent()
+        .expect("workspace has parent directory")
+        .to_path_buf()
+}
+
 /// Build the test binaries if they don't exist
 fn ensure_test_binaries_built() {
     let status = Command::new("cargo")
@@ -47,6 +56,7 @@ fn ensure_test_binaries_built() {
             "--features",
             "exec-test-bins",
         ])
+        .current_dir(workspace_root())
         .status()
         .expect("Failed to run cargo build");
     assert!(status.success(), "Failed to build test binaries");
@@ -54,20 +64,22 @@ fn ensure_test_binaries_built() {
 
 /// Get the path to a test binary
 fn test_binary_path(name: &str) -> PathBuf {
-    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let binary_name = if cfg!(windows) {
         format!("{}.exe", name)
     } else {
         name.to_string()
     };
-    manifest_dir
-        .parent()
-        .unwrap()
-        .parent()
-        .unwrap()
-        .join("target")
-        .join("debug")
-        .join(binary_name)
+    let target_dir = std::env::var_os("CARGO_TARGET_DIR")
+        .map(PathBuf::from)
+        .map(|path| {
+            if path.is_absolute() {
+                path
+            } else {
+                workspace_root().join(path)
+            }
+        })
+        .unwrap_or_else(|| workspace_root().join("target"));
+    target_dir.join("debug").join(binary_name)
 }
 
 /// Verifies that parent and exec'd child both log to same shared file.
@@ -92,6 +104,7 @@ fn test_exec_logging_both_processes_log_to_same_file() {
     let status = Command::new(&parent_binary)
         .env("TEST_LOG_FILE", log_file.to_str().unwrap())
         .env("TEST_CHILD_BINARY", child_binary.to_str().unwrap())
+        .env_remove("RUST_LOG")
         .status()
         .expect("Failed to run parent binary");
 
@@ -160,6 +173,7 @@ fn test_exec_logging_with_changed_home_env() {
         .env("TEST_SESSION_HOME", session_home.path().to_str().unwrap())
         .env_remove(ah_logging::AH_LOG_FILE_ENV)
         .env_remove("AH_INSTANCE_NAME")
+        .env_remove("RUST_LOG")
         .status()
         .expect("Failed to run parent binary");
 

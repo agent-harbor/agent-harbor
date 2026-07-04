@@ -9,8 +9,9 @@
 pub mod logging_config;
 
 use serde::{Deserialize, Serialize};
-use std::io;
+use std::io::{self, Write};
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex, MutexGuard};
 use tracing_subscriber::{EnvFilter, layer::SubscriberExt, util::SubscriberInitExt};
 
 // Re-export clap for convenience when using CliLoggingArgs
@@ -51,6 +52,53 @@ impl std::str::FromStr for LogFormat {
                 s
             )),
         }
+    }
+}
+
+/// File-backed tracing writer that flushes each formatted event.
+///
+/// The global tracing subscriber is intentionally installed for the process
+/// lifetime. When a process later calls `exec()`, normal Rust destructors do
+/// not run, so buffered file writers can lose the final parent-side events.
+/// Flushing the guard after each event keeps exec-boundary logs durable.
+struct FlushingFileWriter {
+    file: Arc<Mutex<std::fs::File>>,
+}
+
+struct FlushingFileGuard<'a> {
+    file: MutexGuard<'a, std::fs::File>,
+}
+
+impl FlushingFileWriter {
+    fn new(file: std::fs::File) -> Self {
+        Self {
+            file: Arc::new(Mutex::new(file)),
+        }
+    }
+}
+
+impl Write for FlushingFileGuard<'_> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.file.write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.file.flush()
+    }
+}
+
+impl Drop for FlushingFileGuard<'_> {
+    fn drop(&mut self) {
+        let _ = self.flush();
+    }
+}
+
+impl<'writer> tracing_subscriber::fmt::MakeWriter<'writer> for FlushingFileWriter {
+    type Writer = FlushingFileGuard<'writer>;
+
+    fn make_writer(&'writer self) -> Self::Writer {
+        let file = self.file.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        FlushingFileGuard { file }
     }
 }
 
@@ -502,7 +550,12 @@ pub fn init_to_file(
     }
     let log_file = opts.open(log_path)?;
 
-    init_with_writer(component, default_level, format, log_file)
+    init_with_writer(
+        component,
+        default_level,
+        format,
+        FlushingFileWriter::new(log_file),
+    )
 }
 
 /// Initialize logging to the standard platform-specific log file
@@ -596,13 +649,25 @@ pub fn default_env_filter_directive(default_level: Level, component: &str) -> St
         "tower",
         "rustls",
     ];
-    let mut directive = format!("{level},{component}={level}", level = default_level);
+    let level = level_filter_directive(default_level);
+    let component = component.replace('-', "_");
+    let mut directive = format!("{level},{component}={level}");
     for noisy in NOISY_AT_DEBUG {
         directive.push(',');
         directive.push_str(noisy);
         directive.push_str("=info");
     }
     directive
+}
+
+fn level_filter_directive(level: Level) -> &'static str {
+    match level {
+        Level::ERROR => "error",
+        Level::WARN => "warn",
+        Level::INFO => "info",
+        Level::DEBUG => "debug",
+        Level::TRACE => "trace",
+    }
 }
 
 /// Initialize logging for testing with a buffer
@@ -860,9 +925,10 @@ mod tests {
     fn default_env_filter_suppresses_http_transport_crates_in_debug_builds() {
         let directive = default_env_filter_directive(Level::DEBUG, "agent-harbor");
         // Global default + component are at DEBUG so `ah_*` instrumentation
-        // still surfaces.
+        // still surfaces. EnvFilter targets use Rust module/crate spelling,
+        // so hyphenated binary names are normalized to underscores.
         assert!(
-            directive.starts_with("DEBUG,agent-harbor=DEBUG,"),
+            directive.starts_with("debug,agent_harbor=debug,"),
             "global + component must stay at DEBUG; got `{directive}`"
         );
         // Every well-known noisy crate is forced down to INFO.

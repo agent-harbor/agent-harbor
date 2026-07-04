@@ -877,6 +877,19 @@ STATUS: Preserve unrelated user or generated working-tree changes.
    - New issues uncovered: none.
    - Remaining failures: expected unresolved drops from 24 to 23 before a fresh `just test-rust`.
 
+1.62 completed - Exec logging harness isolation:
+   - Root cause: the exec logging tests inherited the campaign shell's `RUST_LOG=error`, so the parent and child helper binaries intentionally suppressed the INFO markers the tests assert. Focused isolated reruns also exposed a harness issue: helper binaries were built under the active `CARGO_TARGET_DIR` but executed from hard-coded workspace `target/debug`, allowing stale helpers to be used. The file logger now also flushes each event guard so parent-side events are durable before `exec()`, and the default filter directive uses lowercase levels plus EnvFilter-safe component targets.
+   - Closed: `ah-logging::exec_logging_test::test_exec_logging_both_processes_log_to_same_file` and `test_exec_logging_with_changed_home_env`.
+   - Changed files: `crates/ah-logging/src/lib.rs`, `crates/ah-logging/tests/exec_logging_test.rs`, `.ah/backlog.md`.
+   - Regression coverage: the existing exec-boundary integration tests now run with `RUST_LOG` removed from the spawned parent process, build helpers from the workspace root, resolve helpers from the active Cargo target directory, and verify parent and child markers land in the same log file. The default EnvFilter unit test now covers lowercase level directives and sanitized hyphenated component names.
+   - Tests run:
+     - `CARGO_TARGET_DIR=target/agent-1-62-logging just test-rust-package ah-logging exec_logging` reproduced the original empty-log failures before the harness/logging fixes, then passed after them: 2 run, 2 passed, 14 skipped.
+     - `CARGO_TARGET_DIR=target/agent-1-62-logging just test-rust-package ah-logging default_env_filter_suppresses_http_transport_crates_in_debug_builds` passed: 1 run, 1 passed, 15 skipped.
+     - `just fmt-rust-check` passed.
+     - `just test-results`, `just test-results-failures`, and `python3 scripts/parse-test-results.py failed` after the focused unit run reported the auto-detected `single` profile green: 2 total, 2 passed, no failures.
+   - New issues uncovered: during one focused rerun, the setup build hit an unrelated dirty `ah-rest-server/src/handlers/sessions.rs` compile layer while that file was being edited by another in-progress change; it no longer reproduced on retry and was not changed in this pass.
+   - Remaining failures: expected unresolved drops from 23 to 21 before a fresh `just test-rust`.
+
 # Active Passes
 
 - none.
@@ -887,7 +900,7 @@ STATUS: Preserve unrelated user or generated working-tree changes.
 - Baseline result: 17901 nextest tests run; 17802 passed; 62 failed; 37 timed out; 78 nextest-skipped; 140 total skipped according to the skip collector.
 - Parsed JUnit summary: 17903 total; 17804 passed; 99 failed; 0 errors; 0 skipped; 16812.11s.
 - Current failed tests: 99 JUnit failed entries as of 2026-07-04T05:50:18+03:00.
-- Expected unresolved tests after completed passes: 23 before a fresh full `just test-rust`.
+- Expected unresolved tests after completed passes: 21 before a fresh full `just test-rust`.
 - Failure summary: `.ah/failed-tests-2026-07-04-baseline.txt`.
 - Failure logs: `.ah/test-results-failures-2026-07-04-baseline.txt`.
 - Test summary: `.ah/test-results-2026-07-04-baseline.txt`.
@@ -909,7 +922,7 @@ STATUS: Preserve unrelated user or generated working-tree changes.
 # Open Items
 
 1. medium - Deterministic test/harness singleton failures:
-   - Evidence: `ah-agents::sandbox_integration_tests::test_backward_compatibility_no_sandbox` exits unsuccessfully; `ah-logging::exec_logging_*` logs miss parent messages; `remote_agent_matrix_*` misses marker writes / remote-local routing.
+   - Evidence: `ah-agents::sandbox_integration_tests::test_backward_compatibility_no_sandbox` exits unsuccessfully; `remote_agent_matrix_*` misses marker writes / remote-local routing.
    - Next pass: pick a narrow deterministic singleton now that the shared daemon/socket/recorder/resource cascades are drained.
 2. medium - IDE/unified/browser assertion failures:
    - Evidence: Emacs/Neovim stream selection and scenario assertions fail (`scenario_emacs_org_link`, stream switching, saturation matrix, `scenario_neovim_uri_open`); unified E2E has a browser launch SIGTRAP in complete-rest M16 and `test_ultimate_e2e` expects one feedback request but observes zero.
