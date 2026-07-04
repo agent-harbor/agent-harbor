@@ -1137,17 +1137,29 @@ STATUS: Preserve unrelated user or generated working-tree changes.
    - New issues uncovered: none.
    - Remaining failures: expected unresolved drops from 2 to 0 before a fresh `just test-rust`.
 
+1.83 completed - Fresh full Rust baseline refresh:
+   - Root cause: after the focused 2026-07-04T17:15:06+03:00 baseline failures were closed or verified, the required fresh full default-profile run exposed a new seven-entry live failure set under current full-suite load.
+   - Closed: none. This pass refreshed the campaign state from the new full baseline.
+   - Changed files: `.ah/backlog.md`.
+   - Regression coverage: none added in this bookkeeping pass.
+   - Tests run:
+     - `just test-rust` failed after the full default profile run: 17927 nextest tests run; 17920 passed, 7 failed, 78 nextest-skipped, 139 total skipped according to the skip collector.
+     - `just test-results` reported the auto-detected `default` profile: 17929 total, 17922 passed, 7 failed, 0 errors, 0 skipped, 9173.84s.
+     - `just test-results-failures` and `python3 scripts/parse-test-results.py failed` reported the same seven failing JUnit entries in the default profile.
+   - New issues uncovered: deployed-version activation now fails on daemon PID-file takeover rather than timeout; REST workspace-path startup can collide on an already-used address; Zulip M1 outbound dispatch can fan out 12 POSTs instead of 1; headless snapshot capture can produce zero structural AHR snapshots for Claude and Goose under full-suite pressure; IDE stream-switching still collapses implementer/reviewer histories to one session under full-suite pressure.
+   - Remaining failures: expected unresolved is 7 before focused reruns.
+
 # Active Passes
 
-- 1.83 in progress - Fresh full Rust baseline refresh.
+- 1.84 in progress - Deployed-version daemon PID handoff.
 # Test Status
 
 - Baseline command: `just test-rust`
-- Baseline timestamp: 2026-07-04T17:15:06+03:00 after a fresh full Rust run in the current in-place working copy.
-- Baseline result: 17925 nextest tests run; 17917 passed; 7 failed; 1 timed out; 78 nextest-skipped; 140 total skipped according to the skip collector.
-- Parsed JUnit summary: 17927 total; 17919 passed; 8 failed; 0 errors; 0 skipped; 11132.89s.
-- Current failed tests: 8 JUnit failed entries as of 2026-07-04T17:15:06+03:00.
-- Expected unresolved tests after completed passes: 0 before a fresh `just test-rust`.
+- Baseline timestamp: 2026-07-04T19:06:13+03:00 after a fresh full Rust run in the current in-place working copy.
+- Baseline result: 17927 nextest tests run; 17920 passed; 7 failed; 78 nextest-skipped; 139 total skipped according to the skip collector.
+- Parsed JUnit summary: 17929 total; 17922 passed; 7 failed; 0 errors; 0 skipped; 9173.84s.
+- Current failed tests: 7 JUnit failed entries as of 2026-07-04T19:06:13+03:00.
+- Expected unresolved tests after completed passes: 7 before focused reruns.
 - Failure summary: `target/nextest/default/junit.xml` plus `python3 scripts/parse-test-results.py failed`.
 - Failure logs: `just test-results-failures`.
 - Test summary: `just test-results`.
@@ -1168,7 +1180,25 @@ STATUS: Preserve unrelated user or generated working-tree changes.
 
 # Open Items
 
-No open focused items remain from the 2026-07-04T17:15:06+03:00 full Rust baseline. Run a fresh `just test-rust` before declaring the campaign green.
+1. high - Deployed-version daemon PID handoff:
+   - Evidence: `acp-client-runs-scenario::deployed_version_real_adapter_activation::e2e_linux_local_installed_version_real_acp_adapters_survive_activation` failed in 6.52s while activating installed version N. `activate-installed-version` reported `daemon PID file .../server.pid was taken over by unexpected pid 3241096; expected successor pid 3240428`.
+   - Next pass: rerun the exact installed-version target and inspect the daemon activation/hot-upgrade PID-file handoff before changing product code.
+
+2. high - REST workspace-path startup address collision:
+   - Evidence: `ah-rest-server::workspace_path_validation_tests::test_api_no_workspace_path_accepted` failed because server startup returned `IO error: Address already in use (os error 98)` and the mock health endpoint at `http://127.0.0.1:37489/api/v1/healthz` never became healthy.
+   - Next pass: rerun the exact workspace-path test and inspect its mock-server port allocation and teardown behavior.
+
+3. high - Zulip M1 outbound fan-out:
+   - Evidence: `ah-rest-server::zulip_m1::zulip_m1_dm_inbound_to_outbound` expected exactly one outbound `/api/v1/messages` POST but observed 12.
+   - Next pass: rerun the exact Zulip M1 test and determine whether the failure is shared notification routing state, repeated inbound dispatch, or test mock isolation.
+
+4. medium - Headless snapshot structural capture under full-suite pressure:
+   - Evidence: `ah-tui::snapshot_indicator_integration::snapshot_indicator_claude_print`, `snapshot_indicator_claude_agent_start_transparent_request_capture`, and `snapshot_indicator_goose` exited with current screen output but AHR replay found 0 structural snapshots. Goose also wrote a 21274-byte snapshot trace log.
+   - Next pass: rerun the narrow provider filters after faster deterministic items and inspect AHR/trace artifacts for hook event delivery versus recorder snapshot materialization.
+
+5. medium - IDE stream-switching session identity under full-suite pressure:
+   - Evidence: `ide-e2e-harness::scenarios_stream_switching::scenario_all_editors_stream_switching` failed after 100.40s with `implementer and reviewer histories should belong to distinct sessions` even though the exact focused rerun passed earlier.
+   - Next pass: rerun the exact IDE stream-switching filter after shorter deterministic items, preserving evidence under `target/ide-e2e-evidence`.
 # Campaign Conventions
 
 - Start each pass from the failure artifacts listed in `# Test Status`.
