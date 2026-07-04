@@ -190,6 +190,48 @@ impl TryFrom<AgentType> for AgentSoftware {
 }
 
 impl AgentType {
+    /// Map this test agent type to the capability-registry agent + the
+    /// fixture-version key that describes the ACP build the matrix actually
+    /// drives (Agent-Question-Automation M9). `None` for agents the registry does
+    /// not describe (MockAgent).
+    ///
+    /// The version key selects the ACP-build capability descriptor:
+    /// - **ClaudeCode** → `v0.16.1-acp` (the ACP build OMITS `AskUserQuestion`, so
+    ///   its only consent mechanism is the `request_permission` approval gate).
+    /// - **Codex** → an `-acp` capture where `request_user_input` exists but is
+    ///   Plan-mode-only (the matrix drives default mode, not Plan).
+    /// - **OpenCode** → the current build, where `question` was dropped.
+    pub fn registry_agent(
+        &self,
+    ) -> Option<(
+        ah_scenario_format::agent_question::QuestionAgent,
+        &'static str,
+    )> {
+        use ah_scenario_format::agent_question::QuestionAgent;
+        match self {
+            AgentType::ClaudeCode => Some((QuestionAgent::Claude, "v0.16.1-acp")),
+            AgentType::Codex => Some((QuestionAgent::Codex, "v0.11.1-acp")),
+            AgentType::OpenCode => Some((QuestionAgent::OpenCode, "1.14.35")),
+            AgentType::Goose => Some((QuestionAgent::Goose, "unknown")),
+            AgentType::Grok => Some((QuestionAgent::Grok, "unknown")),
+            AgentType::MockAgent => None,
+        }
+    }
+
+    /// Classify a scenario `agentQuestion` against this agent's ACP-build
+    /// capability via the M9 validity gate. The matrix drives agents in their
+    /// default (non-Plan) mode, so `AgentMode::Default` is used.
+    ///
+    /// Returns `None` for agents the registry does not describe.
+    pub fn classify_agent_question(
+        &self,
+        event: &ah_scenario_format::AgentQuestionData,
+    ) -> Option<ah_scenario_format::agent_question::QuestionValidity> {
+        use ah_scenario_format::agent_question::{AgentMode, classify};
+        let (agent, version) = self.registry_agent()?;
+        Some(classify(event, agent, Some(version), AgentMode::Default))
+    }
+
     /// Get the preferred binary name for this agent type
     ///
     /// # Returns

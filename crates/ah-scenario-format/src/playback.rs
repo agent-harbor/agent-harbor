@@ -137,9 +137,9 @@ pub enum PlaybackEventKind {
         data: AgentPermissionRequestData,
         meta: Option<serde_yaml::Value>,
     },
-    /// The agent asks one or more questions (Agent-Question-Automation M1). The
-    /// consumer translates this to the concrete per-agent mechanism via
-    /// [`crate::agent_question::translate`].
+    /// The agent asks one or more questions (Agent-Question-Automation). The
+    /// consumer classifies validity + shapes the genuine per-agent tool call via
+    /// [`crate::agent_question::classify`] / [`crate::agent_question::build_tool_call`].
     AgentQuestion {
         data: AgentQuestionData,
         meta: Option<serde_yaml::Value>,
@@ -256,9 +256,9 @@ impl TimelineBuilder {
                 agent_question,
                 meta,
             } => {
-                // Emit the agent-agnostic question event. Consumers translate it
-                // to the concrete per-agent mechanism via
-                // `agent_question::translate` (Agent-Question-Automation M1).
+                // Emit the agent-agnostic question event. Consumers classify its
+                // validity + shape the genuine per-agent tool call via
+                // `agent_question::{classify, build_tool_call}` (Agent-Question-Automation).
                 self.push_event(PlaybackEventKind::AgentQuestion {
                     data: agent_question.clone(),
                     meta: meta.clone(),

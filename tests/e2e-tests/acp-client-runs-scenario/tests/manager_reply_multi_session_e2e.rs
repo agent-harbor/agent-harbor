@@ -1,18 +1,30 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Agent-Question-Automation **M3** — Multi-Session Manager-Reply integration.
+//! Agent-Question-Automation **M3/M9** — Multi-Session Manager-Reply
+//! integration (approval-gate + manager-delivery coverage).
 //!
-//! This is the end-to-end capstone that ties the whole campaign together
-//! (Agent-Question-Automation.milestones.org §M3). It combines, in one test, the
-//! two proven legs of the campaign against **real agent software**, mocking only
-//! the LLM (both the implementation agent's LLM and the Manager's LLM are
-//! scripted through the LLM API Proxy — the agent BINARY is real):
+//! CANDID CORRECTION (M9): this capstone was written under the M2/M3
+//! *substitution* model and drove an ACP `session/request_permission` approval
+//! GATE as if it were an agent-initiated `confirmation` question. Under the M9
+//! no-substitution model `request_permission` is a client-mediated tool-approval
+//! (the `permissions` category), never a question — and the `confirmation`
+//! `agentQuestion` is INVALID (skipped as inapplicable) for every ACP agent here
+//! (see `agent_question_matrix_confirm.rs::test_corrected_matrix_skips_invalid_cells`).
+//! The valuable coverage is KEPT and correctly relabeled: the real-agent leg is
+//! **tool-approval** coverage (the agent parks on a `request_permission` gate and
+//! is released), and the Manager leg + prevented-halts derivation is genuine
+//! **Manager-delivery** coverage (agent-agnostic). The genuine agent-initiated
+//! question E2E is **M10**.
+//!
+//! It combines, in one test, the two legs against **real agent software**,
+//! mocking only the LLM (both the implementation agent's LLM and the Manager's
+//! LLM are scripted through the LLM API Proxy — the agent BINARY is real):
 //!
 //! ```text
 //!   REAL implementation agent (Codex / ClaudeCode)
-//!        │  asks an agentQuestion(confirmation, answeredBy: manager) and parks
-//!        │  (surfaced to the ACP harness as session/request_permission)
+//!        │  raises a request_permission APPROVAL GATE (answeredBy: manager) and parks
+//!        │  (a tool-approval, NOT a genuine agent-initiated question)
 //!        ▼
 //!   REAL Manager
 //!        │  real DecisionFramework (M0) assembles the AnswerImplementerQuestion
@@ -639,5 +651,33 @@ mod tests {
         );
         assert!(!agents.contains(&AgentType::Goose));
         assert!(!agents.contains(&AgentType::MockAgent));
+    }
+
+    /// M9: the real-agent leg is tool-approval coverage, not genuine-question
+    /// coverage — the `confirmation` `agentQuestion` is INVALID (skipped as
+    /// inapplicable) for every matrix agent under the validity gate.
+    #[test]
+    fn confirmation_cell_is_invalid_for_every_matrix_agent() {
+        use ah_scenario_format::{Scenario, TimelineEvent};
+        let scenario_file = scenarios_dir().join("e2e").join("agent_question_manager_reply.yaml");
+        let scenario = Scenario::from_file(&scenario_file).expect("scenario parses");
+        let event = scenario
+            .timeline
+            .iter()
+            .find_map(|tagged| match &tagged.event {
+                TimelineEvent::AgentQuestion { agent_question, .. } => Some(agent_question.clone()),
+                _ => None,
+            })
+            .expect("scenario contains an agentQuestion event");
+        for agent in matrix_agents() {
+            let validity = agent
+                .classify_agent_question(&event)
+                .expect("matrix agent is described by the registry");
+            assert!(
+                validity.is_invalid(),
+                "{agent:?}: confirmation agentQuestion must be INVALID (approval-gate coverage \
+                 only), got {validity:?}"
+            );
+        }
     }
 }

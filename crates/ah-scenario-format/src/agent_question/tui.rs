@@ -21,7 +21,7 @@
 
 use vt100::Screen;
 
-use super::translation::QuestionAgent;
+use super::capabilities::QuestionAgent;
 use crate::model::{ExpectedAnswer, QuestionKind, QuestionSpec};
 
 /// One recognized selectable option on a question screen.
@@ -142,8 +142,11 @@ pub fn recognize(agent: QuestionAgent, screen: &Screen) -> Option<RecognizedQues
         QuestionAgent::Cline => recognize_cline(&lines),
         QuestionAgent::Aider => recognize_aider(&lines),
         QuestionAgent::Gemini => recognize_gemini(&lines),
-        // Goose/Continue/OpenCode ask structurally (no TUI question layout).
-        QuestionAgent::Goose | QuestionAgent::Continue | QuestionAgent::OpenCode => None,
+        // Grok/OpenCode ask structurally; Goose/Continue have no TUI layout.
+        QuestionAgent::Goose
+        | QuestionAgent::Continue
+        | QuestionAgent::OpenCode
+        | QuestionAgent::Grok => None,
     }
 }
 

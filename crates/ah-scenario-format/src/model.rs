@@ -2174,7 +2174,7 @@ pub struct QuestionOption {
 /// - `single_choice` / `multi_choice` → `{ optionIds: [...] }` or
 ///   `{ optionLabels: [...] }` (a list even for single-select)
 /// - `confirmation` → `{ confirm: true|false }`
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ExpectedAnswer {
     /// Free-form text answer.

@@ -85,10 +85,10 @@ pub enum AcpAction {
     },
     PermissionRequest(AgentPermissionRequestData),
     FileReads(AgentFileReadsData),
-    /// The agent asks the user one or more questions. Translated to the
-    /// reference agent's concrete question mechanism (Claude `AskUserQuestion`
-    /// tool call) via `ah_scenario_format::agent_question::translate`
-    /// (Agent-Question-Automation M1). No real agent is launched.
+    /// The agent asks the user one or more questions. Shaped into the reference
+    /// agent's genuine question-tool call (Claude `AskUserQuestion`) via
+    /// `ah_scenario_format::agent_question::build_tool_call`
+    /// (Agent-Question-Automation). No real agent is launched.
     AgentQuestion(ah_scenario_format::AgentQuestionData),
     ModeChange(ah_scenario_format::SetModeData),
     ModelChange(ah_scenario_format::SetModelData),
@@ -1905,16 +1905,9 @@ fn actions_to_notifications(
                 // silent no-op. Per-agent translation for other agents is exercised
                 // by the pure-function tests (Agent-Question-Automation M1); no
                 // real agent is launched here.
-                use ah_scenario_format::agent_question::{
-                    QuestionAgent, QuestionMechanism, translate,
-                };
-                let translation = translate(QuestionAgent::Claude, question);
-                let (tool_name, raw_input) = match &translation.mechanism {
-                    QuestionMechanism::ToolCall { tool_name, input } => {
-                        (tool_name.to_string(), Some(input.clone()))
-                    }
-                    _ => ("AskUserQuestion".to_string(), None),
-                };
+                use ah_scenario_format::agent_question::{QuestionAgent, build_tool_call};
+                let call = build_tool_call(QuestionAgent::Claude, question);
+                let (tool_name, raw_input) = (call.tool_name.to_string(), Some(call.input.clone()));
                 let key = format!("agent_question_{}", tool_seq);
                 let id = agent_client_protocol_schema::ToolCallId(Arc::from(key));
                 tool_seq += 1;

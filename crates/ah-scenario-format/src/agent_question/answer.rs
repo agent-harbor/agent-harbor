@@ -1,95 +1,47 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Structured answer transport: given a translated question and the source
+//! Structured answer transport for a genuinely-supported question tool: given a
+//! Supported cell's [`ToolCall`](super::translation::ToolCall) and the source
 //! event's `expectedAnswer`, build the payload the harness delivers back to the
 //! agent through the production delivery path (`Session::deliver`).
 //!
-//! Two transports exist (spec §Per-Agent Mapping): a **structured** answer
-//! (ACP/tool result or permission response) where the agent asks via a
-//! tool/permission request, and a **TUI-driven** answer (keystrokes) where the
-//! agent only renders the question in its terminal UI (see [`super::tui`]).
+//! There is NO chat-text or approval-gate answer path here: those were
+//! substitution mechanisms removed in M9. An answer is either a structured tool
+//! result (the genuine question tools) or TUI-driven (TUI-only agents).
 
 use serde_json::{Map, Value as JsonValue, json};
 
-use super::translation::{
-    QuestionAgent, QuestionMechanism, Translation, label_with_recommendation, question_id,
-};
+use super::capabilities::{AnswerTransport, QuestionAgent};
+use super::translation::{ToolCall, label_with_recommendation};
 use crate::model::{AgentQuestionData, QuestionKind, QuestionSpec};
 
-/// Which transport carries the answer back to the agent.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AnswerTransport {
-    /// Delivered as the structured tool result (Claude/Gemini/Codex/Cline).
-    ToolResult,
-    /// Delivered as an ACP/MCP permission-request outcome (Goose confirmation,
-    /// Continue/OpenCode policy gate).
-    Permission,
-    /// Delivered as a plain assistant chat-text reply (Continue/OpenCode
-    /// free-form/choice).
-    ChatText,
-    /// Delivered by simulating user input in the terminal (Aider, TUI fallback).
-    Tui,
-}
-
-/// The structured answer payload for one agent, keyed to its transport.
+/// The structured answer payload for a genuine question-tool call.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StructuredAnswer {
     /// A tool-result JSON payload matching the agent's answer shape.
     ToolResult(JsonValue),
-    /// An ACP permission outcome: the selected `optionId`.
-    Permission { option_id: String },
-    /// A plain chat-text reply.
-    ChatText(String),
+    /// A Goose elicitation accept payload.
+    GooseAccept(JsonValue),
     /// A TUI-driven answer: no structured payload — drive via [`super::tui`].
     Tui,
 }
 
-/// Build the structured answer for a translation of `event`.
-///
-/// Returns `Tui` for agents that only accept a terminal-driven answer; callers
-/// must then use the [`super::tui`] driver over the recorded screen model.
-pub fn build_answer(translation: &Translation, event: &AgentQuestionData) -> StructuredAnswer {
-    match &translation.mechanism {
-        QuestionMechanism::ToolCall { .. } => {
-            StructuredAnswer::ToolResult(tool_result_for(translation.agent, event))
+/// Build the structured answer for a supported tool call over `event`.
+pub fn build_answer(call: &ToolCall, event: &AgentQuestionData) -> StructuredAnswer {
+    match call.transport {
+        AnswerTransport::ToolResult => {
+            StructuredAnswer::ToolResult(tool_result_for(call.agent, event))
         }
-        QuestionMechanism::GooseElicitation {
-            is_confirmation, ..
-        } => {
-            if *is_confirmation {
-                StructuredAnswer::Permission {
-                    option_id: confirmation_option_id(event),
-                }
-            } else {
-                StructuredAnswer::ToolResult(goose_elicitation_result(event))
-            }
+        AnswerTransport::StructuredMcp => {
+            StructuredAnswer::GooseAccept(goose_elicitation_result(event))
         }
-        QuestionMechanism::AcpPermission { .. } => StructuredAnswer::Permission {
-            option_id: confirmation_option_id(event),
-        },
-        QuestionMechanism::ChatText { .. } => StructuredAnswer::ChatText(chat_text_answer(event)),
-        QuestionMechanism::Tui { .. } => StructuredAnswer::Tui,
-    }
-}
-
-/// The ACP `optionId` for a confirmation answer (`allow_once` / `reject_once`).
-fn confirmation_option_id(event: &AgentQuestionData) -> String {
-    let confirm = event.questions.first().and_then(|q| q.expected_answer.confirm).unwrap_or(false);
-    if confirm {
-        "allow_once".into()
-    } else {
-        "reject_once".into()
+        AnswerTransport::Tui => StructuredAnswer::Tui,
     }
 }
 
 /// Resolve the selected option labels for a choice question, mapping ids →
 /// labels where the answer used ids.
-///
-/// When `render_recommendation` is set the labels are rendered exactly as the
-/// agent presented them (with the `(Recommended)` convention applied), so a
-/// structured tool-result answer references the same string the tool input
-/// showed. Chat-text answers pass `false` for a natural, unsuffixed reply.
 fn selected_labels(question: &QuestionSpec, render_recommendation: bool) -> Vec<String> {
     let answer = &question.expected_answer;
     let render = |option: &crate::model::QuestionOption| {
@@ -127,46 +79,22 @@ fn selected_labels(question: &QuestionSpec, render_recommendation: bool) -> Vec<
     Vec::new()
 }
 
-/// The plain chat-text answer for a free-form/choice question.
-fn chat_text_answer(event: &AgentQuestionData) -> String {
-    let mut parts = Vec::new();
-    for q in &event.questions {
-        match q.kind {
-            QuestionKind::FreeForm => {
-                if let Some(text) = &q.expected_answer.text {
-                    parts.push(text.clone());
-                }
-            }
-            QuestionKind::Confirmation => {
-                let yes = q.expected_answer.confirm.unwrap_or(false);
-                parts.push(if yes {
-                    "yes".to_string()
-                } else {
-                    "no".to_string()
-                });
-            }
-            QuestionKind::SingleChoice | QuestionKind::MultiChoice => {
-                parts.push(selected_labels(q, false).join(", "));
-            }
-        }
-    }
-    parts.join("\n")
-}
-
-/// Build the tool-result payload for a structured-tool agent, matching the
-/// agent's answer-keying convention (Claude/Gemini key by question text; Codex
-/// by id; Cline by option # or text).
+/// Build the tool-result payload for a genuine question tool, keyed to the
+/// agent's answer-keying convention.
 fn tool_result_for(agent: QuestionAgent, event: &AgentQuestionData) -> JsonValue {
     match agent {
-        // Claude keys answers by question text: { answers: { "<question>": "<label>" } }.
-        QuestionAgent::Claude | QuestionAgent::Gemini => {
+        // Claude/Gemini/Grok/OpenCode key answers by question text.
+        QuestionAgent::Claude
+        | QuestionAgent::Gemini
+        | QuestionAgent::Grok
+        | QuestionAgent::OpenCode => {
             let mut answers = Map::new();
             for q in &event.questions {
                 answers.insert(q.prompt.clone(), answer_value_for_question(q));
             }
             json!({ "answers": answers })
         }
-        // Codex keys by id: { answers: { "<id>": "<label>" } }.
+        // Codex keys by id.
         QuestionAgent::Codex => {
             let mut answers = Map::new();
             for q in &event.questions {
@@ -175,7 +103,7 @@ fn tool_result_for(agent: QuestionAgent, event: &AgentQuestionData) -> JsonValue
             }
             json!({ "answers": answers })
         }
-        // Cline answers a single question by selected text (or the free-form text).
+        // Cline answers a single question by selected text.
         QuestionAgent::Cline => {
             let first = event.questions.first();
             let value = first.map(answer_value_for_question).unwrap_or(JsonValue::Null);
@@ -201,17 +129,14 @@ fn answer_value_for_question(question: &QuestionSpec) -> JsonValue {
     }
 }
 
-/// The Goose elicitation accept payload: a JSON object keyed by the same derived
-/// question id the elicitation schema (built in translation) uses.
+/// The Goose elicitation accept payload.
 fn goose_elicitation_result(event: &AgentQuestionData) -> JsonValue {
     let mut content = Map::new();
     for q in &event.questions {
-        content.insert(question_id(q), answer_value_for_question(q));
+        content.insert(
+            super::translation::question_id(q),
+            answer_value_for_question(q),
+        );
     }
     json!({ "action": "accept", "content": content })
-}
-
-/// Convenience: the transport used to deliver an answer for `event` under `agent`.
-pub fn transport_for(agent: QuestionAgent, event: &AgentQuestionData) -> AnswerTransport {
-    super::translate(agent, event).transport
 }

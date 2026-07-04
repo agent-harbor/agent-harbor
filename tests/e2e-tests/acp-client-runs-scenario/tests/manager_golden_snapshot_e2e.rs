@@ -1,10 +1,23 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Agent-Question-Automation **M8** — Manager-stream golden-snapshot real-agent
-//! E2E across both auto-answer modes.
+//! Agent-Question-Automation **M8/M9** — Manager-stream golden-snapshot
+//! real-agent E2E across both auto-answer modes (approval-gate + manager-delivery
+//! coverage).
 //!
-//! This is the load-bearing verification for the whole synchronous-agent-question
+//! CANDID CORRECTION (M9): the blocking `agentQuestion(confirmation)` this test
+//! drives is realized through an ACP `session/request_permission` — a
+//! client-mediated APPROVAL GATE, not a genuine agent-initiated question. Under
+//! the M9 no-substitution model the `confirmation` cell is INVALID (skipped as
+//! inapplicable) for these ACP agents (see
+//! `agent_question_matrix_confirm.rs::test_corrected_matrix_skips_invalid_cells`).
+//! The load-bearing coverage is KEPT and correctly relabeled: this exercises the
+//! **park/hold/release** of the `request_permission` approval gate through the
+//! production `Session::deliver` bridge, plus the real Manager's golden-prompt
+//! **delivery** path. It is NOT a genuine agent-initiated question E2E — that is
+//! **M10** (a real Codex `request_user_input` in Plan mode).
+//!
+//! This is the load-bearing verification for the whole synchronous
 //! auto-answering feature (Agent-Question-Automation.md §"Layer 5"). It drives a
 //! REAL third-party agent with a scenario file, mocking ONLY the LLM (the agent
 //! binary is real), and closes the M2/M3 gaps:
@@ -941,6 +954,33 @@ mod tests {
         });
         let canonical = canonicalize_json_value(&body);
         assert_or_update_golden(&canonical).expect("write golden");
+    }
+
+    /// M9: the blocking `confirmation` cell is an APPROVAL-GATE exercise, not a
+    /// genuine agent-initiated question — INVALID (skipped as inapplicable) for
+    /// every matrix agent under the validity gate.
+    #[test]
+    fn confirmation_cell_is_invalid_for_every_matrix_agent() {
+        use ah_scenario_format::{Scenario, TimelineEvent};
+        let scenario = Scenario::from_file(m8_scenario()).expect("scenario parses");
+        let event = scenario
+            .timeline
+            .iter()
+            .find_map(|tagged| match &tagged.event {
+                TimelineEvent::AgentQuestion { agent_question, .. } => Some(agent_question.clone()),
+                _ => None,
+            })
+            .expect("scenario contains an agentQuestion event");
+        for agent in matrix_agents() {
+            let validity = agent
+                .classify_agent_question(&event)
+                .expect("matrix agent is described by the registry");
+            assert!(
+                validity.is_invalid(),
+                "{agent:?}: the blocking confirmation is approval-gate coverage (INVALID as a \
+                 genuine question), got {validity:?}"
+            );
+        }
     }
 
     /// The matrix set is the documented M8 set: ClaudeCode (parks + passes) and

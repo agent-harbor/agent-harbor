@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: The capability model is being put on a FIXTURE-GROUNDED, NO-SUBSTITUTION footing. M0–M8 are landed, but they were built on a substitution model that used the ACP =request_permission= approval GATE as a stand-in for a genuine =confirmation= question and silently degraded unsupported shapes; the fixtures show =request_permission= is a client-mediated approval (not an agent-initiated question) and that genuine question tools (Codex =request_user_input= Plan-mode-only, Claude =AskUserQuestion=, Grok =ask_user_question=, OpenCode =question=) are distinct capabilities that vary version-by-version. M9 (current) corrects the model: an authored, version-aware capability registry (source of truth) validated against every =agent-requests/{agent}/{version}/tools.json=, a validity gate =classify(agentQuestion, agent, version) -> Supported | Invalid= that REPLACES the =DegradationNote= substitution/collapse logic (cross-mechanism substitution and silent shape-collapse become Invalid; =request_permission= reclassified as tool-approval, never a question), and a corrected real-agent matrix that SKIPS invalid cells as inapplicable. M10 then adds the genuine-question E2E the earlier milestones lacked: a real Codex asks a genuine =single_choice= =request_user_input= question in Plan mode, parks through the existing seam, and is unblocked by the answer (human path and Manager path with the M8 golden).
+  :next_steps: M9 is landed: the capability model is now on a FIXTURE-GROUNDED, NO-SUBSTITUTION footing. The authored, version-aware capability registry (=crates/ah-scenario-format/src/agent_question/capabilities.rs=) is the source of truth, validated against every captured =agent-requests/{agent}/{version}/{tools,request}.json= (grok falls back to =request.json=) by =test_capability_registry_matches_captured_fixtures=; the =classify(agentQuestion, agent, version, mode) -> Supported | Invalid= validity gate REPLACES the removed =DegradationNote= substitution/collapse logic (=request_permission= is reclassified as a separate tool-approval capability, never a question); and the three real-agent matrix tests are corrected to treat the =confirmation= cell as INVALID-as-genuine-question (skipped as inapplicable) while KEEPING their =request_permission= park/release + manager-golden coverage, correctly relabeled as tool-approval + manager-delivery. M10 (current) adds the genuine-question E2E the earlier milestones lacked: a real Codex asks a genuine =single_choice= =request_user_input= question in Plan mode, parks through the existing seam, and is unblocked by the answer (human path and Manager path with the M8 golden).
   :last_updated: 2026-07-04
-  :current_milestone: M9
-  :executive_summary: M0–M3 delivered an agentQuestion scenario event, a per-agent question-detection/driving model, a real-agent question-automation matrix, and the end-to-end Manager-reply capstone (a real agent asks an agentQuestion, parks, the real Manager composes and delivers the answer via Session::deliver, the agent continues, one prevented halt counted). M4 made the synchronous blocking question a first-class category: a contract SessionEvent::AgentQuestion timeline event and the production park/release seam (Session::await_question parks by emitting SessionAwaitingInput + AgentQuestion and reuses the existing park/resume machinery; the live ACP request_permission handler holds the RPC until an answer is delivered via Session::deliver — a Manager release counts as a manager_resume prevented halt, no double count). M5 added the single --auto-answer knob: an AutoAnswerCategory set resolved through the standard precedence chain (TOML [manager] auto-answer, AH_AUTO_ANSWER env, --auto-answer CLI flag, manager.autoAnswer REST field) and compiled into the Manager's ConsentBoundary fed into DecisionFramework::decide, with an engine-derived default (all for agent-harbor/manager-harness, none for native) applied after engine resolution — and ah task/implement/plan/research now default to the agent-harbor engine (→ all). M6 landed the WebUI human-fallback surface: the =agent_question= SessionEvent is surfaced as an inline, visually-distinct "AGENT QUESTION" activity card (blocked treatment + per-kind controls) whose submit shapes the per-kind answer and delivers it through the EXISTING session-scoped feedback =respond= endpoint → =Session::deliver= (no parallel path, no new endpoint), and a question-parked session that stops/goes dormant routes into the Input-Required inbox blocked bucket, answerable from there via the same path. M7 landed the TUI counterpart: a new =ah_core::SessionEvent::AgentQuestion= bridged from the contract, an =AgentActivityRow::AgentQuestion= inline activity card drawn with the blocked accent + per-kind affordance, answerable in place via a dedicated question-answering minor mode whose submit delivers the shaped answer through the SAME follow-up/answer channel (→ =Session::deliver= → the M4 =answer_question= sink), and inbox-on-stop via =TaskExecutionViewModel::inbox_bucket()= bucketing a question-parked session as =Blocked=. M8 is the load-bearing capstone that COMPLETES the initiative: it connects the pipe M2/M3 left open by supplying the production release bridge (=ah_rest_server::blocking_question_bridge=: the =ParkedQuestionRegistry= park seam the M4 =RestAcpClient= expected, and a =BlockingQuestionReleaseController= whose =inject_message= calls =RestAcpClient::answer_question=, routed through by both =deliver_to_session= and =deliver_manager_decision=). A REAL agent (ClaudeCode) asks a blocking confirmation that PARKS the session through the production =RestAcpClient= park seam, and both the human answer (auto-answer OFF) and the real Manager's answer (auto-answer ON) are delivered through =Session::deliver=, released back into the held =request_permission= RPC by the bridge, so the SAME real agent continues to completion. The Manager's full assembled prompt is captured from the LLM-proxy request log and asserted against a committed golden snapshot (context, consent boundary, autonomy bias, question); the Manager path advances the originating feedback request to =Answered= and counts exactly one =manager_resume= prevented halt. Both modes are named real-agent E2E tests (=manager_golden_snapshot_e2e.rs=; ClaudeCode passes, OpenCode tracked-skip, Codex excluded from the park). CANDID CORRECTION (M9/M10): M2/M3/M8 drove an ACP =request_permission= approval GATE — a client-mediated tool-approval the client can auto-approve/ignore by config, NOT an agent-initiated question — as a stand-in for a =confirmation= question, and the translation layer silently degraded unsupported shapes (=multi_choice= → =single_choice=, dropped option fields, free-form/choice → chat text) via =DegradationNote=. The captured fixtures show this is wrong: =request_permission= is not a question, and genuine agent-initiated question tools (Codex =request_user_input=, present in all captured versions incl. =-acp=, "only available in Plan mode", 1–3 single-choice with an auto-added free-form "Other"; Claude =AskUserQuestion=, present in the CLI captures but absent from =v0.16.1-acp=; Grok =ask_user_question=; OpenCode =question=, present in some versions and removed in =1.14.35=) are distinct, version-varying capabilities. M9 puts the model on a fixture-grounded, no-substitution footing (authored version-aware registry validated against the fixture corpus; =classify()= validity gate replacing the substitution/collapse logic; matrix SKIPS invalid cells and stops treating =request_permission= as a question), and M10 adds the genuine-tool E2E (real Codex =request_user_input= in Plan mode). M0–M8 remain =completed= (their =request_permission= coverage is valid as tool-approval verification); M9 corrects the model + matrix.
+  :current_milestone: M10
+  :executive_summary: M0–M3 delivered an agentQuestion scenario event, a per-agent question-detection/driving model, a real-agent question-automation matrix, and the end-to-end Manager-reply capstone (a real agent asks an agentQuestion, parks, the real Manager composes and delivers the answer via Session::deliver, the agent continues, one prevented halt counted). M4 made the synchronous blocking question a first-class category: a contract SessionEvent::AgentQuestion timeline event and the production park/release seam (Session::await_question parks by emitting SessionAwaitingInput + AgentQuestion and reuses the existing park/resume machinery; the live ACP request_permission handler holds the RPC until an answer is delivered via Session::deliver — a Manager release counts as a manager_resume prevented halt, no double count). M5 added the single --auto-answer knob: an AutoAnswerCategory set resolved through the standard precedence chain (TOML [manager] auto-answer, AH_AUTO_ANSWER env, --auto-answer CLI flag, manager.autoAnswer REST field) and compiled into the Manager's ConsentBoundary fed into DecisionFramework::decide, with an engine-derived default (all for agent-harbor/manager-harness, none for native) applied after engine resolution — and ah task/implement/plan/research now default to the agent-harbor engine (→ all). M6 landed the WebUI human-fallback surface: the =agent_question= SessionEvent is surfaced as an inline, visually-distinct "AGENT QUESTION" activity card (blocked treatment + per-kind controls) whose submit shapes the per-kind answer and delivers it through the EXISTING session-scoped feedback =respond= endpoint → =Session::deliver= (no parallel path, no new endpoint), and a question-parked session that stops/goes dormant routes into the Input-Required inbox blocked bucket, answerable from there via the same path. M7 landed the TUI counterpart: a new =ah_core::SessionEvent::AgentQuestion= bridged from the contract, an =AgentActivityRow::AgentQuestion= inline activity card drawn with the blocked accent + per-kind affordance, answerable in place via a dedicated question-answering minor mode whose submit delivers the shaped answer through the SAME follow-up/answer channel (→ =Session::deliver= → the M4 =answer_question= sink), and inbox-on-stop via =TaskExecutionViewModel::inbox_bucket()= bucketing a question-parked session as =Blocked=. M8 is the load-bearing capstone that COMPLETES the initiative: it connects the pipe M2/M3 left open by supplying the production release bridge (=ah_rest_server::blocking_question_bridge=: the =ParkedQuestionRegistry= park seam the M4 =RestAcpClient= expected, and a =BlockingQuestionReleaseController= whose =inject_message= calls =RestAcpClient::answer_question=, routed through by both =deliver_to_session= and =deliver_manager_decision=). A REAL agent (ClaudeCode) asks a blocking confirmation that PARKS the session through the production =RestAcpClient= park seam, and both the human answer (auto-answer OFF) and the real Manager's answer (auto-answer ON) are delivered through =Session::deliver=, released back into the held =request_permission= RPC by the bridge, so the SAME real agent continues to completion. The Manager's full assembled prompt is captured from the LLM-proxy request log and asserted against a committed golden snapshot (context, consent boundary, autonomy bias, question); the Manager path advances the originating feedback request to =Answered= and counts exactly one =manager_resume= prevented halt. Both modes are named real-agent E2E tests (=manager_golden_snapshot_e2e.rs=; ClaudeCode passes, OpenCode tracked-skip, Codex excluded from the park). CANDID CORRECTION (M9/M10): M2/M3/M8 drove an ACP =request_permission= approval GATE — a client-mediated tool-approval the client can auto-approve/ignore by config, NOT an agent-initiated question — as a stand-in for a =confirmation= question, and the translation layer silently degraded unsupported shapes (=multi_choice= → =single_choice=, dropped option fields, free-form/choice → chat text) via =DegradationNote=. The captured fixtures show this is wrong: =request_permission= is not a question, and genuine agent-initiated question tools (Codex =request_user_input=, present in all captured versions incl. =-acp=, "only available in Plan mode", 1–3 single-choice with an auto-added free-form "Other"; Claude =AskUserQuestion=, present in the CLI captures but absent from =v0.16.1-acp=; Grok =ask_user_question=; OpenCode =question=, present in some versions and removed in =1.14.35=) are distinct, version-varying capabilities. M9 puts the model on a fixture-grounded, no-substitution footing (authored version-aware registry validated against the fixture corpus; =classify()= validity gate replacing the substitution/collapse logic; matrix SKIPS invalid cells and stops treating =request_permission= as a question), and M10 adds the genuine-tool E2E (real Codex =request_user_input= in Plan mode). M0–M8 remain =completed= (their =request_permission= coverage is valid as tool-approval verification); M9 corrects the model + matrix. M9 is now LANDED: the authored capability registry lives in =crates/ah-scenario-format/src/agent_question/capabilities.rs= (per-agent, version-aware descriptors recording the genuine question-tool name or None, the genuinely supported =QuestionKind=s, constraints =plan_mode_only/max_questions/option_descriptions/header_char_limit=, the answer transport, and a SEPARATE =request_permission_gate= field); =classify(agentQuestion, agent, version, mode) -> QuestionValidity::{Supported{mechanism} | Invalid{reason}}= is the validity gate (specific =InvalidReason= variants: =PlanModeRequired=, =UnsupportedKind=, =ApprovalGateOnly=, =NoGenuineQuestionTool=, =TooManyQuestions=, =UnknownAgentVersion=), and the old =DegradationNote=/=translate= substitution surface is removed — =translation.rs= now only shapes the genuine tool-call input for a Supported cell (=build_tool_call=). =test_capability_registry_matches_captured_fixtures= (in =crates/llm-api-proxy/tests/=) asserts the registry matches every captured fixture (=tools.json= canonical; =request.json= fallback for grok, canonicalized via =canonical_tool_definitions=) and fails on drift (proven by temporary perturbation). =test_unsupported_question_is_invalid_not_substituted= pins the specific Invalid reasons (confirmation-on-Codex, multi_choice-on-single-choice-tool, structured-question-on-approval-gate-agent, Claude =v0.16.1-acp= absence, OpenCode =1.14.35= drop). The three real-agent matrix tests (=agent_question_matrix_confirm.rs=, =manager_reply_multi_session_e2e.rs=, =manager_golden_snapshot_e2e.rs=) are corrected: =test_corrected_matrix_skips_invalid_cells= proves the =confirmation= cell is INVALID (skipped as inapplicable, per-agent reason asserted) for every matrix agent, and their =request_permission= park/release + manager-golden coverage is KEPT and relabeled as tool-approval + manager-delivery (the =agentQuestion→request_permission= substitution helper in =client.rs= is replaced by an =approval_gate_option= that answers the gate directly from =expectedAnswer=, no cross-mechanism translation).
   :END:
 
 * Introduction
@@ -443,7 +443,7 @@
 
 ** M9: Fixture-Grounded Question-Capability Registry & Validity Gate (no substitution)
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M8
    :external_prereqs: Agent-Request-Fixtures.milestones.org#M2
    :END:
@@ -473,48 +473,63 @@
    "confirmation via request_permission" cells were substitutions, not genuine questions.
 
 *** Deliverables
-    - [ ] An authored, version-aware capability *registry* in
-      =crates/ah-scenario-format/src/agent_question/= (the SOURCE OF TRUTH) that, per
-      agent (with version ranges where they differ), distinguishes the genuine
-      agent-initiated question tool (or NONE) from an ACP =request_permission= approval
-      gate, and records: the genuine question-tool name; the question kinds genuinely
-      supported (=free_form= via auto-"Other", =single_choice=, =multi_choice=,
-      =confirmation=); constraints (=plan_mode_only=, =max_questions=,
-      =option_descriptions=, header limit); and the answer transport. =request_permission=
-      is recorded as a SEPARATE tool-approval capability, never a question.
-    - [ ] A fixture-validation test asserting the registry is consistent with every
-      =agent-requests/{agent}/{version}/tools.json=, failing on drift so a human updates
-      the registry deliberately — reusing the ARF-M2 helpers (=present_question_tools= /
-      =extract_question_tool= / =TRACKED_QUESTION_TOOLS= in
-      =crates/llm-api-proxy/src/scenario/question_tools.rs=).
-    - [ ] A validity gate =classify(agentQuestion, agent, version) -> Supported{mechanism}
-      | Invalid{reason}= that REPLACES the =DegradationNote= substitution/collapse logic in
-      =translation.rs=: cross-mechanism substitution (=confirmation= → =request_permission=,
-      question → chat text) and silent shape-collapses (=multi_choice= → =single_choice=,
-      dropping unsupported fields) become =Invalid=; only genuine intra-tool behavior is
+    - [X] An authored, version-aware capability *registry* in
+      =crates/ah-scenario-format/src/agent_question/capabilities.rs= (the SOURCE OF TRUTH)
+      that, per agent (with =VersionScope::{Any,Exact,Except}= where they differ),
+      distinguishes the genuine agent-initiated question tool (or NONE) from an ACP
+      =request_permission= approval gate, and records: the genuine question-tool name; the
+      question kinds genuinely supported (=free_form= via auto-"Other", =single_choice=,
+      =multi_choice=, =confirmation=); constraints (=plan_mode_only=, =max_questions=,
+      =option_descriptions=, =header_char_limit=); and the answer transport.
+      =request_permission= is recorded on a SEPARATE =request_permission_gate: bool= field,
+      never a question.
+    - [X] A fixture-validation test
+      (=crates/llm-api-proxy/tests/capability_registry_fixtures.rs=) asserting the registry
+      is consistent with every =agent-requests/{agent}/{version}/= capture, failing on
+      drift so a human updates the registry deliberately — reusing the ARF-M2 helpers
+      (=extract_question_tool= / =fixture_declares_question_tool= in
+      =crates/llm-api-proxy/src/scenario/question_tools.rs=) and handling the
+      tools.json-vs-request.json artifact nuance (grok has no =tools.json=; its
+      =request.json= =tools= array is canonicalized via =canonical_tool_definitions=).
+    - [X] A validity gate =classify(agentQuestion, agent, version, mode) ->
+      QuestionValidity::{Supported{mechanism} | Invalid{reason}}= that REPLACES the
+      =DegradationNote= substitution/collapse logic in =translation.rs=: cross-mechanism
+      substitution (=confirmation= → =request_permission=, question → chat text) and silent
+      shape-collapses (=multi_choice= → =single_choice=, dropping unsupported fields) become
+      =Invalid= (specific =InvalidReason= variants); only genuine intra-tool behavior is
       kept (Codex/Claude/Grok/OpenCode auto-"Other" free-form inside a choice call);
-      =request_permission= is reclassified as tool-approval, never a question.
-    - [ ] Correct the real-agent matrix tests (=agent_question_matrix_confirm.rs=,
-      =manager_reply_multi_session_e2e.rs=, =manager_golden_snapshot_e2e.rs=) to SKIP
-      invalid cells as inapplicable and to stop treating =request_permission= as a genuine
-      =agentQuestion= — reframe their existing =request_permission= coverage as
-      tool-approval (=permissions= category) coverage, or mark the question-kind invalid for
-      those agents. NOTE (candid): those three tests were written under the earlier
-      substitution model and drove =request_permission= (an approval gate), so their
-      genuine-question claim is being corrected here; the genuine-tool E2E follows in M10.
+      =request_permission= is reclassified as tool-approval, never a question. The old
+      =translate=/=DegradationNote=/=QuestionMechanism::{AcpPermission,ChatText,...}=
+      substitution surface is removed; =translation.rs= now only shapes the genuine
+      tool-call input (=build_tool_call=) for a Supported cell.
+    - [X] Corrected the real-agent matrix tests (=agent_question_matrix_confirm.rs=,
+      =manager_reply_multi_session_e2e.rs=, =manager_golden_snapshot_e2e.rs=) to treat the
+      =confirmation= cell as INVALID (skipped as inapplicable) under the validity gate and
+      to stop treating =request_permission= as a genuine =agentQuestion= — their
+      =request_permission= park/release + manager-golden coverage is KEPT and relabeled as
+      tool-approval (=permissions= category) + manager-delivery coverage. The
+      =agentQuestion→request_permission= substitution helper in =client.rs= is replaced by
+      =approval_gate_option= (answers the gate from =expectedAnswer= directly, no
+      cross-mechanism translation). The genuine-tool E2E follows in M10.
 
 *** Verification
     - test_name: test_capability_registry_matches_captured_fixtures
-      description: The authored capability registry is consistent with every agent-requests/{agent}/{version}/tools.json (genuine question-tool presence/absence, kinds, constraints); a version whose fixture contradicts the registry fails the test, prompting a manual registry update
-      status: pending
+      description: The authored capability registry is consistent with every agent-requests/{agent}/{version}/ capture (tools.json canonical; request.json fallback for grok); a version whose fixture contradicts the registry fails the test, prompting a manual registry update
+      status: passing
+      file: crates/llm-api-proxy/tests/capability_registry_fixtures.rs
+      notes: Passes against the committed corpus; drift-failure proven locally by temporarily flipping the Codex descriptor's question_tool to None (REGISTRY DRIFT panic) then reverting.
 
     - test_name: test_unsupported_question_is_invalid_not_substituted
       description: classify() returns Invalid (not a substituted mechanism) for confirmation-on-Codex, multi_choice on a single-choice-only tool, and any structured question on an agent/version with no genuine tool; request_permission is never used as a question stand-in; only genuine intra-tool behavior (auto-"Other" free-form) stays Supported
-      status: pending
+      status: passing
+      file: crates/ah-scenario-format/tests/agent_question_translation.rs
+      notes: Asserts the specific InvalidReason per case (PlanModeRequired, UnsupportedKind{Confirmation/MultiChoice}, ApprovalGateOnly for Continue/Claude-v0.16.1-acp/OpenCode-1.14.35) and that every Supported cell drives a genuine mechanism, never an approval gate.
 
     - test_name: test_corrected_matrix_skips_invalid_cells
       description: The corrected real-agent matrix skips invalid cells as inapplicable (not pass, not fail) and its former request_permission cells are reframed as tool-approval coverage rather than genuine-question coverage
-      status: pending
+      status: passing
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/agent_question_matrix_confirm.rs
+      notes: Proves the confirmation cell is Invalid for every matrix agent with the per-agent reason (ClaudeCode/OpenCode ApprovalGateOnly; Codex PlanModeRequired/UnsupportedKind); mirrored by confirmation_cell_is_invalid_for_every_matrix_agent in the two manager E2E files. Pure-function assertions run without real-agent binaries; the real-agent legs (ClaudeCode pass, OpenCode SIGILL tracked-skip, Codex excluded from the M8 park) are unchanged tool-approval coverage.
 
 ** M10: Genuine Agent-Initiated Question E2E (Codex =request_user_input=, Plan mode)
    :PROPERTIES:

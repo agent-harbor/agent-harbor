@@ -1,31 +1,35 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Agent-Question-Automation **M2** — Real-Agent Question-Automation Matrix.
+//! Agent-Question-Automation **M9** — Real-Agent **tool-approval** matrix
+//! (corrected from the M2 substitution model).
 //!
-//! This is the core M2 deliverable (Agent-Question-Automation.md §Test Design,
-//! Layer 3): a parametrized matrix that runs a canonical scenario in which a
-//! **real agent asks an `agentQuestion`** and the harness **automates the
-//! `expectedAnswer`**, mocking **only the LLM** (via the LLM API Proxy). The
-//! agent binary runs for real; the answer is delivered through the production
-//! `session/request_permission` path using the M1 translation + answer layer
-//! (`ah_scenario_format::agent_question::{translate, build_answer}`), wired into
-//! the harness's permission handler in `src/client.rs`.
+//! CANDID CORRECTION (M9): this matrix was written under the earlier
+//! *substitution* model, where an `agentQuestion[kind=confirmation]` was treated
+//! as the "agent-agnostic surface" over each agent's approval mechanism and
+//! driven through an ACP `session/request_permission`. Under the M9
+//! no-substitution model that is WRONG: `request_permission` is a
+//! **client-mediated approval GATE** (the `permissions` category), never an
+//! agent-initiated question. Per the validity gate
+//! (`ah_scenario_format::agent_question::classify`), a `confirmation`
+//! `agentQuestion` is **INVALID** for every ACP agent this matrix drives:
 //!
-//! # What "asks a question and is answered" means per agent
+//! - **ClaudeCode** — the ACP build (`v0.16.1-acp`) OMITS `AskUserQuestion`, so
+//!   its only consent mechanism is the approval gate → Invalid (approval-gate
+//!   only).
+//! - **Codex** — `request_user_input` is Plan-mode-only and has no `confirmation`
+//!   shape; the matrix drives default mode → Invalid.
+//! - **OpenCode** — the current build dropped `question` → Invalid (approval-gate
+//!   only).
 //!
-//! The canonical scenario uses a **confirmation** question. Per the capability
-//! matrix (Agent-Question-Automation.md §Per-Agent Mapping & Capability
-//! Degradation), `agentQuestion[kind=confirmation]` is the agent-agnostic
-//! surface over each agent's approval mechanism — an ACP `request_permission`
-//! for every ACP agent here. This is the one question shape every supported
-//! real agent surfaces natively in the ACP harness, so it is the reliable
-//! cross-agent cell. The structured free-form / choice tool mechanisms
-//! (`AskUserQuestion`, `request_user_input`, `ask_user`, `ask_followup_question`,
-//! Goose elicitation) are agent-private tools that a real agent does not expose
-//! through this ACP client; they are pinned at the pure-function layer by the
-//! M1 translation + TUI tests (`crates/ah-scenario-format/tests/agent_question*`),
-//! which is the correct layer for them per the contributor testing guide.
+//! So this matrix no longer claims to verify a **genuine agent-initiated
+//! question**. It is reframed as **tool-approval coverage**: the real agent
+//! raises a `request_permission` approval gate for the gated deletion, and the
+//! harness answers it (allow) so the operation proceeds — valuable coverage of
+//! the approval-gate path, correctly labeled. `test_corrected_matrix_skips_invalid_cells`
+//! asserts each cell is INVALID *as a genuine question* (skipped as inapplicable,
+//! not substituted). The genuine agent-initiated question E2E is **M10** (a real
+//! Codex `request_user_input` in Plan mode) — out of scope here.
 //!
 //! # Per-agent quirks (documented in the matrix)
 //!
@@ -93,23 +97,25 @@ fn matrix_agents() -> Vec<AgentType> {
     vec![AgentType::OpenCode, AgentType::Codex, AgentType::ClaudeCode]
 }
 
-/// M2 verification: `e2e_agent_question_answered_per_agent`.
+/// M9 verification: `e2e_agent_tool_approval_gate_per_agent` (reframed from the
+/// M2 `e2e_agent_question_answered_per_agent`).
 ///
-/// For each supported, available agent: run the canonical `agentQuestion`
-/// (confirmation) scenario against the real agent binary. The agent asks the
-/// scripted question (surfaced as an ACP `request_permission`); the harness
-/// detects it and answers with the M1-derived `expectedAnswer` (allow); the
-/// agent receives the answer and continues — proven by the gated deletion tool
-/// reaching `Completed` and the file-effect assertions in the test template
-/// (scratch.tmp deleted, keep.txt preserved).
+/// For each available agent: run the canonical scenario against the real agent
+/// binary. The gated deletion raises an ACP `request_permission` APPROVAL GATE;
+/// the harness answers it (allow) so the operation proceeds — proven by the gated
+/// deletion tool reaching `Completed` and the file-effect assertions in the test
+/// template (scratch.tmp deleted, keep.txt preserved). This is **tool-approval**
+/// coverage, NOT genuine agent-initiated question coverage (the `confirmation`
+/// `agentQuestion` is Invalid for these agents under the M9 validity gate — see
+/// `test_corrected_matrix_skips_invalid_cells`).
 ///
 /// Only the LLM is mocked (LLM API Proxy). Agent availability follows the same
 /// strict policy as `matrix_simple.rs`; OpenCode's SIGILL host-incompatibility is
 /// an env-explained tracked skip, never a silent one.
 #[tokio::test(flavor = "multi_thread")]
-async fn e2e_agent_question_answered_per_agent() -> Result<()> {
+async fn e2e_agent_tool_approval_gate_per_agent() -> Result<()> {
     init_logging();
-    info!("Test: e2e_agent_question_answered_per_agent");
+    info!("Test: e2e_agent_tool_approval_gate_per_agent");
 
     let scenario_file = scenarios_dir().join("e2e").join("agent_question_confirm.yaml");
     assert!(
@@ -213,6 +219,66 @@ mod tests {
             Some(true),
             "expectedAnswer confirms the operation"
         );
+    }
+
+    /// M9 verification: `test_corrected_matrix_skips_invalid_cells`.
+    ///
+    /// The corrected matrix treats the `confirmation` `agentQuestion` as INVALID
+    /// (skipped as inapplicable) for every real agent it drives — NOT substituted
+    /// onto `request_permission` and NOT collapsed. Each cell's validity is
+    /// asserted with its specific Invalid reason; the `request_permission`
+    /// coverage that remains is reframed as tool-approval, not genuine-question.
+    #[test]
+    fn test_corrected_matrix_skips_invalid_cells() {
+        use ah_scenario_format::agent_question::{InvalidReason, QuestionValidity};
+        use ah_scenario_format::{Scenario, TimelineEvent};
+
+        let scenario_file = scenarios_dir().join("e2e").join("agent_question_confirm.yaml");
+        let scenario = Scenario::from_file(&scenario_file).expect("scenario parses");
+        let event = scenario
+            .timeline
+            .iter()
+            .find_map(|tagged| match &tagged.event {
+                TimelineEvent::AgentQuestion { agent_question, .. } => Some(agent_question.clone()),
+                _ => None,
+            })
+            .expect("scenario contains an agentQuestion event");
+
+        // Every agent this matrix drives classifies the confirmation question as
+        // INVALID under the M9 validity gate — a skipped-as-inapplicable cell,
+        // never a substituted or collapsed one.
+        for agent in matrix_agents() {
+            let validity = agent
+                .classify_agent_question(&event)
+                .expect("matrix agent is described by the registry");
+            assert!(
+                validity.is_invalid(),
+                "{agent:?}: a confirmation agentQuestion must be INVALID (not substituted onto \
+                 request_permission), got {validity:?}"
+            );
+            // Pin the specific reason per agent so the assertion stays strong.
+            let reason = validity.invalid_reason().unwrap();
+            match agent {
+                AgentType::ClaudeCode | AgentType::OpenCode => assert!(
+                    matches!(reason, InvalidReason::ApprovalGateOnly { .. }),
+                    "{agent:?}: expected approval-gate-only, got {reason:?}"
+                ),
+                AgentType::Codex => assert!(
+                    matches!(
+                        reason,
+                        InvalidReason::PlanModeRequired { .. }
+                            | InvalidReason::UnsupportedKind { .. }
+                    ),
+                    "{agent:?}: expected Plan-mode/unsupported-kind, got {reason:?}"
+                ),
+                other => panic!("unexpected matrix agent {other:?}"),
+            }
+            // And a Supported cell would NEVER resolve to an approval gate.
+            assert!(
+                !matches!(validity, QuestionValidity::Supported { .. }),
+                "{agent:?}: the confirmation cell must not be Supported"
+            );
+        }
     }
 
     /// Grok, Goose, and MockAgent are intentionally excluded from this matrix.
