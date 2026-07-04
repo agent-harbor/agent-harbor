@@ -890,6 +890,18 @@ STATUS: Preserve unrelated user or generated working-tree changes.
    - New issues uncovered: during one focused rerun, the setup build hit an unrelated dirty `ah-rest-server/src/handlers/sessions.rs` compile layer while that file was being edited by another in-progress change; it no longer reproduced on retry and was not changed in this pass.
    - Remaining failures: expected unresolved drops from 23 to 21 before a fresh `just test-rust`.
 
+1.63 completed - Sandbox integration socket root:
+   - Root cause: `test_backward_compatibility_no_sandbox` created its terminal session socket under the campaign harness `TMPDIR`. The generated UUID socket path exceeded the Unix `sun_path` budget before the no-sandbox command could start.
+   - Closed: `ah-agents::sandbox_integration_tests::test_backward_compatibility_no_sandbox`.
+   - Changed files: `crates/ah-agents/tests/sandbox_integration_tests.rs`, `.ah/backlog.md`.
+   - Regression coverage: the sandbox integration fixture now uses a shared short socket tempdir helper under `/tmp` on Unix, with an explicit representative path-length assertion. The focused compatibility test now verifies a no-sandbox command can start, exit with code 0, report status, and release under the long campaign harness environment.
+   - Tests run:
+     - `CARGO_TARGET_DIR=target/agent-1-63-sandbox just test-rust-package ah-agents test_backward_compatibility_no_sandbox` reproduced the original `Command should execute successfully without sandbox` failure before the fixture fix, then passed after it: 1 run, 1 passed, 855 skipped.
+     - `just fmt-rust-check` passed.
+     - `just test-results`, `just test-results-failures`, and `python3 scripts/parse-test-results.py failed` after the focused run reported the auto-detected `single` profile green: 2 total, 2 passed, no failures.
+   - New issues uncovered: none.
+   - Remaining failures: expected unresolved drops from 21 to 20 before a fresh `just test-rust`.
+
 # Active Passes
 
 - none.
@@ -900,7 +912,7 @@ STATUS: Preserve unrelated user or generated working-tree changes.
 - Baseline result: 17901 nextest tests run; 17802 passed; 62 failed; 37 timed out; 78 nextest-skipped; 140 total skipped according to the skip collector.
 - Parsed JUnit summary: 17903 total; 17804 passed; 99 failed; 0 errors; 0 skipped; 16812.11s.
 - Current failed tests: 99 JUnit failed entries as of 2026-07-04T05:50:18+03:00.
-- Expected unresolved tests after completed passes: 21 before a fresh full `just test-rust`.
+- Expected unresolved tests after completed passes: 20 before a fresh full `just test-rust`.
 - Failure summary: `.ah/failed-tests-2026-07-04-baseline.txt`.
 - Failure logs: `.ah/test-results-failures-2026-07-04-baseline.txt`.
 - Test summary: `.ah/test-results-2026-07-04-baseline.txt`.
@@ -922,8 +934,8 @@ STATUS: Preserve unrelated user or generated working-tree changes.
 # Open Items
 
 1. medium - Deterministic test/harness singleton failures:
-   - Evidence: `ah-agents::sandbox_integration_tests::test_backward_compatibility_no_sandbox` exits unsuccessfully; `remote_agent_matrix_*` misses marker writes / remote-local routing.
-   - Next pass: pick a narrow deterministic singleton now that the shared daemon/socket/recorder/resource cascades are drained.
+   - Evidence: `remote_agent_matrix_*` misses marker writes / remote-local routing.
+   - Next pass: rerun exact remote matrix filters to distinguish stale artifacts from live remote-local routing regressions.
 2. medium - IDE/unified/browser assertion failures:
    - Evidence: Emacs/Neovim stream selection and scenario assertions fail (`scenario_emacs_org_link`, stream switching, saturation matrix, `scenario_neovim_uri_open`); unified E2E has a browser launch SIGTRAP in complete-rest M16 and `test_ultimate_e2e` expects one feedback request but observes zero.
    - Next pass: defer until daemon/session availability is stable, then rerun exact IDE/unified filters to distinguish stale artifacts from live product regressions.
