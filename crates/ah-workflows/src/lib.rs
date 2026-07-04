@@ -375,6 +375,19 @@ impl WorkflowProcessor {
                     continue;
                 };
 
+                if !is_valid_setup_env_name(var) {
+                    diagnostics.push(format!(
+                        "Ignoring invalid @agents-setup variable name {}",
+                        var
+                    ));
+                    continue;
+                }
+
+                if is_blocked_setup_env_name(var) {
+                    diagnostics.push(format!("Ignoring unsafe @agents-setup variable {}", var));
+                    continue;
+                }
+
                 let entry = env_vars.entry(var.to_string()).or_insert(EnvVarInfo {
                     direct: None,
                     append: Vec::new(),
@@ -617,6 +630,43 @@ fn is_executable(path: &Path) -> bool {
     }
 }
 
+fn is_valid_setup_env_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    matches!(chars.next(), Some('_' | 'A'..='Z' | 'a'..='z'))
+        && chars.all(|ch| matches!(ch, '_' | 'A'..='Z' | 'a'..='z' | '0'..='9'))
+}
+
+fn is_blocked_setup_env_name(name: &str) -> bool {
+    matches!(
+        name.to_ascii_uppercase().as_str(),
+        // Shell startup and parsing controls.
+        "BASH_ENV" | "ENV" | "IFS" | "SHELLOPTS" | "BASHOPTS" | "CDPATH" | "GLOBIGNORE"
+            // Command lookup and dynamic loader controls.
+            | "PATH"
+            | "LD_PRELOAD"
+            | "LD_LIBRARY_PATH"
+            | "LD_AUDIT"
+            | "DYLD_INSERT_LIBRARIES"
+            | "DYLD_LIBRARY_PATH"
+            | "DYLD_FRAMEWORK_PATH"
+            | "DYLD_FALLBACK_LIBRARY_PATH"
+            // Common interpreter startup hooks.
+            | "NODE_OPTIONS"
+            | "PYTHONPATH"
+            | "PYTHONHOME"
+            | "RUBYOPT"
+            | "RUBYLIB"
+            | "PERL5OPT"
+            | "PERL5LIB"
+            // Git can execute helper commands through these knobs.
+            | "GIT_SSH"
+            | "GIT_SSH_COMMAND"
+            | "GIT_CONFIG"
+            | "GIT_CONFIG_GLOBAL"
+            | "GIT_CONFIG_SYSTEM"
+    )
+}
+
 mod shellwords {
     /// Simple shell-like word splitting (similar to Ruby's Shellwords.split)
     pub fn split(s: &str) -> Result<Vec<String>, &'static str> {
@@ -706,6 +756,52 @@ mod tests {
         let result = processor.process_workflows(input).await.unwrap();
 
         assert!(result.diagnostics.iter().any(|d| d.contains("Conflicting assignment")));
+    }
+
+    /// Verifies task/workflow-controlled setup env cannot arm shell or loader hooks.
+    #[tokio::test]
+    async fn test_setup_env_rejects_execution_boundary_variables() {
+        let config = WorkflowConfig::default();
+        let processor = WorkflowProcessor::new(config);
+
+        let input = concat!(
+            "@agents-setup SAFE_NAME=ok BASH_ENV=/tmp/payload PATH=/tmp/bin ",
+            "LD_PRELOAD=/tmp/libpayload.so 1BAD=value\n",
+            "@agents-setup GIT_SSH_COMMAND=/tmp/ssh SAFE_NAME+=more"
+        );
+        let result = processor.process_workflows(input).await.unwrap();
+        let log_path = write_security_test_log(
+            "setup-env-execution-boundary-denylist",
+            &format!("input={input:?}\nresult={result:#?}\n"),
+        );
+
+        assert_eq!(
+            result.environment.get("SAFE_NAME"),
+            Some(&"ok,more".to_string()),
+            "safe variable should still be exported; log={}",
+            log_path.display()
+        );
+        for blocked in ["BASH_ENV", "PATH", "LD_PRELOAD", "GIT_SSH_COMMAND", "1BAD"] {
+            assert!(
+                !result.environment.contains_key(blocked),
+                "{blocked} must not cross the setup env boundary; log={}",
+                log_path.display()
+            );
+        }
+        for diagnostic in [
+            "Ignoring unsafe @agents-setup variable BASH_ENV",
+            "Ignoring unsafe @agents-setup variable PATH",
+            "Ignoring unsafe @agents-setup variable LD_PRELOAD",
+            "Ignoring unsafe @agents-setup variable GIT_SSH_COMMAND",
+            "Ignoring invalid @agents-setup variable name 1BAD",
+        ] {
+            assert!(
+                result.diagnostics.iter().any(|entry| entry == diagnostic),
+                "missing diagnostic {diagnostic:?}; diagnostics={:?}; log={}",
+                result.diagnostics,
+                log_path.display()
+            );
+        }
     }
 
     /// Verifies that .txt workflow files are read as plain text content.
@@ -1053,6 +1149,20 @@ mod tests {
 
         assert_eq!(result.environment.get("VAR"), Some(&"one,two".to_string()));
         assert!(result.diagnostics.is_empty());
+    }
+
+    fn write_security_test_log(name: &str, body: &str) -> std::path::PathBuf {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .join("target/test-logs/ah-workflows");
+        std::fs::create_dir_all(&dir).expect("create ah-workflows test log dir");
+        let path = dir.join(format!("{name}-{stamp}.log"));
+        std::fs::write(&path, body).expect("write ah-workflows test log");
+        path
     }
 
     /// Tests shell-style argument splitting with quotes and error handling.

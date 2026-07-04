@@ -3,13 +3,10 @@
 AH_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 
 bash "$AH_DIR/common-pre-setup"
+. "$AH_DIR/common-setup-env"
 
 SETUP_ENV="$("$AH_DIR/bin/get-task" --get-setup-env 2>/dev/null)"
-if [ -n "$SETUP_ENV" ]; then
-  while IFS= read -r line; do
-    export "$line"
-  done <<< "$SETUP_ENV"
-fi
+ah_export_setup_env "$SETUP_ENV"
 
 if [ -f .agents/goose-setup ]; then
   .agents/goose-setup
