@@ -358,6 +358,7 @@ struct TimelineData {
 struct LoadedSessionEvents {
     events: Vec<SessionEvent>,
     ahr_event_count: usize,
+    ahr_events_path: Option<PathBuf>,
 }
 
 fn parse_timeline_metadata(record: &FsSnapshotRecord) -> TimelineSnapshotMetadata {
@@ -1030,6 +1031,14 @@ fn session_has_live_agent_record_process(session_id: &str) -> bool {
     session_has_live_agent_record_process_impl(session_id)
 }
 
+fn live_agent_record_out_file(session_id: &str) -> Option<PathBuf> {
+    if session_id.trim().is_empty() || session_id.as_bytes().contains(&0) {
+        return None;
+    }
+
+    live_agent_record_out_file_impl(session_id)
+}
+
 #[cfg(target_os = "linux")]
 fn session_has_live_agent_record_process_impl(session_id: &str) -> bool {
     let Ok(entries) = fs::read_dir("/proc") else {
@@ -1065,6 +1074,41 @@ fn session_has_live_agent_record_process_impl(session_id: &str) -> bool {
     false
 }
 
+#[cfg(target_os = "linux")]
+fn live_agent_record_out_file_impl(session_id: &str) -> Option<PathBuf> {
+    let Ok(entries) = fs::read_dir("/proc") else {
+        return None;
+    };
+
+    for entry in entries.flatten() {
+        let file_name = entry.file_name();
+        let Some(pid_text) = file_name.to_str() else {
+            continue;
+        };
+        if pid_text.parse::<u32>().is_err() {
+            continue;
+        }
+
+        let Ok(bytes) = fs::read(entry.path().join("cmdline")) else {
+            continue;
+        };
+        if bytes.is_empty() {
+            continue;
+        }
+
+        let cmdline = bytes
+            .split(|byte| *byte == 0)
+            .filter(|part| !part.is_empty())
+            .map(|part| String::from_utf8_lossy(part).into_owned())
+            .collect::<Vec<_>>();
+        if let Some(out_file) = agent_record_out_file_for_session(&cmdline, session_id) {
+            return Some(out_file);
+        }
+    }
+
+    None
+}
+
 #[cfg(not(target_os = "linux"))]
 fn session_has_live_agent_record_process_impl(session_id: &str) -> bool {
     let Ok(output) = Command::new("ps").args(["-axo", "command="]).output() else {
@@ -1080,12 +1124,56 @@ fn session_has_live_agent_record_process_impl(session_id: &str) -> bool {
     })
 }
 
+#[cfg(not(target_os = "linux"))]
+fn live_agent_record_out_file_impl(session_id: &str) -> Option<PathBuf> {
+    let Ok(output) = Command::new("ps").args(["-axo", "command="]).output() else {
+        return None;
+    };
+    if !output.status.success() {
+        return None;
+    }
+
+    String::from_utf8_lossy(&output.stdout).lines().find_map(|line| {
+        let args = line.split_whitespace().map(str::to_string).collect::<Vec<_>>();
+        agent_record_out_file_for_session(&args, session_id)
+    })
+}
+
 fn agent_record_cmdline_matches_session(args: &[String], session_id: &str) -> bool {
     args.windows(2).enumerate().any(|(index, pair)| {
         pair[0] == "agent"
             && pair[1] == "record"
             && cmdline_suffix_has_session_id(&args[index + 2..], session_id)
     })
+}
+
+fn agent_record_out_file_for_session(args: &[String], session_id: &str) -> Option<PathBuf> {
+    args.windows(2).enumerate().find_map(|(index, pair)| {
+        if pair[0] != "agent" || pair[1] != "record" {
+            return None;
+        }
+        let recorder_args = &args[index + 2..];
+        if !cmdline_suffix_has_session_id(recorder_args, session_id) {
+            return None;
+        }
+        recorder_out_file_arg(recorder_args)
+    })
+}
+
+fn recorder_out_file_arg(args: &[String]) -> Option<PathBuf> {
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        if arg == "--" {
+            break;
+        }
+        if arg == "--out-file" {
+            return iter.next().map(PathBuf::from);
+        }
+        if let Some(path) = arg.strip_prefix("--out-file=") {
+            return Some(PathBuf::from(path));
+        }
+    }
+    None
 }
 
 fn cmdline_suffix_has_session_id(args: &[String], session_id: &str) -> bool {
@@ -1198,22 +1286,56 @@ async fn load_session_events(state: &AppState, session_id: &str) -> Vec<SessionE
 
 async fn load_session_events_with_ahr(state: &AppState, session_id: &str) -> LoadedSessionEvents {
     let sql_events = state.session_store.get_session_events(session_id).await.unwrap_or_default();
-    let ahr_events = load_ahr_session_events(state, session_id).unwrap_or_default();
+    let loaded_ahr = load_ahr_session_events(state, session_id);
+    let ahr_events = loaded_ahr.events;
     let ahr_event_count = ahr_events.len();
     LoadedSessionEvents {
         events: merge_session_event_sources(sql_events, ahr_events),
         ahr_event_count,
+        ahr_events_path: loaded_ahr.path,
     }
 }
 
-fn load_ahr_session_events(state: &AppState, session_id: &str) -> Option<Vec<SessionEvent>> {
-    let recordings_dir = state.config.recordings_dir.as_ref()?;
-    let events_path = ahr_events::events_ahr_path(recordings_dir, session_id);
-    match ahr_events::reconstruct_session_events(&events_path) {
+#[derive(Debug, Clone, Default)]
+struct LoadedAhrEvents {
+    events: Vec<SessionEvent>,
+    path: Option<PathBuf>,
+}
+
+fn load_ahr_session_events(state: &AppState, session_id: &str) -> LoadedAhrEvents {
+    let Some(events_path) = select_ahr_events_path(
+        live_agent_record_out_file(session_id),
+        state.config.recordings_dir.as_deref(),
+        session_id,
+    ) else {
+        return LoadedAhrEvents::default();
+    };
+
+    LoadedAhrEvents {
+        events: load_ahr_session_events_from_path(&events_path, session_id).unwrap_or_default(),
+        path: Some(events_path),
+    }
+}
+
+fn select_ahr_events_path(
+    live_recorder_out_file: Option<PathBuf>,
+    recordings_dir: Option<&FsPath>,
+    session_id: &str,
+) -> Option<PathBuf> {
+    live_recorder_out_file
+        .or_else(|| recordings_dir.map(|dir| ahr_events::events_ahr_path(dir, session_id)))
+}
+
+fn load_ahr_session_events_from_path(
+    events_path: &FsPath,
+    session_id: &str,
+) -> Option<Vec<SessionEvent>> {
+    match ahr_events::reconstruct_session_events(events_path) {
         Ok(events) => Some(events),
         Err(err) => {
             tracing::debug!(
                 session_id = %session_id,
+                path = %events_path.display(),
                 error = %err,
                 "failed to reconstruct AHR session events"
             );
@@ -5920,6 +6042,74 @@ mod session_logs_tests {
     }
 
     #[test]
+    fn agent_record_out_file_parser_ignores_child_args_after_separator() {
+        let log_path = write_test_log(
+            "agent-record-out-file-parser",
+            "verifies live recorder AHR path discovery uses recorder args, not child args\n",
+        );
+        let session_id = "parser-session";
+        let args = [
+            "target/debug/ah",
+            "agent",
+            "record",
+            "--session-id",
+            session_id,
+            "--passthrough",
+            "--out-file",
+            "/tmp/live.ahr",
+            "--",
+            "target/debug/ah",
+            "codex",
+            "--out-file",
+            "/tmp/child.ahr",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect::<Vec<_>>();
+
+        let out_file = agent_record_out_file_for_session(&args, session_id);
+
+        assert_eq!(
+            out_file.as_deref(),
+            Some(FsPath::new("/tmp/live.ahr")),
+            "recorder path discovery must stop at the child command separator; {}",
+            log_failure_hint(&log_path)
+        );
+        assert!(
+            agent_record_out_file_for_session(&args, "parser-session-prefix").is_none(),
+            "prefix-like session ids must not match active recorder cmdlines; {}",
+            log_failure_hint(&log_path)
+        );
+    }
+
+    #[test]
+    fn ahr_event_path_selection_prefers_live_recorder_out_file() {
+        let log_path = write_test_log(
+            "ahr-event-path-selection-live-precedence",
+            "verifies live recorder output wins over stale configured same-id recordings\n",
+        );
+        let configured = tempfile::tempdir().expect("configured recordings dir");
+        let live = tempfile::tempdir().expect("live recordings dir");
+        let session_id = "same-session-id";
+        let stale_events_path = crate::ahr_events::events_ahr_path(configured.path(), session_id);
+        let live_out_file = live.path().join("same-session-id.ahr");
+
+        let selected = select_ahr_events_path(
+            Some(live_out_file.clone()),
+            Some(configured.path()),
+            session_id,
+        );
+
+        assert_eq!(
+            selected.as_deref(),
+            Some(live_out_file.as_path()),
+            "a running `ah agent record --out-file` must not read stale events from {}; {}",
+            stale_events_path.display(),
+            log_failure_hint(&log_path)
+        );
+    }
+
+    #[test]
     fn legacy_recording_scan_limit_bounds_paginated_lists() {
         let default_filters = FilterQuery::default();
         assert_eq!(legacy_recording_scan_limit(&default_filters), Some(200));
@@ -6062,6 +6252,7 @@ pub async fn stream_session_events(
     let LoadedSessionEvents {
         events: history,
         ahr_event_count,
+        ahr_events_path,
     } = load_session_events_with_ahr(&state, &session_id).await;
 
     let after = query.get("after").and_then(|value| value.parse::<usize>().ok()).unwrap_or(0);
@@ -6101,13 +6292,13 @@ pub async fn stream_session_events(
         });
         Box::pin(history_stream.chain(live_stream))
     } else if !history_is_terminal {
-        if let Some(ref recordings_dir) = state.config.recordings_dir {
+        if let Some(ahr_events_path) = ahr_events_path {
             tracing::info!(
                 session_id = %session_id,
                 "SSE: no live broadcaster, tailing recording-backed AHR events"
             );
             let tail_stream =
-                legacy_ahr_tail_stream(recordings_dir.clone(), session_id.clone(), ahr_event_count);
+                legacy_ahr_tail_stream(ahr_events_path, session_id.clone(), ahr_event_count);
             Box::pin(history_stream.chain(tail_stream))
         } else {
             tracing::info!(
@@ -6200,20 +6391,19 @@ pub async fn stream_session_pty(
 }
 
 fn legacy_ahr_tail_stream(
-    recordings_dir: PathBuf,
+    events_path: PathBuf,
     session_id: String,
     next_cursor: usize,
 ) -> SessionSseStream {
     Box::pin(stream::unfold(
-        (recordings_dir, session_id, next_cursor, false),
-        |(recordings_dir, session_id, mut next_cursor, terminal_seen)| async move {
+        (events_path, session_id, next_cursor, false),
+        |(events_path, session_id, mut next_cursor, terminal_seen)| async move {
             if terminal_seen {
                 return None;
             }
 
             loop {
                 tokio::time::sleep(Duration::from_millis(500)).await;
-                let events_path = ahr_events::events_ahr_path(&recordings_dir, &session_id);
                 match ahr_events::reconstruct_session_events(&events_path) {
                     Ok(events) if next_cursor < events.len() => {
                         let cursor = next_cursor + 1;
@@ -6222,7 +6412,7 @@ fn legacy_ahr_tail_stream(
                         let terminal_seen = session_event_is_terminal(&event);
                         return Some((
                             session_event_to_sse_with_id(cursor, event),
-                            (recordings_dir, session_id, next_cursor, terminal_seen),
+                            (events_path, session_id, next_cursor, terminal_seen),
                         ));
                     }
                     Ok(_) => {}
@@ -6915,7 +7105,8 @@ mod tests {
         let running = SessionEvent::status(SessionStatus::Running, 1_700_000_000);
         registry.write_event(session_id, &running, 0).expect("seed initial AHR event");
 
-        let mut tail = legacy_ahr_tail_stream(tmp.path().to_path_buf(), session_id.to_string(), 1);
+        let events_path = crate::ahr_events::events_ahr_path(tmp.path(), session_id);
+        let mut tail = legacy_ahr_tail_stream(events_path, session_id.to_string(), 1);
         let appended = SessionEvent::log(
             SessionLogLevel::Info,
             "recording-backed live event".to_string(),
