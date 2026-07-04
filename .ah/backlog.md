@@ -940,6 +940,17 @@ STATUS: Preserve unrelated user or generated working-tree changes.
    - New issues uncovered: none.
    - Remaining failures: expected unresolved drops from 16 to 15 before a fresh `just test-rust`.
 
+1.67 completed - Installed-version real adapter activation verification:
+   - Root cause: stale baseline failure after prior activation/session harness fixes. The archived `e2e_linux_local_installed_version_real_acp_adapters_survive_activation` entry had no captured panic details, and the exact dedicated target now passes without additional code changes.
+   - Closed: `acp-client-runs-scenario::deployed_version_real_adapter_activation::e2e_linux_local_installed_version_real_acp_adapters_survive_activation`.
+   - Changed files: `.ah/backlog.md`.
+   - Regression coverage: the existing installed-version activation proof covers activating version N, running real host-compatible ACP adapters across an N to N+1 activation during a live multi-turn session, then proving new sessions use N+1.
+   - Tests run:
+     - `CARGO_TARGET_DIR=target/agent-1-64-remote just test-installed-version-real-adapter-activation` passed: 1 run, 1 passed, 0 skipped.
+     - `just test-results`, `just test-results-failures`, and `python3 scripts/parse-test-results.py failed` after the focused run reported the auto-detected `single` profile green: 2 total, 2 passed, no failures.
+   - New issues uncovered: none.
+   - Remaining failures: expected unresolved drops from 15 to 14 before a fresh `just test-rust`.
+
 # Active Passes
 
 - none.
@@ -950,7 +961,7 @@ STATUS: Preserve unrelated user or generated working-tree changes.
 - Baseline result: 17901 nextest tests run; 17802 passed; 62 failed; 37 timed out; 78 nextest-skipped; 140 total skipped according to the skip collector.
 - Parsed JUnit summary: 17903 total; 17804 passed; 99 failed; 0 errors; 0 skipped; 16812.11s.
 - Current failed tests: 99 JUnit failed entries as of 2026-07-04T05:50:18+03:00.
-- Expected unresolved tests after completed passes: 15 before a fresh full `just test-rust`.
+- Expected unresolved tests after completed passes: 14 before a fresh full `just test-rust`.
 - Failure summary: `.ah/failed-tests-2026-07-04-baseline.txt`.
 - Failure logs: `.ah/test-results-failures-2026-07-04-baseline.txt`.
 - Test summary: `.ah/test-results-2026-07-04-baseline.txt`.
@@ -972,8 +983,8 @@ STATUS: Preserve unrelated user or generated working-tree changes.
 # Open Items
 
 1. medium - Deterministic test/harness singleton failures:
-   - Evidence: remaining non-IDE singleton failures include ACP activation and TUI snapshot indicator regressions.
-   - Next pass: rerun exact filters for `deployed_version_real_adapter_activation` and the `snapshot_indicator_*` group to split stale artifacts from live regressions.
+   - Evidence: remaining non-IDE singleton failures are TUI snapshot indicator regressions.
+   - Next pass: rerun the `snapshot_indicator_*` group to split stale artifacts from live regressions.
 2. medium - IDE/unified/browser assertion failures:
    - Evidence: Emacs/Neovim stream selection and scenario assertions fail (`scenario_emacs_org_link`, stream switching, saturation matrix, `scenario_neovim_uri_open`); unified E2E has a browser launch SIGTRAP in complete-rest M16 and `test_ultimate_e2e` expects one feedback request but observes zero.
    - Next pass: defer until daemon/session availability is stable, then rerun exact IDE/unified filters to distinguish stale artifacts from live product regressions.
