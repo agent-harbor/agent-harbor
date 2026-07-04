@@ -7012,9 +7012,10 @@ timeline:
             events.iter().any(|event| {
                 event.get("type").and_then(|value| value.as_str())
                     == Some("response.output_item.added")
-                    && event["item"]["id"] == "opencode-write-test"
+                    && event["item"]["type"] == "function_call"
+                    && event["item"]["call_id"] == "opencode-write-test"
             }),
-            "tool call done event must be preceded by an added event for the same item"
+            "tool call done event must be preceded by an added event for the same call"
         );
         assert!(session.scenario_started);
         assert_eq!(session.requests_served, 1);

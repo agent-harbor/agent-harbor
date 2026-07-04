@@ -557,7 +557,7 @@ local function update_lsp_clients(new_root, manifest)
   end
   for _, client in ipairs(vim.lsp.get_clients({}) or {}) do
     pcall(function()
-      client.notify("workspace/didChangeWatchedFiles", { changes = changes })
+      client:notify("workspace/didChangeWatchedFiles", { changes = changes })
     end)
   end
 end

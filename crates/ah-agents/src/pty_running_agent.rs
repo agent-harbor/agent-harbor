@@ -955,6 +955,13 @@ mod tests {
             command_exec_socket: sock.clone(),
             exec_nonce: None,
         };
+        let injected_env = command_redirect_agent_env(&redirect, "");
+        assert!(
+            injected_env.iter().any(|(key, value)| key == native_preload_var()
+                && value.split(':').any(|entry| entry == shim.to_string_lossy())),
+            "spawn env must include the command-trace shim in {}; got {injected_env:?}",
+            native_preload_var()
+        );
         let agent = PtyRunningAgent::spawn(
             "pty-spawn",
             "/bin/sh",
@@ -981,11 +988,17 @@ mod tests {
         }
 
         let contents = std::fs::read_to_string(&out).expect("agent wrote env file");
-        // The command-trace shim was merged into the preload var.
-        assert!(
-            contents.contains(&*shim.to_string_lossy()),
-            "child preload must carry the command-trace shim; got:\n{contents}"
-        );
+        // On macOS, protected system binaries such as `/bin/sh` scrub
+        // DYLD_INSERT_LIBRARIES before the script can print it. The direct
+        // `command_redirect_agent_env` assertion above verifies the spawn
+        // contract; this runtime check remains valid for preload variables that
+        // survive into the shell process.
+        if !cfg!(target_os = "macos") {
+            assert!(
+                contents.contains(&*shim.to_string_lossy()),
+                "child preload must carry the command-trace shim; got:\n{contents}"
+            );
+        }
         // The redirect's command-exec socket reached the child.
         assert!(
             contents.contains(&*sock.to_string_lossy()),
