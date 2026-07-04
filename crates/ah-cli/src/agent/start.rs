@@ -53,6 +53,7 @@ use ah_fs_snapshots::{PreparedWorkspace, WorkingCopyMode};
 use ah_local_db::starting_point_selection::{
     StartingPointImageSelectionMode, StartingPointRuntimeSelector, StartingPointSourceSelector,
     provider_native_artifact_ref, select_image_backed_layer4_record,
+    validate_exact_image_backed_layer4_record,
 };
 use ah_local_db::{Database, StartingPointRecord, StartingPointStore, TenantContext};
 use ah_repo::VcsRepo;
@@ -197,16 +198,19 @@ fn should_use_acp_socket_forwarding(
         && prefer_direct_socket
 }
 
-async fn resolve_devcontainer_starting_point_image_with<S, SFut, M, MFut>(
+async fn resolve_devcontainer_starting_point_image_with<S, SFut, E, EFut, M, MFut>(
     from_snapshot: Option<&str>,
     starting_point: Option<&StartingPointMode>,
     image_ref: String,
     select_existing_image: S,
+    select_exact_image: E,
     materialize_clean: M,
 ) -> anyhow::Result<String>
 where
     S: FnOnce(StartingPointImageSelectionMode) -> SFut,
     SFut: std::future::Future<Output = anyhow::Result<Option<String>>>,
+    E: FnOnce(&str) -> EFut,
+    EFut: std::future::Future<Output = anyhow::Result<String>>,
     M: FnOnce() -> MFut,
     MFut: std::future::Future<Output = anyhow::Result<String>>,
 {
@@ -240,11 +244,15 @@ where
             }
             materialize_clean().await
         }
-        Some(StartingPointMode::Dirty) => materialize_clean().await,
-        Some(StartingPointMode::Specific(id)) => anyhow::bail!(
-            "remote devcontainer --starting-point {id} is not wired to in-container \
-             starting-point restoration yet"
-        ),
+        Some(StartingPointMode::Dirty) => {
+            if let Some(existing_image) =
+                select_existing_image(StartingPointImageSelectionMode::Dirty).await?
+            {
+                return Ok(existing_image);
+            }
+            materialize_clean().await
+        }
+        Some(StartingPointMode::Specific(id)) => select_exact_image(id.as_str()).await,
     }
 }
 
@@ -289,16 +297,19 @@ fn materialize_devcontainer_starting_point_image(
         })
 }
 
-async fn resolve_vm_starting_point_image_with<S, SFut, M, MFut>(
+async fn resolve_vm_starting_point_image_with<S, SFut, E, EFut, M, MFut>(
     from_snapshot: Option<&str>,
     starting_point: Option<&StartingPointMode>,
     vm_name: Option<&str>,
     select_existing_image: S,
+    select_exact_image: E,
     materialize_clean: M,
 ) -> anyhow::Result<Option<String>>
 where
     S: FnOnce(StartingPointImageSelectionMode) -> SFut,
     SFut: std::future::Future<Output = anyhow::Result<Option<String>>>,
+    E: FnOnce(&str) -> EFut,
+    EFut: std::future::Future<Output = anyhow::Result<String>>,
     M: FnOnce() -> MFut,
     MFut: std::future::Future<Output = anyhow::Result<String>>,
 {
@@ -351,12 +362,24 @@ where
                      can create a temporary VM from the materialized Layer-4 image."
                 );
             }
+            if let Some(existing_image) =
+                select_existing_image(StartingPointImageSelectionMode::Dirty).await?
+            {
+                return Ok(Some(existing_image));
+            }
             materialize_clean().await.map(Some)
         }
-        Some(StartingPointMode::Specific(id)) => anyhow::bail!(
-            "remote VM --starting-point {id} is not wired to in-VM starting-point \
-             restoration yet"
-        ),
+        Some(StartingPointMode::Specific(id)) => {
+            if let Some(name) = vm_name {
+                anyhow::bail!(
+                    "remote VM --starting-point {id} cannot be combined with \
+                     --vm-name '{name}' yet, because --vm-name selects an existing \
+                     VM rather than a base image. Omit --vm-name so Agent Harbor \
+                     can create a temporary VM from the selected Layer-4 image."
+                );
+            }
+            select_exact_image(id.as_str()).await.map(Some)
+        }
     }
 }
 
@@ -447,6 +470,22 @@ async fn select_remote_starting_point_image_reference(
     Ok(select_remote_starting_point_image_reference_from_records(
         &records, &source, mode, &runtime,
     ))
+}
+
+async fn select_exact_remote_starting_point_image_reference(
+    id: &str,
+    runtime: StartingPointRuntimeSelector,
+) -> anyhow::Result<String> {
+    let db = Database::open_default()
+        .await
+        .context("open local starting-point artifact database")?;
+    let tenant = TenantContext::default();
+    let store = StartingPointStore::new(db.pool(), &tenant);
+    let record = store.get_including_tombstoned(id).await.with_context(|| {
+        format!("query starting-point image artifact '{id}' from the local artifact database")
+    })?;
+    let provider_ref = validate_exact_image_backed_layer4_record(record.as_ref(), id, &runtime)?;
+    Ok(provider_ref.reference)
 }
 
 fn select_remote_starting_point_image_reference_from_records(
@@ -6239,6 +6278,28 @@ impl AgentStartArgs {
                     }
                 }
             },
+            {
+                let lifecycle = lifecycle.clone();
+                move |id| {
+                    let lifecycle = lifecycle.clone();
+                    let id = id.to_string();
+                    async move {
+                        let runtime = StartingPointRuntimeSelector::new(
+                            StartingPointArtifactKind::OciImage,
+                            StartingPointExecutionEnvironmentKind::Devcontainer,
+                        );
+                        let image_ref =
+                            select_exact_remote_starting_point_image_reference(&id, runtime)
+                                .await?;
+                        lifecycle
+                            .log_remote_starting_point(format!(
+                                "devcontainer specific starting-point artifact selected: {image_ref}"
+                            ))
+                            .await;
+                        Ok(image_ref)
+                    }
+                }
+            },
             || {
                 let start_dir = working_dir.to_path_buf();
                 let lifecycle = lifecycle.clone();
@@ -6320,6 +6381,28 @@ impl AgentStartArgs {
                                 .await;
                         }
                         Ok(selected)
+                    }
+                }
+            },
+            {
+                let lifecycle = lifecycle.clone();
+                move |id| {
+                    let lifecycle = lifecycle.clone();
+                    let id = id.to_string();
+                    async move {
+                        let runtime = StartingPointRuntimeSelector::new(
+                            StartingPointArtifactKind::LocalVmImage,
+                            StartingPointExecutionEnvironmentKind::LocalVm,
+                        );
+                        let image_ref =
+                            select_exact_remote_starting_point_image_reference(&id, runtime)
+                                .await?;
+                        lifecycle
+                            .log_remote_starting_point(format!(
+                                "VM specific starting-point artifact selected: {image_ref}"
+                            ))
+                            .await;
+                        Ok(image_ref)
                     }
                 }
             },
@@ -9102,6 +9185,19 @@ mod tests {
         std::fs::write(&path, format!("starting {test_name}\n"))
             .expect("test log should be created");
         path
+    }
+
+    fn unexpected_exact_starting_point_query(
+        id: &str,
+    ) -> impl std::future::Future<Output = anyhow::Result<String>> {
+        let id = id.to_string();
+        async move { anyhow::bail!("unexpected exact starting-point query for {id}") }
+    }
+
+    async fn unexpected_mode_starting_point_query(
+        mode: StartingPointImageSelectionMode,
+    ) -> anyhow::Result<Option<String>> {
+        anyhow::bail!("unexpected {mode:?} starting-point image query")
     }
 
     #[tokio::test]
@@ -12662,6 +12758,7 @@ trust_level = "trusted"
                     "ah-linux-nixos-24.11-agent-harbor:startingpoint-existing".to_string(),
                 ))
             },
+            unexpected_exact_starting_point_query,
             move || async move {
                 calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 anyhow::bail!("auto hit must not materialize")
@@ -12694,6 +12791,7 @@ trust_level = "trusted"
                 assert_eq!(mode, StartingPointImageSelectionMode::Auto);
                 Ok(None)
             },
+            unexpected_exact_starting_point_query,
             move || async move {
                 calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 anyhow::bail!("auto miss must not materialize")
@@ -12723,6 +12821,7 @@ trust_level = "trusted"
                 assert_eq!(mode, StartingPointImageSelectionMode::Auto);
                 anyhow::bail!("artifact database unavailable")
             },
+            unexpected_exact_starting_point_query,
             move || async move {
                 calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 anyhow::bail!("auto query error must not materialize")
@@ -12754,6 +12853,7 @@ trust_level = "trusted"
                     "ah-linux-nixos-24.11-agent-harbor:startingpoint-clean-existing".to_string(),
                 ))
             },
+            unexpected_exact_starting_point_query,
             move || async move {
                 calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 anyhow::bail!("clean hit must not materialize")
@@ -12786,6 +12886,7 @@ trust_level = "trusted"
                 assert_eq!(mode, StartingPointImageSelectionMode::Clean);
                 Ok(None)
             },
+            unexpected_exact_starting_point_query,
             move || async move {
                 calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 Ok("ah-linux-nixos-24.11-agent-harbor:startingpoint-abc123".to_string())
@@ -12818,6 +12919,7 @@ trust_level = "trusted"
                 assert_eq!(mode, StartingPointImageSelectionMode::Clean);
                 anyhow::bail!("artifact database unavailable")
             },
+            unexpected_exact_starting_point_query,
             move || async move {
                 calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 anyhow::bail!("clean query error must not materialize")
@@ -12837,14 +12939,59 @@ trust_level = "trusted"
     }
 
     #[tokio::test]
-    async fn devcontainer_dirty_starting_point_materializes_launch_image() {
-        let _log = create_test_log("devcontainer-dirty-starting-point-materializes");
+    async fn devcontainer_dirty_starting_point_uses_existing_layer4_image() {
+        let _log = create_test_log("devcontainer-dirty-starting-point-uses-existing-layer4-image");
+        let materialize_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls = std::sync::Arc::clone(&materialize_calls);
+
         let image = super::resolve_devcontainer_starting_point_image_with(
             None,
             Some(&StartingPointMode::Dirty),
             "ah-linux-nixos-24.11-agent-harbor:latest".to_string(),
-            |_| async { anyhow::bail!("dirty may stay on materialization path") },
-            || async { Ok("ah-linux-nixos-24.11-agent-harbor:startingpoint-dirty123".to_string()) },
+            |mode| async move {
+                assert_eq!(mode, StartingPointImageSelectionMode::Dirty);
+                Ok(Some(
+                    "ah-linux-nixos-24.11-agent-harbor:startingpoint-dirty-existing".to_string(),
+                ))
+            },
+            unexpected_exact_starting_point_query,
+            move || async move {
+                calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                anyhow::bail!("dirty hit must not materialize")
+            },
+        )
+        .await
+        .expect("dirty should select the existing devcontainer image");
+
+        assert_eq!(
+            image, "ah-linux-nixos-24.11-agent-harbor:startingpoint-dirty-existing",
+            "devcontainer dirty must prefer a compatible Layer-4 OCI image"
+        );
+        assert_eq!(
+            materialize_calls.load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn devcontainer_dirty_starting_point_no_match_materializes_launch_image() {
+        let _log = create_test_log("devcontainer-dirty-starting-point-no-match-materializes");
+        let materialize_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls = std::sync::Arc::clone(&materialize_calls);
+
+        let image = super::resolve_devcontainer_starting_point_image_with(
+            None,
+            Some(&StartingPointMode::Dirty),
+            "ah-linux-nixos-24.11-agent-harbor:latest".to_string(),
+            |mode| async move {
+                assert_eq!(mode, StartingPointImageSelectionMode::Dirty);
+                Ok(None)
+            },
+            unexpected_exact_starting_point_query,
+            move || async move {
+                calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok("ah-linux-nixos-24.11-agent-harbor:startingpoint-dirty123".to_string())
+            },
         )
         .await
         .expect("dirty starting point should materialize");
@@ -12852,6 +12999,10 @@ trust_level = "trusted"
         assert_eq!(
             image, "ah-linux-nixos-24.11-agent-harbor:startingpoint-dirty123",
             "devcontainer dirty starting points must launch the Layer-4 image"
+        );
+        assert_eq!(
+            materialize_calls.load(std::sync::atomic::Ordering::SeqCst),
+            1
         );
     }
 
@@ -12863,6 +13014,7 @@ trust_level = "trusted"
             None,
             "ah-linux-nixos-24.11-agent-harbor:latest".to_string(),
             |_| async { anyhow::bail!("from-snapshot must not query existing images") },
+            unexpected_exact_starting_point_query,
             || async { anyhow::bail!("from-snapshot must not materialize") },
         )
         .await
@@ -12875,24 +13027,93 @@ trust_level = "trusted"
     }
 
     #[tokio::test]
-    async fn devcontainer_specific_starting_point_fails_closed_without_remote_provider_bridge() {
-        let _log = create_test_log("devcontainer-specific-starting-point-fails-closed");
-        let error = super::resolve_devcontainer_starting_point_image_with(
+    async fn devcontainer_specific_starting_point_uses_exact_layer4_image() {
+        let _log = create_test_log("devcontainer-specific-starting-point-uses-exact-layer4-image");
+        let materialize_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls = std::sync::Arc::clone(&materialize_calls);
+
+        let image = super::resolve_devcontainer_starting_point_image_with(
             None,
             Some(&StartingPointMode::Specific(
                 ah_domain_types::starting_point::StartingPointId::new("sp-specific"),
             )),
             "ah-linux-nixos-24.11-agent-harbor:latest".to_string(),
-            |_| async { anyhow::bail!("specific ID must not query existing images") },
-            || async { anyhow::bail!("specific ID must not materialize") },
+            unexpected_mode_starting_point_query,
+            |id| {
+                assert_eq!(id, "sp-specific");
+                async { Ok("ah-linux-nixos-24.11-agent-harbor:startingpoint-specific".to_string()) }
+            },
+            move || async move {
+                calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                anyhow::bail!("specific ID hit must not materialize")
+            },
         )
         .await
-        .expect_err("specific remote devcontainer starting points are not wired");
+        .expect("specific image-backed ID should resolve to its provider reference");
 
-        assert!(
-            error.to_string().contains("not wired"),
-            "diagnostic should explain the unsupported remote selector, got: {error:#}"
+        assert_eq!(
+            image, "ah-linux-nixos-24.11-agent-harbor:startingpoint-specific",
+            "devcontainer specific IDs must launch the selected provider-native image reference"
         );
+        assert_eq!(
+            materialize_calls.load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn devcontainer_specific_starting_point_failures_do_not_materialize() {
+        let _log = create_test_log("devcontainer-specific-starting-point-failures");
+
+        for (case, diagnostic) in [
+            ("missing", "starting point 'sp-specific' was not found"),
+            (
+                "incompatible",
+                "starting point 'sp-specific' is not compatible with the target runtime",
+            ),
+            (
+                "non-image",
+                "starting point 'sp-specific' is not an image-backed Layer-4 artifact",
+            ),
+            (
+                "missing-ref",
+                "starting point 'sp-specific' is missing a provider-native image reference",
+            ),
+        ] {
+            let materialize_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let calls = std::sync::Arc::clone(&materialize_calls);
+            let result = super::resolve_devcontainer_starting_point_image_with(
+                None,
+                Some(&StartingPointMode::Specific(
+                    ah_domain_types::starting_point::StartingPointId::new("sp-specific"),
+                )),
+                "ah-linux-nixos-24.11-agent-harbor:latest".to_string(),
+                unexpected_mode_starting_point_query,
+                move |id| {
+                    assert_eq!(id, "sp-specific");
+                    async move { anyhow::bail!("{diagnostic}") }
+                },
+                move || async move {
+                    calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    anyhow::bail!("specific ID failure must not materialize")
+                },
+            )
+            .await;
+            let error = match result {
+                Ok(image) => panic!("{case} exact ID should fail closed, got image {image}"),
+                Err(error) => error,
+            };
+
+            assert!(
+                error.to_string().contains(diagnostic),
+                "{case} diagnostic should fail closed clearly, got: {error:#}"
+            );
+            assert_eq!(
+                materialize_calls.load(std::sync::atomic::Ordering::SeqCst),
+                0,
+                "{case} exact ID failure must not materialize"
+            );
+        }
     }
 
     #[tokio::test]
@@ -12911,6 +13132,7 @@ trust_level = "trusted"
                     "agent-harbor-local-vm:startingpoint-existing".to_string(),
                 ))
             },
+            unexpected_exact_starting_point_query,
             move || async move {
                 calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 anyhow::bail!("auto hit must not materialize")
@@ -12944,6 +13166,7 @@ trust_level = "trusted"
                 assert_eq!(mode, StartingPointImageSelectionMode::Auto);
                 Ok(None)
             },
+            unexpected_exact_starting_point_query,
             move || async move {
                 calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 anyhow::bail!("auto miss must not materialize")
@@ -12973,6 +13196,7 @@ trust_level = "trusted"
                 assert_eq!(mode, StartingPointImageSelectionMode::Auto);
                 anyhow::bail!("artifact database unavailable")
             },
+            unexpected_exact_starting_point_query,
             move || async move {
                 calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 anyhow::bail!("auto query error must not materialize")
@@ -13004,6 +13228,7 @@ trust_level = "trusted"
                     "agent-harbor-local-vm:startingpoint-clean-existing".to_string(),
                 ))
             },
+            unexpected_exact_starting_point_query,
             move || async move {
                 calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 anyhow::bail!("clean hit must not materialize")
@@ -13037,6 +13262,7 @@ trust_level = "trusted"
                 assert_eq!(mode, StartingPointImageSelectionMode::Clean);
                 Ok(None)
             },
+            unexpected_exact_starting_point_query,
             move || async move {
                 calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 Ok("ah-linux-nixos-24.11-agent-harbor:startingpoint-abc123".to_string())
@@ -13070,6 +13296,7 @@ trust_level = "trusted"
                 assert_eq!(mode, StartingPointImageSelectionMode::Clean);
                 anyhow::bail!("artifact database unavailable")
             },
+            unexpected_exact_starting_point_query,
             move || async move {
                 calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 anyhow::bail!("clean query error must not materialize")
@@ -13096,6 +13323,7 @@ trust_level = "trusted"
             Some(&StartingPointMode::Clean),
             Some("existing-vm"),
             |_| async { anyhow::bail!("existing VM path must not query existing images") },
+            unexpected_exact_starting_point_query,
             || async { anyhow::bail!("existing VM path must not materialize") },
         )
         .await
@@ -13108,35 +13336,171 @@ trust_level = "trusted"
     }
 
     #[tokio::test]
-    async fn vm_specific_starting_point_fails_closed_without_remote_provider_bridge() {
-        let _log = create_test_log("vm-specific-starting-point-fails-closed");
+    async fn vm_dirty_starting_point_rejects_existing_vm_name_before_selection() {
+        let _log = create_test_log("vm-dirty-starting-point-rejects-existing-vm-name");
         let error = super::resolve_vm_starting_point_image_with(
+            None,
+            Some(&StartingPointMode::Dirty),
+            Some("existing-vm"),
+            |_| async { anyhow::bail!("dirty with --vm-name must not query existing images") },
+            unexpected_exact_starting_point_query,
+            || async { anyhow::bail!("dirty with --vm-name must not materialize") },
+        )
+        .await
+        .expect_err("dirty VM starting point cannot target an existing VM yet");
+
+        assert!(
+            error.to_string().contains("--vm-name 'existing-vm'"),
+            "diagnostic should explain the --vm-name conflict, got: {error:#}"
+        );
+    }
+
+    #[tokio::test]
+    async fn vm_specific_starting_point_uses_exact_layer4_image_without_vm_name() {
+        let _log = create_test_log("vm-specific-starting-point-uses-exact-layer4-image");
+        let materialize_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls = std::sync::Arc::clone(&materialize_calls);
+
+        let image = super::resolve_vm_starting_point_image_with(
             None,
             Some(&StartingPointMode::Specific(
                 ah_domain_types::starting_point::StartingPointId::new("sp-specific"),
             )),
             None,
-            |_| async { anyhow::bail!("specific ID must not query existing images") },
-            || async { anyhow::bail!("specific ID must not materialize") },
+            unexpected_mode_starting_point_query,
+            |id| {
+                assert_eq!(id, "sp-specific");
+                async { Ok("agent-harbor-local-vm:startingpoint-specific".to_string()) }
+            },
+            move || async move {
+                calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                anyhow::bail!("specific ID hit must not materialize")
+            },
         )
         .await
-        .expect_err("specific remote VM starting points are not wired");
+        .expect("specific VM image-backed ID should resolve to its provider reference");
 
-        assert!(
-            error.to_string().contains("not wired"),
-            "diagnostic should explain the unsupported remote selector, got: {error:#}"
+        assert_eq!(
+            image.as_deref(),
+            Some("agent-harbor-local-vm:startingpoint-specific"),
+            "VM specific IDs must launch the selected provider-native image reference"
+        );
+        assert_eq!(
+            materialize_calls.load(std::sync::atomic::Ordering::SeqCst),
+            0
         );
     }
 
     #[tokio::test]
-    async fn vm_dirty_starting_point_materializes_temporary_vm_image() {
-        let _log = create_test_log("vm-dirty-starting-point-materializes");
+    async fn vm_specific_starting_point_failures_do_not_materialize() {
+        let _log = create_test_log("vm-specific-starting-point-failures");
+
+        for (case, diagnostic) in [
+            ("missing", "starting point 'sp-specific' was not found"),
+            (
+                "incompatible",
+                "starting point 'sp-specific' is not compatible with the target runtime",
+            ),
+            (
+                "non-image",
+                "starting point 'sp-specific' is not an image-backed Layer-4 artifact",
+            ),
+            (
+                "missing-ref",
+                "starting point 'sp-specific' is missing a provider-native image reference",
+            ),
+        ] {
+            let materialize_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let calls = std::sync::Arc::clone(&materialize_calls);
+            let result = super::resolve_vm_starting_point_image_with(
+                None,
+                Some(&StartingPointMode::Specific(
+                    ah_domain_types::starting_point::StartingPointId::new("sp-specific"),
+                )),
+                None,
+                unexpected_mode_starting_point_query,
+                move |id| {
+                    assert_eq!(id, "sp-specific");
+                    async move { anyhow::bail!("{diagnostic}") }
+                },
+                move || async move {
+                    calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    anyhow::bail!("specific ID failure must not materialize")
+                },
+            )
+            .await;
+            let error = match result {
+                Ok(image) => panic!("{case} exact ID should fail closed, got image {image:?}"),
+                Err(error) => error,
+            };
+
+            assert!(
+                error.to_string().contains(diagnostic),
+                "{case} diagnostic should fail closed clearly, got: {error:#}"
+            );
+            assert_eq!(
+                materialize_calls.load(std::sync::atomic::Ordering::SeqCst),
+                0,
+                "{case} exact ID failure must not materialize"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn vm_dirty_starting_point_uses_existing_layer4_image_without_vm_name() {
+        let _log = create_test_log("vm-dirty-starting-point-uses-existing-layer4-image");
+        let materialize_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls = std::sync::Arc::clone(&materialize_calls);
+
         let image = super::resolve_vm_starting_point_image_with(
             None,
             Some(&StartingPointMode::Dirty),
             None,
-            |_| async { anyhow::bail!("dirty may stay on materialization path") },
-            || async { Ok("ah-linux-nixos-24.11-agent-harbor:startingpoint-dirty123".to_string()) },
+            |mode| async move {
+                assert_eq!(mode, StartingPointImageSelectionMode::Dirty);
+                Ok(Some(
+                    "agent-harbor-local-vm:startingpoint-dirty-existing".to_string(),
+                ))
+            },
+            unexpected_exact_starting_point_query,
+            move || async move {
+                calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                anyhow::bail!("dirty hit must not materialize")
+            },
+        )
+        .await
+        .expect("dirty should select the existing VM image");
+
+        assert_eq!(
+            image.as_deref(),
+            Some("agent-harbor-local-vm:startingpoint-dirty-existing"),
+            "VM dirty must prefer a compatible Layer-4 local VM image"
+        );
+        assert_eq!(
+            materialize_calls.load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn vm_dirty_starting_point_no_match_materializes_temporary_vm_image() {
+        let _log = create_test_log("vm-dirty-starting-point-no-match-materializes");
+        let materialize_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls = std::sync::Arc::clone(&materialize_calls);
+
+        let image = super::resolve_vm_starting_point_image_with(
+            None,
+            Some(&StartingPointMode::Dirty),
+            None,
+            |mode| async move {
+                assert_eq!(mode, StartingPointImageSelectionMode::Dirty);
+                Ok(None)
+            },
+            unexpected_exact_starting_point_query,
+            move || async move {
+                calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok("ah-linux-nixos-24.11-agent-harbor:startingpoint-dirty123".to_string())
+            },
         )
         .await
         .expect("dirty VM starting point should materialize");
@@ -13145,6 +13509,10 @@ trust_level = "trusted"
             image.as_deref(),
             Some("ah-linux-nixos-24.11-agent-harbor:startingpoint-dirty123"),
             "VM dirty starting points must create temporary VMs from the Layer-4 image"
+        );
+        assert_eq!(
+            materialize_calls.load(std::sync::atomic::Ordering::SeqCst),
+            1
         );
     }
 
