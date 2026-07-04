@@ -1149,56 +1149,148 @@ STATUS: Preserve unrelated user or generated working-tree changes.
    - New issues uncovered: deployed-version activation now fails on daemon PID-file takeover rather than timeout; REST workspace-path startup can collide on an already-used address; Zulip M1 outbound dispatch can fan out 12 POSTs instead of 1; headless snapshot capture can produce zero structural AHR snapshots for Claude and Goose under full-suite pressure; IDE stream-switching still collapses implementer/reviewer histories to one session under full-suite pressure.
    - Remaining failures: expected unresolved is 7 before focused reruns.
 
+1.84 completed - Mutagen daemon isolation and provider fixtures:
+   - Commit SHA(s): `94a6d82e7` after rebasing onto upstream `22c2cf908`.
+   - Root cause: the 11 `ah-mutagen-sync` failures all exited before sync/fence assertions because test sessions reused the shared default Mutagen daemon state and hit `client/daemon version mismatch`; the focused package rerun also exposed non-git provider fixtures accidentally living under the campaign Git worktree because `TMPDIR` is inside the repo.
+   - Closed: former open item 1, the 11 `ah-mutagen-sync` default-profile failures listed in `.ah/failed-tests-2026-07-04-2104-current.txt`.
+   - Changed files: `crates/ah-mutagen-sync/tests/support/mutagen_cli.rs`, `crates/ah-mutagen-sync/tests/local_sync_tests.rs`, `crates/ah-mutagen-sync/tests/m8_integration_tests.rs`, `crates/ah-mutagen-sync/src/fenced_sync.rs`.
+   - Regression coverage: local and M8 Mutagen test helpers now assert test-owned daemon data directories, route all Mutagen create/flush/list/terminate commands through that state, and stop the daemon on drop; provider tests use `/tmp` fixtures when they require a path outside any Git worktree.
+   - Before/after counts: current default-profile baseline remains 18333 total, 18292 passed, 41 failed, 0 errors, 0 skipped until the next full refresh; expected unresolved drops from 41 to 30. Focused after-state: `CARGO_TARGET_DIR=target/agent-1-84-mutagen just test-rust-package ah-mutagen-sync` passed with 182 tests run, 182 passed; `just test-results` then reported 183 total, 183 passed including setup.
+   - Tests run:
+     - `cargo fmt --package ah-mutagen-sync --check` passed.
+     - `git diff --cached --check` passed.
+     - `CARGO_TARGET_DIR=target/agent-1-84-mutagen just test-rust-package ah-mutagen-sync` passed.
+     - `just test-results`, `just test-results-failures`, and `python3 scripts/parse-test-results.py failed` after the focused run reported no failures for the auto-detected `single` profile.
+     - `just lint-rust` passed; it reported existing warnings in `crates/agentfs-interpose-shim/src/unix/mod.rs` and `crates/ah-fs-snapshots/src/agentfs.rs`.
+     - `prek run --files crates/ah-mutagen-sync/src/fenced_sync.rs crates/ah-mutagen-sync/tests/local_sync_tests.rs crates/ah-mutagen-sync/tests/m8_integration_tests.rs crates/ah-mutagen-sync/tests/support/mutagen_cli.rs` failed in the workspace clippy hook on the unrelated `crates/agentfs-interpose-shim/src/unix/mod.rs` `clippy::needless_return` warning under `-D warnings`; selected-file checks, `cargo fmt`, `prettier`, and SPDX hooks passed.
+   - New issues uncovered: the unrelated `prek` workspace-clippy warning gate remains outside the current default-profile failure list and was not added to `# Open Items`.
+   - Remaining failures: expected unresolved is 30 before a fresh `just test-rust`.
+
+1.85 partial - Fresh full Rust baseline refresh after upstream rebase:
+   - Root cause: after syncing with upstream and replaying the Mutagen fix, the required fresh `just test-rust` baseline exposed the current live failure set under the rebased in-place working copy.
+   - Closed: none. This pass refreshed campaign state and evidence only.
+   - Changed files: `.ah/backlog.md`, `.ah/issue-fixing-campaign-context.md`.
+   - Regression coverage: none added in this bookkeeping pass.
+   - Tests run:
+     - `just test-rust` failed after the full default profile run: 18341 nextest tests run; 18294 passed; 24 failed; 23 timed out; 90 nextest-skipped.
+     - `just test-results` reported the auto-detected `default` profile: 18343 total; 18296 passed; 47 failed; 0 errors; 0 skipped; 16001.27s.
+     - `just test-results-failures` and `python3 scripts/parse-test-results.py failed` reported the same 47 failing JUnit entries.
+   - New issues uncovered: delegated-agent lifecycle broad timeouts, task scenario host daemon state leakage, manager/question ACP tool-call regressions, REST sandbox matrix AgentFS mode mismatch, TUI snapshot indicator regressions, secret shield Claude-route timeouts, AgentFS interpose lower-only path failures, OpenAPI contract drift, repo-init mock launch failure, chat addressed-only email routing, Grok matrix file-edit capability mismatch, remote Claude SSH failure, and Neovim single-task timeline convergence.
+   - Remaining failures: expected unresolved is 47 before focused reruns.
+
+1.86 completed - Delegated-agent lifecycle integration burst cap:
+   - Commit SHA(s): `1e1acef88a6dece2b474dd0a021f8405732446f4`.
+   - Root cause: the 20 archived `ah-delegated-agent-session::lifecycle_integration::*` failures were a default-profile nextest burst: DB-backed lifecycle cases all started within the same two-second window, emitted only `running 1 test`, and timed out around 129-131s. Focused execution reached assertions and passed, so the product lifecycle paths were healthy; the missing layer was the default-profile resource/scheduling contract for the lifecycle fixture.
+   - Closed: former open item 1. `1e1acef88a6dece2b474dd0a021f8405732446f4` covers `.config/nextest.toml`, `crates/ah-delegated-agent-session/tests/lifecycle_integration.rs`, and `crates/cargo-test-catalog/tests/nextest_resource_config_tests.rs`.
+   - Regression coverage: `lifecycle_harness_uses_single_connection_sqlite_pool` locks the per-test SQLite fixture to one runtime connection, and `delegated_agent_lifecycle_group_caps_default_burst_and_has_timeout_budget` locks the default-profile lifecycle nextest group selector, concurrency cap, and timeout budget.
+   - Before/after counts: expected unresolved drops from 47 to 27 before a fresh `just test-rust`. Focused lifecycle after-state: `just test-rust-package ah-delegated-agent-session --test lifecycle_integration` passed with 32 tests run, 32 passed. Latest single-profile JUnit after the catalog guard reported 2 total, 2 passed, 0 failed.
+   - Tests run:
+     - `just test-rust-package ah-delegated-agent-session --test lifecycle_integration` passed: 32 run, 32 passed.
+     - `just test-rust-package cargo-test-catalog delegated_agent_lifecycle_group_caps_default_burst_and_has_timeout_budget` passed: 1 run, 1 passed, 767 skipped.
+     - `just fmt-rust-check` passed.
+     - `git diff --check -- .config/nextest.toml crates/ah-delegated-agent-session/tests/lifecycle_integration.rs crates/cargo-test-catalog/tests/nextest_resource_config_tests.rs .ah/backlog.md` passed.
+     - `just test-results`, `just test-results-failures`, and `python3 scripts/parse-test-results.py failed` after the catalog run reported the auto-detected `single` profile green: 2 total, 2 passed, no failures.
+   - New issues uncovered: none added to `# Open Items`. The regular commit hook was attempted and failed on unrelated existing workspace blockers: `crates/agentfs-interpose-shim/src/unix/mod.rs` `clippy::needless_return` and a rustfmt parse error in dirty `crates/ah-tui/src/record.rs`.
+   - Remaining failures: expected unresolved is 27 before a fresh `just test-rust`.
+
 # Active Passes
 
-- 1.84 in progress - Deployed-version daemon PID handoff.
+- No active focused pass is claimed at launch. The next inner-agent pass should
+  pick the highest-leverage current open item and update this section.
+
 # Test Status
 
 - Baseline command: `just test-rust`
-- Baseline timestamp: 2026-07-04T19:06:13+03:00 after a fresh full Rust run in the current in-place working copy.
-- Baseline result: 17927 nextest tests run; 17920 passed; 7 failed; 78 nextest-skipped; 139 total skipped according to the skip collector.
-- Parsed JUnit summary: 17929 total; 17922 passed; 7 failed; 0 errors; 0 skipped; 9173.84s.
-- Current failed tests: 7 JUnit failed entries as of 2026-07-04T19:06:13+03:00.
-- Expected unresolved tests after completed passes: 7 before focused reruns.
-- Failure summary: `target/nextest/default/junit.xml` plus `python3 scripts/parse-test-results.py failed`.
-- Failure logs: `just test-results-failures`.
-- Test summary: `just test-results`.
+- Baseline timestamp: 2026-07-04T23:56+03:00 after rebasing onto
+  upstream `22c2cf908`.
+- Parsed JUnit summary: 18343 total; 18296 passed; 47 failed; 0 errors; 0
+  skipped; 16001.27s.
+- Nextest console summary: 18341 tests run; 18294 passed; 24 failed; 23 timed
+  out; 90 nextest-skipped.
+- Current failed tests: 47 JUnit failed entries as of 2026-07-04T23:56+03:00.
+- Expected unresolved tests after completed passes: 47 before focused reruns.
+- Failure summary: `.ah/test-results-2026-07-04-2356-rebased-current.txt`.
+- Failed test list: `.ah/failed-tests-2026-07-04-2356-rebased-current.txt`.
+- Failure logs: `.ah/test-results-failures-2026-07-04-2356-rebased-current.txt`.
+- Rerun filter: `.ah/rerun-filter-2026-07-04-2356-rebased-current.txt`.
+- Source JUnit: `target/nextest/default/junit.xml`.
+- Archived source JUnit:
+  `target/issue-fixing-campaign/baselines/junit-2026-07-04-2356-rebased-current.xml`.
 
 # Working Tree Notes
 
-- Existing in-progress fixes before campaign launch:
-  - `crates/ah-rest-server/tests/session_snapshot_reclaim.rs`
-  - `crates/ah-tui/src/record.rs`
-  - `crates/ah-tui/tests/snapshot_indicator_integration.rs`
-  - `tests/unified-e2e/complete-rest-coverage.yaml`
-  - `tests/e2e-tests/agent-activity-integration/src/snapshots/*__160x50.snap`
-- Pre-existing or unrelated generated/spec changes to preserve:
-  - `agent-requests/claude/unknown/tools.json`
-  - `agent-requests/claude/test/`
-  - `specs/Public/Agent-Browsers/Agent-Browser-Profiles.md`
-  - `specs/Public/Browser-Automation/README.md`
+- The campaign is intentionally running in the current dirty in-place working
+  copy. Run `git status --short` before editing and preserve unrelated user or
+  generated changes.
+- Current launch-time generated evidence files:
+  - `.ah/test-results-2026-07-04-2356-rebased-current.txt`
+  - `.ah/failed-tests-2026-07-04-2356-rebased-current.txt`
+  - `.ah/test-results-failures-2026-07-04-2356-rebased-current.txt`
+  - `.ah/rerun-filter-2026-07-04-2356-rebased-current.txt`
+  - `target/issue-fixing-campaign/baselines/junit-2026-07-04-2356-rebased-current.xml`
 
 # Open Items
 
-1. high - Deployed-version daemon PID handoff:
-   - Evidence: `acp-client-runs-scenario::deployed_version_real_adapter_activation::e2e_linux_local_installed_version_real_acp_adapters_survive_activation` failed in 6.52s while activating installed version N. `activate-installed-version` reported `daemon PID file .../server.pid was taken over by unexpected pid 3241096; expected successor pid 3240428`.
-   - Next pass: rerun the exact installed-version target and inspect the daemon activation/hot-upgrade PID-file handoff before changing product code.
+1. high - Task scenario database/state isolation:
+   - Failed tests: `ah-cli::task_scenario_tests::{scenario_task_create_new_branch,scenario_task_follow_up_append,scenario_task_delivery_pr_requires_push,scenario_task_multi_agent_follow,scenario_task_metadata_only_commit,scenario_task_push_behaviors}`.
+   - Evidence: six task scenario failures in the current default-profile JUnit; console output showed host daemon SQLite migration/state leakage through `~/.local/state/agent-harbor/daemon.sqlite`.
+   - Next pass: rerun the focused task scenario filter, verify whether the tests are using real host state instead of isolated `AH_HOME` or test daemon state, and fix the product/harness boundary with regression coverage.
 
-2. high - REST workspace-path startup address collision:
-   - Evidence: `ah-rest-server::workspace_path_validation_tests::test_api_no_workspace_path_accepted` failed because server startup returned `IO error: Address already in use (os error 98)` and the mock health endpoint at `http://127.0.0.1:37489/api/v1/healthz` never became healthy.
-   - Next pass: rerun the exact workspace-path test and inspect its mock-server port allocation and teardown behavior.
+2. high - Manager and genuine-question real-agent flow:
+   - Failed tests: `acp-client-runs-scenario::agent_question_matrix_confirm::e2e_agent_tool_approval_gate_per_agent`, `manager_golden_snapshot_e2e::{e2e_auto_answer_off_human_path_unblocks_real_agent,e2e_auto_answer_on_manager_golden_snapshot_real_agent}`, and `manager_reply_multi_session_e2e::{e2e_manager_reply_multi_session_real_agent,e2e_manager_reply_resume_dormant_real_agent}`.
+   - Evidence: five real-agent/manager failures in the current default-profile JUnit; logs show manager flows expecting ACP tool-call updates that do not arrive.
+   - Next pass: rerun the narrow manager/question filters, inspect ACP event schema and manager auto-answer behavior, and add coverage at the manager/ACP boundary before fixing.
 
-3. high - Zulip M1 outbound fan-out:
-   - Evidence: `ah-rest-server::zulip_m1::zulip_m1_dm_inbound_to_outbound` expected exactly one outbound `/api/v1/messages` POST but observed 12.
-   - Next pass: rerun the exact Zulip M1 test and determine whether the failure is shared notification routing state, repeated inbound dispatch, or test mock isolation.
+3. high - REST API sandbox matrix AgentFS snapshot mode mismatch:
+   - Failed tests: `acp-client-runs-scenario::rest_api_sandbox_matrix::{test_real_agents_via_rest_api,test_rest_api_configuration_matrix}`.
+   - Evidence: current logs show REST-launched agent runs forcing `--fs-snapshots agentfs` on paths outside an AgentFS mount and failing before the real-agent matrix can complete.
+   - Next pass: rerun the matrix tests, verify the REST sandbox/snapshot selection contract, and cover the expected `auto` or `git` fallback for non-AgentFS workspaces before fixing.
 
-4. medium - Headless snapshot structural capture under full-suite pressure:
-   - Evidence: `ah-tui::snapshot_indicator_integration::snapshot_indicator_claude_print`, `snapshot_indicator_claude_agent_start_transparent_request_capture`, and `snapshot_indicator_goose` exited with current screen output but AHR replay found 0 structural snapshots. Goose also wrote a 21274-byte snapshot trace log.
-   - Next pass: rerun the narrow provider filters after faster deterministic items and inspect AHR/trace artifacts for hook event delivery versus recorder snapshot materialization.
+4. medium - TUI snapshot/request-capture indicators:
+   - Failed tests: `ah-tui::snapshot_indicator_integration::{snapshot_indicator_claude_agent_start_transparent_request_capture,snapshot_indicator_goose_tui,snapshot_indicator_gemini_tui,snapshot_indicator_claude_code}`.
+   - Evidence: four snapshot indicator failures in the current default-profile JUnit; logs show missing counter/gutter or request-capture evidence under full-suite conditions.
+   - Next pass: rerun focused TUI filters, separate agent-specific PTY/load issues from shared snapshot indicator behavior, and add or update the relevant snapshot tests without weakening assertions.
 
-5. medium - IDE stream-switching session identity under full-suite pressure:
-   - Evidence: `ide-e2e-harness::scenarios_stream_switching::scenario_all_editors_stream_switching` failed after 100.40s with `implementer and reviewer histories should belong to distinct sessions` even though the exact focused rerun passed earlier.
-   - Next pass: rerun the exact IDE stream-switching filter after shorter deterministic items, preserving evidence under `target/ide-e2e-evidence`.
+5. medium - Secret shield Claude-route timeouts:
+   - Failed tests: `ah-command-trace-e2e-tests::secret_shield_matrix::{e2e_secret_shield_matrix_agent_sees_real_value,e2e_secret_shield_matrix_no_secret_upstream}`.
+   - Evidence: both failures are in the Claude secret-shield route and timed out in the current baseline.
+   - Next pass: rerun the secret-shield matrix filter, inspect command trace and redaction/proxy readiness logs, and add focused coverage for the timeout root cause.
+
+6. medium - Linux AgentFS interpose sandbox path behavior:
+   - Failed tests: `ah-cli::sandbox_workspace_agentfs_linux::{linux_sandbox_agentfs_interpose_find_stats_lower_only_entries_after_fcntl_dupfd,linux_sandbox_agentfs_interpose_realpath_sees_lower_only_file}`.
+   - Evidence: two Linux interpose failures in the current default-profile JUnit.
+   - Next pass: rerun the exact filters, inspect shim/interpose behavior for lower-only entries, and add regression coverage in the sandbox or AgentFS layer before fixing.
+
+7. medium - IDE Neovim task-history convergence:
+   - Failed test: `ide-e2e-vim::scenario_single_task::scenario_neovim_renders_single_task`.
+   - Evidence: the task completed, but the Neovim timeline did not render the expected `Review approved` entry.
+   - Next pass: rerun the scenario with evidence preserved under `target/ide-e2e-evidence`, inspect task/session timeline propagation, and add or extend IDE harness coverage around completed task history.
+
+8. medium - OpenAPI contract drift:
+   - Failed test: `ah-rest-api-contract::public_contract_tests::test_generated_openapi_output_validates_current_contract_types`.
+   - Evidence: current default-profile JUnit reports the public OpenAPI bundle does not match generated contract types.
+   - Next pass: rerun the single contract test, inspect the schema diff, regenerate only if the generated schema is spec-correct, and keep the existing contract test green.
+
+9. medium - Repo-init mock provider launch:
+   - Failed test: `ah-cli::repo_init_integration::repo_init_runs_agent_session_with_mock_provider`.
+   - Evidence: one repo-init integration failure in the current default-profile JUnit; logs report that repo init did not launch an agent window.
+   - Next pass: rerun the single test, inspect the command log under `target/test-logs/`, and decide whether the root cause is launcher env, mock-provider setup, or task/session plumbing.
+
+10. medium - Chat matrix addressed-only email routing:
+   - Failed test: `ah-rest-server::chat_matrix_addressed_only::chat_matrix_addressed_only_email`.
+   - Evidence: current logs fail the assertion that the bound sender's addressed-only message reaches the inner agent.
+   - Next pass: rerun the chat matrix email test, inspect addressed-only filtering and sender binding, and add a focused routing regression before fixing.
+
+11. medium - Grok matrix file-edit capability mismatch:
+   - Failed test: `acp-client-runs-scenario::matrix_advanced::matrix_file_edits`.
+   - Evidence: the current matrix file-edit failure is isolated to Grok and reports unsupported tool execution.
+   - Next pass: rerun the matrix file-edit filter, inspect provider capability negotiation, and either fix execution support or route expectations through the provider capability model with coverage.
+
+12. medium - Remote Claude over SSH matrix:
+   - Failed test: `ah-cli::remote_agent_matrix::remote_agent_matrix_claude_real_agent_over_ssh`.
+   - Evidence: one remote-agent matrix failure remains in the current default-profile JUnit.
+   - Next pass: rerun the single remote matrix test, inspect SSH setup logs and agent launch configuration, and add regression coverage at the remote launcher boundary.
+
 # Campaign Conventions
 
 - Start each pass from the failure artifacts listed in `# Test Status`.
