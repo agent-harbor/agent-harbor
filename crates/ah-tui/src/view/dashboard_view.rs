@@ -1190,6 +1190,12 @@ fn render_compact_task_card(
                                     let verb = if *is_update { "Updated" } else { "Plan" };
                                     format!("📋 {} ({}/{})", verb, done, total)
                                 }
+                                AgentActivityRow::AgentQuestion(q) => {
+                                    // Blocked marker in the dashboard card's
+                                    // compact activity log (inbox-on-stop cue).
+                                    let icon = if q.is_unanswered() { "❓" } else { "✅" };
+                                    format!("{icon} {}", q.prompt)
+                                }
                             };
                             lines.push((line, Style::default().fg(theme.text)));
                         }

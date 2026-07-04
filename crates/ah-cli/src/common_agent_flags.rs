@@ -30,7 +30,9 @@ use std::path::PathBuf;
 use clap::Args;
 
 use ah_domain_types::mcp::{McpServerConfig, McpTransportType};
-use ah_domain_types::{AgentSoftware, AgentUiStyle, OutputFormat, TaskExecutorEngine};
+use ah_domain_types::{
+    AgentSoftware, AgentUiStyle, AutoAnswerCategory, OutputFormat, TaskExecutorEngine,
+};
 
 use crate::agent::start::{AgentStartArgs, HomeIsolationMode};
 use crate::tui::FsSnapshotsType;
@@ -155,6 +157,10 @@ pub struct CommonAgentFlags {
     #[arg(long)]
     pub model: Option<String>,
 
+    /// Model to use specifically for Grok agent (overrides --model)
+    #[arg(long = "grok-model")]
+    pub grok_model: Option<String>,
+
     /// Launch the cloud-hosted variant of the agent (via browser automation).
     ///
     /// Supported by: Codex (cloud-codex), Copilot (cloud-copilot),
@@ -166,7 +172,7 @@ pub struct CommonAgentFlags {
     /// Launch the ACP (Agent Control Protocol) flavour of the agent.
     ///
     /// Only supported by agents with native ACP support: Codex, Claude,
-    /// Opencode, Goose. Errors for agents without ACP support.
+    /// Opencode, Goose, Grok. Errors for agents without ACP support.
     #[arg(long)]
     pub acp: bool,
 
@@ -325,6 +331,20 @@ pub struct CommonAgentFlags {
     )]
     pub task_executor: TaskExecutorEngine,
 
+    /// Categories Agent Harbor may answer automatically (via the Manager)
+    /// instead of asking a human. Comma-separated set of
+    /// `questions,permissions,feedback,product-decisions` (or `all` / `none`).
+    /// Precedence-participating (`Option<Vec<_>>`, no clap default); the default
+    /// is engine-derived and applied after config merge. For the direct agent
+    /// launchers the engine stays `native`, so the default is `none`.
+    #[arg(
+        long = "auto-answer",
+        value_enum,
+        value_delimiter = ',',
+        value_name = "SET"
+    )]
+    pub auto_answer: Option<Vec<AutoAnswerCategory>>,
+
     /// Disable AHR session recording (recording is ON by default)
     #[arg(long)]
     pub no_record: bool,
@@ -478,7 +498,7 @@ impl CommonAgentFlags {
         let (effective_agent, acp_agent_cmd) = if self.acp {
             if !agent_after_cloud.supports_acp() {
                 anyhow::bail!(
-                    "--acp is not supported for {}. Agents with ACP support: Codex, Claude, Opencode, Goose",
+                    "--acp is not supported for {}. Agents with ACP support: Codex, Claude, Opencode, Goose, Grok",
                     agent_after_cloud.display_name()
                 );
             }
@@ -532,6 +552,7 @@ impl CommonAgentFlags {
             copilot_model: None,
             claude_model: None,
             gemini_model: None,
+            grok_model: self.grok_model,
             mount_rw: Vec::new(),
             overlay: Vec::new(),
             prompt: None, // Set by the caller (launcher macro or code.rs)
@@ -548,6 +569,7 @@ impl CommonAgentFlags {
                 .map(std::path::PathBuf::from),
             session_id: std::env::var("AH_SESSION_ID").ok(),
             task_executor: self.task_executor,
+            auto_answer: self.auto_answer,
             nodejs_interpreter: "auto".to_string(),
             with_desktop: self.desktop,
             allow_desktop_sharing: self.allow_desktop_sharing,
@@ -573,6 +595,7 @@ mod tests {
     fn default_flags() -> CommonAgentFlags {
         CommonAgentFlags {
             model: None,
+            grok_model: None,
             cloud: false,
             acp: false,
             no_sandbox: false,
@@ -606,6 +629,7 @@ mod tests {
             from_snapshot: None,
             starting_point: None,
             task_executor: TaskExecutorEngine::Native,
+            auto_answer: None,
             no_record: false,
             no_monitoring: false,
             no_viewer: false,
@@ -753,6 +777,25 @@ mod tests {
     }
 
     #[test]
+    fn acp_mode_grok_produces_acp_agent() {
+        let mut flags = default_flags();
+        flags.acp = true;
+        let args = flags.into_agent_start_args(AgentSoftware::Grok).expect("Grok supports ACP");
+        assert_eq!(args.agent, AgentSoftware::Acp);
+        assert!(args.acp_agent_cmd.is_some());
+        assert_eq!(args.acp_agent_cmd.as_deref(), Some("grok agent stdio"));
+    }
+
+    #[test]
+    fn grok_model_flag_overrides_generic_model() {
+        let mut flags = default_flags();
+        flags.model = Some("generic-model".to_string());
+        flags.grok_model = Some("grok-composer-2.5-fast".to_string());
+        let args = flags.into_agent_start_args(AgentSoftware::Grok).unwrap();
+        assert_eq!(args.grok_model.as_deref(), Some("grok-composer-2.5-fast"));
+    }
+
+    #[test]
     fn acp_mode_amp_returns_error() {
         let mut flags = default_flags();
         flags.acp = true;
@@ -836,6 +879,21 @@ mod tests {
         let flags = default_flags();
         let args = flags.into_agent_start_args(AgentSoftware::Codex).unwrap();
         assert!(args.sandbox, "Sandbox should be enabled by default");
+    }
+
+    #[test]
+    fn launcher_grok_sandbox_on_by_default() {
+        let flags = default_flags();
+        let args = flags.into_agent_start_args(AgentSoftware::Grok).unwrap();
+
+        assert!(
+            args.sandbox,
+            "ah grok should inherit launcher semantics with sandbox enabled by default"
+        );
+        assert_eq!(
+            args.sandbox_type, "local",
+            "ah grok should default to the local sandbox profile"
+        );
     }
 
     #[test]

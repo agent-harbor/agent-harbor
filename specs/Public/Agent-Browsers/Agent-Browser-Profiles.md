@@ -203,7 +203,7 @@ sequence:
    The Linux browser survey currently recognizes Google Chrome, Chromium, Microsoft Edge,
    and Brave as candidates for that real-browser branch. (See the strategy doc.)
 5. **Surface the login to the user — locally or via remote view, decided at runtime by
-   *where the AH server runs*:**
+   _where the AH server runs_:**
    - **AH server on the user's own machine (local):** a real desktop session exists, so
      **skip the nested compositor / VNC entirely** and open the login browser as a **real
      top-level window in the user's desktop session**. The user drives it directly, with
@@ -217,11 +217,12 @@ sequence:
 
    This choice affects **only how the viewport is surfaced**; the acquisition logic is
    identical either way.
+
 6. **Import the confirmed session into the managed profile.** Once `verifyLogin` confirms
    success, persist the resulting cookies into the managed profile the automation drives,
    using the same-store or re-encoding rules in
    [Cookie Encryption and the OSCrypt Password Store](#cookie-encryption-and-the-oscrypt-password-store-linux)
-   below. If the login browser *is* the managed profile's browser on the *same* profile
+   below. If the login browser _is_ the managed profile's browser on the _same_ profile
    directory, no transfer is needed. On Linux, this is still a no-op for the
    real-browser branch because standalone Chromium already writes directly into the
    managed profile's `browsers/chromium` directory; M6 additionally covers

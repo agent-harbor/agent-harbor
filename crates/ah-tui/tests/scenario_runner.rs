@@ -665,6 +665,7 @@ fn activity_row_type_name(row: &AgentActivityRow) -> String {
         AgentActivityRow::UserInput { .. } => "user_input".to_string(),
         AgentActivityRow::ToolUse { .. } => "tool_use".to_string(),
         AgentActivityRow::Plan { .. } => "plan".to_string(),
+        AgentActivityRow::AgentQuestion(_) => "agent_question".to_string(),
     }
 }
 
@@ -689,6 +690,10 @@ fn activity_row_text(row: &AgentActivityRow) -> String {
         } => format!("{} {}", tool_name, last_line.as_deref().unwrap_or("")),
         AgentActivityRow::Plan { entries, .. } => {
             entries.iter().map(|e| e.content.as_str()).collect::<Vec<_>>().join(", ")
+        }
+        AgentActivityRow::AgentQuestion(q) => {
+            let opts = q.options.iter().map(|o| o.label.as_str()).collect::<Vec<_>>().join(", ");
+            format!("{} {}", q.prompt, opts)
         }
     }
 }

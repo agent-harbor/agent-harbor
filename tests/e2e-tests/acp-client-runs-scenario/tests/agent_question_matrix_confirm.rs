@@ -40,6 +40,10 @@
 //!   exclusion used by `matrix_tools.rs` / `matrix_advanced.rs::matrix_permissions`.
 //! - **Codex / ClaudeCode**: request approval before the gated operation; the
 //!   harness answers with the M1-derived allow decision and they continue.
+//! - **Grok**: excluded from this permission-question matrix because the
+//!   non-interactive ACP launcher intentionally uses `--always-approve`, which
+//!   suppresses `session/request_permission` and would not exercise the Manager
+//!   answer path this matrix verifies.
 //! - **MockAgent**: excluded — it replays scenarios directly and does not drive a
 //!   real `request_permission`, so it does not exercise the real-agent question
 //!   path this matrix is about (it is covered by the mock-agent layer tests).
@@ -84,7 +88,7 @@ fn scenarios_dir() -> PathBuf {
 /// The agents this matrix drives with a real binary.
 ///
 /// OpenCode / Codex / ClaudeCode mirror the proven `matrix_permissions` cell.
-/// Goose and MockAgent are documented exclusions (see the module docs).
+/// Grok, Goose, and MockAgent are documented exclusions (see the module docs).
 fn matrix_agents() -> Vec<AgentType> {
     vec![AgentType::OpenCode, AgentType::Codex, AgentType::ClaudeCode]
 }
@@ -211,13 +215,17 @@ mod tests {
         );
     }
 
-    /// Goose and MockAgent are intentionally excluded from this matrix.
+    /// Grok, Goose, and MockAgent are intentionally excluded from this matrix.
     #[test]
     fn matrix_agents_are_the_documented_set() {
         let agents = matrix_agents();
         assert!(agents.contains(&AgentType::OpenCode));
         assert!(agents.contains(&AgentType::Codex));
         assert!(agents.contains(&AgentType::ClaudeCode));
+        assert!(
+            !agents.contains(&AgentType::Grok),
+            "Grok is excluded because ACP automation uses --always-approve"
+        );
         assert!(
             !agents.contains(&AgentType::Goose),
             "Goose is excluded (incomplete proxy tool-call handling)"

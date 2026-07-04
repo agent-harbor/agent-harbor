@@ -441,87 +441,114 @@ fn extract_recommended_actions(text: &str) -> Vec<RecommendedAction> {
 pub fn extract_feedback_blocks(messages: &serde_json::Value) -> Vec<FeedbackBlock> {
     let mut blocks = Vec::new();
 
-    if let Some(messages_array) = messages.as_array() {
-        for message in messages_array {
-            // Extract content from the message
-            if let Some(content) = extract_message_content(message) {
-                // Find all feedback blocks in the content
-                let mut remaining = content.as_str();
-                while let Some(start_idx) = remaining.find(ANTI_HALT_MARKER) {
-                    // Find the end of the block by looking for the SECOND occurrence
-                    // of the separator (first is the opening, second is the closing)
-                    let after_marker = &remaining[start_idx..];
+    for_each_request_message(messages, |message| {
+        // Extract content from the message
+        if let Some(content) = extract_message_content(message) {
+            // Find all feedback blocks in the content
+            let mut remaining = content.as_str();
+            while let Some(start_idx) = remaining.find(ANTI_HALT_MARKER) {
+                // Find the end of the block by looking for the SECOND occurrence
+                // of the separator (first is the opening, second is the closing)
+                let after_marker = &remaining[start_idx..];
 
-                    // Find closing separator: look for the separator that comes after
-                    // skipping the first one (which is the opening separator)
-                    let block_end = {
-                        // First find the opening separator
-                        let first_sep = after_marker.find(FEEDBACK_SEPARATOR);
-                        if let Some(first_sep_idx) = first_sep {
-                            // Now look for the closing separator after the first one
-                            let after_first_sep =
-                                &after_marker[first_sep_idx + FEEDBACK_SEPARATOR.len()..];
-                            if let Some(second_sep_idx) = after_first_sep.find(FEEDBACK_SEPARATOR) {
-                                // Found closing separator
-                                start_idx
-                                    + first_sep_idx
-                                    + FEEDBACK_SEPARATOR.len()
-                                    + second_sep_idx
-                                    + FEEDBACK_SEPARATOR.len()
-                            } else {
-                                // No closing separator found, take to end
-                                remaining.len()
-                            }
+                // Find closing separator: look for the separator that comes after
+                // skipping the first one (which is the opening separator)
+                let block_end = {
+                    // First find the opening separator
+                    let first_sep = after_marker.find(FEEDBACK_SEPARATOR);
+                    if let Some(first_sep_idx) = first_sep {
+                        // Now look for the closing separator after the first one
+                        let after_first_sep =
+                            &after_marker[first_sep_idx + FEEDBACK_SEPARATOR.len()..];
+                        if let Some(second_sep_idx) = after_first_sep.find(FEEDBACK_SEPARATOR) {
+                            // Found closing separator
+                            start_idx
+                                + first_sep_idx
+                                + FEEDBACK_SEPARATOR.len()
+                                + second_sep_idx
+                                + FEEDBACK_SEPARATOR.len()
                         } else {
-                            // No separator at all, take to end
+                            // No closing separator found, take to end
                             remaining.len()
                         }
-                    };
+                    } else {
+                        // No separator at all, take to end
+                        remaining.len()
+                    }
+                };
 
-                    let block_text = &remaining[start_idx..block_end];
-                    blocks.push(FeedbackBlock::from_raw(block_text.to_string()));
+                let block_text = &remaining[start_idx..block_end];
+                blocks.push(FeedbackBlock::from_raw(block_text.to_string()));
 
-                    remaining = &remaining[block_end..];
-                }
+                remaining = &remaining[block_end..];
             }
         }
-    }
+    });
 
     blocks
 }
 
-/// Extracts the text content from a message object.
-///
-/// Handles both OpenAI format (`content` field) and Anthropic format
-/// (`content` array with text blocks).
-fn extract_message_content(message: &serde_json::Value) -> Option<String> {
-    if let Some(content) = message.get("content") {
-        match content {
-            serde_json::Value::String(text) => return Some(text.clone()),
+/// Iterates over message-like entries in chat-completions and Responses API requests.
+fn for_each_request_message<F>(request_or_messages: &serde_json::Value, mut f: F)
+where
+    F: FnMut(&serde_json::Value),
+{
+    if let Some(messages_array) = request_or_messages.as_array() {
+        for message in messages_array {
+            f(message);
+        }
+        return;
+    }
+
+    for field in ["messages", "input"] {
+        if let Some(messages_array) = request_or_messages.get(field).and_then(|v| v.as_array()) {
+            for message in messages_array {
+                f(message);
+            }
+        }
+    }
+}
+
+/// Extracts text from OpenAI/Anthropic content blocks and Responses API output blocks.
+fn extract_text_from_value(value: &serde_json::Value) -> Option<String> {
+    fn collect(value: &serde_json::Value, text_parts: &mut Vec<String>) {
+        match value {
+            serde_json::Value::String(text) => text_parts.push(text.clone()),
             serde_json::Value::Array(blocks) => {
-                let mut text_parts = Vec::new();
                 for block in blocks {
-                    // Handle text blocks
-                    if let Some(text) = block.get("text").and_then(|t| t.as_str()) {
-                        text_parts.push(text.to_string());
-                    }
-                    // Handle tool result content
-                    if let Some(content) = block.get("content").and_then(|c| c.as_str()) {
-                        text_parts.push(content.to_string());
-                    }
+                    collect(block, text_parts);
                 }
-                if !text_parts.is_empty() {
-                    return Some(text_parts.join("\n"));
+            }
+            serde_json::Value::Object(object) => {
+                for key in ["text", "content", "output"] {
+                    if let Some(value) = object.get(key) {
+                        collect(value, text_parts);
+                    }
                 }
             }
             _ => {}
         }
     }
 
-    // Also check for tool result content in OpenAI format
-    if message.get("role").and_then(|r| r.as_str()) == Some("tool") {
-        if let Some(content) = message.get("content").and_then(|c| c.as_str()) {
-            return Some(content.to_string());
+    let mut text_parts = Vec::new();
+    collect(value, &mut text_parts);
+    (!text_parts.is_empty()).then(|| text_parts.join("\n"))
+}
+
+/// Extracts the text content from a message object.
+///
+/// Handles OpenAI chat (`content`), Anthropic content blocks, and Responses API
+/// items such as Grok `function_call_output` entries (`output`).
+fn extract_message_content(message: &serde_json::Value) -> Option<String> {
+    if let Some(content) = message.get("content") {
+        if let Some(text) = extract_text_from_value(content) {
+            return Some(text);
+        }
+    }
+
+    if let Some(output) = message.get("output") {
+        if let Some(text) = extract_text_from_value(output) {
+            return Some(text);
         }
     }
 
@@ -540,16 +567,15 @@ fn extract_message_content(message: &serde_json::Value) -> Option<String> {
 ///
 /// `true` if any message contains the `[AH-ANTI-HALT]` marker.
 pub fn contains_anti_halting_feedback(messages: &serde_json::Value) -> bool {
-    if let Some(messages_array) = messages.as_array() {
-        for message in messages_array {
-            if let Some(content) = extract_message_content(message) {
-                if content.contains(ANTI_HALT_MARKER) {
-                    return true;
-                }
+    let mut found = false;
+    for_each_request_message(messages, |message| {
+        if let Some(content) = extract_message_content(message) {
+            if content.contains(ANTI_HALT_MARKER) {
+                found = true;
             }
         }
-    }
-    false
+    });
+    found
 }
 
 /// Verifies that secrets in feedback have been properly redacted.

@@ -320,8 +320,8 @@ The first production integration is in place:
 - The MITM emits expected tool-use, tool-result, and `LlmApiCall`
   notifications over the same notification socket protocol used by the
   explicit proxy path.
-- `ah claude`, `ah codex`, `ah gemini`, `ah cursor`, `ah opencode`, `ah qwen`,
-  and similar launchers enable monitoring by default and expose
+- `ah claude`, `ah codex`, `ah gemini`, `ah cursor`, `ah opencode`, `ah grok`,
+  `ah qwen`, and similar launchers enable monitoring by default and expose
   `--no-monitoring` for the degraded profile.
 - CA injection is agent-specific: Node-oriented clients receive
   `NODE_EXTRA_CA_CERTS`, curl/OpenSSL-oriented clients receive
@@ -330,6 +330,10 @@ The first production integration is in place:
 - Gemini uses the Node connect-redirection shim when the bundled
   `scripts/ah_node_connect_redirect.cjs` shim can be found; other agents use
   native command-trace connect redirection by default.
+- Grok Build is a Rust/native client: it uses native connect redirection,
+  curl/OpenSSL-style CA env, HTTP/1.1-only raw MITM mode, and forward-only
+  OAuth routing for `auth.x.ai`. Its capture routes cover
+  `cli-chat-proxy.grok.com` and `api.x.ai`.
 - `ah agent record` creates and advertises a notification socket for supported
   `ah agent start --agent <agent> ...` recordings when the local proxy and
   redirect shims are available, allowing `ah agent start` to wrap the final
@@ -394,7 +398,7 @@ Required automated coverage:
 
 Current E2E coverage includes
 `transparent_request_capture_ahr_matrix_records_llm_requests`, which runs a
-Claude/Codex/Cursor/Gemini/OpenCode-shaped request matrix through the real
+Claude/Codex/Cursor/Gemini/OpenCode/Grok-shaped request matrix through the real
 `ah agent record` recorder, `llm-api-proxy raw-tls-mitm-launch`, command-trace
 connect redirection, process-scoped CA injection, a provider-shaped local TLS
 upstream, and a local custom backend. Each case proves that non-LLM provider
@@ -406,7 +410,7 @@ proves `--no-monitoring` records an explicit degraded capability profile and
 does not claim request-capture-derived `LlmRequest` events.
 
 The real-agent snapshot/AHR E2E harness also includes transparent
-request-capture variants for Claude, Codex, Cursor, Gemini, and OpenCode. These
+request-capture variants for Claude, Codex, Cursor, Gemini, OpenCode, and Grok. These
 variants intentionally leave the official provider base URL override unset,
 configure request capture with `AH_REQUEST_CAPTURE_ROUTES` and a local
 provider-shaped pass-through upstream, and require the recorded AHR file to
@@ -427,6 +431,7 @@ just test-mitm-codex
 just test-mitm-cursor
 just test-mitm-gemini
 just test-mitm-opencode
+just test-mitm-grok
 ```
 
 Those targets validate current real clients, credentials, provider behavior,

@@ -708,6 +708,10 @@ impl LocalTaskHarness {
             // Plan and turn complete events
             SessionEvent::Plan { .. } => None,
             SessionEvent::TurnComplete { .. } => None,
+            // Blocking-question timeline event (Agent-Question-Automation M7):
+            // not surfaced as a TestEvent (the harness asserts on the scenario
+            // TimelineEvent stream, not this bridged event).
+            SessionEvent::AgentQuestion { .. } => None,
         }
     }
 

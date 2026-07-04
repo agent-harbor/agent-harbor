@@ -168,9 +168,36 @@ pub struct ImplementArgs {
     /// it further for very large milestones.
     #[arg(long, default_value_t = 7_200_000)]
     pub timeout: u64,
+
+    /// Categories Agent Harbor may answer automatically (via the Manager)
+    /// instead of asking a human. Comma-separated set of
+    /// `questions,permissions,feedback,product-decisions` (or `all` / `none`).
+    /// Precedence-participating (`Option<Vec<_>>`, no clap default). Because
+    /// `ah implement` runs the orchestrated loop driver (execution engine
+    /// `agent-harbor`), the engine-derived default is `all`.
+    #[arg(
+        long = "auto-answer",
+        value_enum,
+        value_delimiter = ',',
+        value_name = "SET"
+    )]
+    pub auto_answer: Option<Vec<ah_domain_types::AutoAnswerCategory>>,
 }
 
 impl ImplementArgs {
+    /// The execution engine this command runs on. `ah implement` always
+    /// orchestrates via the loop driver, so its engine is `agent-harbor`
+    /// (the task-command default per
+    /// `specs/Public/Agent-Question-Automation.md`).
+    pub fn effective_engine(&self) -> ah_domain_types::TaskExecutorEngine {
+        crate::auto_answer::TASK_COMMAND_DEFAULT_ENGINE
+    }
+
+    /// The resolved `--auto-answer` set: the explicit CLI/env/config value if
+    /// any, otherwise the engine-derived default (`all` for `agent-harbor`).
+    pub fn resolved_auto_answer(&self) -> Vec<ah_domain_types::AutoAnswerCategory> {
+        crate::auto_answer::resolve_auto_answer(self.auto_answer.clone(), self.effective_engine())
+    }
     pub async fn run(self, repo_root: &Path) -> anyhow::Result<()> {
         // 1. Resolve and read the milestones file
         let path = resolve_file(&self.file, repo_root)?;
@@ -1747,6 +1774,43 @@ mod tests {
     }
 
     #[test]
+    fn test_build_loop_driver_args_accepts_grok_agent() {
+        let driver_dir = Path::new("/opt/loop-driver");
+        let milestones_path = Path::new("/repo/plan.milestones.org");
+
+        let args = build_loop_driver_args(
+            driver_dir,
+            milestones_path,
+            Some("M19"),
+            "grok",
+            Some("grok-composer-2.5-fast"),
+            "http://127.0.0.1:3001",
+            ah_fs_snapshots::WorkingCopyMode::InPlace,
+            false,
+            None,
+            600_000,
+            None,
+        );
+
+        assert!(args.windows(2).any(|pair| pair == ["--agent", "grok"]));
+        assert!(args.windows(2).any(|pair| pair == ["--model", "grok-composer-2.5-fast"]));
+        // The loop driver has no `--milestones` flag; the selected milestone
+        // range is threaded into the driver's top-level `--prompt` (via
+        // `build_driver_task_prompt_with_guidance`, which names the target
+        // range as `(target milestones: M19)`). Assert the selection reaches
+        // the driver that way rather than through a nonexistent flag.
+        assert!(
+            !args.iter().any(|a| a == "--milestones"),
+            "the loop driver has no --milestones option"
+        );
+        let prompt_pos = args.iter().position(|a| a == "--prompt").expect("must emit --prompt");
+        assert!(
+            args[prompt_pos + 1].contains("M19"),
+            "the selected milestone must be threaded into the driver prompt"
+        );
+    }
+
+    #[test]
     fn test_resolve_driver_path_finds_packages() {
         // This test only works in the development repo where the driver is built.
         let repo_path = PathBuf::from("packages/loop-driver");
@@ -2158,6 +2222,7 @@ mod tests {
             working_copy: ah_fs_snapshots::WorkingCopyMode::InPlace,
             max_retries: None,
             timeout: 7_200_000,
+            auto_answer: None,
         };
 
         let (url, child) = args.ensure_server().unwrap();

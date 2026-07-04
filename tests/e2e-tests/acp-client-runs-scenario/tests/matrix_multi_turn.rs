@@ -45,7 +45,10 @@
 
 use acp_client_runs_scenario::{
     agent_types::AgentType,
-    matrix_runner::{ensure_matrix_results_all_passed, run_matrix_test},
+    matrix_runner::{
+        ensure_matrix_results_all_passed, ensure_matrix_results_all_passed_requiring_agents,
+        run_matrix_test,
+    },
     test_template::run_agent_scenario_test,
 };
 use anyhow::Result;
@@ -152,7 +155,12 @@ async fn matrix_multi_turn_basic() -> Result<()> {
     // Define agent matrix - test across all supported agent types.
     // Note: Goose is excluded from multi-turn tests with tool calls because the proxy's
     // handling of Goose tool calls is incomplete and causes hangs.
-    let agents: Vec<AgentType> = vec![AgentType::OpenCode, AgentType::Codex, AgentType::ClaudeCode];
+    let agents: Vec<AgentType> = vec![
+        AgentType::OpenCode,
+        AgentType::Codex,
+        AgentType::ClaudeCode,
+        AgentType::Grok,
+    ];
 
     info!(
         "Running matrix test across {} agent types: {:?}",
@@ -213,7 +221,7 @@ async fn matrix_multi_turn_basic() -> Result<()> {
         }
     }
 
-    ensure_matrix_results_all_passed(&results, &agents)?;
+    ensure_matrix_results_all_passed_requiring_agents(&results, &agents, &[AgentType::Grok])?;
 
     info!("Matrix test completed successfully!");
     Ok(())
@@ -271,7 +279,12 @@ async fn matrix_multi_turn_context() -> Result<()> {
     //
     // Note: Goose is excluded from multi-turn tests with tool calls because the proxy's
     // handling of Goose tool calls is incomplete and causes hangs.
-    let agents: Vec<AgentType> = vec![AgentType::OpenCode, AgentType::Codex, AgentType::ClaudeCode];
+    let agents: Vec<AgentType> = vec![
+        AgentType::OpenCode,
+        AgentType::Codex,
+        AgentType::ClaudeCode,
+        AgentType::Grok,
+    ];
 
     info!(
         "Running matrix test across {} agent types: {:?}",
@@ -377,7 +390,12 @@ mod tests {
         //
         // Note: Goose is excluded from multi-turn tests with tool calls because the
         // proxy's handling of Goose tool calls is incomplete and causes hangs.
-        let agents = [AgentType::OpenCode, AgentType::Codex, AgentType::ClaudeCode];
+        let agents = [
+            AgentType::OpenCode,
+            AgentType::Codex,
+            AgentType::ClaudeCode,
+            AgentType::Grok,
+        ];
 
         // Verify we're testing the tool-call-compatible agent types
         // (MockAgent is excluded as it's for infrastructure testing only)
@@ -385,7 +403,8 @@ mod tests {
         assert!(agents.contains(&AgentType::OpenCode));
         assert!(agents.contains(&AgentType::Codex));
         assert!(agents.contains(&AgentType::ClaudeCode));
-        assert_eq!(agents.len(), 3, "Should test 3 agent types for multi-turn");
+        assert!(agents.contains(&AgentType::Grok));
+        assert_eq!(agents.len(), 4, "Should test 4 agent types for multi-turn");
     }
 
     /// Documents coverage mapping: old individual tests to new matrix tests.

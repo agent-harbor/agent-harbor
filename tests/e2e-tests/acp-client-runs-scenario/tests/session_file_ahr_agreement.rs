@@ -39,7 +39,7 @@
 
 use acp_client_runs_scenario::agent_types::AgentType;
 use acp_client_runs_scenario::orchestrator::TestOrchestrator;
-use ah_agents::session_watchers::{SessionEntryType, SessionFileEvent};
+use ah_agents::session_watchers::{GrokSessionWatcher, SessionEntryType, SessionFileEvent};
 use ah_domain_types::{AgentSoftware, AgentSoftwareBuild};
 use ah_rest_api_contract::{
     AgentChoice, CreateTaskRequest, LlmApiStyle, LlmProviderConfig, OutputConfig,
@@ -364,6 +364,7 @@ fn agent_session_home(ah_home: &Path, software: AgentSoftware) -> Option<PathBuf
         AgentSoftware::Claude => "claude",
         AgentSoftware::Codex => "codex",
         AgentSoftware::Opencode => "opencode",
+        AgentSoftware::Grok => "grok",
         _ => return None,
     };
     Some(ah_home.join("agents").join(agent_name))
@@ -1002,6 +1003,42 @@ fn codex_event_timestamp(raw_json: &str) -> Option<String> {
     })
 }
 
+fn parse_grok_session_file(path: &Path) -> Result<Vec<SessionFileEvent>> {
+    let content = std::fs::read_to_string(path)
+        .with_context(|| format!("Failed to read Grok session file: {}", path.display()))?;
+    let watcher = GrokSessionWatcher::new(path.to_path_buf());
+    let mut events = Vec::new();
+    let mut byte_offset = 0u64;
+
+    for line in content.split_inclusive('\n') {
+        let raw_line = line.trim_end_matches('\n');
+        let line_offset = byte_offset;
+        byte_offset += line.len() as u64;
+        if raw_line.trim().is_empty() {
+            continue;
+        }
+        let parsed = watcher.parse_entry(line_offset, raw_line).with_context(|| {
+            format!(
+                "Failed to parse Grok chat_history line at offset {} in {}",
+                line_offset,
+                path.display()
+            )
+        })?;
+        events.extend(parsed);
+    }
+
+    Ok(events)
+}
+
+fn parse_grok_session_files(paths: &[PathBuf]) -> Result<Vec<SessionFileEvent>> {
+    let mut events = Vec::new();
+    for path in paths {
+        events.extend(parse_grok_session_file(path)?);
+    }
+    events.sort_by_key(|event| event.file_offset);
+    Ok(events)
+}
+
 fn codex_current_rollout_entry(raw_value: &serde_json::Value) -> Option<SessionEntryType> {
     if raw_value.get("type").and_then(|value| value.as_str()) != Some("session_meta") {
         return None;
@@ -1615,7 +1652,10 @@ async fn run_session_file_ahr_agreement(config: AgreementTestConfig) -> Result<(
         request_log.display(),
     );
 
-    let proxy_url = format!("http://127.0.0.1:{}", proxy.port());
+    let proxy_url = match config.software {
+        AgentSoftware::Grok => format!("http://127.0.0.1:{}/v1", proxy.port()),
+        _ => format!("http://127.0.0.1:{}", proxy.port()),
+    };
 
     // --- Phase 2: Start REST server ---
 
@@ -1627,6 +1667,11 @@ async fn run_session_file_ahr_agreement(config: AgreementTestConfig) -> Result<(
 
     // --- Phase 3: Create task with real agent ---
 
+    let mut agent_settings = std::collections::HashMap::new();
+    if config.software == AgentSoftware::Grok {
+        agent_settings.insert("max_turns".to_string(), serde_json::json!(12));
+    }
+
     let agent = AgentChoice {
         agent: AgentSoftwareBuild {
             software: config.software,
@@ -1634,7 +1679,7 @@ async fn run_session_file_ahr_agreement(config: AgreementTestConfig) -> Result<(
         },
         model: "test-model".to_string(),
         count: 1,
-        settings: Default::default(),
+        settings: agent_settings,
         display_name: Some(format!("Agreement Test {}", config.name)),
         acp_stdio_launch_command: None,
     };
@@ -1677,6 +1722,7 @@ async fn run_session_file_ahr_agreement(config: AgreementTestConfig) -> Result<(
             non_interactive: true,
         },
         task_executor: None,
+        manager: None,
         labels: Default::default(),
         webhooks: vec![],
         fleet: None,
@@ -1886,6 +1932,34 @@ async fn run_session_file_ahr_agreement(config: AgreementTestConfig) -> Result<(
                     config.name,
                     session_dir.display(),
                     opencode_data.display()
+                );
+                (Vec::new(), false)
+            }
+        }
+        AgentSoftware::Grok => {
+            // Grok: $AH_HOME/agents/grok/.grok/sessions/<encoded-cwd>/<session-uuid>/chat_history.jsonl
+            let grok_sessions = native_home_dir.join(".grok/sessions");
+            let session_files = find_files_with_suffix(&grok_sessions, "chat_history.jsonl");
+            tracing::info!(
+                "[{}] Found {} Grok chat_history file(s) under {}",
+                config.name,
+                session_files.len(),
+                grok_sessions.display()
+            );
+            if !session_files.is_empty() {
+                tracing::info!(
+                    "[{}] Parsing {} Grok chat_history file(s): {:?}",
+                    config.name,
+                    session_files.len(),
+                    session_files
+                );
+                let parsed = parse_grok_session_files(&session_files)?;
+                (parsed, true)
+            } else {
+                tracing::warn!(
+                    "[{}] No Grok chat_history files found under {}",
+                    config.name,
+                    grok_sessions.display()
                 );
                 (Vec::new(), false)
             }
@@ -2104,22 +2178,26 @@ fn native_session_home_uses_isolated_ah_home_agent_dir() {
         agent_session_home(&fake_ah_home, AgentSoftware::Codex).expect("Codex is supported");
     let opencode_home =
         agent_session_home(&fake_ah_home, AgentSoftware::Opencode).expect("OpenCode is supported");
+    let grok_home =
+        agent_session_home(&fake_ah_home, AgentSoftware::Grok).expect("Grok is supported");
 
     write_test_log(
         "native_session_home_uses_isolated_ah_home_agent_dir",
         &format!(
-            "AH_HOME={}\nClaude native home={}\nCodex native home={}\nOpenCode native home={}",
+            "AH_HOME={}\nClaude native home={}\nCodex native home={}\nOpenCode native home={}\nGrok native home={}",
             fake_ah_home.display(),
             claude_home.display(),
             codex_home.display(),
-            opencode_home.display()
+            opencode_home.display(),
+            grok_home.display()
         ),
     );
 
     assert_eq!(claude_home, fake_ah_home.join("agents").join("claude"));
     assert_eq!(codex_home, fake_ah_home.join("agents").join("codex"));
     assert_eq!(opencode_home, fake_ah_home.join("agents").join("opencode"));
-    for native_home in [&claude_home, &codex_home, &opencode_home] {
+    assert_eq!(grok_home, fake_ah_home.join("agents").join("grok"));
+    for native_home in [&claude_home, &codex_home, &opencode_home, &grok_home] {
         assert!(
             !native_home.starts_with(&fake_home),
             "native session discovery must use AH_HOME agent homes, not HOME directly"
@@ -2663,15 +2741,25 @@ fn multi_role_agreement_scenarios_use_main_agent_api_key() {
         api_style: LlmApiStyle::OpenAi,
         proxy_agent_type: AgentType::OpenCode,
     });
+    let grok_key = agreement_api_key_for(&AgreementTestConfig {
+        name: "grok",
+        scenario: "grok_all_events.yaml",
+        software: AgentSoftware::Grok,
+        api_style: LlmApiStyle::OpenAi,
+        proxy_agent_type: AgentType::Grok,
+    });
 
     write_test_log(
         "multi_role_agreement_scenarios_use_main_agent_api_key",
-        &format!("claude_key={claude_key}\ncodex_key={codex_key}\nopencode_key={opencode_key}"),
+        &format!(
+            "claude_key={claude_key}\ncodex_key={codex_key}\nopencode_key={opencode_key}\ngrok_key={grok_key}"
+        ),
     );
 
     assert_eq!(claude_key, "test-key-main_agent");
     assert_eq!(codex_key, "test-key-main_agent");
     assert_eq!(opencode_key, "test-agreement-opencode");
+    assert_eq!(grok_key, "test-agreement-grok");
 }
 
 #[test]
@@ -2775,6 +2863,26 @@ async fn session_file_agreement_opencode() -> Result<()> {
         software: AgentSoftware::Opencode,
         api_style: LlmApiStyle::OpenAi,
         proxy_agent_type: AgentType::OpenCode,
+    })
+    .await
+}
+
+/// Session file / AHR agreement test for Grok Build.
+///
+/// Runs the real Grok binary through the REST direct-launcher path, captures
+/// both `chat_history.jsonl` and AHR events, and verifies structural agreement.
+#[tokio::test(flavor = "multi_thread")]
+async fn session_file_agreement_grok() -> Result<()> {
+    assert!(
+        which::which("grok").is_ok(),
+        "grok required; install via nix develop or comparable"
+    );
+    run_session_file_ahr_agreement(AgreementTestConfig {
+        name: "grok",
+        scenario: "grok_all_events.yaml",
+        software: AgentSoftware::Grok,
+        api_style: LlmApiStyle::OpenAi,
+        proxy_agent_type: AgentType::Grok,
     })
     .await
 }

@@ -13,6 +13,7 @@ pub mod acp;
 pub mod agent;
 pub mod agent_launchers;
 pub mod ask;
+pub mod auto_answer;
 pub mod branch;
 pub mod browser;
 pub mod browser_profiles;
@@ -343,6 +344,9 @@ pub enum Commands {
     /// Launch Goose agent
     #[command(name = "goose")]
     GooseAgent(agent_launchers::GooseArgs),
+    /// Launch Grok Build agent
+    #[command(name = "grok")]
+    GrokAgent(agent_launchers::GrokArgs),
     /// Launch Sourcegraph Amp agent
     #[command(name = "amp")]
     AmpAgent(agent_launchers::AmpArgs),
@@ -546,6 +550,7 @@ impl Cli {
             Some(Commands::Copilot(_)) => {}
             Some(Commands::GeminiAgent(_)) => {}
             Some(Commands::GooseAgent(_)) => {}
+            Some(Commands::GrokAgent(_)) => {}
             Some(Commands::AmpAgent(_)) => {}
             Some(Commands::Cursor(_)) => {}
             Some(Commands::OpencodeAgent(_)) => {}

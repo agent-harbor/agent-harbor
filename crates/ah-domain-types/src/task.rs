@@ -693,6 +693,72 @@ impl TaskExecutorEngine {
     }
 }
 
+/// A category of interaction that Agent Harbor may **answer automatically**
+/// (via the Manager) instead of asking a human.
+///
+/// This is the value type of the single `--auto-answer` knob
+/// (`specs/Public/Agent-Question-Automation.md` §"Answering Policy: the
+/// `--auto-answer` Knob"). The resolved set of categories is compiled into the
+/// Manager's `ConsentBoundary` and fed into `DecisionFramework::decide`. The
+/// two shortcuts `All` / `None` expand to the full / empty gated set.
+///
+/// Surfaces (standard precedence chain): CLI `--auto-answer <comma-set>`, env
+/// `AH_AUTO_ANSWER`, TOML `[manager] auto-answer`, and REST
+/// `manager.autoAnswer` on `CreateTaskRequest`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "clap", derive(ValueEnum))]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "kebab-case")]
+pub enum AutoAnswerCategory {
+    /// Synchronous `agentQuestion`s the agent asks (free-form / choice).
+    Questions,
+    /// Tool/approval gates — ACP `request_permission`, policy gates, sudo-style
+    /// approvals.
+    Permissions,
+    /// Async feedback requests (`CreateFeedbackRequest`).
+    Feedback,
+    /// The Manager decides an open product question itself rather than waiting.
+    #[cfg_attr(feature = "clap", clap(name = "product-decisions"))]
+    ProductDecisions,
+    /// Shorthand for the full set (every category above enabled).
+    All,
+    /// Shorthand for the empty set (no category auto-answered).
+    None,
+}
+
+impl std::fmt::Display for AutoAnswerCategory {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let s = match self {
+            AutoAnswerCategory::Questions => "questions",
+            AutoAnswerCategory::Permissions => "permissions",
+            AutoAnswerCategory::Feedback => "feedback",
+            AutoAnswerCategory::ProductDecisions => "product-decisions",
+            AutoAnswerCategory::All => "all",
+            AutoAnswerCategory::None => "none",
+        };
+        write!(f, "{}", s)
+    }
+}
+
+impl std::str::FromStr for AutoAnswerCategory {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_lowercase().replace('_', "-").as_str() {
+            "questions" => Ok(AutoAnswerCategory::Questions),
+            "permissions" => Ok(AutoAnswerCategory::Permissions),
+            "feedback" => Ok(AutoAnswerCategory::Feedback),
+            "product-decisions" => Ok(AutoAnswerCategory::ProductDecisions),
+            "all" => Ok(AutoAnswerCategory::All),
+            "none" => Ok(AutoAnswerCategory::None),
+            _ => Err(format!(
+                "Unknown auto-answer category: {}. Expected 'questions', 'permissions', 'feedback', 'product-decisions', 'all', or 'none'",
+                s
+            )),
+        }
+    }
+}
+
 /// Node.js interpreter selection for the TypeScript loop driver
 ///
 /// When using the `agent-harbor` task executor, a Node.js runtime is required

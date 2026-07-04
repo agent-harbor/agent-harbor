@@ -68,6 +68,11 @@ path = "tests/live_api_styles.rs"
 harness = true
 
 [[test]]
+name = "live_grok"
+path = "tests/live_grok.rs"
+harness = true
+
+[[test]]
 name = "live_multi_turn"
 path = "tests/live_multi_turn.rs"
 harness = true
@@ -191,6 +196,11 @@ path = "tests/native_tui_parity.rs"
 harness = true
 
 [[test]]
+name = "matrix_native_tui"
+path = "tests/matrix_native_tui.rs"
+harness = true
+
+[[test]]
 name = "rest_workspace_modes"
 path = "tests/rest_workspace_modes.rs"
 harness = true
@@ -243,6 +253,16 @@ harness = true
 [[test]]
 name = "opencode_integration"
 path = "tests/opencode_integration.rs"
+harness = true
+
+[[test]]
+name = "grok_integration"
+path = "tests/grok_integration.rs"
+harness = true
+
+[[test]]
+name = "grok_session_writer"
+path = "tests/grok_session_writer.rs"
 harness = true
 
 [[test]]
@@ -350,6 +370,7 @@ reqwest = { version = "0.12", default-features = false, features = [
   "rustls-tls",
 ] }
 rusqlite = { workspace = true }
+sha2 = { workspace = true }
 
 # Serialization
 serde = { version = "1.0", features = ["derive"] }
@@ -369,9 +390,10 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 url = "2.5"
 
 # UUID generation
-uuid = { version = "1.0", features = ["v4"] }
+uuid = { version = "1.0", features = ["v4", "v7"] }
 
 # Binary detection
+wait-timeout = { workspace = true }
 which = "7.0"
 
 # File-locking for serialized AgentFS-daemon spawn in test_filesystem_detection

@@ -17,8 +17,8 @@
 //! the matrix exercises the live M1 request tokenizer + M3 backstop + M2/M5
 //! response rehydrator — not a manually-constructed transform.
 //!
-//! For each of the five agent shapes (Claude / Codex / Cursor / Gemini /
-//! OpenCode) the matrix asserts:
+//! For each of the six agent shapes (Claude / Codex / Cursor / Gemini /
+//! OpenCode / Grok) the matrix asserts:
 //!
 //! 1. `e2e_secret_shield_matrix_no_secret_upstream` — a KNOWN secret placed in
 //!    the request context never reaches the (local, provider-shaped) backend
@@ -37,7 +37,7 @@
 //! platform gate (`macos`/`linux`), because the test depends on the
 //! command-trace shim's POSIX-only `LD_PRELOAD` / `DYLD_INSERT_LIBRARIES`
 //! connect redirection (see `transparent_capture_ahr.rs` for the full
-//! rationale). All five shapes run on every supported platform via the
+//! rationale). All six shapes run on every supported platform via the
 //! `https_origin_client` helper; there is no per-agent-binary gating because the
 //! sibling matrix installs no agent binaries either.
 
@@ -120,6 +120,11 @@ const SHIELD_CASES: &[ShieldCase] = &[
     ShieldCase {
         agent: "opencode",
         origin_host: "api.openai.com",
+        request_path: "/v1/responses",
+    },
+    ShieldCase {
+        agent: "grok",
+        origin_host: "cli-chat-proxy.grok.com",
         request_path: "/v1/responses",
     },
 ];

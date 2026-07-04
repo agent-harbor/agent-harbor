@@ -163,6 +163,7 @@ async fn create_task_via_rest(rest_client: &RestClient, workspace_path: &Path) -
         delivery: None,
         output: OutputConfig::default(),
         task_executor: None,
+        manager: None,
         labels: std::collections::HashMap::new(),
         with_desktop: None,
         allow_desktop_sharing: false,

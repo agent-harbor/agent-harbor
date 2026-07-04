@@ -8,7 +8,7 @@
 
 use acp_client_runs_scenario::agent_types::AgentType;
 use acp_client_runs_scenario::sandboxed_matrix_runner::{
-    SandboxedMatrixConfig, run_sandboxed_matrix_test,
+    ExecutionMode, SandboxedMatrixConfig, run_sandboxed_matrix_test,
 };
 use acp_client_runs_scenario::test_filesystem_detection::{
     SandboxProfile, TestFilesystemCapabilities,
@@ -19,6 +19,28 @@ use tracing::{info, warn};
 
 fn scenarios_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("scenarios")
+}
+
+fn repo_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .to_path_buf()
+}
+
+fn require_grok_matrix_prerequisites() {
+    assert!(
+        which::which("grok").is_ok(),
+        "grok must be on PATH for Grok matrix coverage"
+    );
+    assert!(
+        which::which("llm-api-proxy").is_ok(),
+        "llm-api-proxy must be on PATH for Grok matrix coverage"
+    );
 }
 
 /// Test simple text scenario across available working copy modes.
@@ -175,6 +197,43 @@ async fn test_event_parity_across_modes() {
             "Event parity check failed across working copy modes"
         );
     }
+}
+
+/// Covers the Grok real-agent cell in the simple REST API sandbox matrix.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_grok_simple_rest_api_matrix_cell() {
+    require_grok_matrix_prerequisites();
+
+    let scenario_path = repo_root().join("tests/scenarios/e2e/simple_text.yaml");
+    assert!(
+        scenario_path.exists(),
+        "Scenario file not found at {}",
+        scenario_path.display()
+    );
+
+    let config = SandboxedMatrixConfig {
+        agents: vec![AgentType::Grok],
+        working_copy_modes: vec!["in_place".to_string()],
+        sandbox_profiles: vec![SandboxProfile::Disabled],
+        timeout: Duration::from_secs(120),
+        execution_modes: vec![ExecutionMode::RestApi],
+        log_dir: Some(repo_root().join("target/m13-grok-matrix-logs/simple")),
+    };
+
+    let results = run_sandboxed_matrix_test(&scenario_path, &config)
+        .await
+        .expect("Grok simple REST matrix infrastructure should not fail");
+
+    info!("{}", results.detailed_report());
+
+    assert_eq!(results.cells.len(), 1);
+    assert_eq!(results.skipped_count(), 0, "Grok cell must not be skipped");
+    assert_eq!(results.failed_count(), 0, "{}", results.detailed_report());
+    assert_eq!(results.passed_count(), 1, "{}", results.detailed_report());
+    assert!(
+        !results.cells[0].events.is_empty(),
+        "Grok simple REST cell must emit events"
+    );
 }
 
 #[cfg(test)]

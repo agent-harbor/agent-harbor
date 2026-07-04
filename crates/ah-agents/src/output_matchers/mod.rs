@@ -70,6 +70,7 @@
 pub mod claude_code;
 pub mod codex;
 pub mod goose;
+pub mod grok;
 pub mod opencode;
 
 mod text_utils;
@@ -77,6 +78,7 @@ mod text_utils;
 pub use claude_code::ClaudeCodeOutputMatcher;
 pub use codex::CodexOutputMatcher;
 pub use goose::GooseOutputMatcher;
+pub use grok::GrokOutputMatcher;
 pub use opencode::OpenCodeOutputMatcher;
 pub use text_utils::{MessageBuffer, strip_ansi_codes};
 
@@ -285,6 +287,7 @@ pub fn get_matcher_for_agent(agent_type: &AgentType) -> Option<Box<dyn AgentOutp
         AgentType::Codex => Some(Box::new(CodexOutputMatcher::new())),
         AgentType::Goose => Some(Box::new(GooseOutputMatcher::new())),
         AgentType::OpenCode => Some(Box::new(OpenCodeOutputMatcher::new())),
+        AgentType::Grok => Some(Box::new(GrokOutputMatcher::new())),
         _ => None,
     }
 }
@@ -357,6 +360,11 @@ mod tests {
         let matcher = get_matcher_for_agent(&AgentType::OpenCode);
         assert!(matcher.is_some());
         assert_eq!(matcher.unwrap().agent_type(), AgentType::OpenCode);
+
+        // Test Grok matcher (M9 inline TUI patterns)
+        let matcher = get_matcher_for_agent(&AgentType::Grok);
+        assert!(matcher.is_some());
+        assert_eq!(matcher.unwrap().agent_type(), AgentType::Grok);
 
         // Test unknown agent type
         let matcher = get_matcher_for_agent(&AgentType::MockAgent);

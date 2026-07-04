@@ -125,6 +125,13 @@ pub enum AgentType {
     /// Prefers OpenAI-compatible API style.
     Goose,
 
+    /// Grok Build CLI agent with ACP support (xAI)
+    ///
+    /// xAI's Grok Build agent with native ACP support via `grok agent stdio`.
+    /// Prefers OpenAI-compatible API style (chat completions + responses APIs).
+    /// Requires usable pre-seeded credentials or a Grok API-key env var for non-interactive use.
+    Grok,
+
     /// Mock agent for spec-compliant reference testing
     ///
     /// This is a hypothetical spec-compliant agent for testing the test infrastructure
@@ -144,6 +151,7 @@ impl From<AgentSoftware> for AgentType {
             AgentSoftware::Codex => AgentType::Codex,
             AgentSoftware::Claude => AgentType::ClaudeCode,
             AgentSoftware::Goose => AgentType::Goose,
+            AgentSoftware::Grok => AgentType::Grok,
             // Cloud agents map to their local equivalents for testing purposes
             AgentSoftware::CloudCodex => AgentType::Codex,
             AgentSoftware::CloudCopilot => AgentType::OpenCode,
@@ -173,6 +181,7 @@ impl TryFrom<AgentType> for AgentSoftware {
             AgentType::Codex => Ok(AgentSoftware::Codex),
             AgentType::ClaudeCode => Ok(AgentSoftware::Claude),
             AgentType::Goose => Ok(AgentSoftware::Goose),
+            AgentType::Grok => Ok(AgentSoftware::Grok),
             AgentType::MockAgent => {
                 Err("MockAgent is test-only and has no AgentSoftware equivalent")
             }
@@ -212,6 +221,7 @@ impl AgentType {
             AgentType::ClaudeCode => &["claude-agent-acp", "claude-code-acp"],
             // Use goose-local wrapper which uses vendor v1.19.0 (fixes ACP stdio bug)
             AgentType::Goose => &["goose-local", "goose"],
+            AgentType::Grok => &["grok"],
             AgentType::MockAgent => &["mock-agent"],
         }
     }
@@ -236,6 +246,7 @@ impl AgentType {
             AgentType::Codex => vec![], // codex-acp binary launches directly in ACP mode
             AgentType::ClaudeCode => vec![], // claude-agent-acp binary launches directly in ACP mode
             AgentType::Goose => vec!["acp"],
+            AgentType::Grok => vec!["agent", "stdio"],
             AgentType::MockAgent => vec![], // mock-agent runs in ACP mode by default, needs --scenario
         }
     }
@@ -345,6 +356,7 @@ impl AgentType {
             AgentType::Codex => "codex",
             AgentType::ClaudeCode => "claude-code",
             AgentType::Goose => "goose",
+            AgentType::Grok => "grok",
             AgentType::MockAgent => "mock-agent",
         }
     }
@@ -359,6 +371,7 @@ impl AgentType {
             AgentType::Codex => crate::config_gen::ApiStyle::OpenAi,
             AgentType::ClaudeCode => crate::config_gen::ApiStyle::Anthropic,
             AgentType::Goose => crate::config_gen::ApiStyle::OpenAi,
+            AgentType::Grok => crate::config_gen::ApiStyle::OpenAi,
             AgentType::MockAgent => crate::config_gen::ApiStyle::OpenAi,
         }
     }
@@ -403,6 +416,7 @@ impl AgentType {
     /// - ClaudeCode: Full native TUI support with session file
     /// - Codex: Full native TUI support with session file
     /// - Goose: Native TUI support (uses session file or terminal output)
+    /// - Grok: Native TUI support (uses session file under ~/.grok/sessions/)
     ///
     /// # Unsupported Agents
     /// - MockAgent: Only works via ACP protocol (no native mode)
@@ -412,6 +426,7 @@ impl AgentType {
             AgentType::Codex => true,
             AgentType::ClaudeCode => true,
             AgentType::Goose => true,
+            AgentType::Grok => true,
             AgentType::MockAgent => false, // MockAgent only works via ACP
         }
     }
@@ -437,6 +452,7 @@ impl AgentType {
             AgentType::Codex => ah_core::observed_events::AgentType::Codex,
             AgentType::ClaudeCode => ah_core::observed_events::AgentType::ClaudeCode,
             AgentType::Goose => ah_core::observed_events::AgentType::Goose,
+            AgentType::Grok => ah_core::observed_events::AgentType::Grok,
             AgentType::MockAgent => ah_core::observed_events::AgentType::MockAgent,
         }
     }
@@ -485,6 +501,12 @@ impl AgentType {
                 preferred_api_style: crate::config_gen::ApiStyle::OpenAi,
                 supports_multimodal: false,
             },
+            AgentType::Grok => AgentCapabilities {
+                supports_thinking: false,
+                requires_auth: true,
+                preferred_api_style: crate::config_gen::ApiStyle::OpenAi,
+                supports_multimodal: false,
+            },
             AgentType::MockAgent => AgentCapabilities {
                 supports_thinking: true,
                 requires_auth: false,
@@ -492,6 +514,30 @@ impl AgentType {
                 supports_multimodal: true,
             },
         }
+    }
+
+    /// ACP `authenticate` method to call before creating a session.
+    ///
+    /// Agents with `requires_auth=true` still differ in how they surface
+    /// credentials. Codex reads the API key through its ACP auth method, while
+    /// Grok v0.2.73 must discover a usable cached token or API key in its own
+    /// startup state before `session/new`.
+    pub fn acp_authenticate_method_id(&self) -> Option<&'static str> {
+        match self {
+            AgentType::Codex => Some("codex-api-key"),
+            _ => None,
+        }
+    }
+
+    /// Agent-specific `session/new` extension metadata.
+    ///
+    /// Grok v0.2.73 does not accept auth-method selection through this field;
+    /// passing `_meta.auth_method_id` or related variants still leaves
+    /// `session/new` failing with `no auth method id provided` when the cached
+    /// auth state is unusable. The matrix therefore gates Grok on a separate
+    /// non-interactive credential preflight and keeps required M11 cells strict.
+    pub fn acp_new_session_meta(&self) -> Option<serde_json::Value> {
+        None
     }
 }
 
@@ -629,6 +675,38 @@ impl AgentBehavior for ClaudeCodeBehavior {
     }
 }
 
+/// Behavior implementation for Grok Build CLI agent
+///
+/// Grok is xAI's terminal coding agent with native ACP support via
+/// `grok agent stdio`. Quirks will be documented as discovered during testing.
+pub struct GrokBehavior;
+
+impl AgentBehavior for GrokBehavior {
+    fn expected_cancellation_stop_reason(&self) -> StopReason {
+        // Assume spec-compliant for now - will update if quirks discovered
+        StopReason::Cancelled
+    }
+
+    fn emits_mode_updates(&self) -> bool {
+        // Assume spec-compliant for now - will update if quirks discovered
+        true
+    }
+
+    fn emits_permission_requests_proactively(&self) -> bool {
+        // Grok uses --always-approve in automation; proactive permission
+        // requests are suppressed when permission_mode is always-approve.
+        false
+    }
+
+    fn known_quirks(&self) -> Vec<&'static str> {
+        vec![
+            "Requires usable pre-seeded credentials or a Grok API-key env var for non-interactive ACP",
+            "Uses both /v1/responses and /v1/chat/completions inference paths",
+            "ACP flags (--no-leader, --cli-chat-proxy-base-url) must precede stdio subcommand",
+        ]
+    }
+}
+
 /// Behavior implementation for Goose agent
 ///
 /// Goose is Block's agent with native ACP support via 'goose acp' subcommand.
@@ -724,6 +802,7 @@ pub fn get_agent_behavior(agent_type: AgentType) -> Box<dyn AgentBehavior> {
         AgentType::Codex => Box::new(CodexBehavior),
         AgentType::ClaudeCode => Box::new(ClaudeCodeBehavior),
         AgentType::Goose => Box::new(GooseBehavior),
+        AgentType::Grok => Box::new(GrokBehavior),
         AgentType::MockAgent => Box::new(MockAgentBehavior),
     }
 }
@@ -773,6 +852,7 @@ mod tests {
         assert!(!AgentType::Codex.requires_scenario_arg());
         assert!(!AgentType::ClaudeCode.requires_scenario_arg());
         assert!(!AgentType::Goose.requires_scenario_arg());
+        assert!(!AgentType::Grok.requires_scenario_arg());
     }
 
     /// Verifies production agents require proxy; MockAgent does not.
@@ -785,6 +865,7 @@ mod tests {
         assert!(AgentType::Codex.requires_proxy());
         assert!(AgentType::ClaudeCode.requires_proxy());
         assert!(AgentType::Goose.requires_proxy());
+        assert!(AgentType::Grok.requires_proxy());
     }
 
     /// Tests proxy_agent_type returns correct proxy identifier strings.
@@ -875,6 +956,7 @@ mod tests {
             AgentType::Codex,
             AgentType::ClaudeCode,
             AgentType::Goose,
+            AgentType::Grok,
             AgentType::MockAgent,
         ];
 
@@ -897,6 +979,13 @@ mod tests {
                 }
                 AgentType::Codex => {
                     assert!(caps.requires_auth, "Codex should require authentication");
+                    assert_eq!(
+                        caps.preferred_api_style,
+                        crate::config_gen::ApiStyle::OpenAi
+                    );
+                }
+                AgentType::Grok => {
+                    assert!(caps.requires_auth, "Grok should require authentication");
                     assert_eq!(
                         caps.preferred_api_style,
                         crate::config_gen::ApiStyle::OpenAi
@@ -943,15 +1032,23 @@ mod tests {
             !AgentType::Goose.capabilities().supports_thinking,
             "Goose should not support thinking"
         );
+        assert!(
+            !AgentType::Grok.capabilities().supports_thinking,
+            "Grok should not support thinking"
+        );
     }
 
-    /// Verifies only Codex requires explicit authentication.
+    /// Verifies only Codex and Grok require explicit authentication.
     #[test]
     fn test_agent_capabilities_auth_requirements() {
-        // Only Codex currently requires explicit authentication
+        // Codex and Grok require explicit authentication for non-interactive use
         assert!(
             AgentType::Codex.capabilities().requires_auth,
             "Codex requires authentication"
+        );
+        assert!(
+            AgentType::Grok.capabilities().requires_auth,
+            "Grok requires authentication"
         );
 
         assert!(
@@ -970,6 +1067,26 @@ mod tests {
             !AgentType::MockAgent.capabilities().requires_auth,
             "MockAgent doesn't require auth"
         );
+    }
+
+    /// Verifies agents that require ACP authentication select the concrete
+    /// request shape their native ACP server accepts.
+    #[test]
+    fn test_acp_auth_method_ids() {
+        assert_eq!(
+            AgentType::Codex.acp_authenticate_method_id(),
+            Some("codex-api-key")
+        );
+        assert_eq!(AgentType::Grok.acp_authenticate_method_id(), None);
+        assert_eq!(AgentType::Grok.acp_new_session_meta(), None);
+        assert_eq!(AgentType::OpenCode.acp_authenticate_method_id(), None);
+        assert_eq!(AgentType::OpenCode.acp_new_session_meta(), None);
+        assert_eq!(AgentType::ClaudeCode.acp_authenticate_method_id(), None);
+        assert_eq!(AgentType::ClaudeCode.acp_new_session_meta(), None);
+        assert_eq!(AgentType::Goose.acp_authenticate_method_id(), None);
+        assert_eq!(AgentType::Goose.acp_new_session_meta(), None);
+        assert_eq!(AgentType::MockAgent.acp_authenticate_method_id(), None);
+        assert_eq!(AgentType::MockAgent.acp_new_session_meta(), None);
     }
 
     /// Verifies only agents that need explicit ACP model selection declare it.
@@ -994,6 +1111,7 @@ mod tests {
             AgentType::Codex,
             AgentType::ClaudeCode,
             AgentType::Goose,
+            AgentType::Grok,
             AgentType::MockAgent,
         ];
 
@@ -1016,6 +1134,7 @@ mod tests {
             AgentType::Codex,
             AgentType::ClaudeCode,
             AgentType::Goose,
+            AgentType::Grok,
             AgentType::MockAgent,
         ];
 
@@ -1031,7 +1150,24 @@ mod tests {
 
         // Count testable agents
         let testable_count = agents.iter().filter(|a| a.is_testable()).count();
-        assert_eq!(testable_count, 5, "All 5 agents should be testable");
+        assert_eq!(testable_count, 6, "All 6 agents should be testable");
+    }
+
+    /// Verifies Grok ACP launch metadata matches the Grok Build spec.
+    #[test]
+    fn test_grok_acp_launch_metadata() {
+        assert_eq!(AgentType::Grok.binary_name(), "grok");
+        assert_eq!(AgentType::Grok.binary_names(), ["grok"]);
+        assert_eq!(AgentType::Grok.acp_args(), vec!["agent", "stdio"]);
+        assert_eq!(AgentType::Grok.proxy_agent_type(), "grok");
+        assert_eq!(
+            AgentType::from(ah_domain_types::AgentSoftware::Grok),
+            AgentType::Grok
+        );
+        assert_eq!(
+            AgentSoftware::try_from(AgentType::Grok).unwrap(),
+            AgentSoftware::Grok
+        );
     }
 
     /// Verifies Goose prefers goose-local while accepting the nixpkgs goose binary.

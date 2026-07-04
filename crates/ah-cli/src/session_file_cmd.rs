@@ -9,11 +9,13 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use ah_agents::session_watchers::{
-    ClaudeCodeSessionWatcher, CodexSessionWatcher, GooseSessionWatcher, OpenCodeSessionWatcher,
-    SessionFileEvent, SessionFileWatcher, create_watcher_for_path, infer_agent_type_from_path,
+    ClaudeCodeSessionWatcher, CodexSessionWatcher, GooseSessionWatcher, GrokSessionWatcher,
+    OpenCodeSessionWatcher, SessionFileEvent, SessionFileWatcher, create_watcher_for_path,
+    infer_agent_type_from_path,
 };
 use ah_agents::{
-    ClaudeCodeSessionWriter, CodexSessionWriter, GooseSessionWriter, OpenCodeSessionWriter,
+    ClaudeCodeSessionWriter, CodexSessionWriter, GooseSessionWriter, GrokSessionWriter,
+    OpenCodeSessionWriter,
 };
 use ah_core::{
     AgentSessionWriter, AgentType, FileModificationType, ObservedEvent, ObservedEventKind,
@@ -120,6 +122,7 @@ pub enum SessionFileAgent {
     Codex,
     Goose,
     Opencode,
+    Grok,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -685,7 +688,9 @@ fn rest_session_event_to_observed_kind(event: SessionEvent) -> Option<ObservedEv
         | SessionEvent::ProxyCredentialRotated(_)
         | SessionEvent::ProxyRateLimitAbsorbed(_)
         | SessionEvent::DispatcherRestarted(_)
-        | SessionEvent::AntiHaltingResumeConfirmed(_) => None,
+        | SessionEvent::AntiHaltingResumeConfirmed(_)
+        | SessionEvent::SessionLeadershipMigrated(_)
+        | SessionEvent::AgentQuestion(_) => None,
     }
 }
 
@@ -750,6 +755,7 @@ async fn create_watcher(
             SessionFileAgent::Codex => Box::new(CodexSessionWatcher::new(path.to_path_buf())),
             SessionFileAgent::Goose => Box::new(GooseSessionWatcher::new(path.to_path_buf())),
             SessionFileAgent::Opencode => Box::new(OpenCodeSessionWatcher::new(path.to_path_buf())),
+            SessionFileAgent::Grok => Box::new(GrokSessionWatcher::new(path.to_path_buf())),
         };
         return Ok((watcher, agent));
     }
@@ -911,6 +917,7 @@ fn looks_like_session_file_for_agent(path: &Path, agent: SessionFileAgent) -> bo
         SessionFileAgent::Opencode => {
             file_name == "opencode-stable.db" || extension == "json" || extension == "db"
         }
+        SessionFileAgent::Grok => file_name == "chat_history.jsonl",
     }
 }
 
@@ -927,6 +934,7 @@ fn writer_for_agent(
         )),
         SessionFileAgent::Goose => Box::new(GooseSessionWriter::new()),
         SessionFileAgent::Opencode => Box::new(OpenCodeSessionWriter::new()),
+        SessionFileAgent::Grok => Box::new(GrokSessionWriter::new()),
     }
 }
 
@@ -1264,8 +1272,9 @@ impl SessionFileAgent {
             "codex" => Ok(Self::Codex),
             "goose" => Ok(Self::Goose),
             "opencode" => Ok(Self::Opencode),
+            "grok" => Ok(Self::Grok),
             _ => bail!(
-                "unsupported session export format `{format}`; expected claude-code, codex, opencode, or goose"
+                "unsupported session export format `{format}`; expected claude-code, codex, opencode, goose, or grok"
             ),
         }
     }
@@ -1276,6 +1285,7 @@ impl SessionFileAgent {
             SessionFileAgent::Codex => "codex",
             SessionFileAgent::Goose => "goose",
             SessionFileAgent::Opencode => "opencode",
+            SessionFileAgent::Grok => "grok",
         }
     }
 
@@ -1285,6 +1295,7 @@ impl SessionFileAgent {
             SessionFileAgent::Codex => "rollout.jsonl",
             SessionFileAgent::Goose => "jsonl",
             SessionFileAgent::Opencode => "json",
+            SessionFileAgent::Grok => "jsonl",
         }
     }
 
@@ -1294,6 +1305,7 @@ impl SessionFileAgent {
             SessionFileAgent::Codex => AgentType::Codex,
             SessionFileAgent::Goose => AgentType::Goose,
             SessionFileAgent::Opencode => AgentType::OpenCode,
+            SessionFileAgent::Grok => AgentType::Grok,
         }
     }
 
@@ -1303,6 +1315,7 @@ impl SessionFileAgent {
             AgentType::Codex => Some(SessionFileAgent::Codex),
             AgentType::Goose => Some(SessionFileAgent::Goose),
             AgentType::OpenCode => Some(SessionFileAgent::Opencode),
+            AgentType::Grok => Some(SessionFileAgent::Grok),
             AgentType::MockAgent | AgentType::Unknown(_) => None,
         }
     }

@@ -2903,6 +2903,7 @@ fn translate_create_request(params: Value) -> ServerResult<CreateTaskRequest> {
         delivery: None,
         output: ah_rest_api_contract::OutputConfig::default(),
         task_executor: None, // Uses default (native for API)
+        manager: None,
         labels,
         webhooks: Vec::new(),
         fleet: None, // ACP transport doesn't support fleet configuration yet

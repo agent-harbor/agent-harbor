@@ -181,8 +181,33 @@ export default defineConfig({
         // MockServerClient + `page.route`.
         '**/session-analytics-m4-health-chips.spec.ts',
         '**/session-analytics-m4-snapshot-reclaim.spec.ts',
+        // Agent-Question-Automation M6: the inline AGENT QUESTION activity card
+        // (blocked amber/red treatment, per-kind controls; submit → answer
+        // endpoint → Session::deliver) and inbox-on-stop routing (a session
+        // stopped on an unanswered blocking question surfaces in the
+        // Input-Required inbox blocked bucket, answerable from there). Both
+        // specs are ENV-GATED on AH_E2E_WEBUI_LIVE=1 (they need the SSR app +
+        // mock control API); the load-bearing coverage is the Vitest store
+        // tests in webui/app/src/test/__tests__/agent-question-m6-*.test.ts.
+        '**/agent-question-m6-inline-card.spec.ts',
+        '**/agent-question-m6-inbox-on-stop.spec.ts',
         '**/session-analytics-m5-navigation.spec.ts',
         '**/session-analytics-m5-context-heatmap.spec.ts',
+        // Platform-Analytics PM2: commercial (platform-only) Analytics views —
+        // per-user tokens, equivalent cost per subscription, per-user activity
+        // and concurrent sessions — rendered on the commercial platform in the
+        // global Analytics view, driven against the real SSR /analytics route
+        // with capabilities + the analytics/platform-analytics endpoints doubled
+        // via `page.route`.
+        '**/platform-analytics-pm2-commercial-views.spec.ts',
+        // Platform-Analytics PM3: per-user prompt feed — scoping the global
+        // Analytics view to a selected user renders that user's authored
+        // messages (prompts, follow-ups, feedback responses) prominently with
+        // agent activity as secondary context, each linking into its session
+        // timeline + Task Details. Driven against the real SSR /analytics route
+        // with capabilities + the analytics/platform-analytics/prompt-feed
+        // endpoints doubled via `page.route`.
+        '**/platform-analytics-pm3-prompt-feed.spec.ts',
         '**/complete-rest-m10-session-forking.spec.ts',
         '**/complete-rest-m11-binary-file-preview.spec.ts',
         '**/complete-rest-m12-time-travel-and-branch.spec.ts',

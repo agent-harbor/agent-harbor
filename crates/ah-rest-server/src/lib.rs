@@ -18,6 +18,7 @@ pub mod agentfs_snapshots;
 pub mod ahr_events;
 pub mod auth;
 pub mod auto_snapshot;
+pub mod blocking_question_bridge;
 pub mod bot_supervisor;
 pub mod channel_inbound;
 pub mod chat_rbac;
@@ -63,6 +64,14 @@ pub mod session_delivery;
 pub mod slack_inbound;
 pub mod state;
 pub mod sudo_approvals;
+/// Session-Leadership-Migration M1 — server-side `switch-os` handoff
+/// orchestration: confirm-after-flush, Dormant transition, target-executor
+/// provisioning via the durable-lease + orchestrator path, source-lease
+/// retirement, and the leadership-migration event.
+pub mod switch_os;
+/// Session-Leadership-Migration M2 — content-addressed working-tree
+/// materialization on the target executor and session continuation.
+pub mod switch_os_materialize;
 pub mod task_socket;
 pub mod tray_metrics;
 /// LR3 — pluggable hook for the `POST /api/v1/vm-sessions/launch`
@@ -76,7 +85,14 @@ pub mod whatsapp_inbound;
 pub mod zulip_inbound;
 
 pub use acp_bridge::{AcpAgentHandle, AcpAgentSpawnConfig, AcpBridge};
-pub use acp_client::{RestAcpClient, RestAcpClientConfig, SessionNotificationHandler};
+pub use acp_client::{
+    BlockingAnswer, BlockingQuestion, BlockingQuestionPark, RestAcpClient, RestAcpClientConfig,
+    SessionNotificationHandler,
+};
+pub use blocking_question_bridge::{
+    BlockingQuestionAgent, BlockingQuestionReleaseController, ParkedQuestion,
+    ParkedQuestionRegistry,
+};
 pub use config::{DeploymentMode, ServerConfig};
 pub use dependencies::{
     build_initial_channel_router_from_store, build_tenant_channel_router_from_store,

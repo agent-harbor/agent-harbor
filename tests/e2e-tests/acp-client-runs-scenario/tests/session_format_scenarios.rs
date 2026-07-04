@@ -12,11 +12,14 @@
 //!
 //! Tests skip gracefully when agent binaries are not available.
 
+use acp_client_runs_scenario::acp_harness::AcpHarnessBuilder;
 use acp_client_runs_scenario::agent_launcher::AgentLauncher;
 use acp_client_runs_scenario::agent_types::AgentType;
 use acp_client_runs_scenario::orchestrator::TestOrchestrator;
 use acp_client_runs_scenario::port_allocator::allocate_port;
+use acp_client_runs_scenario::test_harness::{TestEvent, TestHarness, TestState};
 use anyhow::Result;
+use ci_skip_tracker::{skip_if_binary_unavailable, skip_if_env_set};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tracing_subscriber::{EnvFilter, fmt::Subscriber as FmtSubscriber};
@@ -52,6 +55,89 @@ fn find_files_with_extensions(dir: &Path, extensions: &[&str]) -> Vec<PathBuf> {
         }
     }
     results
+}
+
+fn write_grok_session_format_workspace(root: &Path) -> Result<()> {
+    std::fs::create_dir_all(root.join("src"))?;
+    std::fs::write(
+        root.join("Cargo.toml"),
+        r#"[package]
+name = "text-processor"
+version = "0.3.0"
+edition = "2021"
+
+[dependencies]
+regex = "1.10"
+unicode-segmentation = "1.10"
+thiserror = "1.0"
+"#,
+    )?;
+    std::fs::write(root.join("src/main.rs"), "fn main() {}\n")?;
+    std::fs::write(
+        root.join("src/lib.rs"),
+        "//! Text processor library.\n\npub mod config;\npub mod parser;\n\npub use config::Config;\n",
+    )?;
+    std::fs::write(
+        root.join("src/config.rs"),
+        "pub struct Config { pub name: String }\nfn default_name() -> String { \"text\".to_string() }\n",
+    )?;
+    std::fs::write(
+        root.join("src/parser.rs"),
+        "pub fn trim_and_lower(input: &str) -> String { input.trim().to_lowercase() }\n\
+         pub fn extract_first_word(input: &str) -> String { input.split_whitespace().next().unwrap_or(\"\").to_string() }\n",
+    )?;
+    Ok(())
+}
+
+fn assert_text_stream_contains(events: &[TestEvent], needle: &str) {
+    let text = events.iter().fold(String::new(), |mut text, event| {
+        if let TestEvent::Text { content, .. } = event {
+            text.push_str(content);
+        }
+        text
+    });
+
+    assert!(
+        text.contains(needle),
+        "expected assembled text stream containing {needle:?}; text: {text:?}; events: {events:#?}"
+    );
+}
+
+fn assert_tool_execution(events: &[TestEvent], expected_tool: &str) {
+    let execution_id = events.iter().find_map(|event| match event {
+        TestEvent::ToolUse {
+            name, execution_id, ..
+        } if name == expected_tool => Some(execution_id.as_str()),
+        _ => None,
+    });
+
+    let Some(execution_id) = execution_id else {
+        panic!("expected ToolUse event for {expected_tool:?}; events: {events:#?}");
+    };
+
+    assert!(
+        events.iter().any(|event| {
+            matches!(event, TestEvent::ToolResult { execution_id: result_id, .. } if result_id == execution_id)
+        }),
+        "expected ToolResult event for {expected_tool:?} execution {execution_id:?}; events: {events:#?}"
+    );
+}
+
+fn assert_tool_executions(events: &[TestEvent], expected_tools: &[&str]) {
+    for expected_tool in expected_tools {
+        assert_tool_execution(events, expected_tool);
+    }
+
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            TestEvent::Status {
+                state: TestState::Completed,
+                ..
+            }
+        )),
+        "expected completed status event after Grok tool executions; events: {events:#?}"
+    );
 }
 
 // ============================================================================
@@ -346,5 +432,85 @@ async fn session_format_opencode_all_events() -> Result<()> {
     }
     orchestrator.cleanup().await?;
 
+    Ok(())
+}
+
+// ============================================================================
+// Session Format: Grok All Events
+// ============================================================================
+
+/// E2E test driving Grok through its comprehensive single-role scenario.
+///
+/// Uses the ACP harness so the test client observes the full Grok event stream
+/// and tool execution contract without depending on native shell commands in a
+/// temporary fixture project to perform real compilation.
+#[tokio::test(flavor = "multi_thread")]
+async fn session_format_grok_all_events() -> Result<()> {
+    init();
+    tracing::info!("Test: session_format_grok_all_events");
+
+    skip_if_env_set!(
+        "AH_TEST_GROK_INCOMPATIBLE",
+        "Grok binary is incompatible with this host (runner pre-flight)"
+    );
+    skip_if_binary_unavailable!("llm-api-proxy", "E2E tests require llm-api-proxy");
+    skip_if_binary_unavailable!("grok", "Grok session-format scenario requires grok binary");
+
+    let scenario_path = scenarios_dir().join("session_format/grok_all_events.yaml");
+    assert!(
+        scenario_path.exists(),
+        "Session format scenario file not found: grok_all_events.yaml"
+    );
+
+    let temp_dir = tempfile::tempdir()?;
+    let prepared = AcpHarnessBuilder::new()
+        .agent_type(AgentType::Grok)
+        .scenario_path(scenario_path)
+        .working_dir(temp_dir.path().to_path_buf())
+        .timeout(Duration::from_secs(180))
+        .prepare()
+        .await?;
+    write_grok_session_format_workspace(prepared.working_dir())?;
+    assert!(
+        prepared.working_dir().join("src").is_dir(),
+        "Grok fixture workspace must be seeded into the spawned agent cwd"
+    );
+
+    let local = tokio::task::LocalSet::new();
+    let events = local
+        .run_until(async move {
+            let mut harness = prepared.connect().await?;
+            let prompt = "Create a string helpers module for the project. Read the existing \
+                config, search for related patterns, list the source files, then create and \
+                refine the module. Run tests to verify everything works.";
+            let events = match harness.send_prompt(prompt).await {
+                Ok(events) => events,
+                Err(error) => {
+                    harness.cleanup().await.ok();
+                    return Err(error);
+                }
+            };
+            harness.cleanup().await?;
+            Ok::<Vec<TestEvent>, anyhow::Error>(events)
+        })
+        .await?;
+
+    assert_text_stream_contains(&events, "string helpers module is complete");
+    assert_tool_executions(
+        &events,
+        &[
+            "list_dir",
+            "read_file",
+            "grep",
+            "write",
+            "search_replace",
+            "run_terminal_command",
+        ],
+    );
+
+    tracing::info!(
+        "Grok all-events session-format scenario completed with {} events",
+        events.len()
+    );
     Ok(())
 }

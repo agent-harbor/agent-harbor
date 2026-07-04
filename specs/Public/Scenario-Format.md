@@ -671,6 +671,23 @@ Execution model: the `AcpScenarioPlaybackAgent` (`mock-agent`) plays the **agent
       - `free_form` → `{ text: "…" }` (non-empty; no choice/confirm fields).
       - `single_choice`/`multi_choice` → exactly one of `{ optionIds: [...] }` or `{ optionLabels: [...] }` (always a list; `single_choice` selects exactly one; every selected id/label must exist among `options`).
       - `confirmation` → `{ confirm: true|false }` (no text/choice fields).
+
+  > **Contract timeline event.** A synchronous, blocking `agentQuestion` is a
+  > first-class category (distinct from an async feedback request): it parks the
+  > session and is released only by delivering an answer via
+  > [`Session::deliver`](Session-Lifecycle.md). In production, the park emits the
+  > recorded contract event `SessionEvent::AgentQuestion`
+  > (`crates/ah-rest-api-contract`) alongside `SessionEvent::SessionAwaitingInput`
+  > (correlated by the same request id). The event carries the originating
+  > request id, the question `kind` (`free_form` | `single_choice` |
+  > `multi_choice` | `confirmation`), the `prompt`, and the `options` — mirroring
+  > the `agentQuestion` fields above. This is the timeline event the inline
+  > human-answer card (WebUI/TUI) renders and the analytics key off (an answered
+  > blocking question resumes the session and, when the deliverer is the Manager,
+  > is counted as a `manager_resume` prevented halt). See
+  > [Agent Question Automation](Agent-Question-Automation.md)
+  > §"Synchronous Blocking Questions vs. Async Feedback Requests".
+
 - `merge`: Event indicating that this scenario session should be merged into
   the session list upon completion. When present, the scenario session will be
   marked as completed but remain visible in session listings. When omitted,

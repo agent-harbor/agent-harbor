@@ -4,7 +4,7 @@ This document explains how third-party coding agents integrate with Agent Harbor
 
 ## Overview
 
-Agent Harbor supports multiple third-party coding agents (Claude Code, Codex, Goose, Gemini CLI, Cursor CLI, etc.). Each agent has different capabilities, output formats, and session file structures. Agent Harbor provides a unified abstraction layer that:
+Agent Harbor supports multiple third-party coding agents (Claude Code, Codex, Goose, Gemini CLI, Cursor CLI, Grok Build, etc.). Each agent has different capabilities, output formats, and session file structures. Agent Harbor provides a unified abstraction layer that:
 
 1. **Launches agents** with configured credentials, working directories, and MCP servers
 2. **Captures events** (tool executions, agent messages, file modifications)
@@ -42,7 +42,12 @@ Agent Harbor supports two fundamentally different execution modes, depending on 
 **Agents supporting ACP:**
 
 - `mock-agent` (test agent)
-- Any agent with ACP adapter
+- Claude Code
+- Codex (OpenAI CLI)
+- Goose
+- OpenCode
+- Grok Build (`grok agent stdio`)
+- Any external agent with an ACP adapter
 
 **Advantages:**
 
@@ -97,8 +102,10 @@ Agent Harbor supports two fundamentally different execution modes, depending on 
 - Claude Code
 - Codex (OpenAI CLI)
 - Goose
+- OpenCode
 - Gemini CLI
 - Cursor CLI
+- Grok Build
 - And others...
 
 **Challenges:**
@@ -107,6 +114,16 @@ Agent Harbor supports two fundamentally different execution modes, depending on 
 - Output formats vary by agent and version
 - Need agent-specific matchers to parse messages
 - Session file formats and locations differ by agent
+
+### Execution Mode Matrix
+
+| Agent       | Primary Automated Mode | Native TUI Capture | ACP Launch Command | Notes                                                                |
+| ----------- | ---------------------- | ------------------ | ------------------ | -------------------------------------------------------------------- |
+| Claude Code | Native TUI / ACP       | Yes                | Claude ACP wrapper | Hooks can provide authoritative snapshot points                      |
+| Codex       | Native TUI / ACP       | Yes                | Codex ACP wrapper  | Rollout JSONL watcher plus OpenAI-compatible request capture         |
+| Goose       | ACP                    | Yes                | `goose acp`        | JSONL session watcher remains available for native-session agreement |
+| OpenCode    | ACP                    | Yes                | `opencode acp`     | Multi-file session store and output matcher support native harnesses |
+| Grok Build  | ACP first              | Yes                | `grok agent stdio` | Native TUI uses Grok output matcher and `chat_history.jsonl` watcher |
 
 ## Event Capture Pipeline (Native TUI Mode)
 
@@ -124,6 +141,8 @@ Agent Harbor supports two fundamentally different execution modes, depending on 
 │  │   claude_code.rs - ClaudeCodeOutputMatcher                       │  │
 │  │   codex.rs       - CodexOutputMatcher                            │  │
 │  │   goose.rs       - GooseOutputMatcher                            │  │
+│  │   opencode.rs    - OpenCodeOutputMatcher                         │  │
+│  │   grok.rs        - GrokOutputMatcher                              │  │
 │  └──────────────────────────────────────────────────────────────────┘  │
 │                                                                         │
 │  ┌──────────────────────────────────────────────────────────────────┐  │
@@ -132,6 +151,8 @@ Agent Harbor supports two fundamentally different execution modes, depending on 
 │  │   claude_code.rs - ClaudeCodeSessionWatcher                      │  │
 │  │   codex.rs       - CodexSessionWatcher                           │  │
 │  │   goose.rs       - GooseSessionWatcher                           │  │
+│  │   opencode.rs    - OpenCodeSessionWatcher                        │  │
+│  │   grok.rs        - GrokSessionWatcher                             │  │
 │  └──────────────────────────────────────────────────────────────────┘  │
 │                                                                         │
 │  ┌──────────────────────────────────────────────────────────────────┐  │
@@ -170,11 +191,13 @@ pub trait AgentOutputMatcher: Send + Sync {
 <!-- markdownlint-disable MD060 -->
 <!-- Table uses Unicode symbols which confuse column alignment calculation -->
 
-| Agent       | Message Indicator                   | Tool Output Indicator                |
-| ----------- | ----------------------------------- | ------------------------------------ |
-| Claude Code | Activity indicator: `⏺`            | Prefixes: `✦`, `✓`, `✗`, indentation |
-| Codex       | Lines between `shell>` prompts      | Lines after prompts                  |
-| Goose       | Lines outside `developer__*` blocks | Indented tool output                 |
+| Agent       | Message Indicator                        | Tool Output Indicator                      |
+| ----------- | ---------------------------------------- | ------------------------------------------ |
+| Claude Code | Activity indicator: `⏺`                 | Prefixes: `✦`, `✓`, `✗`, indentation       |
+| Codex       | Lines between `shell>` prompts           | Lines after prompts                        |
+| Goose       | Lines outside `developer__*` blocks      | Indented tool output                       |
+| OpenCode    | Conversational lines outside tool blocks | Tool cards and indented result blocks      |
+| Grok Build  | Plain assistant text outside TUI chrome  | `◆` tool cards and `┃` detail/output lines |
 
 <!-- markdownlint-enable MD060 -->
 
@@ -202,11 +225,13 @@ Events are received via the channel returned by `start()`, not by calling a `nex
 
 **Session file locations:**
 
-| Agent       | Session File Pattern                                      |
-| ----------- | --------------------------------------------------------- |
-| Claude Code | `~/.claude/projects/<encoded-path>/<session-id>.jsonl`    |
-| Codex       | `~/.codex/sessions/YYYY/MM/DD/<session-id>.rollout.jsonl` |
-| Goose       | `~/.local/share/goose/sessions/YYYYMMDD_HHMMSS.jsonl`     |
+| Agent       | Session File Pattern                                               |
+| ----------- | ------------------------------------------------------------------ |
+| Claude Code | `~/.claude/projects/<encoded-path>/<session-id>.jsonl`             |
+| Codex       | `~/.codex/sessions/YYYY/MM/DD/<session-id>.rollout.jsonl`          |
+| Goose       | `~/.local/share/goose/sessions/YYYYMMDD_HHMMSS.jsonl`              |
+| OpenCode    | OpenCode data directory session JSON files                         |
+| Grok Build  | `~/.grok/sessions/<encoded-cwd>/<session-uuid>/chat_history.jsonl` |
 
 ### Event Types (SessionEntryType)
 

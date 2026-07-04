@@ -1982,6 +1982,65 @@ mod viewmodel_tests {
         );
     }
 
+    /// When only non-core agents are available, Grok Build should outrank
+    /// unprioritized catalog entries.
+    #[test]
+    fn catalog_load_auto_selects_grok_before_unprioritized_agents() {
+        let (mut log, log_path) = create_viewmodel_test_log("auto_select_grok");
+        let settings = ah_tui::settings::Settings::default();
+        let (mut vm, _rx) = create_test_view_model_with_settings(settings);
+
+        let amp_agent = AgentChoice {
+            agent: AgentSoftwareBuild {
+                software: AgentSoftware::Amp,
+                version: "latest".to_string(),
+            },
+            model: "amp".to_string(),
+            count: 1,
+            settings: std::collections::HashMap::new(),
+            display_name: Some("Amp Code".to_string()),
+            acp_stdio_launch_command: None,
+        };
+        let grok_agent = AgentChoice {
+            agent: AgentSoftwareBuild {
+                software: AgentSoftware::Grok,
+                version: "latest".to_string(),
+            },
+            model: "grok-build".to_string(),
+            count: 1,
+            settings: std::collections::HashMap::new(),
+            display_name: Some("Grok Build".to_string()),
+            acp_stdio_launch_command: None,
+        };
+
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        vm.agents_receiver = Some(rx);
+        vm.loading_models = true;
+        tx.send(vec![amp_agent, grok_agent]).unwrap();
+
+        vm.check_background_loading();
+
+        writeln!(
+            log,
+            "selected_agents after catalog load: {:?}",
+            vm.draft_cards[0].selected_agents
+        )
+        .unwrap();
+
+        assert_eq!(
+            vm.draft_cards[0].selected_agents.len(),
+            1,
+            "Exactly one agent must be auto-selected. Log: {}",
+            log_path.display()
+        );
+        assert_eq!(
+            vm.draft_cards[0].selected_agents[0].agent.software,
+            AgentSoftware::Grok,
+            "Grok Build must be auto-selected before unprioritized agents. Log: {}",
+            log_path.display()
+        );
+    }
+
     /// When `default_agents` is explicitly configured (even if empty Vec),
     /// auto-selection must NOT override the user's choice.
     #[test]

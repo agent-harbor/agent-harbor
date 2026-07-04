@@ -1898,17 +1898,24 @@ impl LlmApiProxy {
         // are accumulated here so model-wait vs proxy-wait is derivable
         // downstream (Session-Analytics M0 agent-wait-time capture).
         let mut wait_timing = RequestWaitTiming::default();
-        let response = if session_config.as_ref().is_some_and(|config| config.auto_switch_enabled) {
-            self.send_provider_request_with_credential_switching(
-                api_key.as_deref(),
-                &provider,
-                converted_request,
-                &mut wait_timing,
-            )
-            .await?
-        } else {
-            self.send_provider_request(&provider, converted_request).await?
-        };
+        // Track the credentials account that actually served the request so PM1
+        // per-subscription attribution is per-request (reflecting any mid-request
+        // switch). Only the auto-switch path resolves an account.
+        let (response, serving_credential_account) =
+            if session_config.as_ref().is_some_and(|config| config.auto_switch_enabled) {
+                self.send_provider_request_with_credential_switching(
+                    api_key.as_deref(),
+                    &provider,
+                    converted_request,
+                    &mut wait_timing,
+                )
+                .await?
+            } else {
+                (
+                    self.send_provider_request(&provider, converted_request).await?,
+                    None,
+                )
+            };
 
         // Surface the structured proxy-wait so it is captured (not discarded to
         // logs, the prior behavior). The metrics collector is the proxy-side
@@ -1916,7 +1923,10 @@ impl LlmApiProxy {
         self.metrics.record_request_wait(request, &wait_timing).await;
 
         // Convert response back to client's expected format
-        let final_response = self.convert_response_for_client(response, request).await?;
+        let mut final_response = self.convert_response_for_client(response, request).await?;
+        // Stamp the serving account onto the response so the capture layer can
+        // emit it on the `LlmApiCallData` (Platform-Analytics PM1).
+        final_response.serving_credential_account = serving_credential_account;
 
         Ok(final_response)
     }
@@ -1981,12 +1991,12 @@ impl LlmApiProxy {
                     && request.streaming
                     && matches!(request.client_format, ApiFormat::OpenAI)
                 {
-                    return Ok(ProxyResponse {
+                    return Ok(ProxyResponse::with_defaults(
                         status,
-                        payload: serde_json::Value::Null,
-                        headers: HashMap::new(),
-                        sse_data: Some(body_text),
-                    });
+                        serde_json::Value::Null,
+                        HashMap::new(),
+                        Some(body_text),
+                    ));
                 }
 
                 let body: serde_json::Value =
@@ -2003,12 +2013,12 @@ impl LlmApiProxy {
                 let (payload, sse_data) =
                     self.convert_response_for_backend_client(body, request)?;
 
-                Ok(ProxyResponse {
+                Ok(ProxyResponse::with_defaults(
                     status,
                     payload,
-                    headers: HashMap::new(),
+                    HashMap::new(),
                     sse_data,
-                })
+                ))
             }
             Err(e) => {
                 backend.circuit_breaker().record_outcome(false);
@@ -2297,15 +2307,20 @@ impl LlmApiProxy {
         })
     }
 
+    /// Send the request, transparently switching credentials on account/quota
+    /// faults. Returns the response paired with the credentials account that
+    /// ACTUALLY served the successful response (Platform-Analytics PM1) — this
+    /// reflects any mid-request switch, so downstream token attribution is
+    /// per-request rather than per-session.
     async fn send_provider_request_with_credential_switching(
         &self,
         api_key: Option<&str>,
         provider: &ProviderInfo,
         request: serde_json::Value,
         timing: &mut RequestWaitTiming,
-    ) -> Result<ProviderResponse> {
+    ) -> Result<(ProviderResponse, Option<String>)> {
         let Some(api_key) = api_key else {
-            return self.send_provider_request(provider, request).await;
+            return Ok((self.send_provider_request(provider, request).await?, None));
         };
 
         let mut active_provider = provider.clone();
@@ -2320,7 +2335,9 @@ impl LlmApiProxy {
 
         loop {
             let error = match self.send_provider_request(&active_provider, request.clone()).await {
-                Ok(response) => return Ok(response),
+                // The account currently active is the one that served this
+                // successful response (including after any prior switch below).
+                Ok(response) => return Ok((response, Some(active_account))),
                 Err(error) => error,
             };
 
@@ -2661,21 +2678,21 @@ impl LlmApiProxy {
             ApiFormat::Anthropic => {
                 // For demonstration, return OpenRouter response as-is
                 // In practice, this would need conversion back to Anthropic format
-                Ok(ProxyResponse {
-                    status: response.status,
-                    payload: response.body,
-                    headers: response.headers,
-                    sse_data: response.sse_data,
-                })
+                Ok(ProxyResponse::with_defaults(
+                    response.status,
+                    response.body,
+                    response.headers,
+                    response.sse_data,
+                ))
             }
             ApiFormat::OpenAI | ApiFormat::OpenAIResponses => {
                 // Client expects OpenAI format, provider should return OpenAI format
-                Ok(ProxyResponse {
-                    status: response.status,
-                    payload: response.body,
-                    headers: response.headers,
-                    sse_data: response.sse_data,
-                })
+                Ok(ProxyResponse::with_defaults(
+                    response.status,
+                    response.body,
+                    response.headers,
+                    response.sse_data,
+                ))
             }
         }
     }
@@ -2713,7 +2730,12 @@ impl LlmApiProxy {
         let config = self.config.read().await;
         let default_provider = &config.routing.default_provider;
 
-        let models = if let Some(provider) = config.providers.get(default_provider) {
+        let models = if config.scenario.agent_type.as_deref() == Some("grok") {
+            vec![
+                "grok-build".to_string(),
+                "grok-composer-2.5-fast".to_string(),
+            ]
+        } else if let Some(provider) = config.providers.get(default_provider) {
             if !provider.models.is_empty() {
                 provider.models.clone()
             } else {
@@ -2726,17 +2748,17 @@ impl LlmApiProxy {
         let model_objects: Vec<serde_json::Value> =
             models.iter().map(|m| Self::build_model_info(m)).collect();
 
-        Ok(ProxyResponse {
-            status: 200,
-            payload: serde_json::json!({
+        Ok(ProxyResponse::with_defaults(
+            200,
+            serde_json::json!({
                 "object": "list",
                 // Standard OpenAI format uses "data"; Codex v0.118+ expects "models".
                 "data": model_objects,
                 "models": model_objects
             }),
-            headers: HashMap::new(),
-            sse_data: None,
-        })
+            HashMap::new(),
+            None,
+        ))
     }
 
     /// Build a model info object compatible with the Codex `ModelInfo` struct.
@@ -2803,16 +2825,16 @@ impl LlmApiProxy {
                     model_count = model_objects.len(),
                     "Serving /v1/models from local backend registry"
                 );
-                return Ok(ProxyResponse {
-                    status: 200,
-                    payload: serde_json::json!({
+                return Ok(ProxyResponse::with_defaults(
+                    200,
+                    serde_json::json!({
                         "object": "list",
                         "data": model_objects,
                         "models": model_objects,
                     }),
-                    headers: HashMap::new(),
-                    sse_data: None,
-                });
+                    HashMap::new(),
+                    None,
+                ));
             }
 
             warn!(
@@ -2923,12 +2945,12 @@ impl LlmApiProxy {
             });
         }
 
-        Ok(ProxyResponse {
-            status: status.as_u16(),
-            payload: serde_json::from_str(&body)?,
-            headers: captured_headers,
-            sse_data: None,
-        })
+        Ok(ProxyResponse::with_defaults(
+            status.as_u16(),
+            serde_json::from_str(&body)?,
+            captured_headers,
+            None,
+        ))
     }
 
     /// Get current configuration
@@ -2991,6 +3013,34 @@ pub struct ProxyResponse {
     pub headers: std::collections::HashMap<String, String>,
     /// SSE data for streaming responses (optional)
     pub sse_data: Option<String>,
+    /// The credentials account the proxy actually served this request with
+    /// (Platform-Analytics PM1). Reflects any mid-request credential switch that
+    /// the auto-switch path performed, so downstream attribution is per-request.
+    /// `None` on paths that do not resolve an account (local backends,
+    /// no-auto-switch sessions). Defaults to `None` via
+    /// [`ProxyResponse::with_defaults`].
+    pub serving_credential_account: Option<String>,
+}
+
+impl ProxyResponse {
+    /// Build a [`ProxyResponse`] with no attributed serving credentials account
+    /// (the common case for paths that do not track credential switching). PM1
+    /// added [`ProxyResponse::serving_credential_account`]; this constructor
+    /// keeps the many existing call sites terse and consistent.
+    pub fn with_defaults(
+        status: u16,
+        payload: serde_json::Value,
+        headers: std::collections::HashMap<String, String>,
+        sse_data: Option<String>,
+    ) -> Self {
+        Self {
+            status,
+            payload,
+            headers,
+            sse_data,
+            serving_credential_account: None,
+        }
+    }
 }
 
 /// Provider information
@@ -3318,10 +3368,26 @@ pub fn has_more_credentials(session_config: &SessionConfig, provider_name: &str)
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::ProxyConfig;
 
     // =========================================================================
     // M9 Verification: Error Classification Tests
     // =========================================================================
+
+    #[tokio::test]
+    async fn scenario_models_include_grok_models_for_grok_agent() {
+        let mut config = ProxyConfig::default();
+        config.scenario.enabled = true;
+        config.scenario.agent_type = Some("grok".to_string());
+        let proxy = LlmApiProxy::new(config).await.expect("proxy");
+
+        let response = proxy.list_models_scenario().await.expect("models");
+        let data = response.payload["data"].as_array().expect("data array");
+        let ids: Vec<_> = data.iter().filter_map(|model| model["id"].as_str()).collect();
+
+        assert!(ids.contains(&"grok-build"));
+        assert!(ids.contains(&"grok-composer-2.5-fast"));
+    }
 
     /// Test: 401 is classified as credential error.
     #[test]

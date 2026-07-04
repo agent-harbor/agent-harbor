@@ -21,6 +21,7 @@
 //! - `crush` - Crush agent
 //! - `groq` - Groq Code CLI agent
 //! - `amp` - Amp agent
+//! - `grok-build` - Grok Build CLI agent
 //! - `windsurf` - Windsurf agent
 //!
 //! # Sandbox Enforcement
@@ -116,6 +117,13 @@ pub mod goose;
 // OpenCode session writer
 pub mod opencode_session;
 
+// Grok Build session writer
+#[cfg(feature = "grok-build")]
+pub mod grok_session;
+
+// Production SessionForker writer registration
+pub mod session_writer_registry;
+
 // Public re-exports
 pub mod acp_pool;
 pub mod acp_running_agent;
@@ -186,6 +194,9 @@ pub mod opencode;
 #[cfg(feature = "qwen")]
 pub mod qwen;
 
+#[cfg(feature = "grok-build")]
+pub mod grok;
+
 // Common types module
 pub mod common;
 
@@ -215,6 +226,15 @@ pub use opencode_session::{
     OpenCodeFunction, OpenCodeMessage, OpenCodeMetadata, OpenCodeSession, OpenCodeSessionWriter,
     OpenCodeToolCall,
 };
+
+// Re-export Grok session writer
+#[cfg(feature = "grok-build")]
+pub use grok_session::{
+    GrokChatEntry, GrokContentBlock, GrokReasoningSummary, GrokSessionWriter, GrokToolCall,
+    validate_grok_session_structure,
+};
+
+pub use session_writer_registry::{production_session_forker, register_production_session_writers};
 pub use task_manager_sink::TaskManagerSink;
 pub use tui_session::{TuiAcpSession, TuiSessionConfig};
 
@@ -316,6 +336,11 @@ pub fn amp() -> amp::AmpAgent {
     amp::AmpAgent::new()
 }
 
+#[cfg(feature = "grok-build")]
+pub fn grok() -> grok::GrokAgent {
+    grok::GrokAgent::new()
+}
+
 /// Get an agent executor by name
 ///
 /// This function returns a boxed trait object for the requested agent.
@@ -360,6 +385,9 @@ pub fn agent_by_name(name: &str) -> Option<Box<dyn AgentExecutor>> {
 
         #[cfg(feature = "amp")]
         "amp" => Some(Box::new(amp::AmpAgent::new())),
+
+        #[cfg(feature = "grok-build")]
+        "grok" => Some(Box::new(grok::GrokAgent::new())),
 
         _ => None,
     }
@@ -407,6 +435,9 @@ pub fn available_agents() -> Vec<&'static str> {
         #[cfg(feature = "amp")]
         agents.push("amp");
 
+        #[cfg(feature = "grok-build")]
+        agents.push("grok");
+
         #[cfg(feature = "windsurf")]
         agents.push("windsurf");
 
@@ -438,6 +469,23 @@ mod tests {
 
         #[cfg(feature = "goose")]
         assert!(agents.contains(&"goose"));
+
+        #[cfg(feature = "grok-build")]
+        assert!(agents.contains(&"grok"));
+    }
+
+    /// Verifies Grok is exposed by the public agent registry when compiled in.
+    #[cfg(feature = "grok-build")]
+    #[test]
+    fn test_available_agents_includes_grok() {
+        let agents = available_agents();
+        assert!(
+            agents.contains(&"grok"),
+            "available_agents() must include Grok Build when the grok-build feature is enabled"
+        );
+
+        let agent = agent_by_name("grok").expect("agent_by_name(\"grok\") should resolve");
+        assert_eq!(agent.name(), "grok");
     }
 
     /// Verifies claude() returns agent with correct name.
@@ -589,5 +637,22 @@ mod tests {
         let agent = agent_by_name("amp");
         assert!(agent.is_some());
         assert_eq!(agent.unwrap().name(), "amp");
+    }
+
+    /// Verifies grok() returns agent with correct name.
+    #[cfg(feature = "grok-build")]
+    #[test]
+    fn test_grok_constructor() {
+        let agent = grok();
+        assert_eq!(agent.name(), "grok");
+    }
+
+    /// Verifies agent_by_name("grok") returns Grok agent.
+    #[cfg(feature = "grok-build")]
+    #[test]
+    fn test_agent_by_name_grok() {
+        let agent = agent_by_name("grok");
+        assert!(agent.is_some());
+        assert_eq!(agent.unwrap().name(), "grok");
     }
 }

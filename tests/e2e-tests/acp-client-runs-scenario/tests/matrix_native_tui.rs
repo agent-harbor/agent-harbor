@@ -31,6 +31,8 @@
 use acp_client_runs_scenario::agent_types::AgentType;
 use acp_client_runs_scenario::native_tui_harness::NativeTuiHarnessBuilder;
 use acp_client_runs_scenario::test_harness::{TestEvent, TestHarness};
+use ah_agents::session_watchers::create_watcher_for_path;
+use ah_core::observed_events::AgentType as CoreAgentType;
 use anyhow::Result;
 use ci_skip_tracker::{skip, skip_if_binary_unavailable, skip_if_env_set, skip_if_path_missing};
 use std::path::PathBuf;
@@ -68,6 +70,28 @@ fn scenarios_dir() -> PathBuf {
 /// Check if an agent binary is available in PATH
 fn is_agent_available(agent_type: AgentType) -> bool {
     which::which(agent_type.binary_name()).is_ok()
+}
+
+fn native_tui_agents() -> [AgentType; 5] {
+    [
+        AgentType::OpenCode,
+        AgentType::Codex,
+        AgentType::ClaudeCode,
+        AgentType::Goose,
+        AgentType::Grok,
+    ]
+}
+
+fn assert_text_event_contains(events: &[TestEvent], needle: &str, source: &str) {
+    assert!(
+        events.iter().any(|event| {
+            matches!(
+                event,
+                TestEvent::Text { content, .. } if content.contains(needle)
+            )
+        }),
+        "{source} did not contain expected text {needle:?}; events: {events:#?}"
+    );
 }
 
 // =============================================================================
@@ -160,6 +184,116 @@ async fn test_native_tui_simple_scenario() -> Result<()> {
     harness.cleanup().await?;
 
     info!("Test completed successfully");
+    Ok(())
+}
+
+/// M12 acceptance: Native TUI harness captures Grok session events for
+/// simple_text_short and the Grok output matcher sees the same assistant text.
+#[tokio::test(flavor = "multi_thread")]
+async fn matrix_native_tui_simple_text() -> Result<()> {
+    init_logging();
+    info!("Test: matrix_native_tui_simple_text");
+
+    if !cfg!(unix) {
+        skip!("PTY support requires Unix-like platform");
+    }
+
+    skip_if_env_set!(
+        "AH_TEST_GROK_INCOMPATIBLE",
+        "Grok binary is incompatible with this host (runner pre-flight)"
+    );
+    skip_if_binary_unavailable!("llm-api-proxy", "E2E tests require llm-api-proxy");
+    skip_if_binary_unavailable!("grok", "Grok Native TUI test requires grok binary");
+
+    let scenario_path = scenarios_dir().join("basic").join("simple_text_short.yaml");
+    skip_if_path_missing!(&scenario_path, "Test scenario file not found");
+
+    let temp_dir = TempDir::new()?;
+    let mut harness = NativeTuiHarnessBuilder::new(scenario_path)
+        .agent_type(AgentType::Grok)
+        .working_dir(temp_dir.path().to_path_buf())
+        .timeout(Duration::from_secs(90))
+        .idle_timeout(Duration::from_secs(8))
+        .capture_terminal_output(true)
+        .build()
+        .await?;
+
+    let events = match harness.send_prompt("What is 2+2?").await {
+        Ok(events) => events,
+        Err(error) => {
+            harness.cleanup().await.ok();
+            return Err(error);
+        }
+    };
+
+    let output_events = harness.get_output_matcher_events();
+    let captured_output = harness.get_captured_output();
+    harness.cleanup().await?;
+
+    assert!(
+        !events.is_empty(),
+        "Grok NativeTuiHarness returned no session watcher events"
+    );
+    assert_text_event_contains(&events, "The answer is 4.", "Grok session watcher");
+
+    assert!(
+        !captured_output.is_empty(),
+        "Grok NativeTuiHarness captured no terminal output"
+    );
+    assert!(
+        !output_events.is_empty(),
+        "Grok output matcher produced no events from captured output: {captured_output:#?}"
+    );
+    assert_text_event_contains(&output_events, "The answer is 4.", "Grok output matcher");
+
+    info!("Grok Native TUI simple_text_short captured session and output matcher events");
+    Ok(())
+}
+
+/// M12 acceptance: NativeTuiHarness can be instantiated for Grok when the
+/// binary is available and the Grok chat_history watcher is registered.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_native_tui_harness_grok_creation() -> Result<()> {
+    init_logging();
+    info!("Test: test_native_tui_harness_grok_creation");
+
+    skip_if_env_set!(
+        "AH_TEST_GROK_INCOMPATIBLE",
+        "Grok binary is incompatible with this host (runner pre-flight)"
+    );
+    skip_if_binary_unavailable!("grok", "Grok Native TUI test requires grok binary");
+
+    let scenario_path = scenarios_dir().join("basic").join("simple_text_short.yaml");
+    skip_if_path_missing!(&scenario_path, "Test scenario file not found");
+
+    let temp_dir = TempDir::new()?;
+    let harness = NativeTuiHarnessBuilder::new(scenario_path)
+        .agent_type(AgentType::Grok)
+        .working_dir(temp_dir.path().to_path_buf())
+        .timeout(Duration::from_secs(10))
+        .capture_terminal_output(true)
+        .build()
+        .await?;
+
+    assert!(harness.is_output_capture_enabled());
+
+    let watcher_path = temp_dir
+        .path()
+        .join(".grok/sessions/%2Ftmp%2Fgrok-native-tui-test/00000000-0000-7000-8000-000000000000/chat_history.jsonl");
+    std::fs::create_dir_all(watcher_path.parent().expect("watcher path parent"))?;
+    std::fs::write(
+        &watcher_path,
+        "{\"type\":\"system\",\"content\":\"test\"}\n",
+    )?;
+
+    let (_watcher, agent_type) = create_watcher_for_path(&watcher_path).await?;
+    assert_eq!(
+        agent_type,
+        CoreAgentType::Grok,
+        "chat_history.jsonl under .grok/sessions must instantiate Grok watcher"
+    );
+
+    info!("Grok NativeTuiHarness creation and watcher registration verified");
     Ok(())
 }
 
@@ -311,12 +445,7 @@ async fn test_native_tui_multi_agent() -> Result<()> {
     skip_if_path_missing!(&scenario_path, "Test scenario file not found");
 
     // Test each available agent type (excluding MockAgent which doesn't support native TUI)
-    let agent_types = [
-        AgentType::OpenCode,
-        AgentType::Codex,
-        AgentType::ClaudeCode,
-        AgentType::Goose,
-    ];
+    let agent_types = native_tui_agents();
 
     let mut tested_count = 0;
     let mut skipped_count = 0;
@@ -446,16 +575,15 @@ mod tests {
     fn test_mock_agent_excluded_from_native_tui() {
         // MockAgent doesn't support native TUI mode, so it should not be tested
         // in the native TUI matrix tests. This test documents that expectation.
-        let native_tui_agents = [
-            AgentType::OpenCode,
-            AgentType::Codex,
-            AgentType::ClaudeCode,
-            AgentType::Goose,
-        ];
+        let native_tui_agents = native_tui_agents();
 
         assert!(
             !native_tui_agents.contains(&AgentType::MockAgent),
             "MockAgent should not be in the native TUI test list"
+        );
+        assert!(
+            native_tui_agents.contains(&AgentType::Grok),
+            "Grok should be in the native TUI test list"
         );
     }
 
@@ -463,12 +591,7 @@ mod tests {
     #[test]
     fn test_native_tui_agents_require_proxy() {
         // All native TUI agents need the LLM API Proxy for scenario playback
-        let native_tui_agents = [
-            AgentType::OpenCode,
-            AgentType::Codex,
-            AgentType::ClaudeCode,
-            AgentType::Goose,
-        ];
+        let native_tui_agents = native_tui_agents();
 
         for agent in native_tui_agents {
             assert!(

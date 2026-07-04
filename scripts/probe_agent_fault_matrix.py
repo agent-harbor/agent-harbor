@@ -19,6 +19,10 @@ import probe_agent_credential_reload as reload_probe
 
 DEFAULT_FAULT_STATUSES = (429, 500, 505)
 
+AGENT_INFERENCE_PATHS = {
+    "grok": ["/v1/responses", "/v1/chat/completions"],
+}
+
 
 def tail(value: str, limit: int = 4000) -> str:
     if len(value) <= limit:
@@ -212,6 +216,9 @@ def main() -> int:
 
     output = {
         "agents": agents,
+        "inference_paths": {
+            agent: AGENT_INFERENCE_PATHS.get(agent, []) for agent in agents
+        },
         "fault_profiles": fault_profiles,
         "fault_statuses": (
             fault_statuses if status_source != "profile-default" else "profile-default"

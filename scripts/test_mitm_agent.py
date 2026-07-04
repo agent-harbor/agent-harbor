@@ -114,7 +114,18 @@ AGENTS: dict[str, AgentSpec] = {
         ca_envs=("node",),
         redirector="node",
     ),
+    "grok": AgentSpec(
+        name="grok",
+        binaries=("grok",),
+        ah_command="grok",
+        default_host="cli-chat-proxy.grok.com",
+        ca_support="Grok Build Rust runtime; native connect redirect plus SSL_CERT_FILE/CURL_CA_BUNDLE are expected. Do not use the Node shim.",
+        ca_envs=("curl",),
+        redirector="native",
+    ),
 }
+
+AGENT_SPECS = AGENTS
 
 
 class HarnessError(RuntimeError):
@@ -362,6 +373,22 @@ def agent_command(spec: AgentSpec, binary: str | None, prompt: str) -> list[str]
         if model := env_first("GEMINI_MODEL", "AH_MITM_MODEL"):
             command.extend(["--model", model])
         command.extend(["-p", prompt])
+        return command
+
+    if spec.name == "grok":
+        command = [
+            binary,
+            "-p",
+            prompt,
+            "--no-subagents",
+            "--max-turns",
+            env_first("GROK_MAX_TURNS", "AH_GROK_MAX_TURNS", "AH_MITM_MAX_TURNS") or "1",
+            "--output-format",
+            "plain",
+            "--always-approve",
+        ]
+        if model := env_first("GROK_MODEL", "AH_MITM_MODEL"):
+            command.extend(["-m", model])
         return command
 
     raise HarnessError(f"unsupported agent: {spec.name}")
@@ -792,6 +819,8 @@ def run_ah(
             env.pop("AH_CODEX_DISABLE_WEBSOCKETS", None)
     elif spec.name == "gemini":
         env["GEMINI_CLI_TRUST_WORKSPACE"] = "true"
+    elif spec.name == "grok":
+        env.setdefault("AH_GROK_MAX_TURNS", "1")
     return subprocess.run(
         command, timeout=child_timeout(), env=env, stdin=subprocess.DEVNULL
     ).returncode

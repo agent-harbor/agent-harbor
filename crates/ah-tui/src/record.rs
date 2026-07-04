@@ -29,9 +29,11 @@ use ah_domain_types::{AgentChoice, AgentSoftware, AgentSoftwareBuild};
 use ah_recorder::{
     AhrWriter, InMemoryLineIndex, LineIndex, PtyEvent, PtyRecorder, PtyRecorderConfig,
     RecordingSession, TerminalState, WriterConfig, apply_recorded_child_logging_defaults,
-    format::{EVENT_TAG_AGENT_MESSAGE, EVENT_TAG_SESSION_INFO, RecAgentEvent},
+    format::{
+        EVENT_TAG_AGENT_MESSAGE, EVENT_TAG_SESSION_INFO, EVENT_TAG_TOOL_EXECUTION, RecAgentEvent,
+    },
 };
-use ah_rest_api_contract::types::SessionEvent;
+use ah_rest_api_contract::types::{SessionEvent, SessionToolStatus};
 use anyhow::{Context, Result};
 use clap::Parser;
 use crossterm::event::{Event, MouseButton, MouseEventKind};
@@ -772,6 +774,16 @@ fn llm_api_call_data_from_capture(
             .unwrap_or_default()
             .into_bytes(),
         received_at_ns: ah_recorder::now_ns(),
+        // The local TUI recorder reconstructs the call from raw HTTP bodies and
+        // has no proxy-side timing context, so the wait-timing fields are 0.
+        request_started_at_ns: 0,
+        latency_ms: 0,
+        credential_wait_ms: 0,
+        rate_limit_wait_ms: 0,
+        // The local TUI recorder reconstructs the call from raw HTTP bodies and
+        // has no view of the proxy's active credential account, so it is left
+        // unattributed here.
+        serving_credential_account: Vec::new(),
     }
 }
 
@@ -1219,6 +1231,12 @@ fn session_event_from_llm_api_call(
         response_summary: data.response_summary,
         has_tool_calls: data.has_tool_calls,
         usage,
+        // Carry the per-request serving credentials account through to the
+        // captured event so the platform-analytics layer can attribute the
+        // served tokens (and equivalent API-rate cost) to the account. Empty →
+        // None (unattributed).
+        serving_credential_account: (!data.serving_credential_account.is_empty())
+            .then(|| data.serving_credential_account.clone()),
         is_session_tied: !data.session_id.is_empty(),
         timestamp: data.received_at_ns / 1_000_000_000,
     })
@@ -1241,6 +1259,11 @@ mod request_capture_record_tests {
             raw_usage_json: serde_json::to_vec(&raw_usage_json).expect("usage json"),
             response_summary: b"ok".to_vec(),
             received_at_ns: 2_000_000_000,
+            request_started_at_ns: 0,
+            latency_ms: 0,
+            credential_wait_ms: 0,
+            rate_limit_wait_ms: 0,
+            serving_credential_account: b"primary".to_vec(),
         }
     }
 
@@ -2532,6 +2555,14 @@ async fn setup_recorder_ipc_socket(
 struct CmdTraceSnapshotRequest {
     /// Stable key for logging/correlation of a shim-triggered snapshot.
     execution_id: String,
+    /// Tool name from the expected-event stream, when this snapshot came from
+    /// a protocol ToolResult rather than a raw process/file trace.
+    tool_name: Option<String>,
+    /// Tool call ID from the expected-event stream, when this snapshot came
+    /// from a protocol ToolResult rather than a raw process/file trace.
+    tool_use_id: Option<String>,
+    /// Index into the ExpectedEventTimeline for snapshots with an LLM tool ID.
+    expected_event_index: Option<u32>,
 }
 
 fn push_pending_cmdtrace_snapshot(
@@ -2553,6 +2584,7 @@ fn process_cmdtrace_snapshot_request(
     session: &mut RecordingSession,
     hooks_active: &AtomicBool,
     shim_snapshot_id_counter: &mut u64,
+    agent_event_idx: &mut u32,
     req: CmdTraceSnapshotRequest,
 ) -> bool {
     // Suppress shim snapshots when hooks are active. Native hooks are more
@@ -2572,15 +2604,33 @@ fn process_cmdtrace_snapshot_request(
         "Shim-triggered snapshot on CommandEnd"
     );
 
-    if let Err(e) = session.process_snapshot_event_with_correlation(
+    if let Err(e) = session.process_snapshot_event_with_event_indices(
         snapshot_id,
         Some(&label),
         ts_ns,
-        None, // tool_use_id: shim doesn't know the LLM tool_use_id
-        0,    // observed_event_idx: not resolved by fusion buffer
+        req.tool_use_id.as_deref(),
+        req.expected_event_index,
+        0, // observed_event_idx: not resolved by fusion buffer
     ) {
         error!(error = %e, "Failed to process shim-triggered snapshot");
         return false;
+    }
+
+    if let (Some(tool_name), Some(tool_use_id)) = (&req.tool_name, &req.tool_use_id) {
+        let event = SessionEvent::tool_result(
+            tool_name.clone(),
+            "protocol tool result accepted for snapshot".to_string(),
+            tool_use_id.clone(),
+            SessionToolStatus::Completed,
+            ts_ns,
+        );
+        if let Err(e) =
+            write_session_event_record(session, &event, *agent_event_idx, EVENT_TAG_TOOL_EXECUTION)
+        {
+            error!(error = %e, "Failed to write protocol ToolResult event");
+            return false;
+        }
+        *agent_event_idx = agent_event_idx.saturating_add(1);
     }
 
     true
@@ -2590,6 +2640,7 @@ fn process_cmdtrace_snapshot_request(
 struct ExpectedToolSnapshot {
     tool_name: String,
     tool_use_id: String,
+    event_index: u32,
 }
 
 type SharedExpectedToolSnapshots = Arc<Mutex<VecDeque<ExpectedToolSnapshot>>>;
@@ -2600,11 +2651,13 @@ fn push_expected_tool_snapshot(
     queue: &SharedExpectedToolSnapshots,
     tool_name: &str,
     tool_use_id: &str,
+    event_index: u32,
 ) {
     if let Ok(mut queue) = queue.lock() {
         queue.push_back(ExpectedToolSnapshot {
             tool_name: tool_name.to_string(),
             tool_use_id: tool_use_id.to_string(),
+            event_index,
         });
     }
 }
@@ -2654,6 +2707,7 @@ fn should_defer_tool_result_to_copilot_terminal_marker(tool_name: &str, tool_use
     let expected = ExpectedToolSnapshot {
         tool_name: tool_name.to_string(),
         tool_use_id: tool_use_id.to_string(),
+        event_index: 0,
     };
     expected_tool_snapshot_has_copilot_file_action(&expected)
 }
@@ -4403,6 +4457,7 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                                         &pending_tool_snapshots,
                                         tool_name,
                                         &tool_use_id,
+                                        data.event_index,
                                     );
                                     let pending_count = pending.fetch_add(1, Ordering::SeqCst) + 1;
                                     trace_idx += 1;
@@ -4522,6 +4577,9 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                                                 tool_name,
                                                 &tool_use_id,
                                             ),
+                                            tool_name: Some(tool_name.to_string()),
+                                            tool_use_id: Some(tool_use_id.clone()),
+                                            expected_event_index: Some(data.event_index),
                                         };
                                         if defer_tool_results_to_codex_tui_boundaries {
                                             push_pending_cmdtrace_snapshot(
@@ -4787,6 +4845,9 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
 
                         let _ = cmdtrace_snapshot_tx.send(CmdTraceSnapshotRequest {
                             execution_id: snapshot_execution_id,
+                            tool_name: None,
+                            tool_use_id: None,
+                            expected_event_index: None,
                         });
                     } else {
                         // Not a direct child — don't log (too noisy)
@@ -4890,6 +4951,9 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                     }
                     let _ = cmdtrace_snapshot_tx.send(CmdTraceSnapshotRequest {
                         execution_id: snapshot_execution_id,
+                        tool_name: None,
+                        tool_use_id: None,
+                        expected_event_index: None,
                     });
                 }
                 Ok(_) => {
@@ -6042,6 +6106,7 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                                             &mut session,
                                             &hooks_active,
                                             &mut shim_snapshot_id_counter,
+                                            &mut agent_event_idx,
                                             req,
                                         ) {
                                             needs_redraw = true;
@@ -6310,6 +6375,7 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                         &mut session,
                         &hooks_active,
                         &mut shim_snapshot_id_counter,
+                        &mut agent_event_idx,
                         req,
                     ) {
                         needs_redraw = true;
@@ -6474,6 +6540,7 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                 &mut session,
                 &hooks_active,
                 &mut shim_snapshot_id_counter,
+                &mut agent_event_idx,
                 req,
             );
         }
@@ -6483,6 +6550,7 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                 &mut session,
                 &hooks_active,
                 &mut shim_snapshot_id_counter,
+                &mut agent_event_idx,
                 req,
             );
         }
@@ -7362,7 +7430,7 @@ mod shim_snapshot_gate_tests {
             TestLog::new("expected_tool_snapshot_queue_provides_stable_tool_result_label");
         let queue = Arc::new(Mutex::new(VecDeque::<ExpectedToolSnapshot>::new()));
 
-        push_expected_tool_snapshot(&queue, "exec_command", "codex-write-test");
+        push_expected_tool_snapshot(&queue, "exec_command", "codex-write-test", 17);
         let expected =
             pop_expected_tool_snapshot(&queue).expect("expected queued tool snapshot metadata");
         let execution_id =
@@ -7374,6 +7442,7 @@ mod shim_snapshot_gate_tests {
         );
 
         assert_eq!(execution_id, "tool-result-exec_command:codex-write-test");
+        assert_eq!(expected.event_index, 17);
         assert!(pop_expected_tool_snapshot(&queue).is_none());
     }
 
@@ -7521,10 +7590,12 @@ mod shim_snapshot_gate_tests {
         let write_expected = ExpectedToolSnapshot {
             tool_name: "apply_patch".to_string(),
             tool_use_id: "copilot-write-test".to_string(),
+            event_index: 0,
         };
         let edit_expected = ExpectedToolSnapshot {
             tool_name: "apply_patch".to_string(),
             tool_use_id: "copilot-edit-test".to_string(),
+            event_index: 0,
         };
 
         assert!(terminal_marker_matches_expected_tool_snapshot(

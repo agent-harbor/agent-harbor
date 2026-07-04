@@ -215,6 +215,7 @@ async fn e2e_linux_local_installed_version_real_acp_adapters_survive_activation(
                     Ok(())
                 })
             })),
+            ..Default::default()
         };
 
         run_agent_scenario_test_with_options(adapter.agent_type, &scenario_path, options)
@@ -272,6 +273,7 @@ fn required_real_adapters() -> Result<Vec<AdapterUnderTest>> {
             &["claude-agent-acp", "claude-code-acp"][..],
             &["claude-agent-acp", "claude-code-acp"][..],
         ),
+        (AgentType::Grok, "grok", &["grok"][..], &["grok"][..]),
     ];
 
     configs
@@ -316,6 +318,7 @@ fn install_stable_launchers(stable_bin: &Path) -> Result<()> {
         "codex-acp",
         "claude-agent-acp",
         "claude-code-acp",
+        "grok",
     ] {
         copy_executable(&launcher, &stable_bin.join(tool))
             .with_context(|| format!("install stable launcher for {tool}"))?;

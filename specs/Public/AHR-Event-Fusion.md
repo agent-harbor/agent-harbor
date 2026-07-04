@@ -95,7 +95,7 @@ The monitoring prototype now has a manual smoke harness for real third-party
 agents:
 
 ```text
-just test-mitm-{claude,codex,cursor,gemini,opencode} [mode]
+just test-mitm-{claude,codex,cursor,gemini,opencode,grok} [mode]
 ```
 
 Supported modes are:
@@ -114,6 +114,10 @@ Current macOS findings:
 
 - OpenCode works through the integrated `ah` + native connect-redirection +
   `llm-api-proxy` path when routed to `opencode.ai`.
+- Grok Build is covered by the integrated `ah` + native connect-redirection +
+  `llm-api-proxy` path in local no-provider tests. Its production inference
+  routes are `cli-chat-proxy.grok.com` and `api.x.ai`; `auth.x.ai` remains
+  forward-only.
 - Claude Code works through `mitmproxy-local`; the Node shim misses the actual
   LLM request path, and native preload changes Claude auth behavior.
 - Codex produces plaintext through the integrated path, but the current
@@ -488,12 +492,13 @@ their own tool_use_id.
 
 ### Agent-Specific Considerations
 
-| Agent       | Session File Format                     | Tool Use ID Available                 | Sub-Agent Mechanism             | Timing Characteristics                                 |
-| ----------- | --------------------------------------- | ------------------------------------- | ------------------------------- | ------------------------------------------------------ |
-| Claude Code | JSONL with `parentUuid` threading       | Yes (`tool_use_id` on entries)        | `Task` tool, `isSidechain` flag | Session file updated synchronously within same process |
-| Codex       | Rollout JSONL                           | Yes (`id` on function_call entries)   | Nested function_call            | Session file updated after tool completion             |
-| OpenCode    | Multi-file JSON (1.1.x)                 | Yes (`tool_call_id` on tool messages) | None currently                  | Session files updated periodically                     |
-| Goose       | JSONL with `toolRequest`/`toolResponse` | Yes (`id` on toolRequest)             | None currently                  | Session file updated per-turn                          |
+| Agent       | Session File Format                            | Tool Use ID Available                                      | Sub-Agent Mechanism                   | Timing Characteristics                                                                                                       |
+| ----------- | ---------------------------------------------- | ---------------------------------------------------------- | ------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------- |
+| Claude Code | JSONL with `parentUuid` threading              | Yes (`tool_use_id` on entries)                             | `Task` tool, `isSidechain` flag       | Session file updated synchronously within same process                                                                       |
+| Codex       | Rollout JSONL                                  | Yes (`id` on function_call entries)                        | Nested function_call                  | Session file updated after tool completion                                                                                   |
+| OpenCode    | Multi-file JSON (1.1.x)                        | Yes (`tool_call_id` on tool messages)                      | None currently                        | Session files updated periodically                                                                                           |
+| Goose       | JSONL with `toolRequest`/`toolResponse`        | Yes (`id` on toolRequest)                                  | None currently                        | Session file updated per-turn                                                                                                |
+| Grok Build  | JSONL (`chat_history.jsonl` + `updates.jsonl`) | Yes (`tool_calls[].id` / `tool_call_id`; ACP `toolCallId`) | `session_kind: "subagent"` child dirs | `updates.jsonl` streams during turn; `chat_history.jsonl` appends post-tool batch (fusion: expect shim-before-file ordering) |
 
 All agents write tool_use_id in their session files, so the correlation
 key is universally available. The timing of session file updates varies,
@@ -661,13 +666,13 @@ authentication state, provider availability, and paid subscription/API budget.
 The `just test-mitm-*` targets are the appropriate developer-operated checks
 for installed third-party clients. Automated no-provider coverage now includes
 `transparent_request_capture_ahr_matrix_records_llm_requests`, which exercises a
-Claude/Codex/Cursor/Gemini/OpenCode-shaped transparent-capture matrix through
+Claude/Codex/Cursor/Gemini/OpenCode/Grok-shaped transparent-capture matrix through
 `ah agent record` and verifies provider-shaped upstream pass-through,
 custom-backend inference routing, AHR `LlmRequest` persistence, and normalized
 provider token usage. The companion `--no-monitoring` AHR regression verifies
 the explicit degraded capability profile. The real-agent snapshot indicator
 suite now has matching transparent request-capture variants for Claude, Codex,
-Cursor, Gemini, and OpenCode; each one requires the final AHR recording to
+Cursor, Gemini, OpenCode, and Grok; each one requires the final AHR recording to
 advertise full monitoring and persist a token-usage-bearing `LlmRequest`.
 Equivalent transparent variants run through
 `ah agent record -- ah agent start --agent <agent> ...` so the legacy launch

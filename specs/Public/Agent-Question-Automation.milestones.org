@@ -2,15 +2,15 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Initiative complete. M3 (multi-session Manager-reply integration tests) is passing with real agents (Codex/ClaudeCode; OpenCode tracked-skip). The whole AQA campaign — agentQuestion event, per-agent translation + TUI model, real-agent question-automation matrix, and the Manager-reply capstone — is landed.
-  :last_updated: 2026-07-02
-  :current_milestone: M3
-  :executive_summary: Complete: an agentQuestion scenario event, a per-agent question-detection/driving model, a real-agent question-automation matrix, and the end-to-end Manager-reply capstone in which a real agent asks an agentQuestion (answeredBy: manager) and parks, the real Manager composes and delivers the answer via Session::deliver (resuming if dormant), the agent continues, and exactly one prevented halt is counted.
+  :next_steps: The capability model is being put on a FIXTURE-GROUNDED, NO-SUBSTITUTION footing. M0–M8 are landed, but they were built on a substitution model that used the ACP =request_permission= approval GATE as a stand-in for a genuine =confirmation= question and silently degraded unsupported shapes; the fixtures show =request_permission= is a client-mediated approval (not an agent-initiated question) and that genuine question tools (Codex =request_user_input= Plan-mode-only, Claude =AskUserQuestion=, Grok =ask_user_question=, OpenCode =question=) are distinct capabilities that vary version-by-version. M9 (current) corrects the model: an authored, version-aware capability registry (source of truth) validated against every =agent-requests/{agent}/{version}/tools.json=, a validity gate =classify(agentQuestion, agent, version) -> Supported | Invalid= that REPLACES the =DegradationNote= substitution/collapse logic (cross-mechanism substitution and silent shape-collapse become Invalid; =request_permission= reclassified as tool-approval, never a question), and a corrected real-agent matrix that SKIPS invalid cells as inapplicable. M10 then adds the genuine-question E2E the earlier milestones lacked: a real Codex asks a genuine =single_choice= =request_user_input= question in Plan mode, parks through the existing seam, and is unblocked by the answer (human path and Manager path with the M8 golden).
+  :last_updated: 2026-07-04
+  :current_milestone: M9
+  :executive_summary: M0–M3 delivered an agentQuestion scenario event, a per-agent question-detection/driving model, a real-agent question-automation matrix, and the end-to-end Manager-reply capstone (a real agent asks an agentQuestion, parks, the real Manager composes and delivers the answer via Session::deliver, the agent continues, one prevented halt counted). M4 made the synchronous blocking question a first-class category: a contract SessionEvent::AgentQuestion timeline event and the production park/release seam (Session::await_question parks by emitting SessionAwaitingInput + AgentQuestion and reuses the existing park/resume machinery; the live ACP request_permission handler holds the RPC until an answer is delivered via Session::deliver — a Manager release counts as a manager_resume prevented halt, no double count). M5 added the single --auto-answer knob: an AutoAnswerCategory set resolved through the standard precedence chain (TOML [manager] auto-answer, AH_AUTO_ANSWER env, --auto-answer CLI flag, manager.autoAnswer REST field) and compiled into the Manager's ConsentBoundary fed into DecisionFramework::decide, with an engine-derived default (all for agent-harbor/manager-harness, none for native) applied after engine resolution — and ah task/implement/plan/research now default to the agent-harbor engine (→ all). M6 landed the WebUI human-fallback surface: the =agent_question= SessionEvent is surfaced as an inline, visually-distinct "AGENT QUESTION" activity card (blocked treatment + per-kind controls) whose submit shapes the per-kind answer and delivers it through the EXISTING session-scoped feedback =respond= endpoint → =Session::deliver= (no parallel path, no new endpoint), and a question-parked session that stops/goes dormant routes into the Input-Required inbox blocked bucket, answerable from there via the same path. M7 landed the TUI counterpart: a new =ah_core::SessionEvent::AgentQuestion= bridged from the contract, an =AgentActivityRow::AgentQuestion= inline activity card drawn with the blocked accent + per-kind affordance, answerable in place via a dedicated question-answering minor mode whose submit delivers the shaped answer through the SAME follow-up/answer channel (→ =Session::deliver= → the M4 =answer_question= sink), and inbox-on-stop via =TaskExecutionViewModel::inbox_bucket()= bucketing a question-parked session as =Blocked=. M8 is the load-bearing capstone that COMPLETES the initiative: it connects the pipe M2/M3 left open by supplying the production release bridge (=ah_rest_server::blocking_question_bridge=: the =ParkedQuestionRegistry= park seam the M4 =RestAcpClient= expected, and a =BlockingQuestionReleaseController= whose =inject_message= calls =RestAcpClient::answer_question=, routed through by both =deliver_to_session= and =deliver_manager_decision=). A REAL agent (ClaudeCode) asks a blocking confirmation that PARKS the session through the production =RestAcpClient= park seam, and both the human answer (auto-answer OFF) and the real Manager's answer (auto-answer ON) are delivered through =Session::deliver=, released back into the held =request_permission= RPC by the bridge, so the SAME real agent continues to completion. The Manager's full assembled prompt is captured from the LLM-proxy request log and asserted against a committed golden snapshot (context, consent boundary, autonomy bias, question); the Manager path advances the originating feedback request to =Answered= and counts exactly one =manager_resume= prevented halt. Both modes are named real-agent E2E tests (=manager_golden_snapshot_e2e.rs=; ClaudeCode passes, OpenCode tracked-skip, Codex excluded from the park). CANDID CORRECTION (M9/M10): M2/M3/M8 drove an ACP =request_permission= approval GATE — a client-mediated tool-approval the client can auto-approve/ignore by config, NOT an agent-initiated question — as a stand-in for a =confirmation= question, and the translation layer silently degraded unsupported shapes (=multi_choice= → =single_choice=, dropped option fields, free-form/choice → chat text) via =DegradationNote=. The captured fixtures show this is wrong: =request_permission= is not a question, and genuine agent-initiated question tools (Codex =request_user_input=, present in all captured versions incl. =-acp=, "only available in Plan mode", 1–3 single-choice with an auto-added free-form "Other"; Claude =AskUserQuestion=, present in the CLI captures but absent from =v0.16.1-acp=; Grok =ask_user_question=; OpenCode =question=, present in some versions and removed in =1.14.35=) are distinct, version-varying capabilities. M9 puts the model on a fixture-grounded, no-substitution footing (authored version-aware registry validated against the fixture corpus; =classify()= validity gate replacing the substitution/collapse logic; matrix SKIPS invalid cells and stops treating =request_permission= as a question), and M10 adds the genuine-tool E2E (real Codex =request_user_input= in Plan mode). M0–M8 remain =completed= (their =request_permission= coverage is valid as tool-approval verification); M9 corrects the model + matrix.
   :END:
 
 * Introduction
   :PROPERTIES:
-  :initiative_goals: Add an agentQuestion scenario event, translate it to each supported agent's concrete question mechanism, and build a third-party-agent TUI model that detects an on-screen question and drives it via simulated input — validated per agent. This is the test infrastructure that lets us exercise the Manager-reply flow (and the human Input-Required flow) end-to-end with real agent software.
+  :initiative_goals: Add an agentQuestion scenario event, translate it to each supported agent's concrete question mechanism, and build a third-party-agent TUI model that detects an on-screen question and drives it via simulated input — validated per agent. This is the test infrastructure that lets us exercise the Manager-reply flow (and the human Input-Required flow) end-to-end with real agent software. Building on that, treat the synchronous blocking agentQuestion as a first-class category (a contract SessionEvent::AgentQuestion + production park/release wiring), add the single --auto-answer knob (config→env→CLI→REST → resolved ConsentBoundary, engine-derived default) that governs automatic Manager answering with a human fallback (inline activity-feed card + inbox-on-stop), and verify it with a Manager-stream golden-snapshot real-agent E2E across both auto-answer modes.
   :related_specs: [[file:Agent-Question-Automation.md][Agent Question Automation]], [[file:Scenario-Format.md][Scenario Format]], [[file:../Scenario-Format.status.md][Scenario Format Status]], [[file:Agent-Request-Fixtures.md][Agent Request Fixtures]], [[file:Agent-Request-Fixtures.milestones.org][Agent Request Fixtures Milestones]], [[file:Manager-Agent.md][Manager Agent]], [[file:Manager-Decision-Making.milestones.org][Manager Decision-Making Milestones]], [[file:Session-Lifecycle.md][Session Lifecycle]], [[file:ah-agent-record.md][ah-agent-record]], [[file:Prevented-Halts-Metric.md][Prevented Halts Metric]]
   :END:
 
@@ -137,3 +137,425 @@
         leg proves a real agent (Codex/ClaudeCode) asks the question and, once the
         answer lands, the resumed agent consumes it and continues to completion.
         Matrix result: Passed: 2, Failed: 0, Skipped: 1 (OpenCode tracked-skip).
+
+** M4: SessionEvent::AgentQuestion Contract + Production Park/Release
+   :PROPERTIES:
+   :status: completed
+   :depends_on: M3
+   :END:
+
+   Promote the synchronous, blocking agentQuestion to a first-class category (distinct
+   from an async feedback request) with a contract timeline event and the *production*
+   path that detects a live native-agent question, parks the session, and releases it
+   on answer — see [[file:Agent-Question-Automation.md][Agent Question Automation]]
+   §"Synchronous Blocking Questions vs. Async Feedback Requests". Today production
+   detects async feedback and generic =SessionAwaitingInput=, but has no event for "the
+   native agent is blocked on a question of kind K"; this is the missing production seam.
+
+*** Deliverables
+    - [X] Add =SessionEvent::AgentQuestion= to =crates/ah-rest-api-contract= carrying the originating request id, question kind (=free_form= | =single_choice= | =multi_choice= | =confirmation=), prompt, and options (mirroring the =agentQuestion= scenario event fields), with serde round-trip and timestamp accessor consistent with the other =SessionEvent= variants — the =SessionAgentQuestionEvent= struct + =SessionAgentQuestionKind= (SSZ tag) + =SessionAgentQuestionOption= (mirrors =QuestionOption=) and the =SessionEvent::agent_question(...)= constructor; options are carried as a canonical JSON-array byte string so the SSZ union stays a flat field list while the JSON surface renders the option array. The new schema types are registered in the OpenAPI (=public-repo/api/openapi.json= regenerated). The exhaustive-match fan-out was resolved across every consumer the compiler flagged (=ah-core= local/rest task managers, =ah-acp-bridge= notification + JSON mappers, =ah-rest-server= ahr_events / executor / gateway_event_ingest / handlers::sessions / tray_metrics, =ah-cli= agent::status / in_vm_local_services / session_file_cmd, and the SSE filtering test).
+    - [X] Production wiring: park the session on a live blocking question and release it *only* by delivering an answer through [[file:Session-Lifecycle.md][Session::deliver]], reusing the existing park/resume machinery. =Session::await_question(request_id, kind, prompt, options)= mirrors =Session::await_input= (drop the live handle, set =awaiting_input=, persist =Paused=) but emits BOTH =SessionAwaitingInput= AND =SessionEvent::AgentQuestion= (same request id). The live ACP =request_permission= handler (=crates/ah-rest-server/src/acp_client.rs=) that previously auto-approved-first-option-or-cancelled now, when auto-approval is NOT selected and a =BlockingQuestionPark= seam is attached, parks the session (registers a pending question keyed by request id, emits the park events) and HOLDS the RPC response (a =oneshot=) until an answer is delivered through =RestAcpClient::answer_question(request_id, answer)= — at which point it responds Selected/Cancelled to release the real agent. The existing =auto_approve_permissions= flag/behavior is preserved (auto-approval is still the default for the current tests); the park path is the behavior only when auto-approval is off AND the seam is attached.
+    - [X] Keep the category distinct from async feedback in analytics: release is the existing =Session::deliver= path, so an answered blocking question resumes the session and (when the deliverer is the Manager) counts as a =manager_resume= prevented halt exactly like the M3 path. The =PreventedHaltsDerivation= already keys off =SessionResumed{deliverer=Manager}= and needs no change; =SessionEvent::AgentQuestion= is not itself a metric source (no double count).
+    - [X] Document the event in [[file:Scenario-Format.md][Scenario Format]] / the contract docs as the timeline event the inline human-answer card and the analytics key off — the =agentQuestion= section of Scenario-Format.md gained a "Contract timeline event" note, and the Agent-Question-Automation.md "Proposed contract event" note was updated to reflect the landed M4 event.
+
+*** Verification
+    - test_name: test_session_event_agent_question_contract_roundtrip
+      description: SessionEvent::AgentQuestion serializes/deserializes with request id, kind, prompt, and options, and reports its timestamp like the other SessionEvent variants
+      status: passing
+      file: crates/ah-rest-api-contract/tests/agent_question_event_m4.rs
+      notes: >-
+        Asserts the SSE envelope tag (=agent_question=), the request/kind/prompt
+        fields, the options rendered as a JSON array, the timestamp accessor, and
+        lossless JSON + SSZ round-trip for all four kinds (free_form,
+        single_choice, multi_choice, confirmation). Passed via
+        `scripts/run-test-suite.sh cargo test -p ah-rest-api-contract --test
+        agent_question_event_m4`.
+
+    - test_name: test_production_blocking_question_parks_and_releases_on_deliver
+      description: A live native-agent blocking question parks the session (SessionAwaitingInput + SessionEvent::AgentQuestion) and is released only when an answer is delivered via Session::deliver, resuming the session if it went dormant
+      status: passing
+      file: crates/ah-running-agent/tests/blocking_question_park_release.rs
+      notes: >-
+        Drives the production park/release seam at the Session layer (mocking only
+        the durable inbox + resume recipe): =Session::await_question= parks a live
+        session, emitting exactly one =SessionAwaitingInput= AND one
+        =SessionEvent::AgentQuestion= (correlated request id, kind, prompt, decoded
+        options) and going Dormant; the test asserts NO =SessionResumed= and NO
+        resume happen before an answer is delivered; then =Session::deliver(answer,
+        Manager)= releases it (=ResumedAndConsumed=), emitting
+        =SessionResumed{deliverer=Manager}=, clearing awaiting-input, and the
+        resumed real MockRunningAgent consumes the delivered answer — with the
+        question-park ordered before its release. Passed via
+        `scripts/run-test-suite.sh cargo test -p ah-running-agent --test
+        blocking_question_park_release`.
+
+** M5: The --auto-answer Knob → Resolved ConsentBoundary
+   :PROPERTIES:
+   :status: completed
+   :depends_on: M4
+   :external_prereqs: Manager-Decision-Making.milestones.org#M1
+   :END:
+
+   Plumb the single =--auto-answer= knob through the full precedence chain
+   (config→env→CLI→REST) and compile the resolved category set into a =ConsentBoundary=
+   fed into =DecisionFramework::decide=, with an engine-derived default; and change the
+   execution-engine default for =ah task/implement/plan/research= to =agent-harbor=. See
+   [[file:Configuration.md][Configuration]] §"[manager] Section",
+   [[file:Agent-Question-Automation.md][Agent Question Automation]] §"Answering Policy",
+   and [[file:CLI.md][CLI]].
+
+*** Deliverables
+    - [X] TOML =[manager] auto-answer=, env =AH_AUTO_ANSWER=, CLI =--auto-answer <comma-set>= (declared =Option<Vec<AutoAnswerCategory>>=, no clap =default_value=), and REST =manager.autoAnswer= on =CreateTaskRequest= (serde default), all resolving through the standard precedence chain (CLI > env > repo-user > repo > user > system) — the new =AutoAnswerCategory= enum (=crates/ah-domain-types/src/task.rs=, kebab-case serde, =clap::ValueEnum= + =utoipa::ToSchema=); CLI flag on =ah task= (=TaskCreateArgs=), =ah agent start= (=AgentStartArgs=), the =ah <agent>= shorthands (=CommonAgentFlags=), and =ah implement/plan/research=; TOML/env via the =[manager] auto-answer= key on the root =Config= (=ManagerConfig=) with the env=AH_AUTO_ANSWER= top-level key reconciled into =manager.auto-answer= in =load_config=; REST via =ManagerRequest= (=manager.autoAnswer=) on =CreateTaskRequest= (OpenAPI golden regenerated)
+    - [X] Category set {=questions=, =permissions=, =feedback=, =product-decisions=, =all=, =none=} compiled into a =ConsentBoundary= (=questions=/=permissions= → =allow_answer_blocking=; =feedback= → =allow_async_feedback=; =product-decisions= → =allow_product_decision=; =allow_continue= always true) and fed into =DecisionFramework::decide= — =consent_boundary_from_categories= in =crates/ah-manager-agent/src/decision/boundary.rs=
+    - [X] Engine-derived default applied AFTER engine resolution (not a clap default): engine ∈ {agent-harbor, manager-harness} → =all=; engine = native → =none= — =resolve_auto_answer(explicit, engine)= in =crates/ah-cli/src/auto_answer.rs=
+    - [X] Engine-default change: =ah task=, =ah implement=, =ah plan=, =ah research= default their execution engine to =agent-harbor= (so they default to =--auto-answer all=); =ah agent start= / =ah <agent>= keep =native= (=none=) unless =--task-executor= is given — the task commands expose =effective_engine()= / =resolved_auto_answer()= backed by =TASK_COMMAND_DEFAULT_ENGINE= (agent-harbor); the launchers keep the existing clap =--task-executor= default of native. NOTE: =ah implement/plan/research= run the orchestrated loop driver, which is intrinsically the =agent-harbor= engine, so wiring is a resolver on their Args (documented) rather than a new =--task-executor= flag on those workflow commands.
+    - [X] The autonomy curve remains the orthogonal timing refinement (may defer an enabled category early); =--auto-answer= is the hard capability gate — the knob gates =ConsentBoundary=; =AutonomyCurve= (=decision/autonomy.rs=) is untouched
+    - [X] Add the =[manager] auto-answer= key to [[file:Schemas/config.schema.json][config.schema.json]] and [[file:configuration-keys-inventory.md][configuration-keys-inventory.md]] — schema =manager.auto-answer= (kebab, array of =AutoAnswerCategory=) reconciled with the actual serialized config; inventory entry confirmed
+
+*** Verification
+    - test_name: test_auto_answer_precedence_and_engine_default
+      description: --auto-answer resolves through CLI>env>config with the engine-derived default (all for agent-harbor/manager-harness, none for native) applied after engine resolution
+      status: passing
+      file: crates/ah-cli/src/config.rs
+      notes: >-
+        Unit test in the =config= module. Asserts (1) =[manager] auto-answer=
+        deserializes into =ManagerConfig=; (2) =reconcile_auto_answer_key= folds a
+        top-level =auto-answer= (the =AH_AUTO_ANSWER= env / CLI-overlay surface)
+        into =manager.auto-answer= and — since env/CLI outrank the config file —
+        it WINS over a nested config value; (3) =resolve_auto_answer= keeps an
+        explicit merged set over the engine default (including an explicit empty
+        =none=), and applies the engine-derived default (=all= for
+        agent-harbor/manager-harness, =none= for native) only when NO layer set
+        the knob. Passed via `scripts/run-test-suite.sh cargo test -p ah-cli
+        config::tests::test_auto_answer_precedence_and_engine_default`.
+
+    - test_name: test_auto_answer_maps_to_consent_boundary
+      description: Each category set compiles to the expected ConsentBoundary flags and is fed into DecisionFramework::decide; `none` leaves only allow_continue true
+      status: passing
+      file: crates/ah-manager-agent/tests/auto_answer_boundary_m5.rs
+      notes: >-
+        Table-drives every category set (=none=, empty, =questions=,
+        =permissions=, =feedback=, =product-decisions=, mixed, =all=) through
+        =consent_boundary_from_categories= and asserts the exact
+        (=continue,async_feedback,answer_blocking,product_decision=) flags —
+        =allow_continue= always true, =all=→permissive, =none=→only continue.
+        A second async case feeds the compiled boundary into
+        =DecisionFramework::decide=: with =questions= a chosen
+        =answer_blocking_question= is =Act=; with =none= the same choice is
+        clamped to =DeferToHuman=. Passed via `scripts/run-test-suite.sh cargo
+        test -p ah-manager-agent --test auto_answer_boundary_m5`.
+
+    - test_name: test_task_commands_default_engine_agent_harbor
+      description: ah task/implement/plan/research default their execution engine to agent-harbor (and thus --auto-answer all) while ah agent start / ah <agent> stay native/none
+      status: passing
+      file: crates/ah-cli/tests/auto_answer_m5.rs
+      notes: >-
+        Parses each command's clap Args and asserts =TaskCreateArgs= /
+        =ImplementArgs= / =PlanArgs= / =ResearchArgs= resolve engine
+        =agent-harbor= → =--auto-answer all=, while =CommonAgentFlags=
+        (=ah agent start= / =ah <agent>=) default to engine =native= →
+        =--auto-answer none= and flip to =all= only when =--task-executor
+        agent-harbor= is given. Explicit =--auto-answer= wins over the engine
+        default on both. Passed via `scripts/run-test-suite.sh cargo test -p
+        ah-cli --test auto_answer_m5`.
+
+** M6: WebUI Inline Question Card + Inbox-on-Stop
+   :PROPERTIES:
+   :status: completed
+   :depends_on: M4
+   :END:
+
+   Surface a blocking =agentQuestion= (when its category is NOT in =--auto-answer=) as an
+   inline, answerable card in the WebUI activity timeline — visually distinct from an
+   async feedback card because the agent is STOPPED — and route a stopped/dormant
+   unanswered question to the Input-Required inbox like an ended-turn session. See
+   [[file:WebUI-PRD.md][WebUI PRD]] §"Human Feedback System" and
+   [[file:Notification-Routing.md][Notification Routing]].
+
+*** Deliverables
+    - [X] Inline "AGENT QUESTION" activity card keyed off =SessionEvent::AgentQuestion=, with the blocked (amber/red pulsing) treatment and per-kind controls (radio / checkboxes / free-text / approve-reject); on submit the answer is delivered via =Session::deliver= and the agent unblocks — the contract event is surfaced to the WebUI as a new =agent_question= =SessionEvent= (=SessionAgentQuestionEvent= + =SessionAgentQuestionKind= + =SessionAgentQuestionOption= + =isAgentQuestionEvent= in =js-libs/rest-client/src/types.ts=, re-exported through =webui/shared= =api.ts=); a new =agent-question= =ActivityCardType= (=activity-timeline-vm.ts= + =activity-card-vm.ts=); the event is mapped in =convertSessionEventToCard= (=hooks/useActivityTimeline.ts=, keyed by the request id); and rendered by the new =AgentQuestionCard= (=components/task-details/cards/AgentQuestionCard.tsx=) via a new =agent-question= =ActivityCardTypeLabel= on =ActivityCard= (amber/red accent + ⚠ icon, a distinct blocked banner). The card presents radio (single_choice) / checkboxes (multi_choice) / free-text (free_form) / approve-reject (confirmation) and, on submit, calls =onAnswerQuestion(requestId, answer)= threaded through =ActivityTimeline=; the host wires it to =ApiClient.answerQuestion=.
+    - [X] Answer-submission path REUSES the existing =Session::deliver= seam (no parallel path): the WebUI submits the human's per-kind answer through the new =ApiClient.answerQuestion(sessionId, requestId, answer)= client method (=js-libs/rest-client/src/client.ts= + =AgentQuestionAnswer= type), which shapes the answer (=optionIds= for choice kinds, =text= for free_form, =confirm= for confirmation) and POSTs it as the =response= of the existing session-scoped feedback =respond= endpoint (=POST /api/v1/sessions/{id}/feedback/{fid}/respond=). That handler already routes the reply through =deliver_feedback_response_to_session= → =Session::deliver= (=deliverer = Human=), which resolves the held ACP =request_permission= RPC (the M4 =RestAcpClient::answer_question= sink) and resumes the session if dormant. No new REST endpoint or contract type was added, so no OpenAPI regeneration was required.
+    - [X] Inbox-on-stop: a session that stops/goes dormant on an unanswered blocking question appears in the Input-Required inbox in the blocked bucket (ahead of async feedback), reusing the =SessionAwaitingInput= → blocked-bucket / =WebUiInbox= sink path — =eventIndicatesBlocked= in =viewmodel/active-tasks-accordion-vm.ts= now recognizes the =agent_question= event so =bucketForSession= / =bucketForTask= route a question-parked session into =blocked= (=STATUS_PRIORITY.blocked === 0=, ahead of running/queued/completed) even when the persisted status is =stopped=/=paused=; the =InputRequiredIndicator= / =InputRequiredModal= already carry the blocked (amber, "Agent has stopped") urgency treatment and per-kind controls; answering from the inbox uses the same =ApiClient.answerQuestion= → =Session::deliver= path as the inline card.
+
+*** Verification
+    - test_name: e2e_webui_inline_question_card_answers_and_unblocks
+      description: A blocking agentQuestion renders as an inline WebUI activity card distinct from a feedback card; submitting the answer delivers via Session::deliver and the agent continues
+      status: passing
+      file: webui/e2e-tests/tests/agent-question-m6-inline-card.spec.ts
+      notes: >-
+        The Playwright spec drives the real SSR /tasks/:id route (session GET
+        carries the =agent_question= event; the =respond= endpoint doubled via
+        =page.route=): the inline AGENT QUESTION card renders (=data-question-kind=,
+        blocked banner), is asserted NOT to be a feedback card, and a
+        single-choice answer submit hits the session-scoped =respond= seam shaped
+        as ={ response: { optionIds: [...] } }=. It is ENV-GATED on
+        =AH_E2E_WEBUI_LIVE=1= because the mock control API + SSR app server do not
+        launch in the sandbox (same pattern as the Platform-Analytics PM2/PM3
+        specs) and is registered in =playwright.config.ts= browser-tests
+        =testMatch=. The load-bearing check that actually runs is the Vitest
+        store/scenario test =webui/app/src/test/__tests__/agent-question-m6-inline-card.test.ts=:
+        it asserts =convertSessionEventToCard= derives a distinct =agent-question=
+        card (not =feedback=) for all four kinds, exposing the per-kind control
+        inputs + the request-id answer target, and that =ApiClient.answerQuestion=
+        shapes each kind (=text= / =optionIds= single+multi / =confirm=) and POSTs
+        to =/sessions/{id}/feedback/{req}/respond= (the =Session::deliver= seam).
+        Passed via `yarn workspace ah-webui-ssr-sidecar test:run agent-question-m6`
+        (10 tests, both M6 files, green).
+
+    - test_name: e2e_webui_stopped_question_routes_to_input_required_inbox
+      description: A session stopped/dormant on an unanswered blocking question appears in the Input-Required inbox blocked bucket; answering from the inbox unblocks (and resumes) the session
+      status: passing
+      file: webui/e2e-tests/tests/agent-question-m6-inbox-on-stop.spec.ts
+      notes: >-
+        The Playwright spec drives the SSR dashboard: a =stopped= session parked
+        on an unanswered =agent_question= surfaces in the Input-Required
+        indicator/modal (blocked urgency, "Agent has stopped"), and answering
+        from the inbox hits the same =respond=/=Session::deliver= seam. ENV-GATED
+        on =AH_E2E_WEBUI_LIVE=1= (mock+SSR servers), registered in
+        =playwright.config.ts=. The load-bearing check that actually runs is the
+        Vitest store test =webui/app/src/test/__tests__/agent-question-m6-inbox-on-stop.test.ts=:
+        it asserts =bucketForSession= buckets an =agent_question=-parked session
+        (persisted =stopped= AND =paused=) into =blocked=, that the accordion VM
+        orders it ahead of a plain running task and counts it in =blocked=, that a
+        blocking question and an async feedback both land in =blocked=, and that
+        answering from the inbox calls =ApiClient.answerQuestion= to the same
+        =respond= seam. Passed via `yarn workspace ah-webui-ssr-sidecar test:run
+        agent-question-m6` (green).
+
+** M7: TUI Inline Question Card + Inbox-on-Stop
+   :PROPERTIES:
+   :status: completed
+   :depends_on: M4
+   :END:
+
+   The TUI counterpart of M6: an inline answerable question card in the activity feed
+   (inline in the timeline, not a modal like the sudo-approval precedent) and
+   inbox-on-stop. See [[file:Agent-Activity-TUI-PRD.md][Agent Activity TUI PRD]]
+   §"Inline Blocking-Question Card".
+
+   Landed: the contract =SessionEvent::AgentQuestion= is bridged 1:1 into a new
+   =ah_core::SessionEvent::AgentQuestion= (in =rest_task_manager.rs=), mapped to a new
+   =AgentActivityRow::AgentQuestion(AgentQuestionRow)= activity-row variant (event→row in
+   =process_activity_event_with_clock=), and rendered by =format_agent_question_card= as an
+   inline card with the **blocked** accent (=render_card= paints the warning-colored border for
+   unanswered questions, distinct from normal/hero/selected/dimmed borders) — prompt +
+   per-kind affordance (numbered/selectable choice list for single/multi-choice, a free-text
+   line for free_form, a =[y] Yes  [n] No= for confirmation). It is answered in place via a
+   dedicated question-answering minor mode on =AgentSessionViewModel= (=begin_answering= +
+   =handle_question_key=, routed with priority in =handle_key_with_minor_modes= like the
+   sudo-approval precedent, but inline in the timeline, not a modal); on submit the shaped
+   answer is delivered through the SAME follow-up/answer channel the WebUI respond endpoint
+   backs (=AgentSessionMsg::AnswerQuestion= → the loop's =prompt_tx= → =Session::deliver= →
+   the M4 =answer_question= sink), and the row transitions to answered (=answer = Some(..)=).
+   Inbox-on-stop: =TaskExecutionViewModel::inbox_bucket()= (new =InboxBucket= enum, mirroring
+   the WebUI =active-tasks-accordion-vm= buckets) buckets a session parked on an unanswered
+   blocking question into =Blocked= — ahead of its raw task state — reusing the =AgentQuestion=
+   activity-row signal so a stopped/dormant question-parked session surfaces in the
+   Input-Required inbox and is answerable from there via the same answer path.
+
+*** Deliverables
+    - [X] Inline "AGENT QUESTION" card in the activity timeline keyed off =SessionEvent::AgentQuestion=, drawn with the blocked accent and per-kind input (choice list / free-text / y-n), answered in place with a dedicated input minor mode; on submit the answer is delivered via =Session::deliver= and the agent unblocks
+    - [X] Inbox-on-stop: a session stopped/dormant on an unanswered blocking question routes to the Input-Required inbox blocked bucket, reusing the shared =SessionAwaitingInput= → blocked-bucket / =WebUiInbox= path; answering delivers via =Session::deliver= (resuming if dormant)
+
+*** Verification
+    - test_name: e2e_tui_inline_question_card_answers_and_unblocks
+      description: A blocking agentQuestion renders as an inline TUI activity card; answering it in place delivers via Session::deliver and the agent continues
+      status: passing
+      file: crates/ah-tui/src/view_model/agent_session_model.rs
+
+    - test_name: e2e_tui_stopped_question_routes_to_input_required_inbox
+      description: A session stopped/dormant on an unanswered blocking question appears in the TUI Input-Required inbox blocked bucket and is answerable from there, unblocking (and resuming) the session
+      status: passing
+      file: crates/ah-tui/src/view_model/task_execution.rs
+
+** M8: Manager-Stream Golden-Snapshot Real-Agent E2E (both auto-answer modes)
+   :PROPERTIES:
+   :status: completed
+   :depends_on: M5
+   :external_prereqs: Manager-Decision-Making.milestones.org#M1
+   :END:
+
+   The load-bearing verification for the auto-answering feature: a real third-party agent
+   driven by a scenario file with ONLY the LLM API mocked, using the scenario =role:
+   manager= stream to script the Manager's LLM turn. The manager request entry is a GOLDEN
+   SNAPSHOT of the Manager's full assembled prompt for the question; the scripted manager
+   response drives the =ManagerAction= that answers it; the SAME real agent then consumes
+   the answer and continues. Run both auto-answer modes. See
+   [[file:Agent-Question-Automation.md][Agent Question Automation]] §"Layer 5". This closes
+   the M2/M3 gaps (M2 only drives the confirmation/permission shape and answers via the
+   harness, not the Manager's LLM; M3 routes through the real Manager but does not
+   golden-snapshot the assembled prompt nor run the on/off matrix).
+
+   **The connected pipe (the M2/M3 gap this closes).** M2/M3 answered the real agent via the
+   harness permission handler / ran the Manager leg separately; neither delivered an answer
+   through the production release path back into the *held* ACP RPC. M8 wires that bridge: the
+   new =ah_rest_server::blocking_question_bridge= supplies the daemon-side =BlockingQuestionPark=
+   (=ParkedQuestionRegistry=) the M4 =RestAcpClient= park seam expected, plus the release side
+   — a =BlockingQuestionReleaseController= (a =TaskController= whose =inject_message= calls
+   =RestAcpClient::answer_question=) that BOTH the human path (=deliver_to_session=) and the
+   Manager path (=deliver_manager_decision=) route their =Session::deliver= live-push through,
+   resolving the held =request_permission= RPC so the SAME real agent continues. A direct-
+   =Session::deliver= unit test (=deliver_releases_parked_question_via_answer_question=) pins the
+   seam. In the harness the real agent parks through the PRODUCTION =RestAcpClient::request_permission=
+   (non-auto-approve + park seam), driven from =TestAcpClient::request_permission= via a new
+   =BlockingQuestionDelegate= park-and-hold seam (=AgentScenarioTestOptions=), and the answer is
+   delivered concurrently while the agent's prompt turn blocks on the held RPC.
+
+*** Deliverables
+    - [X] Real-agent scenario (=tests/scenarios/e2e/agent_question_auto_answer.yaml=) where the agent asks a blocking confirmation =agentQuestion= that PARKS the session (held =request_permission=); the =role: manager= LLM proxy receives the Manager's full assembled prompt, captured from the proxy request-log and asserted against a committed GOLDEN SNAPSHOT (=tests/e2e-tests/acp-client-runs-scenario/fixtures/manager_golden/manager_answer_prompt.json=), covering the decision context (spec root =/repo/specs=), the rendered consent boundary (=continue=true async_feedback=true answer_blocking=true product_decision=true=), the autonomy bias (=0.50=), and the question + marker (=AQA-M8-MARKER-PARKED=). Capture/canonicalization reuses the ARF =canonicalize_json_value= key-sorting pattern; the golden is derived from the production =PromptAssembler= (regeneratable via =AH_UPDATE_GOLDEN=1=) so it stays honest.
+    - [X] Mode (a) auto-answer OFF for the category: the human answer path (respond → =Session::deliver=, =deliverer = Human=) releases the held RPC via the bridge and the SAME real agent continues to completion; the Manager is NOT consulted (asserted: no =SessionResumed{deliverer=Manager}=, no manager proxy spawned).
+    - [X] Mode (b) auto-answer ON for the category: the real Manager decides via the production =DecisionFramework= → =HttpManagerLlm= → =role: manager= proxy stream (golden asserted); the scripted answer drives the =ManagerAction= via =deliver_manager_decision= → =Session::deliver= → the release bridge; the SAME real agent continues to completion; the originating feedback request reaches =Answered= and EXACTLY ONE =manager_resume= prevented halt is counted.
+    - [X] Lives where the agent E2E matrix lives (=tests/e2e-tests/acp-client-runs-scenario/tests/manager_golden_snapshot_e2e.rs=); mocks ONLY the LLM (agent binary real). OpenCode is the env-explained tracked skip (=AH_TEST_OPENCODE_INCOMPATIBLE=, recorded via =ci_skip_tracker=). Codex is a documented exclusion from the blocking-question park (its ACP =auto=-mode sandbox runs the gated operation without surfacing a held =request_permission=, so it never parks); ClaudeCode parks and passes the full pipe.
+
+*** Verification
+    - test_name: e2e_auto_answer_on_manager_golden_snapshot_real_agent
+      description: With auto-answer ON, the Manager's assembled prompt for the question matches the golden snapshot and the scripted Manager answer (via Session::deliver → answer_question) unblocks the real agent, which continues; exactly one manager_resume prevented halt is counted
+      status: passing
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/manager_golden_snapshot_e2e.rs
+      notes: >-
+        Ran real agents via `scripts/run-test-suite.sh cargo nextest run --profile
+        single -p acp-client-runs-scenario --test manager_golden_snapshot_e2e`.
+        ClaudeCode ran the real binary against the LLM API Proxy (only the LLM
+        mocked): it asked the blocking confirmation, PARKED through the production
+        RestAcpClient park seam (request_permission held), the real Manager
+        decided via HttpManagerLlm against the scripted role:manager proxy stream
+        (assembled prompt matched the committed golden), the answer was delivered
+        through deliver_manager_decision → Session::deliver → the
+        BlockingQuestionReleaseController → answer_question (releasing the held
+        RPC), and the SAME real agent continued to completion (gated deletion
+        Completed). OpenCode is the established tracked-skip
+        (AH_TEST_OPENCODE_INCOMPATIBLE, opencode-local SIGILLs without AVX2 on this
+        host). Codex is excluded from the blocking-question park (auto-mode sandbox
+        never surfaces a held request_permission for the gated rm).
+
+    - test_name: e2e_auto_answer_off_human_path_unblocks_real_agent
+      description: With auto-answer OFF for the category, the human answer path (respond → Session::deliver → answer_question) unblocks the same real agent without consulting the Manager, and the agent continues
+      status: passing
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/manager_golden_snapshot_e2e.rs
+      notes: >-
+        Same run/harness as the mode (b) verification. ClaudeCode PARKED on the
+        blocking confirmation; the human answer path (feedback respond →
+        deliver_to_session → Session::deliver, deliverer = Human) released the held
+        request_permission RPC through the bridge and the SAME real agent continued
+        to completion. The Manager was NOT consulted (no manager proxy spawned; no
+        SessionResumed{deliverer=Manager} in the recorded stream). OpenCode
+        tracked-skip; Codex excluded from the park (see mode (b) notes).
+
+** M9: Fixture-Grounded Question-Capability Registry & Validity Gate (no substitution)
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M8
+   :external_prereqs: Agent-Request-Fixtures.milestones.org#M2
+   :END:
+
+   Correct the capability model per the two authoritative decisions in
+   [[file:Agent-Question-Automation.md][Agent Question Automation]]
+   §"Fixture-Grounded Capability Registry & Validity (no substitution)". Today the
+   translation layer SUBSTITUTES and DEGRADES: it maps a =confirmation= =agentQuestion=
+   onto an ACP =session/request_permission= approval gate, maps free-form/choice onto
+   "assistant chat text" for policy-gate agents, and silently collapses
+   =multi_choice= → =single_choice= / drops unsupported option fields via
+   =DegradationNote= (=crates/ah-scenario-format/src/agent_question/translation.rs=). Two
+   things are wrong: (1) =request_permission= is a *client-mediated approval gate*
+   (auto-approvable/ignorable by config; the =permissions= =--auto-answer= category), NOT
+   an agent-initiated question, and must never stand in for one; (2) a genuine
+   agent-initiated question tool (Claude =AskUserQuestion=, Codex =request_user_input=,
+   Cline =ask_followup_question=, Gemini =ask_user=, Grok =ask_user_question=, OpenCode
+   =question=) is a distinct capability the agent chooses to call and present as UI. When
+   an =agentQuestion= cannot be genuinely realized on an agent/version, the cell is
+   INVALID → the matrix SKIPS it as inapplicable (no substitution, no collapse). The
+   captured fixtures (=agent-requests/{agent}/{version}/tools.json=; see
+   [[file:Agent-Request-Fixtures.md][Agent Request Fixtures]] M2) confirm Codex
+   =request_user_input= is present in all captured versions (including =-acp=, schema
+   "only available in Plan mode", 1–3 single-choice of 2–3 options with an auto-added
+   free-form "Other", header ≤12 chars), while Claude =AskUserQuestion= is present in the
+   CLI captures but absent from =v0.16.1-acp= — so the earlier
+   "confirmation via request_permission" cells were substitutions, not genuine questions.
+
+*** Deliverables
+    - [ ] An authored, version-aware capability *registry* in
+      =crates/ah-scenario-format/src/agent_question/= (the SOURCE OF TRUTH) that, per
+      agent (with version ranges where they differ), distinguishes the genuine
+      agent-initiated question tool (or NONE) from an ACP =request_permission= approval
+      gate, and records: the genuine question-tool name; the question kinds genuinely
+      supported (=free_form= via auto-"Other", =single_choice=, =multi_choice=,
+      =confirmation=); constraints (=plan_mode_only=, =max_questions=,
+      =option_descriptions=, header limit); and the answer transport. =request_permission=
+      is recorded as a SEPARATE tool-approval capability, never a question.
+    - [ ] A fixture-validation test asserting the registry is consistent with every
+      =agent-requests/{agent}/{version}/tools.json=, failing on drift so a human updates
+      the registry deliberately — reusing the ARF-M2 helpers (=present_question_tools= /
+      =extract_question_tool= / =TRACKED_QUESTION_TOOLS= in
+      =crates/llm-api-proxy/src/scenario/question_tools.rs=).
+    - [ ] A validity gate =classify(agentQuestion, agent, version) -> Supported{mechanism}
+      | Invalid{reason}= that REPLACES the =DegradationNote= substitution/collapse logic in
+      =translation.rs=: cross-mechanism substitution (=confirmation= → =request_permission=,
+      question → chat text) and silent shape-collapses (=multi_choice= → =single_choice=,
+      dropping unsupported fields) become =Invalid=; only genuine intra-tool behavior is
+      kept (Codex/Claude/Grok/OpenCode auto-"Other" free-form inside a choice call);
+      =request_permission= is reclassified as tool-approval, never a question.
+    - [ ] Correct the real-agent matrix tests (=agent_question_matrix_confirm.rs=,
+      =manager_reply_multi_session_e2e.rs=, =manager_golden_snapshot_e2e.rs=) to SKIP
+      invalid cells as inapplicable and to stop treating =request_permission= as a genuine
+      =agentQuestion= — reframe their existing =request_permission= coverage as
+      tool-approval (=permissions= category) coverage, or mark the question-kind invalid for
+      those agents. NOTE (candid): those three tests were written under the earlier
+      substitution model and drove =request_permission= (an approval gate), so their
+      genuine-question claim is being corrected here; the genuine-tool E2E follows in M10.
+
+*** Verification
+    - test_name: test_capability_registry_matches_captured_fixtures
+      description: The authored capability registry is consistent with every agent-requests/{agent}/{version}/tools.json (genuine question-tool presence/absence, kinds, constraints); a version whose fixture contradicts the registry fails the test, prompting a manual registry update
+      status: pending
+
+    - test_name: test_unsupported_question_is_invalid_not_substituted
+      description: classify() returns Invalid (not a substituted mechanism) for confirmation-on-Codex, multi_choice on a single-choice-only tool, and any structured question on an agent/version with no genuine tool; request_permission is never used as a question stand-in; only genuine intra-tool behavior (auto-"Other" free-form) stays Supported
+      status: pending
+
+    - test_name: test_corrected_matrix_skips_invalid_cells
+      description: The corrected real-agent matrix skips invalid cells as inapplicable (not pass, not fail) and its former request_permission cells are reframed as tool-approval coverage rather than genuine-question coverage
+      status: pending
+
+** M10: Genuine Agent-Initiated Question E2E (Codex =request_user_input=, Plan mode)
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M9
+   :external_prereqs: Manager-Decision-Making.milestones.org#M1
+   :END:
+
+   The genuine-question analogue of M8's held-=request_permission= pipe: drive a REAL Codex
+   in Plan mode so its genuine =request_user_input= tool is available, have it ask a genuine
+   =single_choice= question, PARK the session through the existing seam, and unblock it by
+   delivering the answer — both the human path and the Manager path (with the M8
+   manager-stream golden). See [[file:Agent-Question-Automation.md][Agent Question
+   Automation]] §"Fixture-Grounded Capability Registry & Validity" and §"Layer 5". This is
+   the coverage M2/M3/M8 did NOT provide: those drove an ACP =request_permission= approval
+   gate, not an agent-initiated question tool.
+
+*** Deliverables
+    - [ ] Mock-LLM-proxy scripting that can emit a Codex =request_user_input= function-call
+      (and, where present, Claude =AskUserQuestion=) in a scripted response
+      (=crates/llm-api-proxy/src/scenario/=), so a real agent asks the genuine question on
+      cue with only the LLM mocked.
+    - [ ] ACP-client recognition of an inbound =request_user_input= tool call that routes it
+      into the EXISTING park seam (=RestAcpClient= / harness =TestAcpClient= → park + hold +
+      =answer_question= / =Session::deliver=), the genuine-question analogue of the M4/M8
+      =request_permission= handling.
+    - [ ] Drive real Codex in Plan mode so =request_user_input= is actually available (per
+      its schema, "only available in Plan mode").
+    - [ ] A real-agent E2E where a real Codex asks a genuine =single_choice=
+      =request_user_input= question, PARKS, and is unblocked by the answer — the human path
+      AND the Manager path (with the M8 manager-stream golden) — then continues to
+      completion. NOTE: OpenCode and Grok remain out for now (their genuine tool is present
+      only in specific captured versions and not driven here); Claude is included ONLY if
+      its ACP build actually surfaces =AskUserQuestion= (fixture-dependent — =v0.16.1-acp=
+      omits it — so verify against the capture before enabling that cell).
+
+*** Verification
+    - test_name: e2e_codex_request_user_input_genuine_question_unblocks
+      description: A real Codex in Plan mode asks a genuine single_choice request_user_input question, parks the session through the existing seam, and the delivered answer (human path) unblocks the SAME real agent, which continues to completion
+      status: pending
+
+    - test_name: e2e_codex_request_user_input_manager_golden_snapshot
+      description: With auto-answer ON, the real Manager's assembled prompt for the genuine request_user_input question matches the M8-style golden snapshot; the scripted Manager answer is delivered via Session::deliver and unblocks the SAME real Codex, which continues; exactly one manager_resume prevented halt is counted
+      status: pending

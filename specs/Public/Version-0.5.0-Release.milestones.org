@@ -5,7 +5,7 @@
   :next_steps: M2 (macOS `ah webui` SIGABRT) and M3 (exclude unix-only ah-sudo-broker from the Windows build) are the two outstanding blockers for an all-green release; M0/M1 are done and confirmed in real CI.
   :last_updated: 2026-07-01
   :current_milestone: M2
-  :executive_summary: Tracks what remains before a fully-green 0.5.0 release. The WebUI is now built + embedded + serve-verified across every packaging channel (M0), and three pre-existing compile blockers were cleared so the release workflow builds again (M1). Linux packages, Docker, and all Linux WebUI-serve/verify jobs are GREEN in the release dry-run. Two pre-existing, platform-specific issues remain: a macOS runtime crash in `ah webui` (M2) and the unix-only `ah-sudo-broker` crate being compiled for Windows (M3). M4 is the acceptance gate: an all-green multi-platform release dry-run.
+  :executive_summary: Tracks what remains before a fully-green 0.5.0 release. The WebUI is now built + embedded + serve-verified across every packaging channel (M0), and three pre-existing compile blockers were cleared so the release workflow builds again (M1). Linux packages, Docker, and all Linux WebUI-serve/verify jobs are GREEN in the release dry-run. The macOS `ah webui` crash (M2) is now FIXED and CI-green — the "Build macOS app" job (build, CLI tarball, and `ah`-serves-WebUI verification) passes on the nix-darwin runner. One pre-existing, platform-specific issue remains: the unix-only `ah-sudo-broker` crate being compiled for Windows (M3). M4 is the acceptance gate: an all-green multi-platform release dry-run.
   :END:
 
 * Introduction
@@ -68,7 +68,7 @@
 
 ** M2: Fix the macOS `ah webui` runtime crash (SIGABRT)
    :PROPERTIES:
-   :status: in_progress
+   :status: completed
    :depends_on: M0, M1
    :external_prereqs:
    :END:
@@ -92,16 +92,17 @@
     See [[file:Packaging.md][Packaging]] (§Binary Portability / §Voice).
 
     The standalone CLI tarball / Homebrew =ah= now bundle the onnxruntime closure next to the
-    binary (extract + clean-environment =ah webui= verified locally). REMAINING: confirm the
-    "Verify macOS ah serves the embedded WebUI" check is green on the CI nix-darwin runner (the
-    verification below stays =pending= until then); the tarball dylibs are ad-hoc signed, so
-    Developer-ID signing + notarization of the standalone CLI (for Gatekeeper on downloaded
-    tarballs) is separate follow-up if required.
+    binary (extract + clean-environment =ah webui= verified locally). CI CONFIRMED: the release
+    dry-run's "Build macOS app" job is green — "Build Electron App", "Package CLI tarball",
+    "Verify CLI tarball portability", and "Verify macOS ah serves the embedded WebUI" all pass on
+    the nix-darwin runner (run 28601034116, 2026-07-02). Follow-up (not blocking M2): the standalone
+    CLI tarball dylibs are ad-hoc signed, so Developer-ID signing + notarization of the standalone
+    CLI (for Gatekeeper on directly downloaded tarballs) is separate work if required.
 
 *** Verification
     - test_name: release-dry-run :: Verify macOS ah serves the embedded WebUI
-      description: `ah webui` from target/aarch64-apple-darwin/release/ah starts, serves the real CSR shell, and the assert passes. Verified locally on aarch64-apple-darwin with a clean-environment `ah` carrying the baked onnxruntime rpath (see Findings); stays pending until confirmed green on the CI nix-darwin runner.
-      status: pending
+      description: `ah webui` from target/aarch64-apple-darwin/release/ah starts, serves the real CSR shell, and the assert passes. Green on the CI nix-darwin runner in the release dry-run (run 28601034116, 2026-07-02).
+      status: passing
 
 ** M3: Make `ah-sudo-broker` compile on Windows (cfg-gate now; finish Windows support later)
    :PROPERTIES:

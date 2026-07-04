@@ -38,6 +38,7 @@
 //! | Claude Code | `~/.claude/projects/<encoded-path>/<session-id>.jsonl` |
 //! | Codex | `~/.codex/sessions/YYYY/MM/DD/<session-id>.rollout.jsonl` |
 //! | Goose | `~/.local/share/goose/sessions/YYYYMMDD_HHMMSS.jsonl` |
+//! | Grok Build | `~/.grok/sessions/<encoded-cwd>/<session-uuid>/chat_history.jsonl` |
 //! | OpenCode 1.1.x | `~/.local/share/opencode/storage/session/{projectID}/ses_*.json` |
 //!
 //! Note: OpenCode 1.1.x uses a multi-file format where session files only contain
@@ -74,6 +75,7 @@
 pub mod claude_code;
 pub mod codex;
 pub mod goose;
+pub mod grok;
 pub mod opencode;
 
 use std::path::{Path, PathBuf};
@@ -89,6 +91,7 @@ use tokio::sync::mpsc;
 pub use claude_code::ClaudeCodeSessionWatcher;
 pub use codex::CodexSessionWatcher;
 pub use goose::GooseSessionWatcher;
+pub use grok::GrokSessionWatcher;
 pub use opencode::OpenCodeSessionWatcher;
 
 /// Maximum time to wait for file events before timing out.
@@ -434,6 +437,11 @@ pub fn infer_agent_type_from_path(path: &Path) -> AgentType {
         return AgentType::OpenCode;
     }
 
+    // Grok Build: ~/.grok/sessions/<encoded-cwd>/<session-uuid>/chat_history.jsonl
+    if path_str.contains(".grok/sessions/") && path_str.ends_with("chat_history.jsonl") {
+        return AgentType::Grok;
+    }
+
     AgentType::Unknown("unknown".to_string())
 }
 
@@ -460,6 +468,7 @@ pub async fn create_watcher_for_path(
         AgentType::Codex => Box::new(CodexSessionWatcher::new(path.to_path_buf())),
         AgentType::Goose => Box::new(GooseSessionWatcher::new(path.to_path_buf())),
         AgentType::OpenCode => Box::new(OpenCodeSessionWatcher::new(path.to_path_buf())),
+        AgentType::Grok => Box::new(GrokSessionWatcher::new(path.to_path_buf())),
         AgentType::Unknown(name) => {
             return Err(SessionWatcherError::UnsupportedAgent(name.clone()));
         }
@@ -642,6 +651,19 @@ mod tests {
         for path in paths {
             let result = infer_agent_type_from_path(Path::new(path));
             assert_eq!(result, AgentType::OpenCode, "Failed for path: {}", path);
+        }
+    }
+
+    #[test]
+    fn test_infer_agent_type_grok() {
+        let paths = [
+            "/home/user/.grok/sessions/%2Fhome%2Fuser%2Fproject/019f139d-fb6a-7000-9a7e-c72159670611/chat_history.jsonl",
+            "/Users/dev/.grok/sessions/%2Ftmp%2Fworkspace/019f1370-7842-7850-84e5-068818ecf3b7/chat_history.jsonl",
+        ];
+
+        for path in paths {
+            let result = infer_agent_type_from_path(Path::new(path));
+            assert_eq!(result, AgentType::Grok, "Failed for path: {}", path);
         }
     }
 

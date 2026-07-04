@@ -105,9 +105,26 @@ pub struct AfterTurnContext {
 pub type AfterTurnHook =
     Arc<dyn Fn(AfterTurnContext) -> Pin<Box<dyn Future<Output = Result<()>> + Send>> + Send + Sync>;
 
+const INITIALIZE_TIMEOUT: Duration = Duration::from_secs(30);
+const SINGLE_TURN_SCENARIO_TIMEOUT: Duration = Duration::from_secs(150);
+const ADDITIONAL_TURN_TIMEOUT: Duration = Duration::from_secs(130);
+
 #[derive(Clone, Default)]
 pub struct AgentScenarioTestOptions {
     pub after_turn_hook: Option<AfterTurnHook>,
+    /// Agent-Question-Automation **M8**: install a park-and-hold delegate for a
+    /// blocking `request_permission`, so the real agent parks on the question and
+    /// its release is driven through the production `Session::deliver` →
+    /// `answer_question` bridge rather than answered synchronously in the ACP
+    /// handler. See [`crate::BlockingQuestionDelegate`].
+    pub blocking_question_delegate: Option<Arc<dyn crate::BlockingQuestionDelegate>>,
+    /// Agent-Question-Automation **M8**: when set, DO NOT auto-switch Codex to
+    /// the writable `auto` session mode. Codex's `auto` mode runs sandboxed
+    /// commands without asking, so a gated in-sandbox operation never surfaces a
+    /// blocking `request_permission`. Leaving Codex in its default
+    /// approval-gating mode makes it ask before the sensitive operation — the
+    /// park point the M8 pipe exercises.
+    pub skip_codex_writable_mode: bool,
 }
 
 pub async fn run_agent_scenario_test(agent_type: AgentType, scenario_path: &Path) -> Result<()> {
@@ -155,6 +172,16 @@ pub async fn run_agent_scenario_test_with_options(
             .await
             .context("Failed to materialize expected read fixtures")?,
     ));
+    // Agent-Question-Automation M8: install the park-and-hold delegate so a
+    // blocking permission request parks the real agent and is released only
+    // through the production `Session::deliver` → `answer_question` bridge.
+    if let Some(delegate) = options.blocking_question_delegate.clone() {
+        context.lock().await.blocking_question_delegate = Some(delegate);
+    }
+    let scenario_timeout = {
+        let ctx = context.lock().await;
+        scenario_test_timeout(&ctx.scenario)
+    };
 
     // 3. Setup orchestrator and temp directory
     let mut orchestrator = TestOrchestrator::new()
@@ -209,8 +236,9 @@ pub async fn run_agent_scenario_test_with_options(
 
     // Run the test inside a LocalSet for ACP connection
     let local = tokio::task::LocalSet::new();
-    let test_result = local
-        .run_until(async {
+    let test_result = match tokio::time::timeout(
+        scenario_timeout,
+        local.run_until(async {
             // Create ACP connection inside LocalSet
             info!("Establishing ACP connection...");
             let (connection, io_task) = acp::ClientSideConnection::new(
@@ -231,34 +259,42 @@ pub async fn run_agent_scenario_test_with_options(
 
             // Initialize
             info!("Sending initialize request...");
-            let _init_response = connection
-                .initialize(acp::InitializeRequest {
+            let _init_response = tokio::time::timeout(
+                INITIALIZE_TIMEOUT,
+                connection.initialize(acp::InitializeRequest {
                     protocol_version: acp::VERSION,
                     client_capabilities: acp::ClientCapabilities::default(),
                     meta: None,
-                })
-                .await
-                .context("Initialize failed")?;
+                }),
+            )
+            .await
+            .with_context(|| format!("Initialize timed out after {INITIALIZE_TIMEOUT:?}"))?
+            .context("Initialize failed")?;
             info!("Initialize successful");
 
             // 7. Authenticate if required
             let caps = agent_type.capabilities();
             if caps.requires_auth {
-                info!("Agent requires authentication, authenticating...");
-                authenticate_agent(agent_type, &connection)
-                    .await
-                    .context("Authentication failed")?;
-                info!("Authentication successful");
+                if agent_type.acp_authenticate_method_id().is_some() {
+                    info!("Agent requires authentication, authenticating...");
+                    authenticate_agent(agent_type, &connection)
+                        .await
+                        .context("Authentication failed")?;
+                    info!("Authentication successful");
+                } else {
+                    info!("Agent requires authentication; using pre-seeded credentials");
+                }
             }
 
             // 8. Create session (with timeout to avoid hanging on unresponsive agents)
             info!("Creating session...");
+            let new_session_meta = agent_type.acp_new_session_meta();
             let session_response = tokio::time::timeout(
                 SESSION_CREATION_TIMEOUT,
                 connection.new_session(acp::NewSessionRequest {
                     cwd: temp_dir.path().to_path_buf(),
                     mcp_servers: vec![],
-                    meta: None,
+                    meta: new_session_meta,
                 }),
             )
             .await
@@ -270,7 +306,7 @@ pub async fn run_agent_scenario_test_with_options(
             set_default_session_model(agent_type, &connection, &session_id)
                 .await
                 .context("Failed to set default session model")?;
-            {
+            if !options.skip_codex_writable_mode {
                 let ctx = context.lock().await;
                 set_writable_session_mode_if_needed(
                     agent_type,
@@ -359,8 +395,18 @@ pub async fn run_agent_scenario_test_with_options(
 
             info!("Test completed successfully for agent {:?}", agent_type);
             Ok::<(), anyhow::Error>(())
-        })
-        .await;
+        }),
+    )
+    .await
+    {
+        Ok(result) => result,
+        Err(_) => Err(anyhow::anyhow!(
+            "Agent scenario timed out after {:?} for {:?} running {}",
+            scenario_timeout,
+            agent_type,
+            scenario_path.display()
+        )),
+    };
 
     // 10. Cleanup
     info!("Cleaning up...");
@@ -644,6 +690,15 @@ fn scenario_turns(scenario: &Scenario) -> Vec<ScenarioTurn> {
     }
 
     turns
+}
+
+fn scenario_test_timeout(scenario: &Scenario) -> Duration {
+    scenario_test_timeout_for_turn_count(scenario_turns(scenario).len())
+}
+
+fn scenario_test_timeout_for_turn_count(turn_count: usize) -> Duration {
+    let additional_turns = turn_count.saturating_sub(1) as u32;
+    SINGLE_TURN_SCENARIO_TIMEOUT + ADDITIONAL_TURN_TIMEOUT * additional_turns
 }
 
 fn turn_has_cancel_before_next_user_input(scenario: &Scenario, user_inputs_idx: usize) -> bool {
@@ -1581,6 +1636,7 @@ fn normalize_tool_name(tool_name: &str) -> String {
 ///
 /// Different agents have different authentication methods:
 /// - Codex: Uses "codex-api-key" method
+/// - Grok: Uses pre-seeded credentials discovered by the Grok process
 /// - Others: No authentication needed
 ///
 /// # Arguments
@@ -1588,26 +1644,21 @@ fn normalize_tool_name(tool_name: &str) -> String {
 /// * `agent_type` - The agent type to authenticate
 /// * `connection` - The ACP connection to use for authentication
 async fn authenticate_agent(agent_type: AgentType, connection: &impl acp::Agent) -> Result<()> {
-    match agent_type {
-        AgentType::Codex => {
-            // Codex requires explicit API key authentication
-            // The method_id "codex-api-key" tells Codex to read CODEX_API_KEY
-            // from environment and save it to auth.json
-            info!("Authenticating Codex with codex-api-key method...");
-            connection
-                .authenticate(acp::AuthenticateRequest {
-                    method_id: "codex-api-key".into(),
-                    meta: None,
-                })
-                .await
-                .context("Codex authentication failed")?;
-            Ok(())
-        }
-        _ => {
-            // Other agents don't require explicit authentication
-            Ok(())
-        }
+    if let Some(method_id) = agent_type.acp_authenticate_method_id() {
+        info!(
+            "Authenticating {:?} with {} method...",
+            agent_type, method_id
+        );
+        connection
+            .authenticate(acp::AuthenticateRequest {
+                method_id: method_id.into(),
+                meta: None,
+            })
+            .await
+            .with_context(|| format!("{agent_type:?} authentication failed"))?;
     }
+
+    Ok(())
 }
 
 #[cfg(test)]
@@ -2709,6 +2760,30 @@ timeline:
             Some(acp::StopReason::Cancelled)
         );
         assert!(turns[1].cancel_session);
+    }
+
+    #[test]
+    fn test_scenario_timeout_budget_bounds_single_turn_matrix_cells() {
+        let timeout = scenario_test_timeout_for_turn_count(1);
+        write_test_log(
+            "scenario_timeout_budget_bounds_single_turn_matrix_cells",
+            &format!("{timeout:?}"),
+        );
+        assert_eq!(timeout, Duration::from_secs(150));
+        assert!(
+            timeout < Duration::from_secs(240),
+            "single-turn matrix cells must fail before the outer nextest timeout"
+        );
+    }
+
+    #[test]
+    fn test_scenario_timeout_budget_scales_for_multi_turn_scenarios() {
+        let timeout = scenario_test_timeout_for_turn_count(3);
+        write_test_log(
+            "scenario_timeout_budget_scales_for_multi_turn_scenarios",
+            &format!("{timeout:?}"),
+        );
+        assert_eq!(timeout, Duration::from_secs(410));
     }
 
     fn edit_scenario() -> Scenario {

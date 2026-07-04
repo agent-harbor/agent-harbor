@@ -526,6 +526,7 @@ impl ah_core::RestApiClient for MockRestClient {
                         ah_core::SessionEvent::Orchestration { ts, .. } => ts.timestamp() as u64,
                         ah_core::SessionEvent::LlmRequest { ts, .. } => ts.timestamp() as u64,
                         ah_core::SessionEvent::ContextFiles { ts, .. } => ts.timestamp() as u64,
+                        ah_core::SessionEvent::AgentQuestion { ts, .. } => ts.timestamp() as u64,
                     };
 
                     let session_event = match task_event {
@@ -917,6 +918,7 @@ impl ah_core::RestApiClient for MockRestClient {
                             response_summary,
                             has_tool_calls,
                             usage,
+                            serving_credential_account,
                             is_session_tied,
                             ..
                         } => ah_rest_api_contract::SessionEvent::LlmRequest(
@@ -926,6 +928,8 @@ impl ah_core::RestApiClient for MockRestClient {
                                 response_summary: response_summary.into_bytes(),
                                 has_tool_calls,
                                 usage: usage.as_deref().map(ah_rest_api_contract::TokenUsage::from),
+                                serving_credential_account: serving_credential_account
+                                    .map(String::into_bytes),
                                 is_session_tied,
                                 timestamp,
                             },
@@ -940,6 +944,15 @@ impl ah_core::RestApiClient for MockRestClient {
                             files_json,
                             total_count,
                             timestamp,
+                        ),
+                        ah_core::SessionEvent::AgentQuestion {
+                            request,
+                            kind,
+                            prompt,
+                            options,
+                            ..
+                        } => ah_rest_api_contract::SessionEvent::agent_question(
+                            request, kind, prompt, &options, timestamp,
                         ),
                     };
 

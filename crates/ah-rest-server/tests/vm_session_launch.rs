@@ -1028,6 +1028,7 @@ fn stop_task_request() -> ah_rest_api_contract::CreateTaskRequest {
         delivery: None,
         output: ah_rest_api_contract::OutputConfig::default(),
         task_executor: None,
+        manager: None,
         labels: std::collections::HashMap::new(),
         webhooks: Vec::new(),
         fleet: None,

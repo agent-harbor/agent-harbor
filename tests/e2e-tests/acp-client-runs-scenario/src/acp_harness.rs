@@ -148,11 +148,12 @@ impl TestHarness for AcpClientHarness {
             let connection = self.connection.as_ref().context("Connection not initialized")?;
 
             info!("Creating session...");
+            let new_session_meta = self.agent_type.acp_new_session_meta();
             let session_response = connection
                 .new_session(acp::NewSessionRequest {
                     cwd: self.temp_dir.path().to_path_buf(),
                     mcp_servers: vec![],
-                    meta: None,
+                    meta: new_session_meta,
                 })
                 .await
                 .context("Failed to create session")?;
@@ -643,6 +644,15 @@ pub struct PreparedAcpHarness {
 }
 
 impl PreparedAcpHarness {
+    /// Return the exact working directory passed to the spawned agent.
+    ///
+    /// `AcpHarnessBuilder::working_dir` is a parent directory for the harness
+    /// tempdir, not the final agent cwd. Tests that need to seed fixture files
+    /// before connecting should write them here.
+    pub fn working_dir(&self) -> &std::path::Path {
+        self.temp_dir.path()
+    }
+
     /// Establish the ACP connection and return a ready-to-use harness.
     ///
     /// This is Phase 2 of the two-phase initialization. It must be called
@@ -680,11 +690,15 @@ impl PreparedAcpHarness {
 
         let caps = self.agent_type.capabilities();
         if caps.requires_auth {
-            info!("Agent requires authentication, authenticating...");
-            authenticate_agent(self.agent_type, &connection)
-                .await
-                .context("Authentication failed")?;
-            info!("Authentication successful");
+            if self.agent_type.acp_authenticate_method_id().is_some() {
+                info!("Agent requires authentication, authenticating...");
+                authenticate_agent(self.agent_type, &connection)
+                    .await
+                    .context("Authentication failed")?;
+                info!("Authentication successful");
+            } else {
+                info!("Agent requires authentication; using pre-seeded credentials");
+            }
         }
 
         let connection = Arc::new(connection);
@@ -715,26 +729,24 @@ impl Default for AcpHarnessBuilder {
 ///
 /// Different agents have different authentication methods:
 /// - Codex: Uses "codex-api-key" method
+/// - Grok: Uses pre-seeded credentials discovered by the Grok process
 /// - Others: No authentication needed
 async fn authenticate_agent(agent_type: AgentType, connection: &impl acp::Agent) -> Result<()> {
-    match agent_type {
-        AgentType::Codex => {
-            // Codex requires explicit API key authentication
-            info!("Authenticating Codex with codex-api-key method...");
-            connection
-                .authenticate(acp::AuthenticateRequest {
-                    method_id: "codex-api-key".into(),
-                    meta: None,
-                })
-                .await
-                .context("Codex authentication failed")?;
-            Ok(())
-        }
-        _ => {
-            // Other agents don't require explicit authentication
-            Ok(())
-        }
+    if let Some(method_id) = agent_type.acp_authenticate_method_id() {
+        info!(
+            "Authenticating {:?} with {} method...",
+            agent_type, method_id
+        );
+        connection
+            .authenticate(acp::AuthenticateRequest {
+                method_id: method_id.into(),
+                meta: None,
+            })
+            .await
+            .with_context(|| format!("{agent_type:?} authentication failed"))?;
     }
+
+    Ok(())
 }
 
 #[cfg(test)]

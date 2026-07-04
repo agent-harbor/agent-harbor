@@ -1563,10 +1563,38 @@ pub enum SessionEvent {
         /// Exhaustive provider token usage, when available.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         usage: Option<Box<TokenUsage>>,
+        /// Serving credentials-account name the proxy used for THIS request
+        /// (Platform-Analytics PM1). `None` when the capture path did not
+        /// record it. Per-request because the proxy may switch credentials
+        /// mid-session under throttling.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        serving_credential_account: Option<String>,
         /// Whether this request is tied to the main session conversation
         /// (contains tool_results, matches main system prompt) vs an auxiliary
         /// request (summarization, context compression, etc.)
         is_session_tied: bool,
+        ts: DateTime<Utc>,
+    },
+    /// The native/third-party agent is **blocked on a synchronous question**
+    /// and the session has parked awaiting an answer (Agent-Question-Automation
+    /// M4/M7). Bridged 1:1 from the contract
+    /// [`ah_rest_api_contract::SessionEvent::AgentQuestion`] so the TUI can
+    /// surface it as an inline, answerable "AGENT QUESTION" activity card drawn
+    /// with the blocked accent. Released **only** by delivering an answer
+    /// through `Session::deliver` (the same answer path the follow-up prompt
+    /// channel backs). See `specs/Public/Agent-Question-Automation.md`
+    /// §"Human Fallback: Inline Card + Inbox-on-Stop".
+    AgentQuestion {
+        /// The originating request id that opened the wait (correlates with the
+        /// `SessionAwaitingInput` emitted for the same park).
+        request: String,
+        /// The kind of question the agent is blocked on.
+        kind: ah_rest_api_contract::types::SessionAgentQuestionKind,
+        /// The question text shown to the user.
+        prompt: String,
+        /// The selectable options (for choice kinds); empty for
+        /// `free_form` / `confirmation`.
+        options: Vec<ah_rest_api_contract::types::SessionAgentQuestionOption>,
         ts: DateTime<Utc>,
     },
 }

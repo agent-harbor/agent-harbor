@@ -1,0 +1,590 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Session-Leadership-Migration **M1** — handoff orchestration & target
+//! provisioning verification tests.
+//!
+//! These are the three named M1 verification tests. They exercise the real
+//! server-side orchestration (`SwitchOsOrchestrator`) against a real
+//! `DatabaseSessionStore` (file-backed SQLite) and the real durable
+//! `LeaseStore`. The **only** mocked boundary is the network/substrate
+//! provisioning seam (`TargetExecutorProvisioner`) — an in-memory provisioner
+//! that records calls and returns a synthetic enrolled executor id — so the
+//! orchestration LOGIC + lease lifecycle + emitted event are what is tested, per
+//! `docs/contributors/Designing-Automated-Tests.md` (mock only the
+//! network/provisioning boundary; everything else runs for real).
+//!
+//! @tag session-leadership-migration
+//! @tag switch-os
+//! @spec specs/Public/Session-Leadership-Migration.milestones.org
+
+use std::sync::Arc;
+
+use ah_domain_types::OperatingSystem;
+use ah_local_db::{
+    Database, DesiredState, IntendParams, LeaseKind, LeaseState, LeaseStore, PoolConfig,
+    TenantContext,
+};
+use ah_rest_api_contract::{
+    CreateTaskRequest, OutputConfig, RepoConfig, RepoMode, RuntimeConfig, RuntimeType,
+    SessionEvent, SessionStatus,
+};
+use ah_rest_server::models::{DatabaseSessionStore, SessionStore};
+use ah_rest_server::switch_os::{
+    AllowAllSwitchOsPolicy, ProvisionedTarget, SwitchOsError, SwitchOsOrchestrator, SwitchOsPolicy,
+    SwitchOsRequest, TargetExecutorProvisioner,
+};
+use async_trait::async_trait;
+
+/// The orchestrator the source lease is provisioned under — it must match the
+/// canonical `switch-os-{session}-{executor}` lease id scheme the orchestrator
+/// uses to resolve the source lease for retirement.
+const SOURCE_ORCHESTRATOR: &str = "tart";
+const TARGET_ORCHESTRATOR: &str = "tart";
+
+/// In-memory provisioner: the single mocked boundary. Records every
+/// `provision_target` / `teardown_source` call and returns a synthetic enrolled
+/// target executor id. `confirmed_gone` controls whether teardown reports the
+/// substrate confirmed the resource gone (drives the I3 `mark_terminated`).
+#[derive(Default)]
+struct RecordingProvisioner {
+    provisioned: tokio::sync::Mutex<Vec<(String, OperatingSystem, Option<String>)>>,
+    torn_down: tokio::sync::Mutex<Vec<(String, String)>>,
+    /// Explicit target executor id to return; when `None`, a fresh synthetic id
+    /// is minted per call (models "always launch fresh").
+    fixed_target: Option<String>,
+    confirmed_gone: bool,
+    /// When set, `provision_target` fails with this message (post-confirmation
+    /// failure path is the server's responsibility; not exercised by the
+    /// pre-confirmation test).
+    fail_provision: Option<String>,
+}
+
+impl RecordingProvisioner {
+    fn fresh(confirmed_gone: bool) -> Arc<Self> {
+        Arc::new(Self {
+            confirmed_gone,
+            ..Default::default()
+        })
+    }
+
+    fn pinned(executor_id: &str, confirmed_gone: bool) -> Arc<Self> {
+        Arc::new(Self {
+            fixed_target: Some(executor_id.to_string()),
+            confirmed_gone,
+            ..Default::default()
+        })
+    }
+
+    async fn provisioned(&self) -> Vec<(String, OperatingSystem, Option<String>)> {
+        self.provisioned.lock().await.clone()
+    }
+
+    async fn torn_down(&self) -> Vec<(String, String)> {
+        self.torn_down.lock().await.clone()
+    }
+}
+
+#[async_trait]
+impl TargetExecutorProvisioner for RecordingProvisioner {
+    async fn provision_target(
+        &self,
+        session_id: &str,
+        target_os: OperatingSystem,
+        pinned_executor: Option<&str>,
+        preferred_host: Option<&str>,
+    ) -> Result<ProvisionedTarget, String> {
+        self.provisioned.lock().await.push((
+            session_id.to_string(),
+            target_os,
+            pinned_executor.map(str::to_string),
+        ));
+        if let Some(msg) = &self.fail_provision {
+            return Err(msg.clone());
+        }
+        // Precedence mirrors production: an explicit pin wins; otherwise honor the
+        // M3 placement preference; otherwise provision fresh.
+        let executor_id = pinned_executor
+            .map(str::to_string)
+            .or_else(|| preferred_host.map(str::to_string))
+            .or_else(|| self.fixed_target.clone())
+            .unwrap_or_else(|| format!("fresh-{}-{:?}", session_id, target_os).to_lowercase());
+        Ok(ProvisionedTarget {
+            executor_id,
+            orchestrator: TARGET_ORCHESTRATOR.to_string(),
+        })
+    }
+
+    async fn teardown_source(
+        &self,
+        session_id: &str,
+        source_executor: &str,
+    ) -> Result<bool, String> {
+        self.torn_down
+            .lock()
+            .await
+            .push((session_id.to_string(), source_executor.to_string()));
+        Ok(self.confirmed_gone)
+    }
+}
+
+/// A policy that denies every switch with a fixed reason — used to exercise the
+/// pre-confirmation authorization failure path.
+struct DenyAllPolicy;
+
+impl SwitchOsPolicy for DenyAllPolicy {
+    fn authorize(
+        &self,
+        _tenant: &TenantContext,
+        _session_id: &str,
+        _target_os: OperatingSystem,
+        _pinned_executor: Option<&str>,
+    ) -> Result<(), String> {
+        Err("tenant is not entitled to switch-os".to_string())
+    }
+}
+
+fn make_request() -> CreateTaskRequest {
+    use ah_domain_types::{AgentChoice, AgentSoftware, AgentSoftwareBuild};
+    CreateTaskRequest {
+        tenant_id: None,
+        project_id: None,
+        prompt: "do the work".into(),
+        repo: RepoConfig {
+            mode: RepoMode::None,
+            url: None,
+            branch: None,
+            commit: None,
+        },
+        runtime: RuntimeConfig {
+            runtime_type: RuntimeType::Local,
+            devcontainer_path: None,
+            resources: None,
+        },
+        workspace: None,
+        workspace_path: None,
+        working_copy_mode: None,
+        sandbox: None,
+        secret_shielding: None,
+        sudo: None,
+        agents: vec![AgentChoice {
+            agent: AgentSoftwareBuild {
+                software: AgentSoftware::Claude,
+                version: "latest".into(),
+            },
+            model: "sonnet".into(),
+            count: 1,
+            settings: std::collections::HashMap::new(),
+            display_name: Some("sonnet".into()),
+            acp_stdio_launch_command: None,
+        }],
+        llm_provider: None,
+        statistics: None,
+        delivery: None,
+        output: OutputConfig::default(),
+        task_executor: None,
+        manager: None,
+        labels: std::collections::HashMap::new(),
+        webhooks: Vec::new(),
+        fleet: None,
+        from_snapshot: None,
+        context_files: None,
+        task_context_files: None,
+        with_desktop: None,
+        allow_desktop_sharing: false,
+        parent_session_id: None,
+    }
+}
+
+/// Open a unique file-backed SQLite database (a per-test file avoids the
+/// process-wide `cache=shared` in-memory schema that races under nextest).
+async fn open_db() -> (tempfile::TempDir, Arc<Database>) {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let url = format!("sqlite:{}", dir.path().join("state.sqlite").display());
+    let db = Database::open(&url, &PoolConfig::default()).await.expect("open db");
+    (dir, Arc::new(db))
+}
+
+/// Seed a Running session and set its persisted status to Running (Live).
+async fn seed_live_session(store: &DatabaseSessionStore) -> String {
+    let ids = store.create_session(&make_request()).await.expect("create session");
+    let session_id = ids.into_iter().next().expect("one session id");
+    let mut internal = store.get_session(&session_id).await.unwrap().unwrap();
+    internal.session.status = SessionStatus::Running;
+    store.update_session(&session_id, &internal).await.unwrap();
+    session_id
+}
+
+/// Record enough events on the session that the server "holds" a history whose
+/// length reaches `up_to_seq` (the flushed high-water-mark). This models the M0
+/// synchronous flush having landed the frames on the server before the handoff.
+async fn seed_flushed_history(store: &DatabaseSessionStore, session_id: &str, up_to_seq: u64) {
+    let existing = store.get_session_events(session_id).await.unwrap().len() as u64;
+    for i in existing..up_to_seq {
+        store
+            .add_session_event(
+                session_id,
+                SessionEvent::log(
+                    ah_rest_api_contract::SessionLogLevel::Info,
+                    format!("frame {i}"),
+                    None,
+                    1_000 + i,
+                ),
+            )
+            .await
+            .unwrap();
+    }
+}
+
+/// Provision a durable source lease under the canonical
+/// `switch-os-{session}-{executor}` id + link its executor, so the orchestrator
+/// resolves and retires it exactly like a leader that was provisioned via the
+/// standard lease path.
+async fn seed_source_lease(db: &Database, session_id: &str, source_executor: &str) -> String {
+    let lease_id = format!("switch-os-{session_id}-{source_executor}");
+    let store = LeaseStore::new(db.pool());
+    store
+        .intend(&IntendParams {
+            lease_id: lease_id.clone(),
+            tenant_id: TenantContext::default().tenant_id().as_str().to_string(),
+            team_id: TenantContext::default().tenant_id().as_str().to_string(),
+            orchestrator: SOURCE_ORCHESTRATOR.to_string(),
+            lease_kind: LeaseKind::SessionInstance,
+            session_id: Some(session_id.to_string()),
+            session_group_id: None,
+            shard_id: None,
+            region: None,
+            attributes: None,
+        })
+        .await
+        .unwrap();
+    store.mark_running(&lease_id, Some(source_executor)).await.unwrap();
+    lease_id
+}
+
+fn orchestrator(
+    db: &Arc<Database>,
+    store: &Arc<DatabaseSessionStore>,
+    policy: Arc<dyn SwitchOsPolicy>,
+    provisioner: Arc<dyn TargetExecutorProvisioner>,
+) -> SwitchOsOrchestrator {
+    SwitchOsOrchestrator::new(
+        db.pool().clone(),
+        store.clone() as Arc<dyn SessionStore>,
+        TenantContext::default(),
+        policy,
+        provisioner,
+    )
+}
+
+/// M1 verification `e2e_switch_os_provisions_target_and_retires_source`:
+/// switch-os provisions a fresh target-OS executor (or the pinned one) and tears
+/// down the source lease after the handoff.
+#[tokio::test]
+async fn e2e_switch_os_provisions_target_and_retires_source() {
+    let (_dir, db) = open_db().await;
+    let store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+
+    let session_id = seed_live_session(&store).await;
+    seed_flushed_history(&store, &session_id, 5).await;
+    let source_executor = "linux-exec-1";
+    let source_lease_id = seed_source_lease(&db, &session_id, source_executor).await;
+
+    let provisioner = RecordingProvisioner::fresh(/* confirmed_gone */ true);
+    let orch = orchestrator(
+        &db,
+        &store,
+        Arc::new(AllowAllSwitchOsPolicy),
+        provisioner.clone(),
+    );
+
+    let outcome = orch
+        .handle_switch_os(SwitchOsRequest {
+            session_id: session_id.clone(),
+            source_executor: Some(source_executor.to_string()),
+            target_os: OperatingSystem::Windows,
+            pinned_executor: None,
+            flushed_seq: 5,
+            fenced_snapshot_id: None,
+        })
+        .await
+        .expect("handoff succeeds");
+
+    // A FRESH target-OS executor was provisioned (no pin was requested).
+    let provisioned = provisioner.provisioned().await;
+    assert_eq!(provisioned.len(), 1, "one target provision");
+    assert_eq!(provisioned[0].0, session_id);
+    assert_eq!(provisioned[0].1, OperatingSystem::Windows);
+    assert_eq!(provisioned[0].2, None, "no pinned executor => fresh");
+    assert!(!outcome.target_executor.is_empty());
+
+    // A durable session_instance lease was minted + marked running for the target.
+    let lease_store = LeaseStore::new(db.pool());
+    let target_lease = lease_store.get(&outcome.target_lease_id).await.unwrap().unwrap();
+    assert_eq!(target_lease.state, LeaseState::Running);
+    assert_eq!(
+        target_lease.executor_id.as_deref(),
+        Some(outcome.target_executor.as_str())
+    );
+    assert_eq!(
+        target_lease.session_id.as_deref(),
+        Some(session_id.as_str())
+    );
+
+    // The SOURCE lease was retired: desired=terminated, torn down, and — because
+    // the substrate confirmed gone — driven to the terminal `terminated` state.
+    assert_eq!(
+        outcome.retired_source_lease_id.as_deref(),
+        Some(source_lease_id.as_str())
+    );
+    let torn = provisioner.torn_down().await;
+    assert_eq!(torn.len(), 1);
+    assert_eq!(torn[0], (session_id.clone(), source_executor.to_string()));
+    let source_lease = lease_store.get(&source_lease_id).await.unwrap().unwrap();
+    assert_eq!(
+        source_lease.desired,
+        DesiredState::Terminated,
+        "retirement goal set"
+    );
+    assert_eq!(
+        source_lease.state,
+        LeaseState::Terminated,
+        "terminal only after the substrate confirmed gone (I3)"
+    );
+
+    // The session transitioned to Dormant (persisted as Paused, Dormant-mapped).
+    let internal = store.get_session(&session_id).await.unwrap().unwrap();
+    assert_eq!(internal.session.status, SessionStatus::Paused);
+}
+
+/// M1 verification `e2e_switch_os_provisions_target_and_retires_source` (pinned
+/// variant): the `--executor` pin selects a SPECIFIC target machine instead of a
+/// fresh one, and the source is still retired.
+#[tokio::test]
+async fn e2e_switch_os_provisions_pinned_target_and_retires_source() {
+    let (_dir, db) = open_db().await;
+    let store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+
+    let session_id = seed_live_session(&store).await;
+    seed_flushed_history(&store, &session_id, 3).await;
+    let source_executor = "linux-exec-2";
+    let source_lease_id = seed_source_lease(&db, &session_id, source_executor).await;
+
+    let pinned = "win-builder-3";
+    let provisioner = RecordingProvisioner::pinned(pinned, /* confirmed_gone */ true);
+    let orch = orchestrator(
+        &db,
+        &store,
+        Arc::new(AllowAllSwitchOsPolicy),
+        provisioner.clone(),
+    );
+
+    let outcome = orch
+        .handle_switch_os(SwitchOsRequest {
+            session_id: session_id.clone(),
+            source_executor: Some(source_executor.to_string()),
+            target_os: OperatingSystem::Windows,
+            pinned_executor: Some(pinned.to_string()),
+            flushed_seq: 3,
+            fenced_snapshot_id: None,
+        })
+        .await
+        .expect("handoff succeeds");
+
+    // The pin was honored: the provisioner saw the pinned executor and the
+    // target executor is the pinned machine.
+    let provisioned = provisioner.provisioned().await;
+    assert_eq!(provisioned[0].2.as_deref(), Some(pinned));
+    assert_eq!(outcome.target_executor, pinned);
+
+    // Source still retired.
+    assert_eq!(
+        outcome.retired_source_lease_id.as_deref(),
+        Some(source_lease_id.as_str())
+    );
+    let source_lease = LeaseStore::new(db.pool()).get(&source_lease_id).await.unwrap().unwrap();
+    assert_eq!(source_lease.state, LeaseState::Terminated);
+}
+
+/// M1 verification `test_switch_os_preconfirm_failure_keeps_session_local`: a
+/// failure BEFORE server confirmation (here: entitlement denied, and separately:
+/// the flushed history is not yet held) leaves the session on the current
+/// executor and the agent continues unaffected — no target is provisioned, the
+/// source lease is untouched (no premature teardown), and no handoff event is
+/// recorded.
+#[tokio::test]
+async fn test_switch_os_preconfirm_failure_keeps_session_local() {
+    let (_dir, db) = open_db().await;
+    let store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+
+    let session_id = seed_live_session(&store).await;
+    seed_flushed_history(&store, &session_id, 4).await;
+    let source_executor = "linux-exec-3";
+    let source_lease_id = seed_source_lease(&db, &session_id, source_executor).await;
+    let events_before = store.get_session_events(&session_id).await.unwrap().len();
+
+    // --- (a) Entitlement/policy denial (pre-confirmation) -----------------
+    let provisioner = RecordingProvisioner::fresh(true);
+    let orch = orchestrator(&db, &store, Arc::new(DenyAllPolicy), provisioner.clone());
+
+    let err = orch
+        .handle_switch_os(SwitchOsRequest {
+            session_id: session_id.clone(),
+            source_executor: Some(source_executor.to_string()),
+            target_os: OperatingSystem::Macos,
+            pinned_executor: None,
+            flushed_seq: 4,
+            fenced_snapshot_id: None,
+        })
+        .await
+        .expect_err("denied switch must fail before confirmation");
+    assert!(
+        matches!(err, SwitchOsError::Unauthorized(_)),
+        "policy denial: {err:?}"
+    );
+
+    // No target provisioned, no teardown, session STILL Running (local), source
+    // lease untouched, no handoff event recorded.
+    assert!(
+        provisioner.provisioned().await.is_empty(),
+        "no target provisioned on denial"
+    );
+    assert!(
+        provisioner.torn_down().await.is_empty(),
+        "no premature source teardown"
+    );
+    let internal = store.get_session(&session_id).await.unwrap().unwrap();
+    assert_eq!(
+        internal.session.status,
+        SessionStatus::Running,
+        "the session stays on the current executor (Live)"
+    );
+    let source_lease = LeaseStore::new(db.pool()).get(&source_lease_id).await.unwrap().unwrap();
+    assert_eq!(
+        source_lease.state,
+        LeaseState::Running,
+        "source lease untouched"
+    );
+    assert_eq!(
+        source_lease.desired,
+        DesiredState::Running,
+        "source lease not retired"
+    );
+    assert_eq!(
+        store.get_session_events(&session_id).await.unwrap().len(),
+        events_before,
+        "no handoff event recorded before confirmation"
+    );
+    assert!(
+        !migration_event_present(&store, &session_id).await,
+        "no leadership-migration event on the denied path"
+    );
+
+    // --- (b) Flushed history not yet held (pre-confirmation) --------------
+    // The client claims a higher flushed high-water-mark than the server holds;
+    // the server refuses to confirm rather than hand off on a partial flush.
+    let provisioner2 = RecordingProvisioner::fresh(true);
+    let orch2 = orchestrator(
+        &db,
+        &store,
+        Arc::new(AllowAllSwitchOsPolicy),
+        provisioner2.clone(),
+    );
+    let err = orch2
+        .handle_switch_os(SwitchOsRequest {
+            session_id: session_id.clone(),
+            source_executor: Some(source_executor.to_string()),
+            target_os: OperatingSystem::Macos,
+            pinned_executor: None,
+            flushed_seq: 99, // more than the 4 frames the server holds
+            fenced_snapshot_id: None,
+        })
+        .await
+        .expect_err("must refuse to confirm without the full flushed history");
+    assert!(
+        matches!(err, SwitchOsError::FlushedHistoryNotHeld { .. }),
+        "history-not-held: {err:?}"
+    );
+    assert!(
+        provisioner2.provisioned().await.is_empty(),
+        "no provision on partial flush"
+    );
+    assert!(
+        provisioner2.torn_down().await.is_empty(),
+        "no teardown on partial flush"
+    );
+    let internal = store.get_session(&session_id).await.unwrap().unwrap();
+    assert_eq!(
+        internal.session.status,
+        SessionStatus::Running,
+        "the session still runs locally after a refused confirmation"
+    );
+    let source_lease = LeaseStore::new(db.pool()).get(&source_lease_id).await.unwrap().unwrap();
+    assert_eq!(source_lease.state, LeaseState::Running);
+}
+
+/// M1 verification `test_leadership_migration_event_emitted`: a completed handoff
+/// records a `SessionLeadershipMigrated` event carrying the source/target
+/// executors, the target OS, and the flushed sequence high-water-mark.
+#[tokio::test]
+async fn test_leadership_migration_event_emitted() {
+    let (_dir, db) = open_db().await;
+    let store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+
+    let session_id = seed_live_session(&store).await;
+    seed_flushed_history(&store, &session_id, 7).await;
+    let source_executor = "macos-exec-1";
+    seed_source_lease(&db, &session_id, source_executor).await;
+
+    let provisioner = RecordingProvisioner::pinned("linux-target-9", true);
+    let orch = orchestrator(&db, &store, Arc::new(AllowAllSwitchOsPolicy), provisioner);
+
+    let outcome = orch
+        .handle_switch_os(SwitchOsRequest {
+            session_id: session_id.clone(),
+            source_executor: Some(source_executor.to_string()),
+            target_os: OperatingSystem::Linux,
+            pinned_executor: Some("linux-target-9".to_string()),
+            flushed_seq: 7,
+            fenced_snapshot_id: None,
+        })
+        .await
+        .expect("handoff succeeds");
+
+    let events = store.get_session_events(&session_id).await.unwrap();
+    let migrated = events
+        .iter()
+        .find_map(|e| match e {
+            SessionEvent::SessionLeadershipMigrated(m) => Some(m),
+            _ => None,
+        })
+        .expect("a SessionLeadershipMigrated event was recorded");
+
+    assert_eq!(
+        String::from_utf8_lossy(&migrated.source_executor),
+        source_executor
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&migrated.target_executor),
+        "linux-target-9"
+    );
+    assert_eq!(String::from_utf8_lossy(&migrated.target_os), "linux");
+    assert_eq!(
+        migrated.flushed_seq, 7,
+        "records the flushed high-water-mark"
+    );
+    // The event's target executor matches the outcome's provisioned target.
+    assert_eq!(
+        String::from_utf8_lossy(&migrated.target_executor),
+        outcome.target_executor
+    );
+}
+
+async fn migration_event_present(store: &DatabaseSessionStore, session_id: &str) -> bool {
+    store
+        .get_session_events(session_id)
+        .await
+        .unwrap()
+        .iter()
+        .any(|e| matches!(e, SessionEvent::SessionLeadershipMigrated(_)))
+}

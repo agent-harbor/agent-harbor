@@ -710,6 +710,63 @@ fn test_streaming_translation_fidelity() {
     tracing::info!("✓ Streaming translation preserves content fidelity");
 }
 
+/// Documents Grok Build CLI OpenAI-compatible scenario proxy style (M20).
+///
+/// Grok routes to xAI's CLI chat proxy in production, but the scenario proxy
+/// contract is OpenAI-compatible (`/v1/responses` and `/v1/chat/completions`)
+/// with Grok-native API tool names (`read_file`, `write`,
+/// `run_terminal_command`, …). The proxy keeps PascalCase/display-name aliases
+/// valid for archived requests and session-file comparison.
+#[test]
+fn test_grok_openai_tool_call_format() {
+    init();
+    tracing::info!("M20: Grok uses OpenAI-compatible scenario proxy tool_calls");
+
+    use acp_client_runs_scenario::{agent_types::AgentType, config_gen::ApiStyle};
+    use llm_api_proxy::scenario::tool_profiles::{AgentSoftware, ToolProfiles};
+    use std::collections::HashMap;
+
+    assert_eq!(
+        AgentType::Grok.preferred_api_style(),
+        ApiStyle::OpenAi,
+        "Grok scenario proxy traffic must use OpenAI-compatible playback"
+    );
+    assert_eq!(
+        AgentType::Grok.proxy_agent_type(),
+        "grok",
+        "Grok must use its own scenario tool profile, not Codex's"
+    );
+
+    let profiles = ToolProfiles::new();
+    assert!(profiles.is_valid_tool(AgentSoftware::Grok, "Read"));
+    assert!(profiles.is_valid_tool(AgentSoftware::Grok, "Shell"));
+    assert!(profiles.is_valid_tool(AgentSoftware::Grok, "read_file"));
+    assert!(profiles.is_valid_tool(AgentSoftware::Grok, "write"));
+    assert!(profiles.is_valid_tool(AgentSoftware::Grok, "search_replace"));
+    assert!(profiles.is_valid_tool(AgentSoftware::Grok, "run_terminal_command"));
+
+    let args: HashMap<String, serde_yaml::Value> =
+        [("file_path", "config.json"), ("path", "config.json")]
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), serde_yaml::Value::String(v.to_string())))
+            .collect();
+
+    let call = profiles
+        .map_tool_call(AgentSoftware::Grok, "readFile", &args)
+        .expect("readFile should map to Grok read_file");
+    assert_eq!(call.name, "read_file");
+    assert_eq!(
+        call.args["target_file"],
+        serde_yaml::Value::String("config.json".to_string())
+    );
+    assert!(
+        !call.args.contains_key("path"),
+        "Grok read_file uses native `target_file`, not generic `path`"
+    );
+
+    tracing::info!("✓ Grok tool profile maps scenario readFile → read_file");
+}
+
 // Helper function to create OpenAI streaming chunks
 #[allow(deprecated)]
 fn create_openai_chunk(

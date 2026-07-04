@@ -1,0 +1,1472 @@
+// Copyright 2025 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Grok Build CLI agent implementation.
+//!
+//! Grok Build is xAI's terminal coding agent with TUI, headless single-turn mode,
+//! and ACP over stdio via `grok agent stdio`.
+//!
+//! - **Website**: <https://x.ai/>
+//! - **Documentation**: Bundled user guide at `~/.grok/docs/user-guide/`
+//!
+//! ## Synthetic HOME
+//!
+//! Grok stores credentials and sessions under `GROK_HOME` (default `~/.grok`).
+//! Agent Harbor maps `AgentLaunchConfig::home_dir` to the parent directory and
+//! places Grok state in `home_dir/.grok/`, setting `GROK_HOME` accordingly.
+
+use crate::session::{export_directory, import_directory};
+use crate::traits::{
+    AgentError, AgentEvent, AgentExecutor, AgentLaunchConfig, AgentResult, AgentVersion,
+};
+use crate::{
+    binary_resolver,
+    credential_acquisition::{CredentialAcquirer, apply_login_env_overrides},
+};
+use ah_domain_types::OutputFormat;
+use async_trait::async_trait;
+use regex::Regex;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use tokio::process::{Child, Command};
+use tracing::{debug, info};
+
+const DEFAULT_GROK_MODEL_ID: &str = "grok-build";
+const GROK_COMPOSER_TEST_MODEL_ID: &str = "grok-composer-2.5-fast";
+const DEFAULT_NONINTERACTIVE_MAX_TURNS: u32 = 2;
+const GROK_MAX_TURNS_ENV: &str = "AH_GROK_MAX_TURNS";
+const PRODUCTION_CLI_CHAT_PROXY_BASE_URL: &str = "https://cli-chat-proxy.grok.com/v1";
+
+/// Minimal `config.toml` for non-interactive synthetic HOME launches (M2 fixture).
+pub const MINIMAL_CONFIG_TOML: &str = r#"[ui]
+permission_mode = "always-approve"
+yolo = true
+
+[hints]
+project_picker_disabled = true
+"#;
+
+/// Credential paths relative to `AgentLaunchConfig::home_dir`.
+pub fn credential_paths() -> Vec<PathBuf> {
+    vec![
+        PathBuf::from(".grok/auth.json"),
+        PathBuf::from(".grok/config.toml"),
+    ]
+}
+
+/// Unified executor for xAI Grok Build CLI.
+pub struct GrokAgent {
+    binary_path: String,
+}
+
+impl GrokAgent {
+    pub fn new() -> Self {
+        let resolved = binary_resolver::resolve_preferred_binary("grok", "AH_GROK_BINARY");
+        info!(
+            binary = %resolved.path,
+            source = ?resolved.source,
+            "Using Grok Build CLI binary"
+        );
+
+        Self {
+            binary_path: resolved.path,
+        }
+    }
+
+    fn parse_version(output: &str) -> AgentResult<AgentVersion> {
+        let version_regex = Regex::new(r"(\d+\.\d+\.\d+)").map_err(|e| {
+            AgentError::VersionDetectionFailed(format!("Regex compilation failed: {e}"))
+        })?;
+
+        let commit_regex = Regex::new(r"\(([0-9a-f]+)\)").map_err(|e| {
+            AgentError::VersionDetectionFailed(format!("Regex compilation failed: {e}"))
+        })?;
+
+        if let Some(caps) = version_regex.captures(output) {
+            let commit = commit_regex.captures(output).map(|c| c[1].to_string());
+            Ok(AgentVersion {
+                version: caps[1].to_string(),
+                commit,
+                release_date: None,
+            })
+        } else {
+            Err(AgentError::VersionDetectionFailed(format!(
+                "Could not parse version from output: {output}"
+            )))
+        }
+    }
+
+    pub(crate) fn session_grok_home(home_dir: &Path) -> PathBuf {
+        home_dir.join(".grok")
+    }
+
+    fn config_env(config: &AgentLaunchConfig, key: &str) -> Option<String> {
+        config
+            .env_vars
+            .iter()
+            .rev()
+            .find(|(candidate, _)| candidate == key)
+            .map(|(_, value)| value.clone())
+            .filter(|value| !value.trim().is_empty())
+    }
+
+    fn process_env(key: &str) -> Option<String> {
+        std::env::var(key).ok().filter(|value| !value.trim().is_empty())
+    }
+
+    fn config_or_process_env(config: &AgentLaunchConfig, key: &str) -> Option<String> {
+        Self::config_env(config, key).or_else(|| Self::process_env(key))
+    }
+
+    fn env_flag_enabled(value: &str) -> bool {
+        matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on" | "required"
+        )
+    }
+
+    /// Resolve the Grok state directory used for credential discovery.
+    ///
+    /// Honors `GROK_HOME` when set; otherwise falls back to `~/.grok` under the
+    /// real user home (via [`ah_core::resolve_real_user_home`]).
+    fn grok_auth_home() -> Option<PathBuf> {
+        if let Some(grok_home) = Self::process_env("GROK_HOME") {
+            return Some(PathBuf::from(grok_home));
+        }
+
+        ah_core::resolve_real_user_home().map(|home| home.join(".grok"))
+    }
+
+    fn grok_auth_path() -> Option<PathBuf> {
+        Self::grok_auth_home().map(|home| home.join("auth.json"))
+    }
+
+    fn process_env_api_key_with_source() -> Option<(&'static str, String)> {
+        Self::process_env("XAI_API_KEY")
+            .map(|api_key| ("XAI_API_KEY", api_key))
+            .or_else(|| {
+                Self::process_env("GROK_CODE_XAI_API_KEY")
+                    .map(|api_key| ("GROK_CODE_XAI_API_KEY", api_key))
+            })
+    }
+
+    async fn read_auth_json_at(auth_path: &Path) -> AgentResult<serde_json::Value> {
+        let content = tokio::fs::read_to_string(auth_path).await.map_err(|e| {
+            AgentError::CredentialCopyFailed(format!(
+                "Failed to read Grok auth.json at {:?}: {e}",
+                auth_path
+            ))
+        })?;
+
+        serde_json::from_str(&content).map_err(|e| {
+            AgentError::CredentialCopyFailed(format!("Failed to parse Grok auth.json: {e}"))
+        })
+    }
+
+    fn api_key_credentials(api_key: &str, source_env: &str) -> serde_json::Value {
+        serde_json::json!({
+            "api_key": api_key,
+            "credential_source": source_env,
+        })
+    }
+
+    async fn write_env_api_key_auth(
+        grok_home: &Path,
+        source_env: &str,
+        api_key: &str,
+    ) -> AgentResult<()> {
+        tokio::fs::create_dir_all(grok_home).await.map_err(|e| {
+            AgentError::ConfigCreationFailed(format!(
+                "Failed to create Grok home {:?}: {e}",
+                grok_home
+            ))
+        })?;
+        Self::write_minimal_config(grok_home).await?;
+
+        let auth_path = grok_home.join("auth.json");
+        let bytes = serde_json::to_vec_pretty(&Self::api_key_credentials(api_key, source_env))
+            .map_err(|e| {
+                AgentError::CredentialCopyFailed(format!(
+                    "Failed to serialize Grok API key credentials: {e}"
+                ))
+            })?;
+        tokio::fs::write(&auth_path, bytes).await.map_err(|e| {
+            AgentError::CredentialCopyFailed(format!(
+                "Failed to write Grok auth.json at {:?}: {e}",
+                auth_path
+            ))
+        })?;
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            tokio::fs::set_permissions(&auth_path, std::fs::Permissions::from_mode(0o600))
+                .await
+                .map_err(|e| {
+                    AgentError::CredentialCopyFailed(format!(
+                        "Failed to set permissions on Grok auth.json {:?}: {e}",
+                        auth_path
+                    ))
+                })?;
+        }
+
+        Ok(())
+    }
+
+    fn spawn_success_child() -> AgentResult<Child> {
+        #[cfg(windows)]
+        let mut cmd = {
+            let mut cmd = Command::new("cmd");
+            cmd.arg("/C").arg("exit").arg("/B").arg("0");
+            cmd
+        };
+
+        #[cfg(not(windows))]
+        let mut cmd = Command::new("true");
+
+        cmd.stdin(Stdio::null());
+        cmd.stdout(Stdio::null());
+        cmd.stderr(Stdio::null());
+        cmd.spawn().map_err(AgentError::ProcessSpawnFailed)
+    }
+
+    /// Extract a bearer/API credential from Grok `auth.json` content.
+    ///
+    /// Grok stores provider-scoped OAuth/OIDC entries under keys such as
+    /// `https://auth.x.ai::<client-id>`. Each entry may expose the active access
+    /// token as `key`, `access_token`, or `api_key`.
+    fn extract_token_from_auth(auth_json: &str) -> AgentResult<Option<String>> {
+        let json: serde_json::Value = serde_json::from_str(auth_json).map_err(|e| {
+            AgentError::CredentialCopyFailed(format!("Failed to parse Grok auth.json: {e}"))
+        })?;
+
+        for field in ["api_key", "access_token", "key"] {
+            if let Some(token) = json.get(field).and_then(|v| v.as_str()) {
+                if !token.trim().is_empty() {
+                    return Ok(Some(token.to_string()));
+                }
+            }
+        }
+
+        let Some(entries) = json.as_object() else {
+            return Ok(None);
+        };
+
+        for entry in entries.values() {
+            for field in ["api_key", "key", "access_token"] {
+                if let Some(token) = entry.get(field).and_then(|v| v.as_str()) {
+                    if !token.trim().is_empty() {
+                        return Ok(Some(token.to_string()));
+                    }
+                }
+            }
+        }
+
+        Ok(None)
+    }
+
+    pub(crate) fn proxy_base_url(config: &AgentLaunchConfig) -> Option<String> {
+        config
+            .api_server
+            .clone()
+            .filter(|value| !value.trim().is_empty())
+            .or_else(|| Self::config_or_process_env(config, "GROK_CLI_CHAT_PROXY_BASE_URL"))
+            .or_else(|| Self::config_or_process_env(config, "GROK_MODELS_BASE_URL"))
+            .or_else(|| Self::config_or_process_env(config, "GROK_API_BASE_URL"))
+            .or_else(|| Self::transparent_capture_api_key_base_url(config))
+    }
+
+    pub(crate) fn xai_api_key(config: &AgentLaunchConfig) -> Option<String> {
+        config
+            .api_key
+            .clone()
+            .filter(|value| !value.trim().is_empty())
+            .or_else(|| Self::config_or_process_env(config, "XAI_API_KEY"))
+            .or_else(|| Self::config_or_process_env(config, "GROK_CODE_XAI_API_KEY"))
+    }
+
+    fn transparent_capture_api_key_base_url(config: &AgentLaunchConfig) -> Option<String> {
+        let capture_enabled = Self::config_or_process_env(config, "AH_REQUEST_CAPTURE")
+            .as_deref()
+            .is_some_and(Self::env_flag_enabled);
+        if capture_enabled && Self::xai_api_key(config).is_some() {
+            Some(PRODUCTION_CLI_CHAT_PROXY_BASE_URL.to_string())
+        } else {
+            None
+        }
+    }
+
+    async fn write_minimal_config(grok_home: &Path) -> AgentResult<()> {
+        let config_path = grok_home.join("config.toml");
+        if config_path.exists() {
+            return Ok(());
+        }
+
+        tokio::fs::write(&config_path, MINIMAL_CONFIG_TOML).await.map_err(|e| {
+            AgentError::ConfigCreationFailed(format!(
+                "Failed to write Grok config {:?}: {e}",
+                config_path
+            ))
+        })?;
+        Ok(())
+    }
+
+    fn ensure_toml_table<'a>(table: &'a mut toml::Table, key: &str) -> &'a mut toml::Table {
+        let value = table
+            .entry(key.to_string())
+            .or_insert_with(|| toml::Value::Table(toml::Table::new()));
+        if !value.is_table() {
+            *value = toml::Value::Table(toml::Table::new());
+        }
+        value.as_table_mut().expect("value was forced to a table")
+    }
+
+    fn proxy_model_ids(config: &AgentLaunchConfig) -> Vec<String> {
+        let mut ids = vec![
+            DEFAULT_GROK_MODEL_ID.to_string(),
+            GROK_COMPOSER_TEST_MODEL_ID.to_string(),
+        ];
+        if let Some(model) =
+            config.model.as_deref().map(str::trim).filter(|model| !model.is_empty())
+        {
+            if !ids.iter().any(|id| id == model) {
+                ids.push(model.to_string());
+            }
+        }
+        ids
+    }
+
+    async fn write_proxy_model_config(
+        grok_home: &Path,
+        config: &AgentLaunchConfig,
+    ) -> AgentResult<()> {
+        let Some(proxy) = Self::proxy_base_url(config) else {
+            return Ok(());
+        };
+
+        let config_path = grok_home.join("config.toml");
+        let content = match tokio::fs::read_to_string(&config_path).await {
+            Ok(content) if !content.trim().is_empty() => content,
+            Ok(_) => MINIMAL_CONFIG_TOML.to_string(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => MINIMAL_CONFIG_TOML.to_string(),
+            Err(e) => {
+                return Err(AgentError::ConfigCreationFailed(format!(
+                    "Failed to read Grok config {:?}: {e}",
+                    config_path
+                )));
+            }
+        };
+
+        let mut table: toml::Table = toml::from_str(&content).map_err(|e| {
+            AgentError::ConfigCreationFailed(format!(
+                "Failed to parse Grok config {:?}: {e}",
+                config_path
+            ))
+        })?;
+
+        let endpoints = Self::ensure_toml_table(&mut table, "endpoints");
+        endpoints.insert(
+            "models_base_url".to_string(),
+            toml::Value::String(proxy.clone()),
+        );
+
+        let models = Self::ensure_toml_table(&mut table, "model");
+        for model_id in Self::proxy_model_ids(config) {
+            let model = Self::ensure_toml_table(models, &model_id);
+            model.insert("model".to_string(), toml::Value::String(model_id));
+            model.insert("base_url".to_string(), toml::Value::String(proxy.clone()));
+            model.insert(
+                "api_backend".to_string(),
+                toml::Value::String("responses".to_string()),
+            );
+            model.insert(
+                "env_key".to_string(),
+                toml::Value::String("XAI_API_KEY".to_string()),
+            );
+        }
+
+        let serialized = toml::to_string_pretty(&table).map_err(|e| {
+            AgentError::ConfigCreationFailed(format!(
+                "Failed to serialize Grok config {:?}: {e}",
+                config_path
+            ))
+        })?;
+        tokio::fs::write(&config_path, serialized).await.map_err(|e| {
+            AgentError::ConfigCreationFailed(format!(
+                "Failed to write Grok config {:?}: {e}",
+                config_path
+            ))
+        })?;
+
+        Ok(())
+    }
+
+    /// Prepare an isolated Grok state directory under a session HOME.
+    ///
+    /// Grok defaults to `~/.grok`; Agent Harbor instead uses
+    /// `session_home/.grok` and exports that path as `GROK_HOME`. The helper is
+    /// shared by native Grok launches and the generic ACP wrapper so both paths
+    /// get the same automation config and credential projection.
+    pub async fn prepare_session_grok_home(
+        session_home: &Path,
+        copy_credentials: bool,
+    ) -> AgentResult<PathBuf> {
+        let grok_home = Self::session_grok_home(session_home);
+        tokio::fs::create_dir_all(&grok_home).await.map_err(|e| {
+            AgentError::ConfigCreationFailed(format!(
+                "Failed to create Grok home {:?}: {e}",
+                grok_home
+            ))
+        })?;
+
+        Self::write_minimal_config(&grok_home).await?;
+
+        if copy_credentials {
+            if let Some(auth_src) = Self::grok_auth_path() {
+                let auth_dst = grok_home.join("auth.json");
+                if auth_src != auth_dst && auth_src.is_file() && !auth_dst.exists() {
+                    tokio::fs::copy(&auth_src, &auth_dst).await.map_err(|e| {
+                        AgentError::CredentialCopyFailed(format!(
+                            "Failed to copy Grok auth.json from {:?} to {:?}: {e}",
+                            auth_src, auth_dst
+                        ))
+                    })?;
+
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        tokio::fs::set_permissions(
+                            &auth_dst,
+                            std::fs::Permissions::from_mode(0o600),
+                        )
+                        .await
+                        .map_err(|e| {
+                            AgentError::CredentialCopyFailed(format!(
+                                "Failed to set permissions on Grok auth.json {:?}: {e}",
+                                auth_dst
+                            ))
+                        })?;
+                    }
+                }
+            }
+        }
+
+        Ok(grok_home)
+    }
+
+    pub async fn prepare_session_grok_home_for_launch(
+        config: &AgentLaunchConfig,
+    ) -> AgentResult<PathBuf> {
+        let grok_home =
+            Self::prepare_session_grok_home(&config.home_dir, config.copy_credentials).await?;
+        Self::write_proxy_model_config(&grok_home, config).await?;
+        Ok(grok_home)
+    }
+
+    fn uses_acp_stdio(config: &AgentLaunchConfig) -> bool {
+        config.acp_stdio_command.is_some()
+            || config
+                .acp_binary
+                .as_ref()
+                .is_some_and(|binary| binary.file_name().is_some_and(|name| name == "grok"))
+    }
+
+    fn apply_common_env(cmd: &mut Command, config: &AgentLaunchConfig, grok_home: &Path) {
+        cmd.env("HOME", &config.home_dir);
+        cmd.env("USERPROFILE", &config.home_dir);
+        cmd.env("GROK_HOME", grok_home);
+        cmd.env("AH_AGENT_WORKING_DIR", &config.working_dir);
+        cmd.current_dir(&config.working_dir);
+
+        if let Some(proxy) = Self::proxy_base_url(config) {
+            cmd.env("GROK_CLI_CHAT_PROXY_BASE_URL", &proxy);
+            cmd.env("GROK_API_BASE_URL", &proxy);
+            cmd.env("GROK_MODELS_BASE_URL", &proxy);
+        }
+
+        if let Some(api_key) = Self::xai_api_key(config) {
+            cmd.env("XAI_API_KEY", api_key);
+        }
+
+        for (key, value) in &config.env_vars {
+            cmd.env(key, value);
+        }
+    }
+
+    fn apply_noninteractive_stdio(cmd: &mut Command) {
+        cmd.stdin(Stdio::null());
+        cmd.stdout(Stdio::piped());
+        cmd.stderr(Stdio::piped());
+    }
+
+    fn apply_automation_flags(cmd: &mut Command, config: &AgentLaunchConfig) {
+        if config.unrestricted || config.output_config.non_interactive || !config.interactive {
+            cmd.arg("--always-approve");
+        }
+    }
+
+    fn noninteractive_max_turns(config: &AgentLaunchConfig) -> u32 {
+        Self::config_or_process_env(config, GROK_MAX_TURNS_ENV)
+            .and_then(|value| value.parse::<u32>().ok().filter(|turns| *turns > 0))
+            .unwrap_or(DEFAULT_NONINTERACTIVE_MAX_TURNS)
+    }
+
+    fn apply_acp_proxy_flags(cmd: &mut Command, config: &AgentLaunchConfig) {
+        if let Some(proxy) = Self::proxy_base_url(config) {
+            cmd.arg("--cli-chat-proxy-base-url").arg(&proxy);
+            cmd.arg("--xai-api-base-url").arg(proxy);
+        }
+    }
+
+    fn output_format_arg(format: OutputFormat) -> &'static str {
+        match format {
+            OutputFormat::Json => "json",
+            OutputFormat::StreamJson => "streaming-json",
+            OutputFormat::Text | OutputFormat::BasicText => "plain",
+        }
+    }
+}
+
+impl Default for GrokAgent {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[async_trait]
+impl AgentExecutor for GrokAgent {
+    fn name(&self) -> &'static str {
+        "grok"
+    }
+
+    async fn detect_version(&self) -> AgentResult<AgentVersion> {
+        let output =
+            Command::new(&self.binary_path).arg("--version").output().await.map_err(|e| {
+                if e.kind() == std::io::ErrorKind::NotFound {
+                    AgentError::AgentNotFound(self.binary_path.clone())
+                } else {
+                    AgentError::VersionDetectionFailed(format!(
+                        "Failed to execute version command: {e}"
+                    ))
+                }
+            })?;
+
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let version_output = if !stdout.trim().is_empty() {
+            stdout
+        } else {
+            stderr
+        };
+        Self::parse_version(&version_output)
+    }
+
+    async fn prepare_launch(&self, config: AgentLaunchConfig) -> AgentResult<Command> {
+        info!(
+            "Preparing Grok launch with prompt: {:?}",
+            config.prompt.as_ref().map(|p| p.chars().take(50).collect::<String>())
+        );
+
+        let grok_home = Self::prepare_session_grok_home_for_launch(&config).await?;
+        let non_interactive = config.output_config.non_interactive || !config.interactive;
+        let acp_stdio = Self::uses_acp_stdio(&config);
+
+        let mut cmd = Command::new(&self.binary_path);
+        Self::apply_common_env(&mut cmd, &config, &grok_home);
+
+        if acp_stdio {
+            cmd.arg("agent");
+            cmd.arg("--no-leader");
+            Self::apply_automation_flags(&mut cmd, &config);
+
+            if let Some(model) = config.model.clone().filter(|value| !value.trim().is_empty()) {
+                cmd.arg("-m").arg(model);
+            }
+
+            Self::apply_acp_proxy_flags(&mut cmd, &config);
+
+            if let Some(acp_cmd) = &config.acp_stdio_command {
+                for arg in &acp_cmd.args {
+                    cmd.arg(arg);
+                }
+            } else {
+                cmd.arg("stdio");
+            }
+
+            Self::apply_noninteractive_stdio(&mut cmd);
+        } else if non_interactive {
+            let prompt = config.prompt.clone().unwrap_or_default();
+            if prompt.trim().is_empty() {
+                return Err(AgentError::ConfigurationError(
+                    "Grok non-interactive launch requires a prompt".to_string(),
+                ));
+            }
+
+            cmd.arg("-p").arg(prompt);
+            cmd.arg("--cwd").arg(&config.working_dir);
+            cmd.arg("--no-memory");
+            cmd.arg("--no-subagents");
+            cmd.arg("--max-turns").arg(Self::noninteractive_max_turns(&config).to_string());
+            cmd.arg("--output-format")
+                .arg(Self::output_format_arg(config.output_config.output_format));
+            Self::apply_automation_flags(&mut cmd, &config);
+
+            if let Some(model) = config.model.clone().filter(|value| !value.trim().is_empty()) {
+                cmd.arg("-m").arg(model);
+            }
+
+            Self::apply_noninteractive_stdio(&mut cmd);
+        } else {
+            if let Some(prompt) = &config.prompt {
+                if !prompt.trim().is_empty() {
+                    cmd.arg(prompt);
+                }
+            }
+
+            cmd.arg("--cwd").arg(&config.working_dir);
+
+            if matches!(config.output_config.output_format, OutputFormat::BasicText) {
+                cmd.arg("--no-alt-screen");
+            }
+
+            cmd.stdin(Stdio::inherit());
+            cmd.stdout(Stdio::inherit());
+            cmd.stderr(Stdio::inherit());
+        }
+
+        debug!("Grok command prepared successfully");
+        Ok(cmd)
+    }
+
+    async fn launch(&self, config: AgentLaunchConfig) -> AgentResult<Child> {
+        let mut cmd = self.prepare_launch(config).await?;
+        let child = cmd.spawn().map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                AgentError::AgentNotFound(self.binary_path.clone())
+            } else {
+                AgentError::ProcessSpawnFailed(e)
+            }
+        })?;
+        Ok(child)
+    }
+
+    fn credential_paths(&self) -> Vec<PathBuf> {
+        credential_paths()
+    }
+
+    async fn get_user_api_key(&self) -> AgentResult<Option<String>> {
+        if let Some((source, api_key)) = Self::process_env_api_key_with_source() {
+            debug!("Found Grok API key in {source} environment variable");
+            return Ok(Some(api_key));
+        }
+
+        if let Some(auth_path) = Self::grok_auth_path() {
+            match tokio::fs::read_to_string(&auth_path).await {
+                Ok(content) => match Self::extract_token_from_auth(&content) {
+                    Ok(Some(token)) => {
+                        debug!("Found Grok credential in {:?}", auth_path);
+                        return Ok(Some(token));
+                    }
+                    Ok(None) => {
+                        debug!("No credential token fields found in {:?}", auth_path);
+                    }
+                    Err(e) => {
+                        debug!("Failed to parse Grok auth.json at {:?}: {e}", auth_path);
+                    }
+                },
+                Err(e) => {
+                    debug!("Grok auth.json not readable at {:?}: {e}", auth_path);
+                }
+            }
+        }
+
+        Ok(None)
+    }
+
+    async fn export_session(&self, home_dir: &Path) -> AgentResult<PathBuf> {
+        let data_dir = self.state_dir(home_dir);
+        let archive_path = home_dir.join("grok-session.tar.gz");
+        export_directory(&data_dir, &archive_path).await?;
+        Ok(archive_path)
+    }
+
+    async fn import_session(&self, session_archive: &Path, home_dir: &Path) -> AgentResult<()> {
+        import_directory(session_archive, &self.state_dir(home_dir)).await
+    }
+
+    fn parse_output(&self, raw_output: &[u8]) -> AgentResult<Vec<AgentEvent>> {
+        let output = String::from_utf8_lossy(raw_output);
+        let mut events = Vec::new();
+
+        for line in output.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+
+            if trimmed.contains("tool_call") || trimmed.contains("toolCallId") {
+                events.push(AgentEvent::ToolUse {
+                    tool_name: "unknown".to_string(),
+                    arguments: serde_json::json!({}),
+                });
+            } else if trimmed.contains("error") || trimmed.contains("Error") {
+                events.push(AgentEvent::Error {
+                    message: trimmed.to_string(),
+                });
+            } else {
+                events.push(AgentEvent::Output {
+                    content: trimmed.to_string(),
+                });
+            }
+        }
+
+        Ok(events)
+    }
+
+    fn config_dir(&self, home: &Path) -> PathBuf {
+        home.join(".grok")
+    }
+
+    fn state_dir(&self, home: &Path) -> PathBuf {
+        home.join(".grok")
+    }
+}
+
+/// Credential acquisition for Grok Build CLI.
+///
+/// Native and web re-authentication both run `grok login` in an isolated HOME.
+/// When no browser override is being applied, `XAI_API_KEY` or the legacy
+/// `GROK_CODE_XAI_API_KEY` can seed deterministic API-key credentials without
+/// launching an interactive browser.
+#[async_trait::async_trait]
+impl CredentialAcquirer for GrokAgent {
+    fn agent_kind(&self) -> &'static str {
+        "grok"
+    }
+
+    async fn launch_for_login(&self, home_dir: &Path) -> AgentResult<Child> {
+        self.launch_for_login_with_env(home_dir, &[]).await
+    }
+
+    async fn launch_for_login_with_env(
+        &self,
+        home_dir: &Path,
+        env_overrides: &[(String, String)],
+    ) -> AgentResult<Child> {
+        if env_overrides.is_empty() {
+            if let Some((source, api_key)) = Self::process_env_api_key_with_source() {
+                let grok_home = home_dir.join(".grok");
+                Self::write_env_api_key_auth(&grok_home, source, &api_key).await?;
+                return Self::spawn_success_child();
+            }
+        }
+
+        info!(
+            "Launching Grok Build login flow with isolated HOME: {:?}",
+            home_dir
+        );
+
+        let grok_home = home_dir.join(".grok");
+        tokio::fs::create_dir_all(&grok_home).await.map_err(|e| {
+            AgentError::ConfigCreationFailed(format!(
+                "Failed to create Grok home {:?}: {e}",
+                grok_home
+            ))
+        })?;
+        Self::write_minimal_config(&grok_home).await?;
+
+        let mut cmd = Command::new(&self.binary_path);
+        cmd.arg("login");
+        cmd.env("HOME", home_dir);
+        cmd.env("USERPROFILE", home_dir);
+        cmd.env("GROK_HOME", &grok_home);
+        apply_login_env_overrides(&mut cmd, env_overrides);
+        cmd.current_dir(home_dir);
+        cmd.stdin(Stdio::inherit());
+        cmd.stdout(Stdio::inherit());
+        cmd.stderr(Stdio::inherit());
+
+        cmd.spawn().map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                AgentError::AgentNotFound(self.binary_path.clone())
+            } else {
+                AgentError::ProcessSpawnFailed(e)
+            }
+        })
+    }
+
+    async fn extract_credentials(&self, home_dir: &Path) -> AgentResult<serde_json::Value> {
+        let auth_path = home_dir.join(".grok/auth.json");
+        match Self::read_auth_json_at(&auth_path).await {
+            Ok(credentials) => Ok(credentials),
+            Err(error) => {
+                if let Some((source, api_key)) = Self::process_env_api_key_with_source() {
+                    Ok(Self::api_key_credentials(&api_key, source))
+                } else {
+                    Err(error)
+                }
+            }
+        }
+    }
+
+    async fn read_system_credentials(&self) -> AgentResult<serde_json::Value> {
+        if let Some(auth_path) = Self::grok_auth_path() {
+            match Self::read_auth_json_at(&auth_path).await {
+                Ok(credentials) => return Ok(credentials),
+                Err(error) => {
+                    if Self::process_env_api_key_with_source().is_none() {
+                        return Err(error);
+                    }
+                }
+            }
+        }
+
+        if let Some((source, api_key)) = Self::process_env_api_key_with_source() {
+            return Ok(Self::api_key_credentials(&api_key, source));
+        }
+
+        Err(AgentError::CredentialCopyFailed(
+            "Could not read Grok credentials from GROK_HOME/auth.json, ~/.grok/auth.json, \
+             XAI_API_KEY, or GROK_CODE_XAI_API_KEY"
+                .to_string(),
+        ))
+    }
+}
+
+#[cfg(all(test, feature = "grok-build"))]
+mod tests {
+    use super::*;
+    use ah_domain_types::{AgentOutputConfig, AgentUiStyle};
+    use std::collections::HashMap;
+    use std::time::Duration;
+    use tempfile::TempDir;
+
+    fn test_config(home: &Path, work: &Path) -> AgentLaunchConfig {
+        AgentLaunchConfig {
+            prompt: Some("Reply with exactly: adapter-ok".to_string()),
+            home_dir: home.to_path_buf(),
+            interactive: false,
+            api_server: None,
+            api_key: None,
+            mcp_servers: Vec::new(),
+            env_vars: Vec::new(),
+            working_dir: work.to_path_buf(),
+            copy_credentials: false,
+            unrestricted: true,
+            web_search: false,
+            snapshot_cmd: None,
+            model: None,
+            acp_binary: None,
+            acp_stdio_command: None,
+            output_config: AgentOutputConfig {
+                output_format: OutputFormat::Text,
+                agent_ui_style: AgentUiStyle::Native,
+                non_interactive: true,
+            },
+            task_manager_socket: None,
+            skill_files: Vec::new(),
+        }
+    }
+
+    fn command_args(cmd: &Command) -> Vec<String> {
+        cmd.as_std().get_args().map(|arg| arg.to_string_lossy().into_owned()).collect()
+    }
+
+    fn command_envs(cmd: &Command) -> HashMap<String, String> {
+        cmd.as_std()
+            .get_envs()
+            .filter_map(|(key, value)| {
+                Some((
+                    key.to_string_lossy().into_owned(),
+                    value?.to_string_lossy().into_owned(),
+                ))
+            })
+            .collect()
+    }
+
+    async fn seed_grok_home(home: &Path, include_auth: bool) -> AgentResult<()> {
+        let grok_home = home.join(".grok");
+        tokio::fs::create_dir_all(&grok_home).await.map_err(|e| {
+            AgentError::ConfigCreationFailed(format!("Failed to create grok home: {e}"))
+        })?;
+        tokio::fs::write(grok_home.join("config.toml"), MINIMAL_CONFIG_TOML)
+            .await
+            .map_err(|e| AgentError::ConfigCreationFailed(e.to_string()))?;
+
+        if include_auth {
+            if let Some(system_home) = ah_core::resolve_real_user_home() {
+                let auth_src = system_home.join(".grok/auth.json");
+                if auth_src.exists() {
+                    tokio::fs::copy(&auth_src, grok_home.join("auth.json"))
+                        .await
+                        .map_err(|e| AgentError::CredentialCopyFailed(e.to_string()))?;
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        let perms = std::fs::Permissions::from_mode(0o600);
+                        tokio::fs::set_permissions(grok_home.join("auth.json"), perms)
+                            .await
+                            .map_err(|e| AgentError::CredentialCopyFailed(e.to_string()))?;
+                    }
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_grok_parse_version() {
+        let version = GrokAgent::parse_version("grok 0.2.73 (9ff14c43bb)").unwrap();
+        assert_eq!(version.version, "0.2.73");
+        assert_eq!(version.commit.as_deref(), Some("9ff14c43bb"));
+    }
+
+    #[test]
+    fn test_grok_agent_name() {
+        let agent = GrokAgent::new();
+        assert_eq!(agent.name(), "grok");
+    }
+
+    #[test]
+    fn test_grok_config_dir() {
+        let agent = GrokAgent::new();
+        let home = PathBuf::from("/tmp/session-home");
+        assert_eq!(
+            agent.config_dir(&home),
+            PathBuf::from("/tmp/session-home/.grok")
+        );
+    }
+
+    #[test]
+    fn test_grok_credential_paths() {
+        let agent = GrokAgent::new();
+        let paths = agent.credential_paths();
+
+        assert!(paths.contains(&PathBuf::from(".grok/auth.json")));
+        assert!(paths.contains(&PathBuf::from(".grok/config.toml")));
+        assert_eq!(paths.len(), 2);
+    }
+
+    #[test]
+    fn test_grok_extract_token_from_oauth_entry() {
+        let auth_json = include_str!("../tests/fixtures/grok/auth.json");
+        let token = GrokAgent::extract_token_from_auth(auth_json).unwrap();
+        assert_eq!(token.as_deref(), Some("grok-oauth-access-token-fixture"));
+    }
+
+    #[test]
+    fn test_grok_extract_token_from_api_key_entry() {
+        let auth_json = r#"{"api_key": "xai-fixture-api-key"}"#;
+        let token = GrokAgent::extract_token_from_auth(auth_json).unwrap();
+        assert_eq!(token.as_deref(), Some("xai-fixture-api-key"));
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn test_grok_acquirer_env_api_key_seeds_auth_json() {
+        use crate::test_support::EnvVarGuard;
+
+        let agent = GrokAgent::new();
+        let home = TempDir::new().unwrap();
+        let _xai_guard = EnvVarGuard::set("XAI_API_KEY", "xai-acquisition-env-key");
+        let _legacy_xai_guard = EnvVarGuard::remove("GROK_CODE_XAI_API_KEY");
+
+        let mut child = agent.launch_for_login(home.path()).await.unwrap();
+        let status = child.wait().await.unwrap();
+        assert!(status.success());
+
+        let credentials = agent.extract_credentials(home.path()).await.unwrap();
+        assert_eq!(
+            credentials.get("api_key").and_then(serde_json::Value::as_str),
+            Some("xai-acquisition-env-key")
+        );
+        assert_eq!(
+            credentials.get("credential_source").and_then(serde_json::Value::as_str),
+            Some("XAI_API_KEY")
+        );
+        assert!(home.path().join(".grok/auth.json").exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn test_grok_login_env_overrides_are_applied() {
+        use crate::test_support::EnvVarGuard;
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = TempDir::new().unwrap();
+        let fake_grok = temp.path().join("grok-fixture");
+        let capture_path = temp.path().join("login-capture.txt");
+        std::fs::write(
+            &fake_grok,
+            format!(
+                r#"#!/bin/sh
+printf '%s\n' "$1" "$BROWSER" "$GROK_HOME" > '{}'
+mkdir -p "$GROK_HOME"
+printf '%s\n' '{{"key":"grok-web-login-token"}}' > "$GROK_HOME/auth.json"
+exit 0
+"#,
+                capture_path.display()
+            ),
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&fake_grok).unwrap().permissions();
+        perms.set_mode(0o700);
+        std::fs::set_permissions(&fake_grok, perms).unwrap();
+
+        let _binary_guard = EnvVarGuard::set("AH_GROK_BINARY", fake_grok.to_str().unwrap());
+        let _xai_guard = EnvVarGuard::remove("XAI_API_KEY");
+        let _legacy_xai_guard = EnvVarGuard::remove("GROK_CODE_XAI_API_KEY");
+        let agent = GrokAgent::new();
+        let home = TempDir::new().unwrap();
+        let mut child = agent
+            .launch_for_login_with_env(
+                home.path(),
+                &[("BROWSER".to_string(), "agent-harbor-browser".to_string())],
+            )
+            .await
+            .unwrap();
+        let status = child.wait().await.unwrap();
+        assert!(status.success());
+
+        let capture = std::fs::read_to_string(&capture_path).unwrap();
+        assert!(capture.lines().any(|line| line == "login"));
+        assert!(capture.lines().any(|line| line == "agent-harbor-browser"));
+        assert!(capture.lines().any(|line| line == home.path().join(".grok").to_str().unwrap()));
+
+        let credentials = agent.extract_credentials(home.path()).await.unwrap();
+        assert_eq!(
+            credentials.get("key").and_then(serde_json::Value::as_str),
+            Some("grok-web-login-token")
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn test_grok_get_user_api_key_from_env() {
+        use crate::test_support::EnvVarGuard;
+
+        let agent = GrokAgent::new();
+        let temp_home = TempDir::new().unwrap();
+        let _home_guard = crate::test_support::HomeGuard::new(temp_home.path());
+        let _grok_home_guard = EnvVarGuard::remove("GROK_HOME");
+        let _api_key_guard = EnvVarGuard::set("XAI_API_KEY", "xai-env-fixture-key");
+
+        let result = agent.get_user_api_key().await.unwrap();
+        assert_eq!(result.as_deref(), Some("xai-env-fixture-key"));
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn test_grok_get_user_api_key_from_auth_json() {
+        use crate::test_support::EnvVarGuard;
+
+        let agent = GrokAgent::new();
+        let temp_home = TempDir::new().unwrap();
+        let grok_home = temp_home.path().join(".grok");
+        tokio::fs::create_dir_all(&grok_home).await.unwrap();
+        tokio::fs::copy(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/grok/auth.json"),
+            grok_home.join("auth.json"),
+        )
+        .await
+        .unwrap();
+
+        let _home_guard = crate::test_support::HomeGuard::new(temp_home.path());
+        let _grok_home_guard = EnvVarGuard::remove("GROK_HOME");
+        let _api_key_guard = EnvVarGuard::remove("XAI_API_KEY");
+
+        let result = agent.get_user_api_key().await.unwrap();
+        assert_eq!(result.as_deref(), Some("grok-oauth-access-token-fixture"));
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn test_grok_get_user_api_key_env_takes_precedence() {
+        use crate::test_support::EnvVarGuard;
+
+        let agent = GrokAgent::new();
+        let temp_home = TempDir::new().unwrap();
+        let grok_home = temp_home.path().join(".grok");
+        tokio::fs::create_dir_all(&grok_home).await.unwrap();
+        tokio::fs::copy(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/grok/auth.json"),
+            grok_home.join("auth.json"),
+        )
+        .await
+        .unwrap();
+
+        let _home_guard = crate::test_support::HomeGuard::new(temp_home.path());
+        let _grok_home_guard = EnvVarGuard::remove("GROK_HOME");
+        let _api_key_guard = EnvVarGuard::set("XAI_API_KEY", "xai-env-priority-key");
+
+        let result = agent.get_user_api_key().await.unwrap();
+        assert_eq!(result.as_deref(), Some("xai-env-priority-key"));
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn test_grok_get_user_api_key_respects_grok_home() {
+        use crate::test_support::EnvVarGuard;
+
+        let agent = GrokAgent::new();
+        let temp_home = TempDir::new().unwrap();
+        let grok_home = temp_home.path().join("custom-grok-home");
+        tokio::fs::create_dir_all(&grok_home).await.unwrap();
+        tokio::fs::write(
+            grok_home.join("auth.json"),
+            r#"{"access_token": "grok-home-override-token"}"#,
+        )
+        .await
+        .unwrap();
+
+        let _home_guard = crate::test_support::HomeGuard::new(temp_home.path().join("unused-home"));
+        let _grok_home_guard = EnvVarGuard::set("GROK_HOME", grok_home.to_str().unwrap());
+        let _api_key_guard = EnvVarGuard::remove("XAI_API_KEY");
+
+        let result = agent.get_user_api_key().await.unwrap();
+        assert_eq!(result.as_deref(), Some("grok-home-override-token"));
+    }
+
+    #[tokio::test]
+    async fn test_grok_export_import_session_round_trip() {
+        let agent = GrokAgent::new();
+        let home = TempDir::new().unwrap();
+        let grok_home = home.path().join(".grok");
+        tokio::fs::create_dir_all(&grok_home).await.unwrap();
+        tokio::fs::write(grok_home.join("config.toml"), MINIMAL_CONFIG_TOML)
+            .await
+            .unwrap();
+        let session_dir = grok_home.join("sessions").join("fixture-session");
+        tokio::fs::create_dir_all(&session_dir).await.unwrap();
+        tokio::fs::write(session_dir.join("summary.json"), r#"{"title":"fixture"}"#)
+            .await
+            .unwrap();
+
+        let archive = agent.export_session(home.path()).await.unwrap();
+        assert!(archive.exists());
+
+        let import_home = TempDir::new().unwrap();
+        agent.import_session(&archive, import_home.path()).await.unwrap();
+
+        let imported_config = import_home.path().join(".grok/config.toml");
+        let imported_session =
+            import_home.path().join(".grok/sessions/fixture-session/summary.json");
+        assert!(imported_config.exists());
+        assert!(imported_session.exists());
+    }
+
+    #[tokio::test]
+    async fn test_grok_prepare_launch_headless() {
+        let home = TempDir::new().unwrap();
+        let work = TempDir::new().unwrap();
+        let agent = GrokAgent::new();
+
+        let cmd = agent.prepare_launch(test_config(home.path(), work.path())).await.unwrap();
+        let args = command_args(&cmd);
+        let envs = command_envs(&cmd);
+
+        assert!(args.windows(2).any(|w| w == ["-p", "Reply with exactly: adapter-ok"]));
+        assert!(args.contains(&"--always-approve".to_string()));
+        assert!(args.contains(&"--no-memory".to_string()));
+        assert!(args.contains(&"--no-subagents".to_string()));
+        assert!(args.windows(2).any(|w| w == ["--max-turns", "2"]));
+        assert!(args.windows(2).any(|w| w == ["--output-format", "plain"]));
+        assert!(args.windows(2).any(|w| w == ["--cwd", work.path().to_str().unwrap()]));
+        assert_eq!(
+            envs.get("GROK_HOME").map(String::as_str),
+            Some(home.path().join(".grok").to_str().unwrap())
+        );
+        assert_eq!(
+            envs.get("HOME").map(String::as_str),
+            Some(home.path().to_str().unwrap())
+        );
+
+        let grok_config = home.path().join(".grok/config.toml");
+        assert!(grok_config.exists());
+        let config_content = tokio::fs::read_to_string(&grok_config).await.unwrap();
+        assert!(config_content.contains("permission_mode = \"always-approve\""));
+        assert!(config_content.contains("project_picker_disabled = true"));
+    }
+
+    #[tokio::test]
+    async fn test_grok_prepare_launch_headless_uses_proxy_env() {
+        let home = TempDir::new().unwrap();
+        let work = TempDir::new().unwrap();
+        let proxy_url = "http://127.0.0.1:43827/v1";
+        let agent = GrokAgent::new();
+        let mut config = test_config(home.path(), work.path());
+        config.api_server = Some(proxy_url.to_string());
+        config.api_key = Some("xai-test-key".to_string());
+
+        let cmd = agent.prepare_launch(config).await.unwrap();
+        let args = command_args(&cmd);
+        let envs = command_envs(&cmd);
+
+        assert!(args.windows(2).any(|w| w == ["-p", "Reply with exactly: adapter-ok"]));
+        assert!(
+            !args.iter().any(|arg| arg == "--xai-api-base-url"),
+            "headless Grok launches route the local proxy through env vars, not ACP-only flags: {args:?}"
+        );
+        assert_eq!(
+            envs.get("GROK_CLI_CHAT_PROXY_BASE_URL").map(String::as_str),
+            Some(proxy_url)
+        );
+        assert_eq!(
+            envs.get("GROK_API_BASE_URL").map(String::as_str),
+            Some(proxy_url)
+        );
+        assert_eq!(
+            envs.get("GROK_MODELS_BASE_URL").map(String::as_str),
+            Some(proxy_url)
+        );
+        assert_eq!(
+            envs.get("XAI_API_KEY").map(String::as_str),
+            Some("xai-test-key")
+        );
+
+        let grok_config = home.path().join(".grok/config.toml");
+        let config_content = tokio::fs::read_to_string(&grok_config).await.unwrap();
+        let parsed: toml::Value = toml::from_str(&config_content).unwrap();
+        assert_eq!(
+            parsed
+                .get("endpoints")
+                .and_then(|value| value.get("models_base_url"))
+                .and_then(toml::Value::as_str),
+            Some(proxy_url)
+        );
+        for model_id in [DEFAULT_GROK_MODEL_ID, GROK_COMPOSER_TEST_MODEL_ID] {
+            let model_config = parsed
+                .get("model")
+                .and_then(|value| value.get(model_id))
+                .unwrap_or_else(|| panic!("missing model config for {model_id}"));
+            assert_eq!(
+                model_config.get("base_url").and_then(toml::Value::as_str),
+                Some(proxy_url)
+            );
+            assert_eq!(
+                model_config.get("api_backend").and_then(toml::Value::as_str),
+                Some("responses")
+            );
+            assert_eq!(
+                model_config.get("env_key").and_then(toml::Value::as_str),
+                Some("XAI_API_KEY")
+            );
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn test_grok_prepare_launch_transparent_capture_api_key_uses_production_proxy_env() {
+        use crate::test_support::EnvVarGuard;
+
+        let _capture_guard = EnvVarGuard::set("AH_REQUEST_CAPTURE", "required");
+        let _xai_guard = EnvVarGuard::set("XAI_API_KEY", "xai-test-key");
+        let _legacy_xai_guard = EnvVarGuard::remove("GROK_CODE_XAI_API_KEY");
+        let _cli_proxy_guard = EnvVarGuard::remove("GROK_CLI_CHAT_PROXY_BASE_URL");
+        let _models_proxy_guard = EnvVarGuard::remove("GROK_MODELS_BASE_URL");
+        let _api_proxy_guard = EnvVarGuard::remove("GROK_API_BASE_URL");
+        let home = TempDir::new().unwrap();
+        let work = TempDir::new().unwrap();
+        let agent = GrokAgent::new();
+
+        let cmd = agent.prepare_launch(test_config(home.path(), work.path())).await.unwrap();
+        let envs = command_envs(&cmd);
+
+        assert_eq!(
+            envs.get("GROK_CLI_CHAT_PROXY_BASE_URL").map(String::as_str),
+            Some(PRODUCTION_CLI_CHAT_PROXY_BASE_URL)
+        );
+        assert_eq!(
+            envs.get("GROK_API_BASE_URL").map(String::as_str),
+            Some(PRODUCTION_CLI_CHAT_PROXY_BASE_URL)
+        );
+        assert_eq!(
+            envs.get("GROK_MODELS_BASE_URL").map(String::as_str),
+            Some(PRODUCTION_CLI_CHAT_PROXY_BASE_URL)
+        );
+        assert_eq!(
+            envs.get("XAI_API_KEY").map(String::as_str),
+            Some("xai-test-key")
+        );
+
+        let grok_config = home.path().join(".grok/config.toml");
+        let config_content = tokio::fs::read_to_string(&grok_config).await.unwrap();
+        let parsed: toml::Value = toml::from_str(&config_content).unwrap();
+        assert_eq!(
+            parsed
+                .get("endpoints")
+                .and_then(|value| value.get("models_base_url"))
+                .and_then(toml::Value::as_str),
+            Some(PRODUCTION_CLI_CHAT_PROXY_BASE_URL)
+        );
+        assert_eq!(
+            parsed
+                .get("model")
+                .and_then(|value| value.get(DEFAULT_GROK_MODEL_ID))
+                .and_then(|value| value.get("api_backend"))
+                .and_then(toml::Value::as_str),
+            Some("responses")
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn test_grok_prepare_launch_transparent_capture_without_api_key_keeps_default_endpoints()
+    {
+        use crate::test_support::EnvVarGuard;
+
+        let _capture_guard = EnvVarGuard::set("AH_REQUEST_CAPTURE", "required");
+        let _xai_guard = EnvVarGuard::remove("XAI_API_KEY");
+        let _legacy_xai_guard = EnvVarGuard::remove("GROK_CODE_XAI_API_KEY");
+        let _cli_proxy_guard = EnvVarGuard::remove("GROK_CLI_CHAT_PROXY_BASE_URL");
+        let _models_proxy_guard = EnvVarGuard::remove("GROK_MODELS_BASE_URL");
+        let _api_proxy_guard = EnvVarGuard::remove("GROK_API_BASE_URL");
+        let home = TempDir::new().unwrap();
+        let work = TempDir::new().unwrap();
+        let agent = GrokAgent::new();
+
+        let cmd = agent.prepare_launch(test_config(home.path(), work.path())).await.unwrap();
+        let envs = command_envs(&cmd);
+
+        assert!(
+            !envs.contains_key("GROK_CLI_CHAT_PROXY_BASE_URL"),
+            "OAuth/session-token transparent capture must not be forced into API-key endpoint mode"
+        );
+        assert!(!envs.contains_key("GROK_API_BASE_URL"));
+        assert!(!envs.contains_key("GROK_MODELS_BASE_URL"));
+
+        let grok_config = home.path().join(".grok/config.toml");
+        let config_content = tokio::fs::read_to_string(&grok_config).await.unwrap();
+        assert!(
+            !config_content.contains("[endpoints]"),
+            "default Grok endpoint config should stay untouched without an API key"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_grok_prepare_launch_headless_honors_max_turns_env() {
+        let home = TempDir::new().unwrap();
+        let work = TempDir::new().unwrap();
+        let agent = GrokAgent::new();
+        let config = test_config(home.path(), work.path()).env(GROK_MAX_TURNS_ENV, "12");
+
+        let cmd = agent.prepare_launch(config).await.unwrap();
+        let args = command_args(&cmd);
+
+        assert!(args.windows(2).any(|w| w == ["--max-turns", "12"]));
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn test_grok_prepare_launch_headless_honors_max_turns_process_env() {
+        use crate::test_support::EnvVarGuard;
+
+        let _max_turns_guard = EnvVarGuard::set(GROK_MAX_TURNS_ENV, "12");
+        let home = TempDir::new().unwrap();
+        let work = TempDir::new().unwrap();
+        let agent = GrokAgent::new();
+
+        let cmd = agent.prepare_launch(test_config(home.path(), work.path())).await.unwrap();
+        let args = command_args(&cmd);
+
+        assert!(args.windows(2).any(|w| w == ["--max-turns", "12"]));
+    }
+
+    /// Optional live integration: requires `grok` on PATH and seeded auth in the user home.
+    #[tokio::test]
+    #[ignore = "live grok binary integration; run manually when grok is installed"]
+    async fn test_grok_prepare_launch_headless_live() {
+        if which::which("grok").is_err() {
+            return;
+        }
+
+        let home = TempDir::new().unwrap();
+        let work = TempDir::new().unwrap();
+        let agent = GrokAgent::new();
+
+        seed_grok_home(home.path(), true).await.unwrap();
+        let auth_path = home.path().join(".grok/auth.json");
+        if !auth_path.exists() {
+            return;
+        }
+
+        let mut child = agent
+            .prepare_launch(test_config(home.path(), work.path()))
+            .await
+            .unwrap()
+            .spawn()
+            .expect("spawn grok");
+
+        let status = tokio::time::timeout(Duration::from_secs(120), child.wait())
+            .await
+            .expect("grok should finish within 120s")
+            .expect("wait for grok");
+        assert!(
+            status.success(),
+            "grok headless launch should exit 0 with pre-seeded auth; status={status:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_grok_prepare_launch_acp_stdio() {
+        let home = TempDir::new().unwrap();
+        let work = TempDir::new().unwrap();
+        let proxy_url = "http://127.0.0.1:43827/v1";
+        let agent = GrokAgent::new();
+        let mut config = test_config(home.path(), work.path());
+        config.prompt = None;
+        config.api_server = Some(proxy_url.to_string());
+        config.api_key = Some("xai-test-key".to_string());
+        config.acp_stdio_command = Some(ah_domain_types::AcpLaunchCommand {
+            binary: PathBuf::from("grok"),
+            args: vec!["stdio".to_string()],
+        });
+
+        let cmd = agent.prepare_launch(config).await.unwrap();
+        let args = command_args(&cmd);
+        let envs = command_envs(&cmd);
+
+        assert_eq!(args.first().map(String::as_str), Some("agent"));
+        assert!(args.contains(&"--no-leader".to_string()));
+        assert!(args.contains(&"--always-approve".to_string()));
+        assert!(
+            args.windows(2).any(|w| w == ["--cli-chat-proxy-base-url", proxy_url]),
+            "expected Grok ACP CLI-chat proxy flag, got args={args:?}"
+        );
+        assert!(
+            args.windows(2).any(|w| w == ["--xai-api-base-url", proxy_url]),
+            "expected Grok ACP xAI API base URL flag, got args={args:?}"
+        );
+        assert_eq!(args.last().map(String::as_str), Some("stdio"));
+        assert_eq!(
+            envs.get("GROK_CLI_CHAT_PROXY_BASE_URL").map(String::as_str),
+            Some(proxy_url)
+        );
+        assert_eq!(
+            envs.get("GROK_API_BASE_URL").map(String::as_str),
+            Some(proxy_url)
+        );
+        assert_eq!(
+            envs.get("GROK_MODELS_BASE_URL").map(String::as_str),
+            Some(proxy_url)
+        );
+        assert_eq!(
+            envs.get("XAI_API_KEY").map(String::as_str),
+            Some("xai-test-key")
+        );
+    }
+
+    #[tokio::test]
+    async fn test_grok_prepare_launch_rejects_noninteractive_without_prompt() {
+        let home = TempDir::new().unwrap();
+        let work = TempDir::new().unwrap();
+        let agent = GrokAgent::new();
+        let mut config = test_config(home.path(), work.path());
+        config.prompt = None;
+
+        let err = agent.prepare_launch(config).await.unwrap_err();
+        assert!(matches!(err, AgentError::ConfigurationError(_)));
+    }
+}

@@ -861,6 +861,7 @@
           "Qwen",
           "CursorCli",
           "Goose",
+          "Grok",
           "Amp",
           "Acp",
           "CloudCodex",
@@ -1024,6 +1025,18 @@
           "required",
           "shape",
           "optional"
+        ]
+      },
+      "AutoAnswerCategory": {
+        "type": "string",
+        "description": "A category of interaction that Agent Harbor may **answer automatically**\n(via the Manager) instead of asking a human.\n\nThis is the value type of the single `--auto-answer` knob\n(`specs/Public/Agent-Question-Automation.md` §\"Answering Policy: the\n`--auto-answer` Knob\"). The resolved set of categories is compiled into the\nManager's `ConsentBoundary` and fed into `DecisionFramework::decide`. The\ntwo shortcuts `All` / `None` expand to the full / empty gated set.\n\nSurfaces (standard precedence chain): CLI `--auto-answer <comma-set>`, env\n`AH_AUTO_ANSWER`, TOML `[manager] auto-answer`, and REST\n`manager.autoAnswer` on `CreateTaskRequest`.",
+        "enum": [
+          "questions",
+          "permissions",
+          "feedback",
+          "product-decisions",
+          "all",
+          "none"
         ]
       },
       "AutocompleteCommand": {
@@ -2070,6 +2083,17 @@
               {
                 "$ref": "#/components/schemas/LlmProviderConfig",
                 "description": "LLM provider configuration for agent execution.\n\nWhen specified, configures the LLM backend that the agent will use.\nThe REST server automatically enables the LLM API Proxy when:\n- Provider's `apiStyle` differs from the agent's native style (translation needed)\n- Statistics gathering is enabled (requires proxy for token counting)\n\n# Example\n```json\n{\n  \"llmProvider\": {\n    \"apiStyle\": \"openai\",\n    \"baseUrl\": \"https://api.openai.com/v1\",\n    \"apiKey\": \"sk-...\",\n    \"model\": \"gpt-4\"\n  }\n}\n```"
+              }
+            ]
+          },
+          "manager": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/ManagerRequest",
+                "description": "Per-task Manager Agent autonomy surface.\n\nCarries the `autoAnswer` set — the categories Agent Harbor may answer\nautomatically (via the Manager) instead of asking a human — the REST\nsurface of the `--auto-answer` knob. Omitting it (serde default) falls\nthrough to the engine-derived default (`all` for agent-harbor /\nmanager-harness, `none` for native), applied server-side after the\nexecution engine is resolved.\n\nExample:\n```json\n{\n  \"manager\": { \"autoAnswer\": [\"questions\", \"permissions\"] }\n}\n```"
               }
             ]
           },
@@ -4043,6 +4067,19 @@
           "SPEC_WRITING"
         ]
       },
+      "ManagerRequest": {
+        "type": "object",
+        "description": "Per-task Manager Agent autonomy surface, carried on\n[`CreateTaskRequest::manager`].\n\nMirrors the `[manager]` config section / the `--auto-answer` CLI flag: it\ncarries the resolved set of categories Agent Harbor may answer automatically\n(via the Manager) instead of asking a human. Compiled server-side into the\nManager's `ConsentBoundary` (`questions`/`permissions` →\n`allow_answer_blocking`; `feedback` → `allow_async_feedback`;\n`product-decisions` → `allow_product_decision`; `allow_continue` always\ntrue). Omitting `autoAnswer` (serde default → empty) means \"no explicit set\non this surface\", so the engine-derived default applies.\n\n## Example JSON\n```json\n{ \"autoAnswer\": [\"questions\", \"permissions\"] }\n```",
+        "properties": {
+          "autoAnswer": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AutoAnswerCategory"
+            },
+            "description": "The set of categories Agent Harbor may auto-answer for this task."
+          }
+        }
+      },
       "MilestoneFileProgress": {
         "type": "object",
         "description": "Parsed progress from a single `.milestones.org` file.",
@@ -5618,6 +5655,107 @@
           }
         }
       },
+      "SessionAgentQuestionEvent": {
+        "type": "object",
+        "description": "Session-lifecycle event: the native/third-party agent is **blocked on a\nquestion** and the session has parked awaiting an answer.\n\nThis is the first-class contract signal for a synchronous, blocking\n`agentQuestion` — a category distinct from an async feedback request. It is\nemitted **alongside** [`SessionEvent::SessionAwaitingInput`] when the session\nparks on a question (see [`crate::SessionEvent::agent_question`]) and is\nreleased **only** by delivering an answer through `Session::deliver` (which\nemits `SessionResumed{deliverer}`). The inline human-answer card (WebUI/TUI)\nand the analytics key off this event; see\n`specs/Public/Agent-Question-Automation.md`.\n\nThe [`options`](Self::options) are stored as a JSON-encoded byte string (an\narray of `{ id?, label, description?, preview?, recommended? }` objects,\nmirroring the scenario-format `QuestionOption`) so the SSZ union stays a flat\nlist of byte-string / scalar fields while the JSON surface round-trips the\nstructured option list.",
+        "required": [
+          "request",
+          "kind",
+          "prompt",
+          "options",
+          "timestamp"
+        ],
+        "properties": {
+          "kind": {
+            "$ref": "#/components/schemas/SessionAgentQuestionKind",
+            "description": "The kind of question the agent is blocked on."
+          },
+          "options": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "The selectable options (for choice kinds), JSON-encoded (an array of\noption objects). An empty array for `free_form` / `confirmation`. The\nJSON surface renders this as the array itself, not a string."
+          },
+          "prompt": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "The question text shown to the user. UTF-8 encoded for SSZ compatibility."
+          },
+          "request": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "The originating request that opened the wait — correlates with the\n[`SessionAwaitingInputEvent::request`] emitted for the same park. UTF-8\nencoded for SSZ compatibility."
+          },
+          "timestamp": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Unix timestamp.",
+            "minimum": 0
+          }
+        }
+      },
+      "SessionAgentQuestionKind": {
+        "type": "string",
+        "description": "The kind of a live blocking [`SessionEvent::AgentQuestion`], mirroring\n`QuestionKind` in `crates/ah-scenario-format/src/model.rs` so the contract\ntimeline event and the scenario-format event agree on the taxonomy:\n\n- `free_form` — a bare text prompt (no options);\n- `single_choice` — pick exactly one of `options`;\n- `multi_choice` — pick one or more of `options`;\n- `confirmation` — a yes/no approval.\n\nSee `specs/Public/Agent-Question-Automation.md` §\"Synchronous Blocking\nQuestions vs. Async Feedback Requests\".",
+        "enum": [
+          "free_form",
+          "single_choice",
+          "multi_choice",
+          "confirmation"
+        ]
+      },
+      "SessionAgentQuestionOption": {
+        "type": "object",
+        "description": "A single selectable option carried by a [`SessionAgentQuestionEvent`] for a\nchoice-kind question, mirroring `QuestionOption` in\n`crates/ah-scenario-format/src/model.rs` (same field names / camelCase serde)\nso the contract event and the scenario-format event stay consistent.\n\nThis is the value-level shape the [`crate::SessionEvent::agent_question`]\nconstructor takes; it is JSON-encoded into\n[`SessionAgentQuestionEvent::options_json`] for the SSZ wire.",
+        "required": [
+          "label"
+        ],
+        "properties": {
+          "description": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional longer description."
+          },
+          "id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional stable id (used by Codex/ACP; else keyed by label)."
+          },
+          "label": {
+            "type": "string",
+            "description": "Human-readable label (required)."
+          },
+          "preview": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional example/artifact preview."
+          },
+          "recommended": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Optional recommendation hint."
+          }
+        }
+      },
       "SessionAntiHaltingResumeConfirmedEvent": {
         "type": "object",
         "description": "Objective event: an anti-halting intervention **resumed forward progress**\nafter a detected stall — a recovery, not a detection.\n\nThe anti-halting subsystem historically emitted detections only\n(`StallDetected`, `TimeoutExtended`, …) with no session/incident identity.\nThis event closes an incident opened at stall-detection: it carries the\n`intervention_id` that identifies the stall incident and the session it kept\nalive. The metric counts it as an \"anti-halting intervention resumed\nprogress\" prevented halt, deduped by `(session_id, intervention_id)` — one\ncount per stall incident, not per retry.",
@@ -6981,6 +7119,52 @@
               }
             ],
             "description": "Objective: an anti-halting intervention resumed forward progress after a\ndetected stall (Prevented-Halts source)."
+          },
+          {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/SessionLeadershipMigratedEvent",
+                "description": "Session-leadership-migration: the session's leader execution was handed\noff to a target-OS executor via `ah agent command switch-os`."
+              },
+              {
+                "type": "object",
+                "required": [
+                  "type"
+                ],
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "enum": [
+                      "session_leadership_migrated"
+                    ]
+                  }
+                }
+              }
+            ],
+            "description": "Session-leadership-migration: the session's leader execution was handed\noff to a target-OS executor via `ah agent command switch-os`."
+          },
+          {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/SessionAgentQuestionEvent",
+                "description": "Session-lifecycle: the native/third-party agent parked on a **blocking\nquestion** of a given kind, awaiting an answer delivered via\n`Session::deliver`. Emitted alongside `SessionAwaitingInput`. See\n`specs/Public/Agent-Question-Automation.md`."
+              },
+              {
+                "type": "object",
+                "required": [
+                  "type"
+                ],
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "enum": [
+                      "agent_question"
+                    ]
+                  }
+                }
+              }
+            ],
+            "description": "Session-lifecycle: the native/third-party agent parked on a **blocking\nquestion** of a given kind, awaiting an answer delivered via\n`Session::deliver`. Emitted alongside `SessionAwaitingInput`. See\n`specs/Public/Agent-Question-Automation.md`."
           }
         ]
       },
@@ -7632,6 +7816,58 @@
           }
         }
       },
+      "SessionLeadershipMigratedEvent": {
+        "type": "object",
+        "description": "Session-leadership-migration event: the session's authoritative (\"leader\")\nexecution was handed off from one executor to another (typically a different\nOS) via `ah agent command switch-os`.\n\nEmitted by the server after it has provisioned the target-OS executor and\nretired the source lease (see\n`specs/Public/Session-Leadership-Migration.md` step 7). It records the\nsource/target executors, the target OS, and the flushed-sequence\nhigh-water-mark the server held when it confirmed the switch — so the UI and\nanalytics can show the handoff and the session graph stays coherent across\nthe OS boundary.",
+        "required": [
+          "sourceExecutor",
+          "targetExecutor",
+          "targetOs",
+          "flushedSeq",
+          "timestamp"
+        ],
+        "properties": {
+          "flushedSeq": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The flushed AHR sequence high-water-mark the server held when it\nconfirmed the switch (the server had the complete recorded history up to\nthis sequence before any handoff).",
+            "minimum": 0
+          },
+          "sourceExecutor": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "The source executor the session's leader ran on before the handoff.\nUTF-8 encoded for SSZ compatibility. Empty when the source executor id\nwas not resolvable at handoff time."
+          },
+          "targetExecutor": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "The target executor the fresh leader is provisioned/launched on. UTF-8\nencoded for SSZ compatibility."
+          },
+          "targetOs": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "The target operating system for the new leader executor (`linux` /\n`macos` / `windows`). UTF-8 encoded for SSZ compatibility."
+          },
+          "timestamp": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Unix timestamp.",
+            "minimum": 0
+          }
+        }
+      },
       "SessionLinks": {
         "type": "object",
         "description": "Links for session resources",
@@ -7719,6 +7955,18 @@
               "format": "int32",
               "minimum": 0
             }
+          },
+          "servingCredentialAccount": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "The serving credentials-account name the proxy used for THIS request\n(Platform-Analytics **PM1**). The proxy tracks the active account\ninternally (`active_credential_account` / `CredentialSwitchEvent`) and may\nswitch mid-session under throttling, so attribution of served tokens to a\nsubscription/credentials account MUST be per-request, not per-session.\nUTF-8 encoded account name; `None` when the capture path did not record it\n(legacy fixtures, non-proxy paths) — such requests are attributable only\nglobally, never to an account. Optional + `#[serde(default)]` so existing\nJSON fixtures/SSZ payloads remain valid."
           },
           "timestamp": {
             "type": "integer",

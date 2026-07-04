@@ -44,6 +44,18 @@ pub enum AgentSessionMsg {
         /// The decision plus optional transient credential.
         outcome: ah_sudo_broker::ApprovalOutcome,
     },
+    /// A blocking **AGENT QUESTION** was answered in place on its inline card
+    /// (Agent-Question-Automation M7). The agent-session loop delivers `answer`
+    /// through the reused follow-up/answer channel (→ `Session::deliver`),
+    /// unblocking the parked agent. `request` correlates the answer with the
+    /// originating question request.
+    AnswerQuestion {
+        /// The originating question request id.
+        request: String,
+        /// The shaped answer text (the chosen option label(s), free-text, or
+        /// `yes`/`no`).
+        answer: String,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -126,6 +138,12 @@ pub struct AgentSessionViewModel {
     /// a centered overlay (like `output_modal`); takes priority over all other
     /// input while present.
     sudo_approval: Option<crate::view_model::sudo_approval_model::SudoApprovalViewModel>,
+    /// Index into `activity` of the inline **AGENT QUESTION** card currently
+    /// being answered in place (Agent-Question-Automation M7). When `Some`, keys
+    /// route into the question-answering minor mode (choice navigation /
+    /// free-text entry / y-n) rather than the normal timeline navigation, and
+    /// the card is drawn as focused. `None` when no question is being answered.
+    answering: Option<usize>,
     /// Whether to show the task entry card. When false (non-interactive mode),
     /// the task entry is hidden and only agent activity rows are displayed.
     show_task_entry: bool,
@@ -231,6 +249,7 @@ impl AgentSessionViewModel {
             pre_search_selected: None,
             output_modal: None,
             sudo_approval: None,
+            answering: None,
             show_task_entry: true, // Default to showing task entry
             is_hero_docked: false, // Hero card starts undocked
             context_sidebar_visible: false,
@@ -865,6 +884,182 @@ impl AgentSessionViewModel {
         }
     }
 
+    // --- Inline AGENT QUESTION answering (Agent-Question-Automation M7) ---
+
+    /// Index of the first unanswered blocking-question card in the timeline, if
+    /// any. Used by the inbox/session-list VM and the loop to know a session is
+    /// parked on a question (drives the blocked bucket / inbox-on-stop).
+    pub fn first_unanswered_question(&self) -> Option<usize> {
+        self.activity
+            .iter()
+            .position(|row| matches!(row, AgentActivityRow::AgentQuestion(q) if q.is_unanswered()))
+    }
+
+    /// Whether this session is currently parked on an unanswered blocking
+    /// question (the inbox-on-stop signal). A session that stops/goes dormant in
+    /// this state buckets into the Input-Required inbox **blocked** bucket.
+    pub fn is_blocked_on_question(&self) -> bool {
+        self.first_unanswered_question().is_some()
+    }
+
+    /// The index of the question card currently being answered in place, if any.
+    pub fn answering(&self) -> Option<usize> {
+        self.answering
+    }
+
+    /// Read-only access to the question row being answered (or the row at
+    /// `index`), if it is an `AgentQuestion`.
+    pub fn question_row_at(
+        &self,
+        index: usize,
+    ) -> Option<&crate::view_model::task_execution::AgentQuestionRow> {
+        match self.activity.get(index) {
+            Some(AgentActivityRow::AgentQuestion(q)) => Some(q),
+            _ => None,
+        }
+    }
+
+    /// Begin answering the inline blocking-question card at `index` in place.
+    ///
+    /// Enters the question-answering minor mode: subsequent keys navigate/edit
+    /// the answer instead of the timeline. No-op if `index` is not an unanswered
+    /// question card. Returns `true` if answering started.
+    pub fn begin_answering(&mut self, index: usize) -> bool {
+        let is_open_question = matches!(
+            self.activity.get(index),
+            Some(AgentActivityRow::AgentQuestion(q)) if q.is_unanswered()
+        );
+        if is_open_question {
+            self.answering = Some(index);
+            self.selected = Some(index);
+            self.auto_follow = false;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Convenience for the inbox path: begin answering the first unanswered
+    /// blocking-question card in this session (inbox-on-stop → answer here).
+    pub fn begin_answering_first_question(&mut self) -> bool {
+        match self.first_unanswered_question() {
+            Some(idx) => self.begin_answering(idx),
+            None => false,
+        }
+    }
+
+    /// Feed a key into the active question-answering minor mode.
+    ///
+    /// Choice kinds: Up/Down move the cursor, Space toggles a multi-choice
+    /// selection, digits jump to an option, Enter submits. Free-form: printable
+    /// characters / Backspace edit the buffer, Enter submits. Confirmation: `y`
+    /// or `n` submits. Esc cancels answering (leaving the question unanswered).
+    ///
+    /// Returns `Some(AnswerQuestion { .. })` when the user submits (the row is
+    /// marked answered and the loop delivers the answer via the reused answer
+    /// channel), otherwise `None` while the card stays open.
+    pub fn handle_question_key(
+        &mut self,
+        key: ratatui::crossterm::event::KeyEvent,
+    ) -> Option<AgentSessionMsg> {
+        use ah_rest_api_contract::types::SessionAgentQuestionKind as Kind;
+        use ratatui::crossterm::event::{KeyCode, KeyModifiers};
+
+        let index = self.answering?;
+        let Some(AgentActivityRow::AgentQuestion(q)) = self.activity.get_mut(index) else {
+            self.answering = None;
+            return None;
+        };
+
+        // Escape cancels answering without delivering.
+        if key.code == KeyCode::Esc {
+            self.answering = None;
+            return Some(AgentSessionMsg::RedrawRequested);
+        }
+
+        let mut submit: Option<String> = None;
+        match q.kind {
+            Kind::SingleChoice | Kind::MultiChoice => match key.code {
+                KeyCode::Up => {
+                    q.cursor = q.cursor.saturating_sub(1);
+                }
+                KeyCode::Down => {
+                    if q.cursor + 1 < q.options.len() {
+                        q.cursor += 1;
+                    }
+                }
+                KeyCode::Char(' ') if matches!(q.kind, Kind::MultiChoice) => {
+                    if let Some(pos) = q.selected.iter().position(|i| *i == q.cursor) {
+                        q.selected.remove(pos);
+                    } else {
+                        q.selected.push(q.cursor);
+                    }
+                }
+                KeyCode::Char(c) if c.is_ascii_digit() && c != '0' => {
+                    let n = (c as u8 - b'1') as usize;
+                    if n < q.options.len() {
+                        q.cursor = n;
+                        if matches!(q.kind, Kind::MultiChoice) {
+                            if let Some(pos) = q.selected.iter().position(|i| *i == n) {
+                                q.selected.remove(pos);
+                            } else {
+                                q.selected.push(n);
+                            }
+                        }
+                    }
+                }
+                KeyCode::Enter => {
+                    if matches!(q.kind, Kind::MultiChoice) {
+                        let mut chosen = q.selected.clone();
+                        if chosen.is_empty() {
+                            chosen.push(q.cursor);
+                        }
+                        chosen.sort_unstable();
+                        chosen.dedup();
+                        let answer = chosen
+                            .iter()
+                            .filter_map(|i| q.options.get(*i))
+                            .map(|o| o.label.clone())
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        submit = Some(answer);
+                    } else if let Some(opt) = q.options.get(q.cursor) {
+                        q.selected = vec![q.cursor];
+                        submit = Some(opt.label.clone());
+                    }
+                }
+                _ => {}
+            },
+            Kind::FreeForm => match key.code {
+                KeyCode::Backspace => {
+                    q.text.pop();
+                }
+                KeyCode::Enter => {
+                    submit = Some(q.text.clone());
+                }
+                KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    q.text.push(c);
+                }
+                _ => {}
+            },
+            Kind::Confirmation => match key.code {
+                KeyCode::Char('y') | KeyCode::Char('Y') => submit = Some("yes".to_string()),
+                KeyCode::Char('n') | KeyCode::Char('N') => submit = Some("no".to_string()),
+                KeyCode::Enter => submit = Some("yes".to_string()),
+                _ => {}
+            },
+        }
+
+        if let Some(answer) = submit {
+            let request = q.request.clone();
+            q.answer = Some(answer.clone());
+            self.answering = None;
+            return Some(AgentSessionMsg::AnswerQuestion { request, answer });
+        }
+
+        Some(AgentSessionMsg::RedrawRequested)
+    }
+
     pub fn task_entry(&self) -> &TaskEntryViewModel {
         &self.task_entry
     }
@@ -1047,6 +1242,15 @@ impl AgentSessionViewModel {
             };
         }
 
+        // While answering an inline AGENT QUESTION card (Agent-Question-
+        // Automation M7), route every key into the question-answering minor
+        // mode. On submit this returns an AnswerQuestion message the loop
+        // delivers through the reused answer channel; otherwise it edits the
+        // in-place answer state (choice cursor / selection / free text).
+        if self.answering.is_some() {
+            return self.handle_question_key(key);
+        }
+
         // Handle search mode character input first
         // When search is active, typing adds characters to the search query
         // Exception: '/' and '?' are used for forward/backward navigation
@@ -1214,6 +1418,17 @@ impl AgentSessionViewModel {
                     self.confirm_search_mode();
                     return Some(AgentSessionMsg::RedrawRequested);
                 }
+                // Activating a selected, unanswered AGENT QUESTION card starts
+                // answering it in place (Agent-Question-Automation M7).
+                if let Some(idx) = self.selected {
+                    if matches!(
+                        self.activity.get(idx),
+                        Some(AgentActivityRow::AgentQuestion(q)) if q.is_unanswered()
+                    ) && self.begin_answering(idx)
+                    {
+                        return Some(AgentSessionMsg::RedrawRequested);
+                    }
+                }
                 match self.focus {
                     FocusArea::Control(focus) => self.build_control_activation(focus),
                     FocusArea::Timeline => {
@@ -1317,6 +1532,11 @@ impl AgentSessionViewModel {
                     entries.iter().map(|e| e.content.as_str()).collect::<Vec<_>>().join(", ");
                 format!("{status_text}: {entries_summary}")
             }
+            AgentActivityRow::AgentQuestion(q) => {
+                let opts =
+                    q.options.iter().map(|o| o.label.as_str()).collect::<Vec<_>>().join(", ");
+                format!("AGENT QUESTION: {} {opts}", q.prompt)
+            }
         }
     }
 
@@ -1375,4 +1595,213 @@ fn build_task_entry(
     use crate::view_model::session_viewer_model::SessionViewerViewModel;
     let deps = autocomplete.unwrap_or_else(crate::viewer::default_autocomplete_dependencies);
     SessionViewerViewModel::build_task_entry_view_model(&deps, "agent-activity", None, theme)
+}
+
+#[cfg(test)]
+mod agent_question_tests {
+    //! Inline AGENT QUESTION card view-model tests (Agent-Question-Automation
+    //! M7): a blocking `agentQuestion` renders as an inline activity card,
+    //! answering it in place produces the answer delivery through the reused
+    //! answer path (an `AnswerQuestion` message), and the row transitions to
+    //! answered / the session unblocks.
+
+    use super::*;
+    use ah_rest_api_contract::types::{SessionAgentQuestionKind, SessionAgentQuestionOption};
+    use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+    fn vm() -> AgentSessionViewModel {
+        AgentSessionViewModel::new(
+            "q-session".to_string(),
+            Vec::new(),
+            10,
+            Settings::default(),
+            None,
+            crate::theme::Theme::default(),
+        )
+    }
+
+    fn opt(label: &str) -> SessionAgentQuestionOption {
+        SessionAgentQuestionOption {
+            label: label.to_string(),
+            ..Default::default()
+        }
+    }
+
+    fn question_event(
+        request: &str,
+        kind: SessionAgentQuestionKind,
+        prompt: &str,
+        options: Vec<SessionAgentQuestionOption>,
+    ) -> SessionEvent {
+        SessionEvent::AgentQuestion {
+            request: request.to_string(),
+            kind,
+            prompt: prompt.to_string(),
+            options,
+            ts: chrono::Utc::now(),
+        }
+    }
+
+    fn key(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    /// The load-bearing M7 verification (view-model half): a blocking
+    /// `agentQuestion` becomes an inline AGENT QUESTION activity card; answering
+    /// it in place emits the answer through the reused delivery path and the row
+    /// transitions to answered.
+    #[test]
+    fn e2e_tui_inline_question_card_answers_and_unblocks() {
+        let mut model = vm();
+
+        // A blocking single-choice question parks the session.
+        model.handle_session_event(&question_event(
+            "req-1",
+            SessionAgentQuestionKind::SingleChoice,
+            "Which auth method?",
+            vec![opt("OAuth"), opt("API key"), opt("Device code")],
+        ));
+
+        // It renders as exactly one inline AgentQuestion card, unanswered, and
+        // the session is recognized as blocked on a question.
+        let idx = model.first_unanswered_question().expect("question card present and unanswered");
+        assert!(model.is_blocked_on_question());
+        let q = model.question_row_at(idx).expect("question row");
+        assert_eq!(q.request, "req-1");
+        assert_eq!(q.kind, SessionAgentQuestionKind::SingleChoice);
+        assert_eq!(q.prompt, "Which auth method?");
+        assert_eq!(q.options.len(), 3);
+        assert!(q.is_unanswered());
+
+        // Answer it in place: begin answering, move the cursor to "API key",
+        // and submit. Submitting delivers the answer through the reused answer
+        // path (an AnswerQuestion message) and marks the row answered.
+        assert!(model.begin_answering(idx));
+        assert_eq!(model.answering(), Some(idx));
+        assert!(model.handle_question_key(key(KeyCode::Down)).is_some());
+        let msg = model
+            .handle_question_key(key(KeyCode::Enter))
+            .expect("submit produces a message");
+        match msg {
+            AgentSessionMsg::AnswerQuestion { request, answer } => {
+                assert_eq!(request, "req-1");
+                assert_eq!(answer, "API key");
+            }
+            other => panic!("expected AnswerQuestion, got {other:?}"),
+        }
+
+        // The row transitions to answered and the session is no longer blocked.
+        let q = model.question_row_at(idx).expect("question row");
+        assert_eq!(q.answer.as_deref(), Some("API key"));
+        assert!(!q.is_unanswered());
+        assert!(!model.is_blocked_on_question());
+        assert_eq!(model.answering(), None);
+    }
+
+    /// Free-form questions accept typed text and submit the buffer.
+    #[test]
+    fn free_form_question_delivers_typed_text() {
+        let mut model = vm();
+        model.handle_session_event(&question_event(
+            "req-free",
+            SessionAgentQuestionKind::FreeForm,
+            "Name the branch?",
+            Vec::new(),
+        ));
+        let idx = model.first_unanswered_question().expect("question");
+        assert!(model.begin_answering(idx));
+        for ch in "feat/x".chars() {
+            assert!(model.handle_question_key(key(KeyCode::Char(ch))).is_some());
+        }
+        let msg = model.handle_question_key(key(KeyCode::Enter)).expect("submit");
+        assert!(matches!(
+            msg,
+            AgentSessionMsg::AnswerQuestion { request, answer }
+                if request == "req-free" && answer == "feat/x"
+        ));
+    }
+
+    /// Confirmation questions submit yes/no on `y`/`n`.
+    #[test]
+    fn confirmation_question_delivers_yes_no() {
+        let mut model = vm();
+        model.handle_session_event(&question_event(
+            "req-confirm",
+            SessionAgentQuestionKind::Confirmation,
+            "Proceed?",
+            Vec::new(),
+        ));
+        let idx = model.first_unanswered_question().expect("question");
+        assert!(model.begin_answering(idx));
+        let msg = model.handle_question_key(key(KeyCode::Char('n'))).expect("submit");
+        assert!(matches!(
+            msg,
+            AgentSessionMsg::AnswerQuestion { answer, .. } if answer == "no"
+        ));
+    }
+
+    /// Multi-choice questions submit the space-selected labels.
+    #[test]
+    fn multi_choice_question_delivers_selected_labels() {
+        let mut model = vm();
+        model.handle_session_event(&question_event(
+            "req-multi",
+            SessionAgentQuestionKind::MultiChoice,
+            "Pick features",
+            vec![opt("A"), opt("B"), opt("C")],
+        ));
+        let idx = model.first_unanswered_question().expect("question");
+        assert!(model.begin_answering(idx));
+        // Select option 1 (A) at the cursor, move to option 3 (C), select it.
+        assert!(model.handle_question_key(key(KeyCode::Char(' '))).is_some());
+        assert!(model.handle_question_key(key(KeyCode::Down)).is_some());
+        assert!(model.handle_question_key(key(KeyCode::Down)).is_some());
+        assert!(model.handle_question_key(key(KeyCode::Char(' '))).is_some());
+        let msg = model.handle_question_key(key(KeyCode::Enter)).expect("submit");
+        assert!(matches!(
+            msg,
+            AgentSessionMsg::AnswerQuestion { answer, .. } if answer == "A, C"
+        ));
+    }
+
+    /// Esc cancels answering without delivering; the question stays unanswered
+    /// (still blocking), so it remains in the inbox-on-stop signal.
+    #[test]
+    fn esc_cancels_answering_without_delivering() {
+        let mut model = vm();
+        model.handle_session_event(&question_event(
+            "req-esc",
+            SessionAgentQuestionKind::SingleChoice,
+            "Pick one",
+            vec![opt("X"), opt("Y")],
+        ));
+        let idx = model.first_unanswered_question().expect("question");
+        assert!(model.begin_answering(idx));
+        let msg = model.handle_question_key(key(KeyCode::Esc)).expect("redraw");
+        assert!(matches!(msg, AgentSessionMsg::RedrawRequested));
+        assert_eq!(model.answering(), None);
+        assert!(model.is_blocked_on_question());
+        assert!(model.question_row_at(idx).unwrap().is_unanswered());
+    }
+
+    /// Re-emitting the same question request updates the existing card in place
+    /// (idempotent per request id), e.g. on resume-from-dormant.
+    #[test]
+    fn re_emitted_question_is_idempotent() {
+        let mut model = vm();
+        let ev = question_event(
+            "req-dup",
+            SessionAgentQuestionKind::Confirmation,
+            "Proceed?",
+            Vec::new(),
+        );
+        model.handle_session_event(&ev);
+        model.handle_session_event(&ev);
+        let count = model
+            .activity()
+            .iter()
+            .filter(|r| matches!(r, AgentActivityRow::AgentQuestion(_)))
+            .count();
+        assert_eq!(count, 1, "duplicate park does not stack question cards");
+    }
 }

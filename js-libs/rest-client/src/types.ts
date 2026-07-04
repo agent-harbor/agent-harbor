@@ -900,6 +900,84 @@ export interface ContextFilesEvent {
 }
 
 /**
+ * The kind of blocking question the native/third-party agent parked on.
+ *
+ * Mirrors the Rust `SessionAgentQuestionKind` (snake_case serde tags) in
+ * `crates/ah-rest-api-contract/src/types.rs`.
+ */
+export type SessionAgentQuestionKind =
+  | 'free_form'
+  | 'single_choice'
+  | 'multi_choice'
+  | 'confirmation';
+
+/**
+ * A single selectable option carried by a {@link SessionAgentQuestionEvent} for
+ * a choice-kind question. Mirrors the Rust `SessionAgentQuestionOption`
+ * (camelCase serde) which itself mirrors the scenario-format `QuestionOption`.
+ */
+export interface SessionAgentQuestionOption {
+  /** Optional stable id (used by Codex/ACP; else keyed by label). */
+  id?: string;
+  /** Human-readable label (required). */
+  label: string;
+  /** Optional longer description. */
+  description?: string;
+  /** Optional example/artifact preview (Claude single-select only). */
+  preview?: string;
+  /** Optional recommendation hint. */
+  recommended?: boolean;
+}
+
+/**
+ * Session-lifecycle event: the native/third-party agent is **blocked on a
+ * question** and the session has parked awaiting an answer.
+ *
+ * This is the first-class contract signal for a synchronous, blocking
+ * `agentQuestion` — a category distinct from an async feedback request. It is
+ * emitted **alongside** a `SessionAwaitingInput` event when the session parks on
+ * a question, and released **only** by delivering an answer through
+ * `Session::deliver`. The inline "AGENT QUESTION" activity card and the
+ * inbox-on-stop routing key off this event.
+ *
+ * Matches the Rust `SessionAgentQuestionEvent` (type tag: `"agent_question"`).
+ * The `request` and `prompt` fields serialize as UTF-8 strings on the SSE wire,
+ * and `options` renders as a JSON array of {@link SessionAgentQuestionOption}.
+ * See `specs/Public/Agent-Question-Automation.md`.
+ */
+export interface SessionAgentQuestionEvent {
+  type: 'agent_question';
+  /**
+   * The originating request that opened the wait — correlates with the
+   * `SessionAwaitingInput` request id emitted for the same park. This is the id
+   * used to deliver the answer (see {@link ApiClient.answerQuestion}).
+   */
+  request: string;
+  /** The kind of question the agent is blocked on. */
+  kind: SessionAgentQuestionKind;
+  /** The question text shown to the user. */
+  prompt: string;
+  /** The selectable options (for choice kinds); empty for free_form/confirmation. */
+  options: SessionAgentQuestionOption[];
+  /** Unix timestamp. */
+  timestamp: number;
+}
+
+/**
+ * The per-kind answer payload submitted to unblock a parked `agentQuestion`
+ * (see {@link ApiClient.answerQuestion}). Exactly one shape is used per kind:
+ *
+ * - `free_form`     → `{ text }`
+ * - `single_choice` → `{ optionIds: [id] }`
+ * - `multi_choice`  → `{ optionIds: [id, …] }`
+ * - `confirmation`  → `{ confirm }`
+ *
+ * Carried as the `response` value of a session-scoped feedback response, so it
+ * flows through the same `Session::deliver` seam a Manager answer uses.
+ */
+export type AgentQuestionAnswer = { text: string } | { optionIds: string[] } | { confirm: boolean };
+
+/**
  * Discriminated union for all session event types.
  *
  * Events are emitted via SSE as the session progresses.
@@ -923,7 +1001,8 @@ export type SessionEvent =
   | DelegationEvent
   | OrchestrationEvent
   | LlmRequestEvent
-  | ContextFilesEvent;
+  | ContextFilesEvent
+  | SessionAgentQuestionEvent;
 
 /**
  * Event indicating a session status change.
@@ -1299,6 +1378,13 @@ export const isLlmRequestEvent = (e: SessionEvent): e is LlmRequestEvent =>
  */
 export const isContextFilesEvent = (e: SessionEvent): e is ContextFilesEvent =>
   e.type === 'context_files';
+
+/**
+ * Type guard for SessionAgentQuestionEvent — a live blocking question the agent
+ * parked on. Distinct from an async feedback request: the agent is STOPPED.
+ */
+export const isAgentQuestionEvent = (e: SessionEvent): e is SessionAgentQuestionEvent =>
+  e.type === 'agent_question';
 
 // =============================================================================
 // Log Types
@@ -4460,6 +4546,191 @@ export interface AnalyticsRollup {
   counters: AnalyticsCounter[];
   samples: AnalyticsSample[];
   snapshotFootprint: SessionSnapshotFootprint;
+}
+
+// =============================================================================
+// Platform-Analytics PM2 — commercial (platform-only) analytics payload
+// =============================================================================
+//
+// A projection of the PM0/PM1 Rust reports in the `ah-platform-analytics` crate
+// (`roll_up_tokens_by_user`, `cost::EquivalentCostReport`, the activity model,
+// `concurrency`). It is served by the commercial deployment alongside the
+// open-source `AnalyticsRollup` and is gated behind the `commercialAnalytics`
+// platform capability, so it is absent in open-source deployments.
+
+/** Token direction served by the proxy. Mirrors the ledger's three labels. */
+export type TokenDirection = 'input' | 'output' | 'cached';
+
+/** Per-user token total, mirroring one entry of the PM0 `UserTokenRollup`. */
+export interface UserTokenTotal {
+  userId: string;
+  /** Display name when the platform resolved one; falls back to the id. */
+  displayName?: string;
+  input: number;
+  output: number;
+  cached: number;
+}
+
+/** One served-token fact — the exactly-once `(account, model, direction)` grain
+ * PM1 reads back from the usage ledger. */
+export interface ServedTokenFact {
+  /** Serving credentials account (subscription), or null when unattributed. */
+  account: string | null;
+  model: string;
+  direction: TokenDirection;
+  tokens: number;
+}
+
+/** A per-model API rate (micro-USD per million tokens), mirroring PM1's
+ * `ModelRate`. A direction absent from the rate makes that class unpriced. */
+export interface ModelRate {
+  model: string;
+  inputMicrosPerMtok?: number | null;
+  outputMicrosPerMtok?: number | null;
+  cachedMicrosPerMtok?: number | null;
+}
+
+/** Per-user session-activity breakdown, mirroring the PM0 activity model rolled
+ * up per user (durations in ms; averages null when no samples). */
+export interface UserActivityBreakdown {
+  userId: string;
+  displayName?: string;
+  avgNonIdleMs: number | null;
+  avgTurnMs: number | null;
+  avgIdleMs: number | null;
+  avgHumanResponseMs: number | null;
+}
+
+/** Average concurrent sessions per user (time-weighted overlap), mirroring
+ * PM0's `average_concurrent_sessions_per_user`. */
+export interface UserConcurrency {
+  userId: string;
+  displayName?: string;
+  avgConcurrentSessions: number;
+}
+
+/**
+ * Response for `GET /api/v1/platform/analytics`: the commercial per-user token
+ * totals, served-token facts + rate table (priced into the equivalent-cost
+ * report), per-user activity breakdowns and average concurrent sessions per
+ * user. Only served on the commercial deployment.
+ */
+export interface PlatformAnalyticsPayload {
+  perUserTokens: UserTokenTotal[];
+  servedTokens: ServedTokenFact[];
+  rateTable: ModelRate[];
+  perUserActivity: UserActivityBreakdown[];
+  perUserConcurrency: UserConcurrency[];
+}
+
+// =============================================================================
+// Platform-Analytics PM3 — per-user prompt feed
+// =============================================================================
+//
+// The prompt feed presents a single user's *authored* content (task prompts,
+// follow-up instructions, feedback responses) across all their sessions/tasks
+// for human review of prompting quality. The user's messages are the primary
+// material; agent responses and surrounding activity are secondary,
+// de-emphasized context. There is deliberately NO automated prompt-quality
+// scoring — the feed is raw material for human judgment only.
+//
+// Like the PM2 payload this is a commercial-only projection served alongside the
+// open-source analytics and gated behind a platform capability. It captures NO
+// new content: every message already exists in the captured session record; the
+// feed is only a per-user filter/projection over it.
+
+/** The authored-content kind for a prompt-feed message. Mirrors the three kinds
+ * of user-authored input the platform already captures. */
+export type PromptFeedAuthoredKind =
+  /** The initial task prompt a user wrote to launch a task. */
+  | 'task_prompt'
+  /** A follow-up instruction a user sent into a running session. */
+  | 'follow_up'
+  /** A user's response to an agent feedback request (human-in-the-loop). */
+  | 'feedback_response';
+
+/**
+ * A single item in the prompt feed: ONE message authored by the reviewed user,
+ * with the link targets needed to explore it. The item carries an optional slice
+ * of surrounding agent activity as SECONDARY, de-emphasized context — never
+ * scored.
+ *
+ * Note the intentional ABSENCE of any quality/score/verdict field: the feed
+ * surfaces no automated prompt-quality judgment (PM3 deliverable).
+ */
+export interface PromptFeedItem {
+  /** Stable identifier for this feed item (typically the source event id). */
+  id: string;
+  /** The platform user who authored this message (the reviewed user). */
+  authorUserId: string;
+  /** Author display name when resolved; falls back to the id in the view. */
+  authorDisplayName?: string;
+  /** Which kind of authored content this is. */
+  kind: PromptFeedAuthoredKind;
+  /** The FULL authored text — displayed prominently, never truncated by the
+   * projection. */
+  text: string;
+  /** ISO 8601 timestamp the message was authored. Orders the feed. */
+  authoredAt: string;
+  /** The session this message belongs to (its activity timeline target). */
+  sessionId: string;
+  /** The task this message belongs to (its Task Details target). */
+  taskId: string;
+  /** Project the task belongs to, for the project filter. */
+  projectId?: string;
+  /** Agent type/id that served the session, for the agent/model filter. */
+  agent?: string;
+  /** Model the session ran on, for the agent/model filter. */
+  model?: string;
+  /**
+   * Surrounding agent activity shown as SECONDARY context beneath the authored
+   * message (e.g. the agent's reply). De-emphasized in the view and never
+   * scored. Empty when there is no captured surrounding activity.
+   */
+  context: PromptFeedContextEntry[];
+}
+
+/** One line of secondary, de-emphasized agent activity/response shown as context
+ * beneath an authored message. Carries no scoring. */
+export interface PromptFeedContextEntry {
+  /** 'agent_response' for the agent's reply, 'activity' for other session
+   * activity (tool use, status). Purely for the view to label context. */
+  kind: 'agent_response' | 'activity';
+  /** A short textual summary of the context line. */
+  summary: string;
+}
+
+/**
+ * Response for `GET /api/v1/platform/analytics/prompt-feed?userId=…`: the
+ * reviewed user's authored messages across all their sessions/tasks, plus the
+ * per-org review policy that gates who may review whom. Only served on the
+ * commercial deployment.
+ */
+export interface PromptFeedPayload {
+  /** The user whose authored content the feed is scoped to. */
+  userId: string;
+  /** The authored messages (any order; the view sorts them). */
+  items: PromptFeedItem[];
+  /** The per-org review policy governing who may review this user. */
+  reviewPolicy: PromptFeedReviewPolicy;
+}
+
+/**
+ * Per-org policy for who may review a given user's prompt feed. Access is
+ * granted to org/team admins or the user's direct manager, subject to this
+ * policy. The WebUI evaluates it against the viewing user's identity/roles; the
+ * server is the authoritative enforcer (the feed payload is only served to
+ * authorized viewers).
+ */
+export interface PromptFeedReviewPolicy {
+  /** The reviewed user's id (the subject of the policy). */
+  reviewedUserId: string;
+  /** Org roles permitted to review this user (e.g. `admin`, `owner`). A viewer
+   * holding any of these roles is authorized. */
+  allowedReviewerRoles: OrgRole[];
+  /** Explicit reviewer user-ids permitted regardless of role — typically the
+   * reviewed user's direct manager. */
+  allowedReviewerUserIds: string[];
 }
 
 export interface CreateSessionMomentRequest {

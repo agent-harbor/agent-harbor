@@ -3159,7 +3159,9 @@ fn rest_session_event_kind_tag(event: &RestSessionEvent) -> u8 {
         | RestSessionEvent::ProxyCredentialRotated(_)
         | RestSessionEvent::ProxyRateLimitAbsorbed(_)
         | RestSessionEvent::DispatcherRestarted(_)
-        | RestSessionEvent::AntiHaltingResumeConfirmed(_) => EVENT_TAG_SESSION_INFO,
+        | RestSessionEvent::AntiHaltingResumeConfirmed(_)
+        | RestSessionEvent::SessionLeadershipMigrated(_)
+        | RestSessionEvent::AgentQuestion(_) => EVENT_TAG_SESSION_INFO,
         RestSessionEvent::SubAgent(_) | RestSessionEvent::Delegation(_) => EVENT_TAG_SESSION_INFO,
         RestSessionEvent::Log(_)
         | RestSessionEvent::Error(_)
@@ -5099,6 +5101,7 @@ pub(crate) async fn spawn_session_mitm_proxy(
         ca_key_path: ca_key_path.clone(),
         routes,
         upstream_ca_cert_path: None,
+        enable_http2: true,
         capture_tx: None,
         event_tx: None,
         request_shield_runtime: None,

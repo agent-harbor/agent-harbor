@@ -122,6 +122,7 @@ fn task_request_with_context(
         delivery: None,
         output: OutputConfig::default(),
         task_executor: None,
+        manager: None,
         labels: HashMap::new(),
         webhooks: Vec::new(),
         fleet: None,

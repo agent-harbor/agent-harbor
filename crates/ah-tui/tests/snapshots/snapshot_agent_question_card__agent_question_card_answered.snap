@@ -1,0 +1,24 @@
+---
+source: crates/ah-tui/tests/snapshot_agent_question_card.rs
+expression: text
+---
+ Agent Activity  question-session
+
+
+
+
+
+
+
+
+
+
+
+     ╭────────────────╮                                   ╭───┬───┬───────╮
+   ╭─┤ AGENT QUESTION ├───────────────────────────────────┤ ❐ │ ▼ │ 14:22 ├─╮
+   │ ╰────────────────╯                                   ╰───┴───┴───────╯ │
+   │ Which auth method should I use?                                        │
+   │                                                                        │
+   │ ✓ You answered: API key                                                │
+   ╰────────────────────────────────────────────────────────────────────────╯
+  F1 Dash  F2 Ctx  Alt+↑↓ Sel  Ctrl+↑↓ Fork         Target: main   Context: 45%

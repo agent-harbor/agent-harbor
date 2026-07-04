@@ -560,12 +560,71 @@ impl SandboxedMatrixResults {
                         report
                             .push_str(&format!("  --> Logs available at: {}\n", log_dir.display()));
                     }
+                    for event in summarize_failure_events(&cell.events) {
+                        report.push_str(&format!("  --> Event: {event}\n"));
+                    }
                 }
             }
         }
 
         report
     }
+}
+
+fn summarize_failure_events(events: &[TestEvent]) -> Vec<String> {
+    events
+        .iter()
+        .rev()
+        .take(8)
+        .rev()
+        .map(|event| match event {
+            TestEvent::Text { content, .. } => {
+                format!("text {}", one_line_preview(content, 240))
+            }
+            TestEvent::Thinking { content, .. } => {
+                format!("thinking {}", one_line_preview(content, 240))
+            }
+            TestEvent::ToolUse { name, args, .. } => {
+                format!(
+                    "tool_use {name} {}",
+                    one_line_preview(&args.to_string(), 240)
+                )
+            }
+            TestEvent::ToolResult { name, output, .. } => {
+                format!("tool_result {name} {}", one_line_preview(output, 240))
+            }
+            TestEvent::Status { state, .. } => format!("status {state:?}"),
+            TestEvent::FileEdit {
+                path, description, ..
+            } => {
+                format!("file_edit {path} {}", one_line_preview(description, 160))
+            }
+            TestEvent::FileRead { path, .. } => format!("file_read {path}"),
+            TestEvent::Workspace {
+                status,
+                mount_path,
+                working_copy_mode,
+                provider,
+                error,
+                ..
+            } => format!(
+                "workspace status={status} mount={} mode={} provider={} error={}",
+                mount_path.as_deref().unwrap_or(""),
+                working_copy_mode.as_deref().unwrap_or(""),
+                provider.as_deref().unwrap_or(""),
+                error.as_deref().unwrap_or("")
+            ),
+        })
+        .collect()
+}
+
+fn one_line_preview(value: &str, max_chars: usize) -> String {
+    let mut normalized = value.split_whitespace().collect::<Vec<_>>().join(" ");
+    if normalized.chars().count() > max_chars {
+        normalized = normalized.chars().take(max_chars).collect::<String>();
+        normalized.push_str("...");
+    }
+    normalized
 }
 
 /// Run a sandboxed matrix test.
@@ -1794,10 +1853,19 @@ async fn run_scenario_via_rest_api(
         };
         let llm_provider_config = LlmProviderConfig {
             api_style: llm_api_style,
-            base_url: format!("http://127.0.0.1:{}", proxy_port).parse().expect("valid URL"),
+            base_url: if agent == AgentType::Grok {
+                format!("http://127.0.0.1:{}/v1", proxy_port)
+            } else {
+                format!("http://127.0.0.1:{}", proxy_port)
+            }
+            .parse()
+            .expect("valid URL"),
             api_key: "test-api-key".to_string(),
-            model: (agent == AgentType::OpenCode)
-                .then(|| config_gen::OPENCODE_TEST_MODEL_ID.to_string()),
+            model: match agent {
+                AgentType::OpenCode => Some(config_gen::OPENCODE_TEST_MODEL_ID.to_string()),
+                AgentType::Grok => Some(config_gen::GROK_TEST_MODEL_ID.to_string()),
+                _ => None,
+            },
         };
 
         // Build the REST task harness using real agent mode

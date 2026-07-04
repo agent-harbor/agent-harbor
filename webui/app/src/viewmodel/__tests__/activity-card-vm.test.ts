@@ -189,6 +189,11 @@ function createCardConfig(
       hasToolCalls: false,
       responseSummary: 'Test',
     },
+    // AQA M6: the inline AGENT QUESTION card is rendered by the timeline VM +
+    // AgentQuestionCard (keyed off SessionEvent::AgentQuestion), not by this
+    // per-card VM's content union; a thought-shaped placeholder satisfies the
+    // exhaustive record here.
+    'agent-question': createThoughtContent(),
   };
 
   return {

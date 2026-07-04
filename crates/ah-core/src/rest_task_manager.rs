@@ -438,6 +438,10 @@ where
                     .as_ref()
                     .map(crate::task_manager::TokenUsage::from)
                     .map(Box::new),
+                serving_credential_account: event
+                    .serving_credential_account
+                    .as_ref()
+                    .map(|a| String::from_utf8_lossy(a).to_string()),
                 is_session_tied: event.is_session_tied,
                 ts: datetime_ts,
             },
@@ -551,6 +555,36 @@ where
                     ts: datetime_ts,
                 }
             }
+            ah_rest_api_contract::SessionEvent::SessionLeadershipMigrated(event) => {
+                SessionEvent::Log {
+                    level: LogLevel::Info,
+                    message: format!(
+                        "session leadership migrated: {} -> {} (os {}, flushed seq {})",
+                        String::from_utf8_lossy(&event.source_executor),
+                        String::from_utf8_lossy(&event.target_executor),
+                        String::from_utf8_lossy(&event.target_os),
+                        event.flushed_seq
+                    ),
+                    tool_execution_id: None,
+                    ts: datetime_ts,
+                }
+            }
+            ah_rest_api_contract::SessionEvent::AgentQuestion(event) => {
+                // Bridge the contract's blocking-question timeline event 1:1 into
+                // the ah-core event so the TUI can render an inline, answerable
+                // "AGENT QUESTION" card with the blocked accent (Agent-Question-
+                // Automation M7). The options are JSON-decoded from the SSZ byte
+                // string; a malformed payload degrades to no options rather than
+                // dropping the event.
+                let options = serde_json::from_slice(&event.options_json).unwrap_or_default();
+                SessionEvent::AgentQuestion {
+                    request: String::from_utf8_lossy(&event.request).into_owned(),
+                    kind: event.kind,
+                    prompt: String::from_utf8_lossy(&event.prompt).into_owned(),
+                    options,
+                    ts: datetime_ts,
+                }
+            }
         }
     }
 }
@@ -657,6 +691,7 @@ where
             delivery: None,
             output,
             task_executor: None, // Uses default (native for API)
+            manager: None,
             labels: std::collections::HashMap::new(),
             webhooks: vec![],
             fleet: None, // No fleet configuration

@@ -570,7 +570,14 @@ impl FeedbackAnswerSink for RestFeedbackAnswerSink {
         })?;
         let store = FeedbackRequestStore::new(&self.db, &self.tenant);
         store
-            .respond(fid, serde_json::Value::String(answer.to_string()), None)
+            // No authenticated per-user identity in this OSS delivery path;
+            // the commercial platform layer stamps the responder for PM0.
+            .respond(
+                fid,
+                serde_json::Value::String(answer.to_string()),
+                None,
+                None,
+            )
             .await
             .map(|_| ())
             .map_err(|e| FeedbackAnswerError::Store(e.to_string()))

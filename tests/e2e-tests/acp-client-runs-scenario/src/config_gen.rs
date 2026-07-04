@@ -34,6 +34,9 @@ pub const OPENCODE_TEST_MODEL_NAME: &str = "test-model";
 /// Fully-qualified OpenCode model ID used by ACP `session/set_model`.
 pub const OPENCODE_TEST_MODEL_ID: &str = "test-proxy/test-model";
 
+/// Grok Build model ID accepted by the Grok ACP `session/set_model` request.
+pub const GROK_TEST_MODEL_ID: &str = "grok-composer-2.5-fast";
+
 /// Environment variables that keep OpenCode hermetic in tests.
 pub fn opencode_test_env(config_path: &Path) -> Vec<(String, String)> {
     vec![

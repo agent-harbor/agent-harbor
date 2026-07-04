@@ -924,10 +924,30 @@ OPTIONS
   --dry-run                          Show execution plan (selected strategy, agent config,
                                      prompts) as markdown without creating or executing
                                      the task. Useful for previewing what ah task would do.
+  --task-executor <ENGINE>           Execution engine: native | agent-harbor (ah) |
+                                     manager-harness (mh). Default: agent-harbor.
+  --auto-answer <CATEGORIES>         Comma-separated set of interaction categories AH may
+                                     answer automatically (via the Manager) instead of
+                                     asking a human: questions, permissions, feedback,
+                                     product-decisions, plus `all` / `none`. Default is
+                                     engine-derived (see note). Maps to the Manager's
+                                     ConsentBoundary; see Configuration.md and
+                                     Agent-Question-Automation.md.
 ```
 
 Notes:
 
+- **Execution engine default (behavior change).** `ah task` now defaults `--task-executor` to
+  `agent-harbor` (the orchestrated long-horizon engine), not `native` as before. The same
+  default applies to `ah implement`, `ah plan`, and `ah research`. The direct agent launchers
+  (`ah agent start`, `ah <agent>`) keep the `native` default unless `--task-executor` is given.
+- **`--auto-answer` default is engine-derived**, applied after the engine is resolved: engines
+  `agent-harbor` / `manager-harness` default to `all`; `native` defaults to `none`. So `ah task`
+  (and `implement` / `plan` / `research`) default to `--auto-answer all`, while the direct
+  launchers default to `none`. `--auto-answer` participates in the standard precedence chain
+  (flag > `AH_AUTO_ANSWER` env > `[manager] auto-answer` config); it has no clap `default_value`.
+  See [Configuration.md](Configuration.md#manager-section) and
+  [Agent-Question-Automation.md](Agent-Question-Automation.md#answering-policy-the---auto-answer-knob).
 - Alias: `--crate-metadata-commits` is accepted as a synonym for `--create-metadata-commits` for convenience.
 - Workspace selection flows through `prepare_workspace_with_fallback`, persisting the chosen provider and working-copy mode alongside session metadata. Cloud agents and any browser-automation flags (including `--browser-profile`, `--workspace`, and `--codex-workspace`) are disabled for this release and will return a clear error.
 - Delivery: `--delivery pr` requires `--target-branch` and an explicit push to a configured remote (non-interactive requires `--push-to-remote true`). `--delivery patch` never pushes; branch delivery prompts unless push intent is provided.
@@ -1509,9 +1529,9 @@ BEHAVIOR:
 #### ah session-file
 
 ```text
-ah session-file list <PATH> [--agent <claude-code|codex|goose|opencode>] [--json]
-ah session-file inspect <PATH> [--agent <claude-code|codex|goose|opencode>] [--events] [--json]
-ah session-file convert <INPUT> --to <claude-code|codex|goose|opencode> --output <PATH> [--from <AGENT>] [--up-to-event-index <N>] [--message <TEXT>] [--target-version <VER>] [--overwrite] [--json]
+ah session-file list <PATH> [--agent <claude-code|codex|goose|opencode|grok>] [--json]
+ah session-file inspect <PATH> [--agent <claude-code|codex|goose|opencode|grok>] [--events] [--json]
+ah session-file convert <INPUT> --to <claude-code|codex|goose|opencode|grok> --output <PATH> [--from <AGENT>] [--up-to-event-index <N>] [--message <TEXT>] [--target-version <VER>] [--overwrite] [--json]
 ah session-file inspect-ahr <AHR_FILE> [--events] [--limit <N>] [--json]
 ```
 
@@ -1527,11 +1547,12 @@ path and replaces the debugging-only `just inspect-ahr` helper for normal CLI
 use.
 
 SUPPORTED NATIVE FORMATS
-`claude-code`, `codex`, `goose`, and `opencode`. When `--agent`/`--from` is
+`claude-code`, `codex`, `goose`, `opencode`, and `grok`. When `--agent`/`--from` is
 omitted, the CLI infers the format from known session-file path patterns such
 as `.claude/projects/.../*.jsonl`,
 `.codex/sessions/.../*.rollout.jsonl`,
-`.local/share/goose/sessions/*.jsonl`, and supported OpenCode storage paths.
+`.local/share/goose/sessions/*.jsonl`, supported OpenCode storage paths, and
+`.grok/sessions/<encoded-cwd>/<session-uuid>/chat_history.jsonl`.
 For copied files outside those directories, pass `--agent` or `--from`.
 
 Defaults: REST-backed `logs`, `pause`, `resume`, `cancel`, `files`, `diff`,
@@ -1897,7 +1918,7 @@ DESCRIPTION
 OPTIONS
   --dynamic-agent-instructions <yes|no>    Creates agent instructions files from a single file stored
                                            in `.agents/dynamic-instructions.md` (default: yes)
-  --supported-agents <all|codex|claude|cursor|windsurf|zed|copilot|...>
+  --supported-agents <all|codex|claude|grok|cursor|windsurf|zed|copilot|...>
                                            Supported agent types (default: all)
 ```
 
@@ -1919,7 +1940,7 @@ DESCRIPTION
   Create relative symlinks from per‑agent instruction paths to a single source file.
 
 OPTIONS
-  --supported-agents <all|codex|claude|cursor|windsurf|zed|copilot|...>
+  --supported-agents <all|codex|claude|grok|cursor|windsurf|zed|copilot|...>
                                            Supported agent types (default: all)
   --force                                  Force overwrite existing symlinks
   --dry-run                                Show what would be done without making changes
@@ -2008,7 +2029,7 @@ DESCRIPTION
 
 OPTIONS
   --self-test                  Run quick installation self-test (verify binaries, Node.js, FUSE, sandbox)
-  --supported-agents <all|codex|claude|cursor|windsurf|zed|copilot|...>
+  --supported-agents <all|codex|claude|grok|cursor|windsurf|zed|copilot|...>
                                Supported agent types (default: all)
   --check-agent-credentials <skip|check|debug>
                                Agent credential checking level: skip (don't check), check (standard, default), debug (shows secrets)
@@ -2028,7 +2049,7 @@ Behavior:
 
   The self-test completes in under 2 seconds and exits with non-zero code if any critical test fails. Skipped tests (e.g., binaries not in PATH, daemon not running) do not cause failure.
 
-- Performs diagnostic health checks for the presence and login/auth status of configured agentic tools (e.g., Codex, Claude, Cursor, Windsurf, Copilot, OpenHands). For each tool, detect CLI/SDK presence and attempt a lightweight auth status probe (non‑destructive). Honors `supported-agents` from config/flags; default is `all`.
+- Performs diagnostic health checks for the presence and login/auth status of configured agentic tools (e.g., Codex, Claude, Grok, Cursor, Windsurf, Copilot, OpenHands). For each tool, detect CLI/SDK presence and attempt a lightweight auth status probe (non‑destructive). Honors `supported-agents` from config/flags; default is `all`.
 
 - **Agent Credential Checking**: Controlled by `--check-agent-credentials`:
   - `skip`: Skip credential checking entirely and don't exit on authentication failures
@@ -2071,8 +2092,8 @@ GLOBAL OPTIONS
 ##### ah credentials add
 
 ```text
-ah credentials add <codex|claude|cursor|gemini> [NAME] [--encrypted] [--passphrase <P>]
-ah credentials import <codex|claude|cursor|gemini> [NAME] [--encrypted] [--passphrase <P>]
+ah credentials add <codex|claude|cursor|gemini|grok> [NAME] [--encrypted] [--passphrase <P>]
+ah credentials import <codex|claude|cursor|gemini|grok> [NAME] [--encrypted] [--passphrase <P>]
 
 DESCRIPTION
   Launch agent-specific acquisition in an isolated temp HOME, extract credentials, write registry entry, and mark status active/expired based on extraction metadata.
@@ -2083,8 +2104,10 @@ OPTIONS
 
 EXAMPLES
   ah credentials add codex "work-codex"
+  XAI_API_KEY=xai-... ah credentials add grok "metered-xai"
   ah credentials add cursor --encrypted --passphrase "s3cr3t"
   ah credentials import claude work-claude
+  ah credentials import grok work-grok
 ```
 
 ##### ah credentials list
@@ -2914,7 +2937,7 @@ OPTIONS
 CONFIGURATION
   [ask]
   service-preference = ["chatgpt", "claude", "gemini", "grok"]
-  agent-preference = ["claude", "codex", "copilot", "cursor", "gemini", "amp"]
+  agent-preference = ["claude", "codex", "grok", "copilot", "cursor", "gemini", "amp"]
   timeout = 120
   stream = true
   thinking-level = "instant"
@@ -2969,6 +2992,10 @@ OPTIONS
   --all                 Fan out to all online services (default)
   --include <SERVICES>  Restrict to named services (comma-separated)
   --exclude <SERVICES>  Skip named services (comma-separated)
+  --task-executor <ENGINE>  native | agent-harbor (ah) | manager-harness (mh).
+                        Default: agent-harbor (so --auto-answer defaults to `all`).
+  --auto-answer <CATEGORIES>  Categories AH may answer automatically (see `ah task`
+                        and Configuration.md).
 
 OUTPUT FILES
   specs/Public/<Project>/features/*.org   Individual feature files
@@ -3081,6 +3108,11 @@ ah plan --from-spec specs/Public/figma-clone/ \
 ah plan --from-spec specs/Public/my-project/ --milestones 8
 ```
 
+Like `ah task`, `ah plan` defaults its execution engine to `agent-harbor` (`--task-executor`)
+and therefore defaults `--auto-answer` to `all`. See the `ah task` notes above,
+[Configuration.md](Configuration.md#manager-section), and
+[Agent-Question-Automation.md](Agent-Question-Automation.md#answering-policy-the---auto-answer-knob).
+
 #### ah implement (milestone execution)
 
 ```text
@@ -3142,6 +3174,11 @@ OPTIONS
                                     :complexity: property (large -> backlog,
                                     small -> single; absent -> single)
                         (default: auto)
+  --task-executor <ENGINE>  native | agent-harbor (ah) | manager-harness (mh).
+                        Default: agent-harbor.
+  --auto-answer <CATEGORIES>  Categories AH may answer automatically (see `ah task`
+                        and Configuration.md). Engine-derived default: `all` under
+                        the default agent-harbor engine.
 
 OUTPUT FILES
   Code changes per milestone
@@ -4503,6 +4540,28 @@ ah agent start --agent codex --llm-api-proxy-url http://localhost:18081 --prompt
 
 # Use LLM API proxy with explicit API key
 ah agent start --agent claude --llm-api-proxy-url http://localhost:18081 --llm-api-key sk-custom-key-123 --prompt "Review the code changes"
+```
+
+#### ah agent models
+
+```text
+ah agent models [--agent <TYPE>] [--output-format <text|json>] [--acp-agent-cmd <CMD>]
+
+DESCRIPTION
+  List models for an agent from the built-in agent catalog or, when available,
+  a short ACP probe. Defaults to `--agent claude`.
+
+OPTIONS
+  --agent <TYPE>              Agent software to list models for.
+  --output-format <text|json> Output format (default: text).
+  --acp-agent-cmd <CMD>       External ACP launch command used when `--agent acp`
+                              or when overriding the catalog ACP command.
+
+BEHAVIOR
+  For catalog-backed agents, the command prints deterministic model metadata
+  without requiring a live agent login. For Grok Build, `ah agent models
+  --agent grok` returns the catalog models `grok-build` (default) and
+  `grok-composer-2.5-fast`.
 ```
 
 #### ah agent workspace prepare
@@ -6159,6 +6218,7 @@ SUPPORTED AGENTS
   ah copilot     GitHub Copilot
   ah gemini      Google Gemini
   ah goose       Goose
+  ah grok        Grok Build
   ah amp         Sourcegraph Amp
   ah cursor      Cursor CLI
   ah opencode    OpenCode
@@ -6171,7 +6231,7 @@ COMMON OPTIONS
   --model <MODEL>         Model to use
   --prompt <TEXT>          Prompt text (alternative to positional PROMPT)
   --acp                   Launch the ACP (Agent Control Protocol) flavour.
-                           Supported by: Codex, Claude, Opencode, Goose.
+                           Supported by: Codex, Claude, Opencode, Goose, Grok.
                            Errors for agents without ACP support.
   --account <NAME>        Credential account for authentication
   --llm-api <URI>         Custom LLM API URI

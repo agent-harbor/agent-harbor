@@ -21,6 +21,7 @@ default = [
   "opencode",
   "qwen",
   "goose",
+  "grok-build",
   "amp",
 ]
 # Feature gates for each agent backend
@@ -36,12 +37,14 @@ copilot-cli = []
 crush = []
 groq = []
 amp = []
+grok-build = []
 windsurf = []
 # Feature for Rust proxy tests
 rust-proxy-tests = []
 
 [dependencies]
 ah-domain-types = { workspace = true }
+ah-fs-snapshots-traits = { workspace = true }
 anyhow = { workspace = true }
 async-trait = "0.1"
 chrono = "0.4"
@@ -60,6 +63,7 @@ tempfile = "3.8"
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["process", "io-util", "fs", "sync"] }
 tokio-util = { version = "0.7", features = ["compat", "codec"] }
+toml = { workspace = true }
 tracing = { workspace = true }
 ureq = "2.9"
 uuid = { workspace = true }
@@ -93,7 +97,6 @@ reqwest = { version = "0.12", default-features = false, features = [
 serial_test = "3"
 tempfile = "3.8"
 tokio-util = { version = "0.7", features = ["compat"] }
-toml = { workspace = true }
 tracing-subscriber = { workspace = true }
 
 [dependencies.ah-core]

@@ -551,6 +551,7 @@ async fn e2e_all_agents_real_integration() -> Result<()> {
         (AgentType::Codex, "Codex"),
         (AgentType::Goose, "Goose"),
         (AgentType::OpenCode, "OpenCode"),
+        (AgentType::Grok, "Grok Build"),
     ];
 
     let scenario_path = scenarios_dir().join("basic/multi_tool_sequential.yaml");

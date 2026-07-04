@@ -229,6 +229,13 @@ pub struct LlmApiCallData {
     /// retrying) transparently inside this request, ms (the rate-limit portion
     /// of proxy-wait).
     pub rate_limit_wait_ms: u64,
+    /// Serving credentials-account name the proxy used for THIS request
+    /// (Platform-Analytics PM1). UTF-8 encoded; empty when the account was not
+    /// recorded. The proxy may switch credentials mid-session under throttling
+    /// (see [`crate::proxy::CredentialSwitchEvent`]), so the account is stamped
+    /// per-request rather than per-session — the analytics layer attributes
+    /// served tokens (and the equivalent API-rate cost) to this account.
+    pub serving_credential_account: Vec<u8>,
 }
 
 /// Data for a sub-agent boundary notification.
@@ -1157,6 +1164,7 @@ mod tests {
             latency_ms: 2_000,
             credential_wait_ms: 300,
             rate_limit_wait_ms: 500,
+            serving_credential_account: b"primary".to_vec(),
         };
 
         // Encode
@@ -1209,6 +1217,7 @@ mod tests {
             latency_ms: 1_000,
             credential_wait_ms: 0,
             rate_limit_wait_ms: 0,
+            serving_credential_account: b"secondary".to_vec(),
         };
 
         let request = ExpectedEventRequest::LlmApiCall(llm_call.clone());

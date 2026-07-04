@@ -58,7 +58,8 @@ pub fn classify(event: &SessionEvent) -> DataClass {
         | SessionEvent::SessionStarted(_)
         | SessionEvent::SessionAwaitingInput(_)
         | SessionEvent::SessionResumed(_)
-        | SessionEvent::SessionEnded(_) => DataClass::Lifecycle,
+        | SessionEvent::SessionEnded(_)
+        | SessionEvent::SessionLeadershipMigrated(_) => DataClass::Lifecycle,
         // Command/tool outcomes + errors — never dropped (audit/command-outcome).
         SessionEvent::ToolResult(_) | SessionEvent::Error(_) | SessionEvent::TurnComplete(_) => {
             DataClass::CommandOutcome
@@ -343,5 +344,7 @@ pub fn session_event_kind(event: &SessionEvent) -> &'static str {
         SessionEvent::ProxyRateLimitAbsorbed(_) => "proxy_rate_limit_absorbed",
         SessionEvent::DispatcherRestarted(_) => "dispatcher_restarted",
         SessionEvent::AntiHaltingResumeConfirmed(_) => "anti_halting_resume_confirmed",
+        SessionEvent::SessionLeadershipMigrated(_) => "session_leadership_migrated",
+        SessionEvent::AgentQuestion(_) => "agent_question",
     }
 }

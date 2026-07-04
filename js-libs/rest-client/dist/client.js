@@ -1725,6 +1725,35 @@ export class ApiClient {
         });
     }
     /**
+     * Answers a blocking `agentQuestion` the agent parked on (Agent-Question
+     * Automation M6). The answer is shaped per the question kind carried by
+     * `SessionEvent::AgentQuestion`:
+     *
+     * - `free_form`   → `{ text }`
+     * - `single_choice` → `{ optionIds: [id] }`
+     * - `multi_choice`  → `{ optionIds: [id, …] }`
+     * - `confirmation`  → `{ confirm: boolean }`
+     *
+     * It reaches the same production delivery seam as any human answer: the
+     * session-scoped feedback `respond` endpoint routes the reply through the
+     * unified `Session::deliver` entry point, which resolves the held
+     * `request_permission` RPC (via the ACP client's `answer_question` sink),
+     * resumes the session if it went dormant, and lets the real agent continue.
+     * This is the human half of the fallback described in
+     * `specs/Public/Agent-Question-Automation.md` §"Human Fallback"; the inline
+     * AGENT QUESTION card and the Input-Required inbox both call this method.
+     *
+     * @param sessionId - Session ID the question is parked on
+     * @param requestId - The originating request id (`SessionAgentQuestionEvent.request`)
+     * @param answer - The per-kind answer payload
+     */
+    async answerQuestion(sessionId, requestId, answer) {
+        await this.request(`/sessions/${sessionId}/feedback/${requestId}/respond`, {
+            method: 'POST',
+            body: JSON.stringify({ response: answer }),
+        });
+    }
+    /**
      * Gets the number of pending feedback requests for a session.
      *
      * @param sessionId - Session ID
@@ -2504,6 +2533,42 @@ export class ApiClient {
             params.set('id', query.id);
         }
         return this.request(`/analytics?${params.toString()}`);
+    }
+    /**
+     * Fetches the commercial (platform-only) analytics payload for the global
+     * Analytics view: per-user token totals, served-token facts + rate table
+     * (priced into the equivalent-cost report), per-user activity breakdowns and
+     * average concurrent sessions per user.
+     *
+     * A projection of the PM0/PM1 `ah-platform-analytics` reports. Only served on
+     * the commercial deployment — the WebUI gates its use (and this call) behind
+     * the `commercialAnalytics` platform capability, so it is absent in
+     * open-source deployments.
+     *
+     * Backs `GET /api/v1/platform/analytics` (Platform-Analytics PM2).
+     */
+    async getPlatformAnalytics() {
+        return this.request('/platform/analytics');
+    }
+    /**
+     * Fetches the per-user prompt feed for the Analytics screen scoped to a
+     * selected user: that user's authored messages (task prompts, follow-up
+     * instructions, feedback responses) across all their sessions/tasks, with
+     * surrounding agent activity as secondary context, plus the per-org review
+     * policy that gates who may review whom.
+     *
+     * A commercial-only projection over the already-captured session record (it
+     * captures NO new content). Only served on the commercial deployment — the
+     * WebUI gates its use (and this call) behind the `promptFeed` platform
+     * capability AND the review policy, so it is absent in open-source
+     * deployments.
+     *
+     * Backs `GET /api/v1/platform/analytics/prompt-feed` (Platform-Analytics PM3).
+     */
+    async getPromptFeed(userId) {
+        const params = new URLSearchParams();
+        params.set('userId', userId);
+        return this.request(`/platform/analytics/prompt-feed?${params.toString()}`);
     }
     /**
      * Creates a filesystem snapshot on a session timeline.

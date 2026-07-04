@@ -317,6 +317,25 @@ variable**. The prompt itself describes — with worked examples — how to inte
 when choosing among the actions above. Nothing about the decision is hard-automated; the bias
 is an input to the Manager's judgment.
 
+### The consent boundary and the `--auto-answer` knob
+
+Which of the four actions above the Manager is **permitted** to take at all is governed by the
+internal `ConsentBoundary` (`crates/ah-manager-agent/src/decision/boundary.rs`), enforced by
+`DecisionFramework::decide` after the LLM chooses. Its four flags —
+`allow_continue` / `allow_async_feedback` / `allow_answer_blocking` / `allow_product_decision`
+— map one-to-one onto the four decision cases.
+
+The **user-facing surface** for this boundary is the single `--auto-answer` knob (a set of
+category values: `questions`, `permissions`, `feedback`, `product-decisions`, plus `all` /
+`none`). Its **default is engine-derived** (`all` for the `agent-harbor` / `manager-harness`
+engines, `none` for `native`), applied after configuration is merged. The authoritative
+documentation of the knob — its values, the mapping to `ConsentBoundary`, its CLI / env / TOML
+/ REST surfaces, its precedence, and the engine-derived default — lives in
+[`Configuration.md`](Configuration.md#manager-section) and
+[`Agent-Question-Automation.md`](Agent-Question-Automation.md#answering-policy-the---auto-answer-knob).
+The **autonomy curve** above is the orthogonal timing refinement: `--auto-answer` decides
+_whether_ a category may be auto-answered; the curve may still defer an enabled category early.
+
 ### Research-backed recommendations
 
 The Manager can be configured to **recommend** an answer for an open user-feedback question,

@@ -274,6 +274,42 @@ pub struct TestContext {
     /// Available commands updates received from the agent during the test
     /// These track when the agent reports its available slash commands
     pub available_commands_updates: Vec<AvailableCommandsUpdateRecord>,
+
+    /// Agent-Question-Automation **M8**: an optional delegate that PARKS a
+    /// blocking permission request (instead of answering it synchronously in the
+    /// handler) and holds the ACP `request_permission` RPC until an answer is
+    /// delivered through the production `Session::deliver` → `answer_question`
+    /// bridge. When present, `TestAcpClient::request_permission` hands the
+    /// request to this delegate and returns whatever outcome the delivered answer
+    /// resolves it to. This is what lets the M8 E2E prove the connected pipe:
+    /// the real agent parks, the Manager's / human's answer flows through
+    /// `Session::deliver`, and the SAME real agent is released.
+    pub blocking_question_delegate: Option<std::sync::Arc<dyn BlockingQuestionDelegate>>,
+}
+
+/// The M8 park-and-hold delegate for a blocking `request_permission` (see
+/// [`TestContext::blocking_question_delegate`]).
+///
+/// The delegate parks the session on the blocking question (recording the
+/// `request_id` and the concrete ACP options the real agent presented) and
+/// *awaits* the answer that a `Session::deliver` (Manager or human) will
+/// resolve through the production `answer_question` sink. It returns the final
+/// `RequestPermissionOutcome` — the selection that releases the real agent.
+// `?Send`: the delegate is invoked from `TestAcpClient::request_permission`,
+// which runs inside the ACP client's `LocalSet` (the `acp::Client` trait is
+// itself `?Send`), and it awaits the production `RestAcpClient::request_permission`
+// future which is `?Send`. The trait object is still `Send + Sync` so it can be
+// stored in the shared `TestContext`.
+#[async_trait::async_trait(?Send)]
+pub trait BlockingQuestionDelegate: Send + Sync {
+    /// Park the permission request and hold until an answer is delivered,
+    /// returning the resolved outcome that releases the real agent.
+    async fn park_and_await(
+        &self,
+        session_id: &str,
+        tool_call_id: &str,
+        options: Vec<agent_client_protocol::PermissionOption>,
+    ) -> anyhow::Result<agent_client_protocol::RequestPermissionOutcome>;
 }
 
 impl std::fmt::Debug for TestContext {
@@ -503,6 +539,7 @@ impl TestContext {
             user_message_chunks: Vec::new(),
             tool_call_updates: Vec::new(),
             available_commands_updates: Vec::new(),
+            blocking_question_delegate: None,
         }
     }
 

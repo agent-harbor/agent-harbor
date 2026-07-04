@@ -22,6 +22,11 @@ just electron-build-webui
 just build-cli-darwin-arm64
 just build-ai-agents-darwin
 just build-sandbox-tools-darwin
+# Stage the portable ONNX Runtime dylib closure into nix-out/onnxruntime/lib so
+# electron-builder can embed it at Contents/Resources/cli/lib. Without this, `ah`'s
+# @rpath/libonnxruntime.<ver>.dylib is unresolved and afterPack.cjs's bundle guard
+# fails the build (0.5.0 M2).
+just build-onnxruntime-portable-darwin
 just build-agentfs-extension-release
 
 # Stamp the electron-app version, build the renderer/main bundle, then package the

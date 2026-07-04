@@ -111,6 +111,9 @@ ah credentials add claude work
 
 # Add Codex account with auto-generated name
 ah credentials add codex
+
+# Add Grok from a deterministic xAI API key fixture
+XAI_API_KEY=xai-... ah credentials add grok metered-xai
 ```
 
 **Process Flow:**
@@ -129,6 +132,12 @@ ah credentials add codex
 - **Codex**: Launch Codex CLI, user logs in interactively, extract access tokens from `~/.codex/auth.json` after exit
 - **Claude**: Launch Claude CLI, user logs in interactively, extract API keys and session tokens after exit
 - **Cursor**: Launch Cursor IDE, user logs in interactively, extract session tokens from SQLite database after exit
+- **Grok**: Launch `grok login` in an isolated HOME and extract `$GROK_HOME/auth.json`; when
+  `XAI_API_KEY` or `GROK_CODE_XAI_API_KEY` is present and no browser wrapper is requested, AH seeds
+  deterministic `api_key` credentials without opening an interactive browser. Upstream Grok exposes
+  `grok login --device-auth`, but AH's current `credentials add` command surface has no Grok-specific
+  device-auth method flag; CI should use the API-key path or run native Grok login separately and
+  then import the resulting `auth.json`.
 
 ### `ah credentials list`
 
@@ -224,6 +233,9 @@ exists, falling back to the account name only for legacy accounts whose browser 
 shares the account name. Web re-authentication records this binding when run with
 `--method web --browser-profile <profile>`.
 
+Grok accounts can be verified as stored JSON, but AH does not refresh Grok/xAI usage telemetry until
+xAI exposes account-limit metadata through a stable browser or API surface.
+
 ### `ah credentials reauth <account-name>`
 
 Re-acquire credentials for an existing account:
@@ -243,7 +255,7 @@ method defaults to 30 minutes so a user can complete 2FA, CAPTCHA, SSO, or accou
 screens.
 
 The web method is for subscription-provider credentials, not metered API-key setup. It is currently
-supported for Codex, Claude Code, Cursor Agent, and Gemini CLI:
+supported for Codex, Claude Code, Cursor Agent, Gemini CLI, and Grok Build:
 
 - Codex uses the ChatGPT/OpenAI login flow documented for Codex ChatGPT plan authentication
   (<https://developers.openai.com/codex/auth>).
@@ -258,6 +270,9 @@ supported for Codex, Claude Code, Cursor Agent, and Gemini CLI:
 - Gemini CLI preselects `security.auth.selectedType = "oauth-personal"` and opens the Google login
   path. Google documents this as the recommended path for Google AI Pro and Ultra subscribers
   (<https://google-gemini.github.io/gemini-cli/docs/get-started/authentication.html>).
+- Grok Build uses `grok login` with AH's browser wrapper pointed at `grok.com`. AH treats
+  `grok.com`, `auth.x.ai`, and `x.ai` as the expected xAI/Grok login origins for the selected
+  Agent Browser Profile.
 
 After the provider login completes, AH extracts the native credential files written in the
 temporary acquisition HOME and stores the result in the credential registry. The provider browser
@@ -278,6 +293,9 @@ CODEX_HOME=~/.codex/work ah credentials import codex work
 # Import Claude credentials from system keychain (macOS) or config files (Linux)
 ah credentials import claude personal
 
+# Import Grok credentials from $GROK_HOME/auth.json or ~/.grok/auth.json
+ah credentials import grok work
+
 # Import with encryption
 ah credentials import --encrypted codex sensitive
 ```
@@ -287,6 +305,9 @@ ah credentials import --encrypted codex sensitive
 - **Codex**: Reads from `$CODEX_HOME/auth.json` if set, otherwise `~/.codex/auth.json`
 - **Claude**: Reads from macOS Keychain (`claude.ai` entries) or `~/.config/claude/` on Linux
 - **Cursor**: Reads from Cursor's SQLite database in the application data directory
+- **Grok**: Reads from `$GROK_HOME/auth.json` when set, otherwise `~/.grok/auth.json`; if neither
+  exists, `XAI_API_KEY` or `GROK_CODE_XAI_API_KEY` can be imported as deterministic metered xAI
+  API-key credentials.
 
 ### `ah credentials encrypt <account-name>`
 
@@ -630,15 +651,16 @@ version-sensitive and must be updated whenever a supported third-party agent ver
 
 ### Implemented Runtime Paths
 
-| Agent family                     | Current runtime path                                                                                                                                                                    | Auth shape AH must mimic                                                                                                                     | Subscription protocol status                                                                                                                                                                                                                        | Latest evidence                                                                                                                                                 |
-| -------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Claude Code                      | Dynamic `apiKeyHelper` in isolated HOME, helper TTL set to `0`; proxy-side Anthropic auth remains fallback. Stored Claude accounts are projected via `AH_CLAUDE_CREDENTIALS_JSON_FILE`. | Anthropic API key (`x-api-key`) or Claude OAuth bearer, depending on stored credential mode.                                                 | Verified Claude Code OAuth bearer.                                                                                                                                                                                                                  | Transparent reload probe on Claude Code `2.1.137`, 2026-05-20.                                                                                                  |
-| Codex CLI                        | Proxy-side auth switching. Do not rely on rewriting `$CODEX_HOME/auth.json` in a running process.                                                                                       | OpenAI-compatible or ChatGPT-backend `Authorization: Bearer`, depending on stored mode.                                                      | Verified ChatGPT subscription backend protocol; accepts native `chatgpt` / `chatgptAuthTokens` auth modes.                                                                                                                                          | Source-backed plus Codex CLI `0.130.0` transparent probe, 2026-05-20.                                                                                           |
-| Qwen                             | Proxy-side auth switching for the studied OpenAI-compatible provider path.                                                                                                              | OpenAI-compatible `Authorization: Bearer`.                                                                                                   | Not applicable for the studied path; API-key/provider mode only.                                                                                                                                                                                    | Source-backed plus transparent probe, 2026-05-20.                                                                                                               |
-| OpenCode, Goose                  | Proxy-side auth switching for API-key providers. AH derives the upstream provider from stored credential shape and filters alternates to the same provider/auth shape.                  | OpenAI/OpenRouter bearer, Anthropic `x-api-key`, or Google `x-goog-api-key`.                                                                 | Not applicable for the current AH path; provider API-key mode only.                                                                                                                                                                                 | Source-backed plus transparent probes, implemented 2026-05-21.                                                                                                  |
-| Gemini CLI                       | Web re-auth and registry import for Google OAuth subscription credentials; proxy-side auth switching for API-key mode only.                                                             | `x-goog-api-key` for Google Gemini API-key mode. Google OAuth stores `google_accounts.json`, `oauth_creds.json`, and selected auth settings. | Sign in with Google / Code Assist OAuth uses a separate `cloudcode-pa.googleapis.com` protocol. AH can acquire/import these credentials, but runtime proxy impersonation remains fail-closed until that wire protocol is implemented and validated. | Source-backed plus Gemini CLI `0.41.2` transparent probe, 2026-05-20; installed-source OAuth audit, 2026-05-21; web re-auth acquisition implemented 2026-05-22. |
-| Cursor Agent, GitHub Copilot CLI | Proxy-side auth switching only, with fixed-version wire/auth impersonation.                                                                                                             | `BearerToken` auth mode: Cursor bearer or GitHub/Copilot bearer on provider-native routes; API-key / bring-your-own-key modes are separate.  | Subscription-style bearer protocols are fixed-version reverse engineered, not stable public contracts. Stored Cursor access tokens and Copilot `copilot_tokens` are extracted as opaque bearer credentials, not Claude/Codex `OAuthSubscription`.   | Closed-source transparent probes, 2026-05-20; extraction coverage updated 2026-05-21; bearer-mode split implemented 2026-05-21.                                 |
-| Unclassified agents              | Fail closed.                                                                                                                                                                            | Unknown.                                                                                                                                     | Unknown.                                                                                                                                                                                                                                            | No safe no-cost transparent probe yet.                                                                                                                          |
+| Agent family                     | Current runtime path                                                                                                                                                                                                                                                                                                                                               | Auth shape AH must mimic                                                                                                                     | Subscription protocol status                                                                                                                                                                                                                                                                                                                                 | Latest evidence                                                                                                                                                                                                            |
+| -------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Claude Code                      | Dynamic `apiKeyHelper` in isolated HOME, helper TTL set to `0`; proxy-side Anthropic auth remains fallback. Stored Claude accounts are projected via `AH_CLAUDE_CREDENTIALS_JSON_FILE`.                                                                                                                                                                            | Anthropic API key (`x-api-key`) or Claude OAuth bearer, depending on stored credential mode.                                                 | Verified Claude Code OAuth bearer.                                                                                                                                                                                                                                                                                                                           | Transparent reload probe on Claude Code `2.1.137`, 2026-05-20.                                                                                                                                                             |
+| Codex CLI                        | Proxy-side auth switching. Do not rely on rewriting `$CODEX_HOME/auth.json` in a running process.                                                                                                                                                                                                                                                                  | OpenAI-compatible or ChatGPT-backend `Authorization: Bearer`, depending on stored mode.                                                      | Verified ChatGPT subscription backend protocol; accepts native `chatgpt` / `chatgptAuthTokens` auth modes.                                                                                                                                                                                                                                                   | Source-backed plus Codex CLI `0.130.0` transparent probe, 2026-05-20.                                                                                                                                                      |
+| Qwen                             | Proxy-side auth switching for the studied OpenAI-compatible provider path.                                                                                                                                                                                                                                                                                         | OpenAI-compatible `Authorization: Bearer`.                                                                                                   | Not applicable for the studied path; API-key/provider mode only.                                                                                                                                                                                                                                                                                             | Source-backed plus transparent probe, 2026-05-20.                                                                                                                                                                          |
+| OpenCode, Goose                  | Proxy-side auth switching for API-key providers. AH derives the upstream provider from stored credential shape and filters alternates to the same provider/auth shape.                                                                                                                                                                                             | OpenAI/OpenRouter bearer, Anthropic `x-api-key`, or Google `x-goog-api-key`.                                                                 | Not applicable for the current AH path; provider API-key mode only.                                                                                                                                                                                                                                                                                          | Source-backed plus transparent probes, implemented 2026-05-21.                                                                                                                                                             |
+| Gemini CLI                       | Web re-auth and registry import for Google OAuth subscription credentials; proxy-side auth switching for API-key mode only.                                                                                                                                                                                                                                        | `x-goog-api-key` for Google Gemini API-key mode. Google OAuth stores `google_accounts.json`, `oauth_creds.json`, and selected auth settings. | Sign in with Google / Code Assist OAuth uses a separate `cloudcode-pa.googleapis.com` protocol. AH can acquire/import these credentials, but runtime proxy impersonation remains fail-closed until that wire protocol is implemented and validated.                                                                                                          | Source-backed plus Gemini CLI `0.41.2` transparent probe, 2026-05-20; installed-source OAuth audit, 2026-05-21; web re-auth acquisition implemented 2026-05-22.                                                            |
+| Cursor Agent, GitHub Copilot CLI | Proxy-side auth switching only, with fixed-version wire/auth impersonation.                                                                                                                                                                                                                                                                                        | `BearerToken` auth mode: Cursor bearer or GitHub/Copilot bearer on provider-native routes; API-key / bring-your-own-key modes are separate.  | Subscription-style bearer protocols are fixed-version reverse engineered, not stable public contracts. Stored Cursor access tokens and Copilot `copilot_tokens` are extracted as opaque bearer credentials, not Claude/Codex `OAuthSubscription`.                                                                                                            | Closed-source transparent probes, 2026-05-20; extraction coverage updated 2026-05-21; bearer-mode split implemented 2026-05-21.                                                                                            |
+| Grok Build                       | Native `grok login`, API-key acquisition from `XAI_API_KEY` / `GROK_CODE_XAI_API_KEY`, import from `$GROK_HOME/auth.json`, and web re-auth through the existing browser-wrapper flow. Stored OAuth/session accounts project to `$HOME/.grok/auth.json`; stored API-key accounts launch with `XAI_API_KEY` because flat API keys are not native `auth.json` syntax. | OpenAI-compatible xAI API-key bearer for `api_key` / `XAI_API_KEY`; xAI OAuth/session tokens are kept as subscription bearer credentials.    | xAI OAuth goes through Grok/xAI login origins (`grok.com`, `auth.x.ai`, `x.ai`). AH does not expose Grok's upstream `--device-auth` flag through `credentials add`. Proxy-side auth switching preserves API-key vs OAuth billing mode; installed Grok `0.2.73` cached the OAuth bearer across post-fault retries after `$GROK_HOME/auth.json` was rewritten. | M18 implementation and focused tests plus `just probe-agent-credential-reload grok 90`, 2026-07-02; transparent request capture routes from M17 cover `cli-chat-proxy.grok.com`, `api.x.ai`, and forward-only `auth.x.ai`. |
+| Unclassified agents              | Fail closed.                                                                                                                                                                                                                                                                                                                                                       | Unknown.                                                                                                                                     | Unknown.                                                                                                                                                                                                                                                                                                                                                     | No safe no-cost transparent probe yet.                                                                                                                                                                                     |
 
 Subscription credentials are the preferred production recovery path for subscription-limit faults.
 Agent Harbor must not silently recover a subscription exhaustion by switching to a metered API key,
@@ -948,6 +970,25 @@ Each credential file (`keys/{account}/{agent}.json`) stores the raw credential p
 For runtime subscription switching, AH uses the access token as a fixed-version Cursor bearer
 credential in `BearerToken` auth mode. The API key field is a separate metered/API-key mode and is
 not compatible with bearer alternates.
+
+**Grok Build OAuth/session token** (`keys/blocksense/grok.json`):
+
+```json
+{
+  "https://auth.x.ai::<client-id>": {
+    "key": "xai_oauth_access_token",
+    "auth_mode": "oidc",
+    "refresh_token": "xai_refresh_token",
+    "expires_at": "2026-07-30T12:00:00.000Z",
+    "oidc_issuer": "https://auth.x.ai"
+  }
+}
+```
+
+Metered Grok API-key accounts use a separate `api_key` payload imported from
+`XAI_API_KEY` or `GROK_CODE_XAI_API_KEY`. AH keeps Grok OAuth/session bearer
+credentials and metered API-key credentials in distinct auth modes so
+proxy-side switching preserves billing compatibility.
 
 **GitHub Copilot CLI** (`keys/blocksense/copilot.json`):
 

@@ -278,6 +278,59 @@ impl acp::Client for TestAcpClient {
             );
         }
 
+        // Agent-Question-Automation M8: when a park-and-hold delegate is
+        // installed, a blocking permission request is NOT answered synchronously
+        // in the handler. Instead the delegate PARKS the session on the question
+        // and holds this RPC until an answer is delivered through the production
+        // `Session::deliver` → `answer_question` bridge (the Manager's or the
+        // human's answer, routed through the real seam). We must not hold the
+        // context lock across that await, so grab the delegate, drop the lock,
+        // then park-and-await.
+        let delegate = {
+            let ctx = self.context.lock().await;
+            ctx.blocking_question_delegate.clone()
+        };
+        if let Some(delegate) = delegate {
+            debug!(
+                "Parking request_permission via M8 blocking-question delegate: session_id={}, tool_call={}",
+                args.session_id.0, args.tool_call.id.0
+            );
+            let outcome = delegate
+                .park_and_await(
+                    args.session_id.0.as_ref(),
+                    args.tool_call.id.0.as_ref(),
+                    args.options.clone(),
+                )
+                .await
+                .map_err(|e| {
+                    debug!("Blocking-question delegate failed: {e:#}");
+                    acp::Error::internal_error()
+                })?;
+
+            // Record the permission request for test validation, then release.
+            let permission_outcome = match &outcome {
+                acp::RequestPermissionOutcome::Selected { option_id } => {
+                    crate::PermissionOutcome::Selected {
+                        option_id: option_id.0.to_string(),
+                    }
+                }
+                acp::RequestPermissionOutcome::Cancelled => crate::PermissionOutcome::Cancelled,
+            };
+            let mut ctx = self.context.lock().await;
+            ctx.permission_requests.push(crate::PermissionRequest {
+                session_id: args.session_id.0.to_string(),
+                tool_call_id: args.tool_call.id.0.to_string(),
+                title: args.tool_call.fields.title.clone().unwrap_or_else(|| "Unknown".to_string()),
+                num_options: args.options.len(),
+                outcome: permission_outcome,
+                timestamp: std::time::Instant::now(),
+            });
+            return Ok(acp::RequestPermissionResponse {
+                outcome,
+                meta: None,
+            });
+        }
+
         let mut ctx = self.context.lock().await;
 
         // Look through the scenario timeline for matching agentPermissionRequest

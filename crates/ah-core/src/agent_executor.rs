@@ -6,7 +6,7 @@
 //! This module provides the core functionality for spawning agent processes.
 //! It is used by both REST server and local task managers for basic agent execution.
 
-use ah_domain_types::WorkingCopyMode;
+use ah_domain_types::{AgentSoftware, WorkingCopyMode};
 use ah_local_db::Database;
 use anyhow::Result;
 use chrono::{Datelike, Utc};
@@ -78,6 +78,11 @@ fn rewrite_out_file_arg(args: &mut [String], recording_path: &Path) -> bool {
     };
     *out_file = recording_path.to_string_lossy().to_string();
     true
+}
+
+fn agent_type_has_direct_launcher(agent_type: &str) -> bool {
+    AgentSoftware::from_str_flexible(agent_type)
+        .is_some_and(|software| software.has_direct_launcher())
 }
 
 /// Get the full path to the `ah` CLI binary.
@@ -315,18 +320,7 @@ impl AgentExecutor {
         // Use the direct launcher command (e.g., `ah codex`) for agents that have
         // one, otherwise fall back to `ah agent start --agent <type>` for internal
         // agent types (mock, acp, cloud-*).
-        let has_launcher = matches!(
-            agent_type,
-            "codex"
-                | "claude"
-                | "copilot"
-                | "gemini"
-                | "goose"
-                | "amp"
-                | "cursor-cli"
-                | "opencode"
-                | "qwen"
-        );
+        let has_launcher = agent_type_has_direct_launcher(agent_type);
 
         let is_acp_type = agent_type.eq_ignore_ascii_case("acp");
 
@@ -420,9 +414,14 @@ impl AgentExecutor {
             agent_args.push(mcp_config_path.clone());
         }
 
-        // Add model argument
-        agent_args.push("--model".to_string());
-        agent_args.push(normalize_model_id_for_launch(model).to_string());
+        // Add model argument when the caller supplied one. Some ACP agents
+        // rely on their native config/default model and fail if the bridge sends
+        // session/set_model before the first prompt.
+        let normalized_model = normalize_model_id_for_launch(model);
+        if !normalized_model.is_empty() {
+            agent_args.push("--model".to_string());
+            agent_args.push(normalized_model.to_string());
+        }
 
         // Add workspace path if available
         if let Some(cwd) = cwd {
@@ -681,18 +680,7 @@ impl AgentExecutor {
         // a sandbox_profile, we need to remove the `--no-sandbox` flag that was
         // added earlier, and for `ah agent start` we add `--sandbox`.
         let is_acp = agent_cli_arg.eq_ignore_ascii_case("acp");
-        let is_launcher = matches!(
-            agent_cli_arg,
-            "codex"
-                | "claude"
-                | "copilot"
-                | "gemini"
-                | "goose"
-                | "amp"
-                | "cursor-cli"
-                | "opencode"
-                | "qwen"
-        );
+        let is_launcher = agent_type_has_direct_launcher(agent_cli_arg);
         let uses_launcher_sandbox_semantics = is_launcher || is_acp;
 
         if let Some(sandbox_profile) = params.sandbox_profile() {
@@ -1387,6 +1375,145 @@ mod tests {
         assert!(
             !args.iter().any(|a| a == "--sandbox"),
             "no --sandbox flag should be present when sandbox is not requested, got args={args:?}"
+        );
+    }
+
+    #[test]
+    fn grok_launcher_command_uses_direct_launcher_shape() {
+        let _env_guard = ENV_LOCK.lock().expect("env lock");
+        let temp = tempfile::TempDir::new().expect("tempdir");
+        let ah_path = create_fake_ah(&temp);
+        let _restore_ah_bin = RestoreEnv::set_path("AH_BIN", &ah_path);
+
+        let executor = AgentExecutor::new(AgentExecutionConfig {
+            config_file: None,
+            mcp_config_path: None,
+            recording_disabled: false,
+        });
+
+        let args = executor
+            .get_agent_command(
+                "sess",
+                "grok",
+                "grok-composer-2.5-fast",
+                "prompt",
+                WorkingCopyMode::InPlace,
+                None,
+                Some(temp.path()),
+                None,
+                false,
+                false,
+                Some("/tmp/task-manager.sock"),
+                None,
+                true,
+            )
+            .expect("command args");
+
+        assert!(
+            Path::new(&args[0]).file_stem().and_then(|s| s.to_str()) == Some("ah"),
+            "expected ah binary, got args={args:?}"
+        );
+        assert_eq!(args.get(1).map(String::as_str), Some("grok"));
+        assert!(
+            !args.windows(4).any(|w| w == ["agent", "start", "--agent", "grok"]),
+            "grok must use the direct launcher path, got args={args:?}"
+        );
+        assert!(
+            args.windows(2).any(|w| w == ["--model", "grok-composer-2.5-fast"]),
+            "grok launcher should receive the selected model, got args={args:?}"
+        );
+        assert!(
+            args.windows(2).any(|w| w == ["--session-id", "sess"]),
+            "non-recording launcher should receive task-manager session id, got args={args:?}"
+        );
+    }
+
+    #[test]
+    fn empty_model_omits_model_flag() {
+        let _env_guard = ENV_LOCK.lock().expect("env lock");
+        let temp = tempfile::TempDir::new().expect("tempdir");
+        let ah_path = create_fake_ah(&temp);
+        let _restore_ah_bin = RestoreEnv::set_path("AH_BIN", &ah_path);
+
+        let executor = AgentExecutor::new(AgentExecutionConfig {
+            config_file: None,
+            mcp_config_path: None,
+            recording_disabled: false,
+        });
+
+        let args = executor
+            .get_agent_command(
+                "sess",
+                "acp",
+                "",
+                "prompt",
+                WorkingCopyMode::InPlace,
+                None,
+                Some(temp.path()),
+                None,
+                false,
+                false,
+                None,
+                None,
+                true,
+            )
+            .expect("command args");
+
+        assert!(
+            !args.iter().any(|arg| arg == "--model"),
+            "empty launch model should not force ACP session/set_model, got args={args:?}"
+        );
+    }
+
+    #[test]
+    fn recording_command_disables_inner_recorder_for_grok_launcher() {
+        let _env_guard = ENV_LOCK.lock().expect("env lock");
+        let temp = tempfile::TempDir::new().expect("tempdir");
+        let ah_path = create_fake_ah(&temp);
+        let _restore_ah_bin = RestoreEnv::set_path("AH_BIN", &ah_path);
+
+        let executor = AgentExecutor::new(AgentExecutionConfig {
+            config_file: None,
+            mcp_config_path: None,
+            recording_disabled: false,
+        });
+
+        let session_socket = temp.path().join("session.sock");
+        let args = executor
+            .get_agent_command(
+                "sess",
+                "grok",
+                "grok-composer-2.5-fast",
+                "prompt",
+                WorkingCopyMode::InPlace,
+                None,
+                Some(temp.path()),
+                None,
+                true,
+                false,
+                Some("/tmp/task-manager.sock"),
+                Some(&session_socket),
+                true,
+            )
+            .expect("command args");
+
+        assert!(args.windows(3).any(|w| w == ["agent", "record", "--session-id"]));
+        assert_arg_count(&args, "--no-record", 1);
+        assert_arg_count(&args, "--task-manager-socket", 1);
+
+        let separator = args.iter().position(|arg| arg == "--").expect("record command separator");
+        let inner = &args[separator + 1..];
+        assert!(
+            inner.len() >= 4
+                && Path::new(&inner[0]).file_stem().and_then(|s| s.to_str()) == Some("ah")
+                && inner[1] == "grok"
+                && inner[2] == "--no-record"
+                && inner[3] == "--no-sandbox",
+            "expected recorded grok launcher to disable the inner recorder and explicit sandbox baseline, got args={args:?}"
+        );
+        assert!(
+            !inner.windows(4).any(|w| w == ["agent", "start", "--agent", "grok"]),
+            "recorded grok launcher must not fall back to ah agent start, got args={args:?}"
         );
     }
 

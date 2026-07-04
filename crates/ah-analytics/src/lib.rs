@@ -50,6 +50,7 @@ pub mod prevented_halts;
 pub mod processor;
 pub mod rollup;
 pub mod store;
+pub mod user_rollup;
 pub mod views;
 pub mod wait_time;
 
@@ -72,6 +73,11 @@ pub use rollup::{
     roll_up_activity,
 };
 pub use store::{AnalyticsStore, Counter, Metric, SamplePoint, Scope};
+pub use user_rollup::{
+    TokenTotals, UserActivityRollup, UserMembership, UserOrgMembership, UserResponseRollup,
+    UserTokenRollup, global_token_totals, roll_up_activity_by_user, roll_up_response_time_by_user,
+    roll_up_tokens_by_user, user_token_totals,
+};
 pub use views::{
     ActivitySection, AnalyticsView, CpuIoSection, DEFAULT_HEATMAP_BUCKET_SECS, HeatmapCell,
     HeatmapSection, HumanResponseSection, LabeledCount, PreventedHaltsSection, ProcessResourceRow,

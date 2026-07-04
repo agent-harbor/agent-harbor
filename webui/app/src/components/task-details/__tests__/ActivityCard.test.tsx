@@ -336,6 +336,7 @@ describe('M0.6: ActivityCard Component Tests', () => {
         user: 'text-orange-400',
         completed: 'text-emerald-400',
         feedback: 'text-teal-400',
+        'agent-question': 'text-amber-400',
         'sub-agent': 'text-indigo-400',
         delegation: 'text-teal-400',
         orchestration: 'text-amber-400',

@@ -49,6 +49,7 @@ fn llm_request(model: &str, input: u64, output: u64, ts: u64) -> SessionEvent {
         response_summary: b"...".to_vec(),
         has_tool_calls: false,
         usage: Some(usage(input, output)),
+        serving_credential_account: None,
         is_session_tied: true,
         timestamp: ts,
     })
@@ -487,6 +488,7 @@ fn test_average_human_response_time_to_feedback() {
                 created_at: *c,
                 updated_at: *u,
                 status: *status,
+                responder_user_id: None,
             })
             .collect()
     };

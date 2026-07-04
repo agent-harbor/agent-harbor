@@ -171,6 +171,7 @@ mod tests {
             delivery: None,
             output: OutputConfig::default(),
             task_executor: None, // Uses default (native for API)
+            manager: None,
             labels: Default::default(),
             webhooks: vec![],
             fleet: None, // No fleet configuration
@@ -225,6 +226,7 @@ mod tests {
             delivery: None,
             output: OutputConfig::default(),
             task_executor: None, // Uses default (native for API)
+            manager: None,
             labels: Default::default(),
             webhooks: vec![],
             fleet: None,
@@ -328,6 +330,7 @@ mod tests {
             delivery: None,
             output: OutputConfig::default(),
             task_executor: None, // Uses default (native for API)
+            manager: None,
             labels: Default::default(),
             webhooks: vec![],
             fleet: None,
@@ -620,6 +623,7 @@ mod tests {
             delivery: None,
             output: OutputConfig::default(),
             task_executor: Some(TaskExecutorRequest::agent_harbor_with_electron()),
+            manager: None,
             labels: Default::default(),
             webhooks: vec![],
             fleet: None,

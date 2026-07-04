@@ -351,6 +351,7 @@ fn sample_task_request(workspace: &Path) -> Result<CreateTaskRequest> {
         delivery: None,
         output: OutputConfig::default(),
         task_executor: None,
+        manager: None,
         labels: HashMap::new(),
         webhooks: Vec::new(),
         fleet: None,

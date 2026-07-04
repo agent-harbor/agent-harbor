@@ -5,7 +5,7 @@
 //
 // Uses portable-pty for cross-platform PTY support and vt100 for terminal state tracking
 
-use crate::event_fusion::{EventFusionBuffer, FusionConfig, FusionOutput};
+use crate::event_fusion::{EventFusionBuffer, FusionConfig, FusionOutput, SnapshotTriggerSource};
 use crate::format::{RecData, RecResize, RecSnapshot, Record};
 use crate::writer::{AhrWriter, now_ns};
 use anyhow::{Context, Result};
@@ -29,6 +29,13 @@ pub struct PtyRecorderConfig {
     pub capture_input: bool,
     /// Environment variables to set for the spawned process
     pub env_vars: Vec<(String, String)>,
+    /// Working directory for the spawned child. When `None`, the child inherits
+    /// the launching process's current directory. Setting this per-spawn avoids
+    /// mutating the process-global cwd, which is essential for concurrent
+    /// spawns (e.g. the remote command-exec daemon serving many overlapping
+    /// requests): a shared `set_current_dir` would race across spawns and cause
+    /// spurious "failed to spawn child under PTY" errors.
+    pub cwd: Option<std::path::PathBuf>,
 }
 
 pub const RECORDED_CHILD_DEFAULT_RUST_LOG: &str = "error";
@@ -74,6 +81,7 @@ impl Default for PtyRecorderConfig {
             read_buffer_size: 8192,
             capture_input: false,
             env_vars: Vec::new(),
+            cwd: None,
         }
     }
 }
@@ -210,8 +218,17 @@ impl PtyRecorder {
         // Build command
         let mut cmd_builder = CommandBuilder::new(cmd);
         cmd_builder.args(args);
-        if let Ok(cwd) = std::env::current_dir() {
-            cmd_builder.cwd(cwd.as_os_str());
+        // Prefer an explicit per-spawn cwd (concurrency-safe); fall back to the
+        // launching process's cwd only when the caller did not request one.
+        // This lets concurrent callers (the remote command-exec daemon) target
+        // distinct working directories without racing on the process-global cwd.
+        match config.cwd.as_ref() {
+            Some(cwd) => cmd_builder.cwd(cwd.as_os_str()),
+            None => {
+                if let Ok(cwd) = std::env::current_dir() {
+                    cmd_builder.cwd(cwd.as_os_str());
+                }
+            }
         }
 
         // Inherit the launching process's environment.
@@ -1023,6 +1040,26 @@ impl RecordingSession {
         tool_use_id: Option<&str>,
         observed_event_idx: u32,
     ) -> Result<()> {
+        self.process_snapshot_event_with_event_indices(
+            snapshot_id,
+            label,
+            ts_ns,
+            tool_use_id,
+            None,
+            observed_event_idx,
+        )
+    }
+
+    /// Process a snapshot event with explicit expected/observed event indices.
+    pub fn process_snapshot_event_with_event_indices(
+        &mut self,
+        snapshot_id: u64,
+        label: Option<&str>,
+        ts_ns: u64,
+        tool_use_id: Option<&str>,
+        expected_event_idx: Option<u32>,
+        observed_event_idx: u32,
+    ) -> Result<()> {
         // Get current byte offset from the session
         let current_offset = self.current_byte_offset();
 
@@ -1037,12 +1074,25 @@ impl RecordingSession {
             rts.borrow_mut().record_snapshot(snapshot);
         }
 
+        if let (Some(id), Some(buf)) = (tool_use_id, self.fusion_buffer.as_mut()) {
+            let output =
+                buf.register_snapshot(id, snapshot_id, current_offset, SnapshotTriggerSource::Shim);
+            self.write_fusion_output(output)?;
+            debug!(
+                snapshot_id = snapshot_id,
+                tool_use_id = %id,
+                observed_event_idx = observed_event_idx,
+                "Recorded snapshot through event fusion buffer"
+            );
+            return Ok(());
+        }
+
         // Write snapshot record to AHR file with event correlation
         let snapshot_record = RecSnapshot::new(
             ts_ns,
             snapshot_id,
             current_offset,
-            None, // expected_event_idx: filled by FilteredSnapshotPolicy if available
+            expected_event_idx,
             observed_event_idx,
             label.unwrap_or_default().to_string(),
         );
@@ -1223,5 +1273,126 @@ mod tests {
         }
 
         Ok(())
+    }
+
+    /// Verifies tool-tagged IPC snapshots are persisted with their expected event index.
+    #[tokio::test]
+    async fn test_tool_snapshot_uses_fusion_expected_event_index() -> Result<()> {
+        use crate::format::EVENT_TAG_TOOL_EXECUTION;
+        use crate::reader::AhrReader;
+        use crate::writer::WriterConfig;
+        use tempfile::NamedTempFile;
+
+        #[derive(Debug)]
+        struct MockChildKiller;
+        impl portable_pty::ChildKiller for MockChildKiller {
+            fn kill(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+
+            fn clone_killer(&self) -> Box<dyn portable_pty::ChildKiller + Send + Sync> {
+                Box::new(MockChildKiller)
+            }
+        }
+
+        let temp = NamedTempFile::new()?;
+        let path = temp.path().to_path_buf();
+        let writer = AhrWriter::create(&path, WriterConfig::default())?;
+        let recorder_handle = thread::spawn(|| Ok(()));
+        let (_tx, rx) = mpsc::unbounded_channel::<PtyEvent>();
+        let child_killer =
+            Box::new(MockChildKiller) as Box<dyn portable_pty::ChildKiller + Send + Sync>;
+
+        let mut session =
+            RecordingSession::new(None, recorder_handle, child_killer, rx, Some(writer), None);
+        session.enable_fusion_buffer(FusionConfig::default());
+        session.register_expected_event("grok-write-strings", "write", 7);
+        session.feed_session_event(
+            Some("grok-write-strings"),
+            EVENT_TAG_TOOL_EXECUTION,
+            br#"{"type":"tool_result","tool_call_id":"grok-write-strings"}"#.to_vec(),
+            true,
+        )?;
+        session.process_snapshot_event_with_correlation(
+            42,
+            Some("shim-tool-result-write:grok-write-strings"),
+            now_ns(),
+            Some("grok-write-strings"),
+            0,
+        )?;
+        session.finalize().await?;
+
+        let mut reader = AhrReader::new(&path)?;
+        let events = reader.read_all_events()?;
+        let snapshot = events
+            .iter()
+            .find_map(|event| match event {
+                crate::AhrEvent::Snapshot(snapshot) if snapshot.snapshot_id == Some(42) => {
+                    Some(snapshot)
+                }
+                _ => None,
+            })
+            .expect("tool snapshot should be persisted");
+
+        assert_eq!(snapshot.expected_event_index, Some(7));
+        assert_eq!(snapshot.observed_event_index, Some(0));
+        assert_eq!(snapshot.label.as_deref(), Some("write"));
+
+        Ok(())
+    }
+
+    /// Concurrent spawns must each honor their OWN `PtyRecorderConfig.cwd`.
+    ///
+    /// Regression guard: the remote command-exec daemon used to satisfy a
+    /// requested cwd by mutating the process-global `set_current_dir` around
+    /// each spawn (a `CwdGuard`). Because `portable-pty` reads the process cwd
+    /// at spawn time, overlapping spawns raced on that global — a child could
+    /// launch in the wrong directory, or a concurrent guard's restore could
+    /// reset the cwd mid-spawn and `spawn_command` failed outright with
+    /// "failed to spawn child under PTY". This manifested as goose (which forks
+    /// many concurrent helpers) flaking under load. With a per-config `cwd`
+    /// each spawn is independent. Launch many at once in distinct dirs and
+    /// assert every child ran in its assigned directory.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn concurrent_spawns_honor_distinct_per_config_cwd() {
+        use tempfile::TempDir;
+
+        // Distinct temp dirs; canonicalize so `pwd -P` (physical path, symlinks
+        // resolved — e.g. macOS /tmp -> /private/tmp) matches what we assert.
+        let dirs: Vec<TempDir> = (0..8).map(|_| TempDir::new().unwrap()).collect();
+        let expected: Vec<std::path::PathBuf> =
+            dirs.iter().map(|d| d.path().canonicalize().unwrap()).collect();
+
+        let mut handles = Vec::new();
+        for want in expected {
+            handles.push(tokio::task::spawn_blocking(move || {
+                let config = PtyRecorderConfig {
+                    cwd: Some(want.clone()),
+                    ..Default::default()
+                };
+                let (recorder, mut rx) =
+                    PtyRecorder::spawn("sh", &["-c".to_string(), "pwd -P".to_string()], config)
+                        .expect("spawn under PTY must succeed even under concurrency");
+                let capture = recorder.start_capture();
+                // Drain output until the child exits and the PTY hits EOF.
+                let mut out = Vec::new();
+                while let Some(ev) = rx.blocking_recv() {
+                    if let PtyEvent::Data(d) = ev {
+                        out.extend_from_slice(&d);
+                    }
+                }
+                let _ = capture.join();
+                (want, String::from_utf8_lossy(&out).into_owned())
+            }));
+        }
+
+        for h in handles {
+            let (want, got) = h.await.unwrap();
+            assert!(
+                got.contains(want.to_str().unwrap()),
+                "child must run in its per-config cwd {want:?}; got PTY output {got:?}"
+            );
+        }
     }
 }

@@ -101,7 +101,8 @@ impl From<AgentSoftware> for AcpAgentType {
             | AgentSoftware::Qwen
             | AgentSoftware::CursorCli
             | AgentSoftware::Acp
-            | AgentSoftware::Amp => AcpAgentType::OpenCode,
+            | AgentSoftware::Amp
+            | AgentSoftware::Grok => AcpAgentType::OpenCode,
         }
     }
 }

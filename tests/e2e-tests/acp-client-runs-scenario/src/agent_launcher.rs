@@ -13,10 +13,26 @@ use crate::agent_types::AgentType;
 use crate::config_gen;
 use crate::workspace_binaries;
 use anyhow::{Context, Result};
+
+/// Minimal `config.toml` for non-interactive Grok synthetic HOME launches (M7).
+const GROK_MINIMAL_CONFIG_TOML: &str = r#"[ui]
+permission_mode = "always-approve"
+yolo = true
+
+[hints]
+project_picker_disabled = true
+"#;
+
+pub const GROK_PROXY_DUMMY_API_KEY: &str = "agent-harbor-local-proxy-grok-dummy-key";
+
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
+use std::process::{Command as StdCommand, Stdio};
+use std::sync::OnceLock;
+use std::time::Duration;
 use tokio::process::Command;
 use tracing::{debug, info};
+use wait_timeout::ChildExt;
 
 /// Agent launcher that handles agent detection and spawning
 pub struct AgentLauncher {
@@ -98,6 +114,7 @@ impl AgentLauncher {
             AgentType::Codex,
             AgentType::ClaudeCode,
             AgentType::Goose,
+            AgentType::Grok,
             AgentType::MockAgent,
         ] {
             if self.is_agent_available(agent_type) {
@@ -154,6 +171,7 @@ impl AgentLauncher {
             AgentType::Codex => self.spawn_codex_agent(proxy_port, session_id).await,
             AgentType::ClaudeCode => self.spawn_claude_code_agent(proxy_port, session_id).await,
             AgentType::Goose => self.spawn_goose_agent(proxy_port, session_id).await,
+            AgentType::Grok => self.spawn_grok_agent(proxy_port, session_id).await,
             AgentType::MockAgent => {
                 anyhow::bail!(
                     "MockAgent requires scenario path. Use spawn_mock_agent() instead of spawn_agent()"
@@ -462,6 +480,66 @@ impl AgentLauncher {
         // Spawn the agent
         AgentHandle::spawn(cmd, config_path).await
     }
+
+    /// Spawn Grok Build CLI agent with synthetic GROK_HOME and proxy configuration.
+    ///
+    /// Grok uses environment variables and CLI flags for LLM API Proxy routing:
+    /// - `GROK_CLI_CHAT_PROXY_BASE_URL`: Proxy base URL (e.g. `http://localhost:PORT/v1`)
+    /// - `--cli-chat-proxy-base-url`: Same override on the `grok agent` parent command
+    /// - `GROK_HOME`: Isolated config/auth/session directory under the per-test working dir
+    ///
+    /// Local proxy launches intentionally do not copy the user's real
+    /// `~/.grok/auth.json`. They seed non-empty dummy xAI API-key env vars so
+    /// Grok selects API-key auth non-interactively while all LLM traffic is
+    /// routed to the local `llm-api-proxy`.
+    async fn spawn_grok_agent(&self, proxy_port: u16, session_id: &str) -> Result<AgentHandle> {
+        let proxy_base_url = format!("http://localhost:{}/v1", proxy_port);
+
+        debug!(
+            "Spawning Grok with GROK_CLI_CHAT_PROXY_BASE_URL={}, GROK_HOME under {}",
+            proxy_base_url,
+            self.working_dir.display()
+        );
+
+        let grok_home = self.working_dir.join(".grok");
+        std::fs::create_dir_all(&grok_home)
+            .with_context(|| format!("creating GROK_HOME at {}", grok_home.display()))?;
+
+        let config_path = grok_home.join("config.toml");
+        if !config_path.exists() {
+            std::fs::write(&config_path, GROK_MINIMAL_CONFIG_TOML).with_context(|| {
+                format!(
+                    "writing Grok automation config at {}",
+                    config_path.display()
+                )
+            })?;
+        }
+
+        let mut cmd = Command::new(self.resolve_agent_binary(AgentType::Grok)?);
+
+        // `grok agent` flags must precede the `stdio` subcommand.
+        cmd.arg("agent")
+            .arg("--no-leader")
+            .arg("--always-approve")
+            .arg("--cli-chat-proxy-base-url")
+            .arg(&proxy_base_url)
+            .arg("--xai-api-base-url")
+            .arg(&proxy_base_url)
+            .arg("stdio")
+            .env("GROK_CLI_CHAT_PROXY_BASE_URL", &proxy_base_url)
+            .env("GROK_HOME", &grok_home)
+            .env("HOME", &self.working_dir)
+            .env("USERPROFILE", &self.working_dir)
+            .current_dir(&self.working_dir);
+        set_grok_local_proxy_auth_env(&mut cmd);
+
+        cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+
+        let placeholder_config = self.working_dir.join(format!("grok-{}.env", session_id));
+
+        AgentHandle::spawn(cmd, placeholder_config).await
+    }
+
     /// Spawn an agent in resume mode with a session file.
     ///
     /// This method spawns an agent configured to resume from a pre-existing session
@@ -519,6 +597,9 @@ impl AgentLauncher {
             }
             AgentType::Goose => {
                 self.spawn_goose_agent_resume(proxy_port, session_id, session_file_path).await
+            }
+            AgentType::Grok => {
+                self.spawn_grok_agent_resume(proxy_port, session_id, session_file_path).await
             }
             AgentType::MockAgent => {
                 anyhow::bail!("MockAgent does not support resume mode")
@@ -733,12 +814,297 @@ impl AgentLauncher {
         // Spawn the agent
         AgentHandle::spawn(cmd, config_path).await
     }
+
+    /// Spawn Grok Build CLI in ACP resume mode.
+    ///
+    /// Grok resumes by UUID and discovers the session under
+    /// `$GROK_HOME/sessions/<url-encoded-cwd>/<session-uuid>/chat_history.jsonl`.
+    /// The test harness accepts a generated `chat_history.jsonl` path, copies it
+    /// into that layout when needed, creates required companion files, and then
+    /// launches `grok --resume <uuid> agent ... stdio`.
+    async fn spawn_grok_agent_resume(
+        &self,
+        proxy_port: u16,
+        session_id: &str,
+        session_file_path: &Path,
+    ) -> Result<AgentHandle> {
+        let proxy_base_url = format!("http://localhost:{}/v1", proxy_port);
+        let prepared =
+            self.prepare_grok_resume_home(session_id, session_file_path, &proxy_base_url)?;
+
+        debug!(
+            "Spawning Grok in resume mode with GROK_HOME={}, session_id={}, chat_history={}",
+            prepared.grok_home.display(),
+            prepared.resume_session_id,
+            prepared.chat_history_path.display()
+        );
+
+        let mut cmd = Command::new(self.resolve_agent_binary(AgentType::Grok)?);
+        cmd.arg("--resume")
+            .arg(&prepared.resume_session_id)
+            .arg("agent")
+            .arg("--no-leader")
+            .arg("--always-approve")
+            .arg("--cli-chat-proxy-base-url")
+            .arg(&proxy_base_url)
+            .arg("--xai-api-base-url")
+            .arg(&proxy_base_url)
+            .arg("stdio")
+            .env("GROK_CLI_CHAT_PROXY_BASE_URL", &proxy_base_url)
+            .env("GROK_HOME", &prepared.grok_home)
+            .env("HOME", &self.working_dir)
+            .env("USERPROFILE", &self.working_dir)
+            .current_dir(&self.working_dir);
+        set_grok_local_proxy_auth_env(&mut cmd);
+
+        cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+
+        let config_path =
+            self.working_dir.join(format!("grok-resume-{}.env", prepared.resume_session_id));
+        AgentHandle::spawn(cmd, config_path).await
+    }
+
+    fn prepare_grok_resume_home(
+        &self,
+        session_id: &str,
+        session_file_path: &Path,
+        proxy_base_url: &str,
+    ) -> Result<GrokResumeHome> {
+        let resume_session_id = grok_resume_session_id(session_id, session_file_path)?;
+        let grok_home = self.working_dir.join(".grok");
+        std::fs::create_dir_all(&grok_home)
+            .with_context(|| format!("creating GROK_HOME at {}", grok_home.display()))?;
+
+        let config_path = grok_home.join("config.toml");
+        if !config_path.exists() {
+            std::fs::write(&config_path, GROK_MINIMAL_CONFIG_TOML).with_context(|| {
+                format!(
+                    "writing Grok automation config at {}",
+                    config_path.display()
+                )
+            })?;
+        }
+
+        let session_dir = grok_home
+            .join("sessions")
+            .join(url_encode_absolute_path(&self.working_dir))
+            .join(&resume_session_id);
+        std::fs::create_dir_all(&session_dir)
+            .with_context(|| format!("creating Grok session dir {}", session_dir.display()))?;
+
+        let chat_history_path = session_dir.join("chat_history.jsonl");
+        if session_file_path != chat_history_path {
+            std::fs::copy(session_file_path, &chat_history_path).with_context(|| {
+                format!(
+                    "copying Grok chat_history from {} to {}",
+                    session_file_path.display(),
+                    chat_history_path.display()
+                )
+            })?;
+        }
+
+        ensure_grok_resume_companion_files(
+            &session_dir,
+            &resume_session_id,
+            &self.working_dir,
+            proxy_base_url,
+        )?;
+
+        Ok(GrokResumeHome {
+            grok_home,
+            resume_session_id,
+            chat_history_path,
+        })
+    }
+}
+
+#[derive(Debug, Clone)]
+struct GrokResumeHome {
+    grok_home: PathBuf,
+    resume_session_id: String,
+    chat_history_path: PathBuf,
+}
+
+fn grok_resume_session_id(session_id: &str, session_file_path: &Path) -> Result<String> {
+    if session_file_path.file_name().and_then(|name| name.to_str()) == Some("chat_history.jsonl") {
+        if let Some(parent_name) = session_file_path
+            .parent()
+            .and_then(|parent| parent.file_name())
+            .and_then(|name| name.to_str())
+        {
+            if uuid::Uuid::parse_str(parent_name).is_ok() {
+                return Ok(parent_name.to_string());
+            }
+        }
+    }
+
+    uuid::Uuid::parse_str(session_id).with_context(|| {
+        format!(
+            "Grok resume requires a UUID session id or a chat_history.jsonl path under a UUID directory, got session_id={session_id}, path={}",
+            session_file_path.display()
+        )
+    })?;
+    Ok(session_id.to_string())
+}
+
+fn ensure_grok_resume_companion_files(
+    session_dir: &Path,
+    session_id: &str,
+    cwd: &Path,
+    proxy_base_url: &str,
+) -> Result<()> {
+    let updates = session_dir.join("updates.jsonl");
+    if !updates.exists() {
+        std::fs::write(&updates, b"").with_context(|| format!("writing {}", updates.display()))?;
+    }
+
+    let rewind = session_dir.join("rewind_points.jsonl");
+    if !rewind.exists() {
+        std::fs::write(&rewind, b"").with_context(|| format!("writing {}", rewind.display()))?;
+    }
+
+    let summary = session_dir.join("summary.json");
+    if !summary.exists() {
+        let now = chrono::Utc::now().to_rfc3339();
+        let summary_json = serde_json::json!({
+            "info": {
+                "id": session_id,
+                "cwd": cwd.to_string_lossy(),
+            },
+            "session_summary": "Agent Harbor Grok resume fixture",
+            "created_at": now,
+            "updated_at": now,
+            "num_messages": 0,
+            "num_chat_messages": 0,
+            "current_model_id": "grok-composer-2.5-fast",
+            "chat_format_version": 1,
+            "llm_proxy_base_url": proxy_base_url,
+        });
+        std::fs::write(&summary, serde_json::to_vec_pretty(&summary_json)?)
+            .with_context(|| format!("writing {}", summary.display()))?;
+    }
+
+    Ok(())
+}
+
+fn url_encode_absolute_path(path: &Path) -> String {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/")).join(path)
+    };
+
+    absolute
+        .to_string_lossy()
+        .as_bytes()
+        .iter()
+        .map(|byte| match *byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                (*byte as char).to_string()
+            }
+            b'/' => "%2F".to_string(),
+            other => format!("%{other:02X}"),
+        })
+        .collect()
 }
 
 /// Minimum claude CLI version that emits the
 /// `system/session_state_changed: idle` event required by
 /// claude-agent-acp 0.26.0+'s prompt loop to return.
 const MIN_CLAUDE_VERSION: (u32, u32, u32) = (2, 1, 119);
+
+static GROK_CREDENTIALS_AVAILABLE: OnceLock<bool> = OnceLock::new();
+
+/// Returns true when usable credentials exist for non-interactive Grok ACP launches.
+///
+/// A stale `~/.grok/auth.json` is not enough: Grok 0.2.73 can parse that file
+/// while still advertising no usable ACP auth method, leaving `session/new` to
+/// fail with `no auth method id provided`. Treat API-key env vars as explicit
+/// user-provided credentials, and otherwise ask the Grok CLI whether the cached
+/// login is authenticated before matrix cells attempt a live Grok run.
+pub fn grok_credentials_available() -> bool {
+    *GROK_CREDENTIALS_AVAILABLE.get_or_init(grok_credentials_available_uncached)
+}
+
+fn grok_credentials_available_uncached() -> bool {
+    if has_nonempty_env_var(["XAI_API_KEY", "GROK_CODE_XAI_API_KEY"]) {
+        return true;
+    }
+
+    let Some(grok_binary) = AgentType::Grok.resolve_binary() else {
+        return false;
+    };
+
+    if !grok_auth_json_present() {
+        return false;
+    }
+
+    grok_models_reports_authenticated(&grok_binary)
+}
+
+fn has_nonempty_env_var<const N: usize>(names: [&str; N]) -> bool {
+    names.iter().any(|name| std::env::var_os(name).is_some_and(|v| !v.is_empty()))
+}
+
+pub fn grok_local_proxy_auth_env() -> [(&'static str, &'static str); 2] {
+    [
+        ("XAI_API_KEY", GROK_PROXY_DUMMY_API_KEY),
+        ("GROK_CODE_XAI_API_KEY", GROK_PROXY_DUMMY_API_KEY),
+    ]
+}
+
+fn set_grok_local_proxy_auth_env(cmd: &mut Command) {
+    for (key, value) in grok_local_proxy_auth_env() {
+        cmd.env(key, value);
+    }
+}
+
+fn grok_auth_json_present() -> bool {
+    let auth_path = std::env::var_os("GROK_HOME")
+        .map(PathBuf::from)
+        .or_else(|| ah_core::resolve_real_user_home().map(|home| home.join(".grok")))
+        .map(|home| home.join("auth.json"));
+
+    auth_path.is_some_and(|path| path.is_file())
+}
+
+fn grok_models_reports_authenticated(grok_binary: &Path) -> bool {
+    let Ok(mut child) = StdCommand::new(grok_binary)
+        .arg("models")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+    else {
+        return false;
+    };
+
+    let status = match child.wait_timeout(Duration::from_secs(10)) {
+        Ok(Some(status)) => status,
+        Ok(None) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return false;
+        }
+        Err(_) => return false,
+    };
+
+    let mut output = String::new();
+    if let Some(mut stdout) = child.stdout.take() {
+        let _ = stdout.read_to_string(&mut output);
+    }
+    if let Some(mut stderr) = child.stderr.take() {
+        let _ = stderr.read_to_string(&mut output);
+    }
+
+    status.success() && grok_models_output_is_authenticated(&output)
+}
+
+fn grok_models_output_is_authenticated(output: &str) -> bool {
+    let normalized = output.to_ascii_lowercase();
+    !normalized.contains("not authenticated")
+        && !normalized.contains("authentication required")
+        && normalized.contains("available models:")
+}
 
 /// Map an agent type to the runner-script env var that signals that the
 /// host can't actually run the agent's binary (e.g. CPU instruction-set
@@ -751,7 +1117,18 @@ const MIN_CLAUDE_VERSION: (u32, u32, u32) = (2, 1, 119);
 pub fn host_incompatibility_env_var(agent_type: AgentType) -> Option<&'static str> {
     match agent_type {
         AgentType::OpenCode => Some("AH_TEST_OPENCODE_INCOMPATIBLE"),
+        AgentType::Grok => Some("AH_TEST_GROK_INCOMPATIBLE"),
         _ => None,
+    }
+}
+
+/// Env vars that explain a tracked matrix skip for an agent (host probe or
+/// credential gate). Checked by [`crate::matrix_runner::ensure_matrix_results_all_passed`].
+pub fn matrix_tracked_skip_env_vars(agent_type: AgentType) -> &'static [&'static str] {
+    match agent_type {
+        AgentType::OpenCode => &["AH_TEST_OPENCODE_INCOMPATIBLE"],
+        AgentType::Grok => &["AH_TEST_GROK_INCOMPATIBLE"],
+        _ => &[],
     }
 }
 
@@ -861,11 +1238,49 @@ mod tests {
             AgentType::Codex,
             AgentType::ClaudeCode,
             AgentType::Goose,
+            AgentType::Grok,
             AgentType::MockAgent,
         ] {
             let _available = launcher.is_agent_available(agent_type);
             // Don't assert - just verify the check doesn't panic
         }
+    }
+
+    #[test]
+    fn test_grok_models_output_rejects_unauthenticated_cache() {
+        let output =
+            "You are not authenticated.\n\nDefault model: grok-build\n\nAvailable models:\n";
+
+        assert!(
+            !grok_models_output_is_authenticated(output),
+            "a stale Grok auth cache must not count as usable credentials"
+        );
+    }
+
+    #[test]
+    fn test_grok_models_output_accepts_authenticated_model_listing() {
+        let output = "Default model: grok-build\n\nAvailable models:\n- grok-build\n";
+
+        assert!(
+            grok_models_output_is_authenticated(output),
+            "an authenticated Grok model listing should allow live Grok matrix cells"
+        );
+    }
+
+    #[test]
+    fn test_grok_local_proxy_auth_env_uses_dummy_keys_only() {
+        assert_eq!(
+            grok_local_proxy_auth_env(),
+            [
+                ("XAI_API_KEY", GROK_PROXY_DUMMY_API_KEY),
+                ("GROK_CODE_XAI_API_KEY", GROK_PROXY_DUMMY_API_KEY),
+            ]
+        );
+        assert!(!GROK_PROXY_DUMMY_API_KEY.is_empty());
+        assert!(
+            !GROK_PROXY_DUMMY_API_KEY.starts_with("xai-"),
+            "local proxy tests must not look like they require a real xAI key"
+        );
     }
 
     /// Verifies the repo-owned MockAgent binary is treated as available even
@@ -879,5 +1294,75 @@ mod tests {
             launcher.is_agent_available(AgentType::MockAgent),
             "MockAgent should be available via the workspace binary resolver"
         );
+    }
+
+    #[test]
+    fn test_prepare_grok_resume_home_uses_uuid_session_layout() {
+        let temp_dir = TempDir::new().unwrap();
+        let launcher = AgentLauncher::new(temp_dir.path());
+        let resume_id = uuid::Uuid::new_v4().to_string();
+        let source_chat = temp_dir.path().join("source-chat-history.jsonl");
+        std::fs::write(
+            &source_chat,
+            b"{\"type\":\"system\",\"content\":\"system\"}\n{\"type\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"continue\"}]}\n",
+        )
+        .expect("source chat");
+
+        let prepared = launcher
+            .prepare_grok_resume_home(&resume_id, &source_chat, "http://localhost:18080/v1")
+            .expect("prepare grok resume");
+
+        let expected_dir = temp_dir
+            .path()
+            .join(".grok")
+            .join("sessions")
+            .join(url_encode_absolute_path(temp_dir.path()))
+            .join(&resume_id);
+        assert_eq!(prepared.grok_home, temp_dir.path().join(".grok"));
+        assert_eq!(prepared.resume_session_id, resume_id);
+        assert_eq!(
+            prepared.chat_history_path,
+            expected_dir.join("chat_history.jsonl")
+        );
+        assert!(prepared.chat_history_path.is_file());
+        for companion in ["updates.jsonl", "summary.json", "rewind_points.jsonl"] {
+            assert!(
+                expected_dir.join(companion).is_file(),
+                "missing Grok resume companion file {companion}"
+            );
+        }
+        assert!(
+            !prepared
+                .chat_history_path
+                .to_string_lossy()
+                .contains("sessions/forked/chat_history.jsonl"),
+            "Grok resume must use encoded cwd and UUID session directory"
+        );
+    }
+
+    #[test]
+    fn test_grok_resume_session_id_rejects_non_uuid_path_resume() {
+        let temp_dir = TempDir::new().unwrap();
+        let path = temp_dir.path().join("chat_history.jsonl");
+        let err = grok_resume_session_id("not-a-uuid", &path).expect_err("must reject");
+        assert!(
+            err.to_string().contains("requires a UUID session id"),
+            "unexpected error: {err:?}"
+        );
+    }
+
+    #[test]
+    fn test_grok_resume_session_id_prefers_uuid_parent_directory() {
+        let temp_dir = TempDir::new().unwrap();
+        let resume_id = uuid::Uuid::new_v4().to_string();
+        let chat_path = temp_dir
+            .path()
+            .join(".grok")
+            .join("sessions")
+            .join("%2Fworkspace")
+            .join(&resume_id)
+            .join("chat_history.jsonl");
+        let id = grok_resume_session_id("not-a-uuid", &chat_path).expect("parent uuid");
+        assert_eq!(id, resume_id);
     }
 }

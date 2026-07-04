@@ -41,7 +41,11 @@
       "type": "string",
       "enum": ["auto", "zfs", "btrfs", "agentfs", "git", "disable"]
     },
-    "WorkingCopy": { "type": "string", "enum": ["auto", "cow-overlay", "worktree", "in-place"] }
+    "WorkingCopy": { "type": "string", "enum": ["auto", "cow-overlay", "worktree", "in-place"] },
+    "AutoAnswerCategory": {
+      "type": "string",
+      "enum": ["questions", "permissions", "feedback", "product-decisions", "all", "none"]
+    }
   },
   "properties": {
     "ui": { "$ref": "#/$defs/UiDefault" },
@@ -143,6 +147,18 @@
             "direnv": { "$ref": "#/$defs/YesNo" },
             "taskRunner": { "$ref": "#/$defs/TaskRunner" }
           }
+        }
+      }
+    },
+    "manager": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Manager Agent autonomy surface. See specs/Public/Manager-Agent.md and specs/Public/Agent-Question-Automation.md. NOTE: TOML key is kebab-case `auto-answer`; the default is engine-derived (all for agent-harbor/manager-harness, none for native) and applied after config merge, so it is intentionally not encoded as a schema default.",
+      "properties": {
+        "auto-answer": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/AutoAnswerCategory" },
+          "uniqueItems": true
         }
       }
     },

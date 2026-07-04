@@ -160,6 +160,18 @@ pub fn session_event_to_notification(
             bytes_to_string(&evt.intervention_id),
             bytes_to_string(&evt.stall_type)
         )),
+        ApiSessionEvent::SessionLeadershipMigrated(evt) => agent_chunk(&format!(
+            "[session leadership migrated] {} -> {} (os {}, flushed seq {})",
+            bytes_to_string(&evt.source_executor),
+            bytes_to_string(&evt.target_executor),
+            bytes_to_string(&evt.target_os),
+            evt.flushed_seq
+        )),
+        ApiSessionEvent::AgentQuestion(evt) => agent_chunk(&format!(
+            "[agent question] ({:?}) {}",
+            evt.kind,
+            bytes_to_string(&evt.prompt)
+        )),
     };
 
     SessionNotification {
@@ -623,6 +635,7 @@ pub fn task_event_to_notification(
             response_summary,
             has_tool_calls,
             usage,
+            serving_credential_account: _,
             is_session_tied,
             ts,
         } => {
@@ -650,6 +663,23 @@ pub fn task_event_to_notification(
                 }),
             )
         }
+        CoreSessionEvent::AgentQuestion {
+            request,
+            kind,
+            prompt,
+            options,
+            ts,
+        } => (
+            agent_chunk(&format!("[agent_question] {prompt}")),
+            json!({
+                "type": "agent_question",
+                "request": request,
+                "kind": kind,
+                "prompt": prompt,
+                "options": options,
+                "timestamp": ts.timestamp_millis(),
+            }),
+        ),
     };
 
     SessionNotification {
@@ -1133,6 +1163,23 @@ fn session_event_meta(event: &ApiSessionEvent) -> Value {
             "type": "anti_halting_resume_confirmed",
             "interventionId": bytes_to_string(&evt.intervention_id),
             "stallType": bytes_to_string(&evt.stall_type),
+            "timestamp": evt.timestamp,
+        }),
+        ApiSessionEvent::SessionLeadershipMigrated(evt) => json!({
+            "type": "session_leadership_migrated",
+            "sourceExecutor": bytes_to_string(&evt.source_executor),
+            "targetExecutor": bytes_to_string(&evt.target_executor),
+            "targetOs": bytes_to_string(&evt.target_os),
+            "flushedSeq": evt.flushed_seq,
+            "timestamp": evt.timestamp,
+        }),
+        ApiSessionEvent::AgentQuestion(evt) => json!({
+            "type": "agent_question",
+            "request": bytes_to_string(&evt.request),
+            "kind": evt.kind,
+            "prompt": bytes_to_string(&evt.prompt),
+            "options": serde_json::from_slice::<serde_json::Value>(&evt.options_json)
+                .unwrap_or(serde_json::Value::Array(vec![])),
             "timestamp": evt.timestamp,
         }),
     }

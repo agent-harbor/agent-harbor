@@ -3726,6 +3726,10 @@ test-mitm-cursor mode="ah":
 test-mitm-gemini mode="ah":
     just test-mitm-agent gemini "{{mode}}"
 
+# Manual Grok Build MITM smoke test.
+test-mitm-grok mode="ah":
+    just test-mitm-agent grok "{{mode}}"
+
 # Manual Outbound Secret Shielding placeholder-format bake-off (needs a live model).
 # Compares candidate placeholder formats (neutral [AH_TKN_<hex>] vs typed vs
 # Unicode-delimited) for safety-filter refusal rate and placeholder-mangling
@@ -3752,7 +3756,7 @@ probe-agent-credential-reload-list:
 
 # Run all currently active credential reload probes.
 probe-agent-credential-reload-all timeout="90" *args:
-    for agent in codex claude qwen gemini opencode goose cursor copilot; do echo "==> ${agent}"; ./scripts/probe_agent_credential_reload.py "${agent}" --timeout "{{timeout}}" {{args}}; done
+    for agent in codex claude qwen gemini opencode goose cursor copilot grok; do echo "==> ${agent}"; ./scripts/probe_agent_credential_reload.py "${agent}" --timeout "{{timeout}}" {{args}}; done
 
 # Run transparent fault-status probes and summarize retry-vs-halt signals.
 # Usage: just probe-agent-fault-matrix 60 --agent codex --fault-status 505

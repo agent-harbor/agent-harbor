@@ -172,6 +172,13 @@ impl ToolProfiles {
                 return Some(call);
             }
         }
+        if agent == AgentSoftware::Grok {
+            if let Some(call) =
+                self.map_grok_tool_call(scenario_event_type, scenario_args, scenario_call_id)
+            {
+                return Some(call);
+            }
+        }
 
         let mapping = self.get_tool_mapping(agent, scenario_event_type)?;
 
@@ -845,6 +852,139 @@ impl ToolProfiles {
                 Some(super::ToolCall {
                     id,
                     name: "bash".to_string(),
+                    args,
+                })
+            }
+            _ => None,
+        }
+    }
+
+    /// Map scenario tool events to Grok Build CLI native tool names.
+    ///
+    /// Grok v0.2.x advertises lowercase Responses API tools
+    /// (`read_file`, `write`, `search_replace`, `run_terminal_command`)
+    /// with native argument keys (`target_file`, `filePath`, `command`, …).
+    fn map_grok_tool_call(
+        &self,
+        scenario_event_type: &str,
+        scenario_args: &HashMap<String, serde_yaml::Value>,
+        scenario_call_id: Option<&str>,
+    ) -> Option<super::ToolCall> {
+        let id = Self::tool_call_id(scenario_call_id);
+
+        match scenario_event_type {
+            "readFile" | "read_file" => {
+                let path = Self::first_string_arg(scenario_args, &["path", "file_path"])?;
+                Some(super::ToolCall {
+                    id,
+                    name: "read_file".to_string(),
+                    args: HashMap::from([(
+                        "target_file".to_string(),
+                        serde_yaml::Value::String(self.resolve_workspace_relative_path(path)),
+                    )]),
+                })
+            }
+            "writeFile" | "write_file" => {
+                let path = Self::first_string_arg(scenario_args, &["path", "file_path"])?;
+                let content = Self::first_string_arg(scenario_args, &["content", "text"])?;
+                Some(super::ToolCall {
+                    id,
+                    name: "write".to_string(),
+                    args: HashMap::from([
+                        (
+                            "filePath".to_string(),
+                            serde_yaml::Value::String(self.resolve_workspace_relative_path(path)),
+                        ),
+                        (
+                            "content".to_string(),
+                            serde_yaml::Value::String(content.to_string()),
+                        ),
+                    ]),
+                })
+            }
+            "editFile" | "edit_file" => {
+                let path = Self::first_string_arg(scenario_args, &["path", "file_path"])?;
+                let old_string = Self::first_string_arg(scenario_args, &["old_string", "old_str"])?;
+                let new_string = Self::first_string_arg(scenario_args, &["new_string", "new_str"])?;
+                let mut args = HashMap::from([
+                    (
+                        "file_path".to_string(),
+                        serde_yaml::Value::String(self.resolve_workspace_relative_path(path)),
+                    ),
+                    (
+                        "old_string".to_string(),
+                        serde_yaml::Value::String(old_string.to_string()),
+                    ),
+                    (
+                        "new_string".to_string(),
+                        serde_yaml::Value::String(new_string.to_string()),
+                    ),
+                ]);
+                if let Some(replace_all) = scenario_args.get("replace_all") {
+                    args.insert("replace_all".to_string(), replace_all.clone());
+                }
+                Some(super::ToolCall {
+                    id,
+                    name: "search_replace".to_string(),
+                    args,
+                })
+            }
+            "runCmd" | "run_command" => {
+                let command = Self::first_string_arg(scenario_args, &["command", "cmd"])?;
+                let description = Self::first_string_arg(scenario_args, &["description"])
+                    .unwrap_or("Run command");
+                Some(super::ToolCall {
+                    id,
+                    name: "run_terminal_command".to_string(),
+                    args: HashMap::from([
+                        (
+                            "command".to_string(),
+                            serde_yaml::Value::String(command.to_string()),
+                        ),
+                        (
+                            "description".to_string(),
+                            serde_yaml::Value::String(description.to_string()),
+                        ),
+                    ]),
+                })
+            }
+            "listDir" | "glob" => {
+                let pattern = Self::first_string_arg(scenario_args, &["pattern", "glob_pattern"])
+                    .unwrap_or("**/*");
+                Some(super::ToolCall {
+                    id,
+                    name: "list_dir".to_string(),
+                    args: HashMap::from([(
+                        "target_directory".to_string(),
+                        serde_yaml::Value::String(if pattern == "**/*" {
+                            ".".to_string()
+                        } else {
+                            pattern.to_string()
+                        }),
+                    )]),
+                })
+            }
+            "grep" => {
+                let pattern = Self::first_string_arg(scenario_args, &["pattern"])?;
+                let mut args = HashMap::from([(
+                    "pattern".to_string(),
+                    serde_yaml::Value::String(pattern.to_string()),
+                )]);
+                if let Some(path) = Self::first_string_arg(scenario_args, &["path"]) {
+                    args.insert(
+                        "path".to_string(),
+                        serde_yaml::Value::String(path.to_string()),
+                    );
+                }
+                if let Some(include) = Self::first_string_arg(scenario_args, &["include"]) {
+                    args.insert(
+                        "glob".to_string(),
+                        serde_yaml::Value::String(include.to_string()),
+                    );
+                }
+                Some(super::ToolCall {
+                    id,
+                    name: "grep".to_string(),
                     args,
                 })
             }
@@ -1644,11 +1784,55 @@ if not path.exists():
     fn initialize_other_agents(&mut self) {
         self.initialize_gemini_tools();
         self.initialize_goose_tools();
+        self.initialize_grok_tools();
         self.initialize_copilot_tools();
         self.initialize_cursor_cli_tools();
         self.initialize_amp_tools();
         self.initialize_qwen_tools();
         self.initialize_opencode_tools();
+    }
+
+    /// Initialize Grok Build CLI tool mappings.
+    ///
+    /// Grok v0.2.x uses OpenAI-compatible function calling over
+    /// `/v1/responses`. Keep legacy aliases in the valid set so archived
+    /// requests from older Grok builds continue to validate.
+    fn initialize_grok_tools(&mut self) {
+        let mut grok_tools = std::collections::HashSet::new();
+        grok_tools.insert("Read".to_string());
+        grok_tools.insert("Write".to_string());
+        grok_tools.insert("Edit".to_string());
+        grok_tools.insert("Shell".to_string());
+        grok_tools.insert("Glob".to_string());
+        grok_tools.insert("Grep".to_string());
+        grok_tools.insert("read_file".to_string());
+        grok_tools.insert("write".to_string());
+        grok_tools.insert("search_replace".to_string());
+        grok_tools.insert("run_terminal_command".to_string());
+        grok_tools.insert("grep".to_string());
+        grok_tools.insert("list_dir".to_string());
+        grok_tools.insert("todo_write".to_string());
+        grok_tools.insert("ask_user_question".to_string());
+        grok_tools.insert("enter_plan_mode".to_string());
+        grok_tools.insert("exit_plan_mode".to_string());
+        grok_tools.insert("get_command_or_subagent_output".to_string());
+        grok_tools.insert("kill_command_or_subagent".to_string());
+        grok_tools.insert("monitor".to_string());
+        grok_tools.insert("spawn_subagent".to_string());
+        grok_tools.insert("search_tool".to_string());
+        grok_tools.insert("use_tool".to_string());
+        grok_tools.insert("update_goal".to_string());
+        grok_tools.insert("web_search".to_string());
+        grok_tools.insert("image_gen".to_string());
+        grok_tools.insert("image_edit".to_string());
+        grok_tools.insert("image_to_video".to_string());
+        grok_tools.insert("reference_to_video".to_string());
+        grok_tools.insert("scheduler_create".to_string());
+        grok_tools.insert("scheduler_delete".to_string());
+        grok_tools.insert("scheduler_list".to_string());
+        grok_tools.insert("session_title".to_string());
+
+        self.valid_tools.insert(AgentSoftware::Grok, grok_tools);
     }
 
     /// Initialize Gemini tool mappings.
@@ -2472,6 +2656,7 @@ const TOOL_ALIAS_GROUPS: &[&[&str]] = &[
         "shell_command",
         "shell",
         "run_command",
+        "run_terminal_command",
         "run_terminal_cmd",
         "run_shell_command",
         "bash",
@@ -2490,6 +2675,7 @@ const TOOL_ALIAS_GROUPS: &[&[&str]] = &[
         "edit_file",
         "edit",
         "replace",
+        "search_replace",
         "replace_in_file",
         "str_replace",
         "apply_patch",
@@ -2577,8 +2763,16 @@ impl ToolProfiles {
     fn shell_command_arg_key(tool: &str) -> Option<&'static str> {
         match tool {
             "exec_command" => Some("cmd"),
-            "shell_command" | "Bash" | "PowerShell" | "shell" | "run_command"
-            | "run_terminal_cmd" | "run_shell_command" | "bash" | "execute_bash" => Some("command"),
+            "shell_command"
+            | "Bash"
+            | "PowerShell"
+            | "shell"
+            | "run_command"
+            | "run_terminal_command"
+            | "run_terminal_cmd"
+            | "run_shell_command"
+            | "bash"
+            | "execute_bash" => Some("command"),
             _ => None,
         }
     }
@@ -3778,6 +3972,62 @@ mod tests {
             .expect("runCmd should map for Claude");
 
         assert_eq!(call.name, "Bash");
+    }
+
+    #[test]
+    fn map_grok_write_file_uses_current_declared_write_tool() {
+        let profiles = ToolProfiles::new();
+        let declared = DeclaredTools::from_names([
+            "read_file",
+            "write",
+            "search_replace",
+            "run_terminal_command",
+        ]);
+
+        let mut args = HashMap::new();
+        args.insert("path".to_string(), string_arg("greeting.txt"));
+        args.insert("text".to_string(), string_arg("Hello from launcher test"));
+
+        let call = profiles
+            .map_tool_call_for_declared(
+                AgentSoftware::Grok,
+                "writeFile",
+                &args,
+                Some("grok-write-1"),
+                &declared,
+            )
+            .expect("writeFile should map for Grok");
+
+        assert_eq!(call.id, "grok-write-1");
+        assert_eq!(call.name, "write");
+        assert_eq!(call.args.get("filePath"), Some(&string_arg("greeting.txt")));
+        assert_eq!(
+            call.args.get("content"),
+            Some(&string_arg("Hello from launcher test"))
+        );
+    }
+
+    #[test]
+    fn map_grok_run_cmd_uses_current_terminal_tool() {
+        let profiles = ToolProfiles::new();
+        let declared = DeclaredTools::from_names(["run_terminal_command"]);
+
+        let mut args = HashMap::new();
+        args.insert("cmd".to_string(), string_arg("printf hello"));
+
+        let call = profiles
+            .map_tool_call_for_declared(
+                AgentSoftware::Grok,
+                "runCmd",
+                &args,
+                Some("grok-shell-1"),
+                &declared,
+            )
+            .expect("runCmd should map for Grok");
+
+        assert_eq!(call.id, "grok-shell-1");
+        assert_eq!(call.name, "run_terminal_command");
+        assert_eq!(call.args.get("command"), Some(&string_arg("printf hello")));
     }
 
     #[test]

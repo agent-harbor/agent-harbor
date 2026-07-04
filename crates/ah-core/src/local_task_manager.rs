@@ -2289,6 +2289,12 @@ impl GenericLocalTaskManager {
                         ah_rest_api_contract::types::SessionEvent::AntiHaltingResumeConfirmed(
                             _,
                         ) => "AntiHaltingResumeConfirmed".to_string(),
+                        ah_rest_api_contract::types::SessionEvent::SessionLeadershipMigrated(_) => {
+                            "SessionLeadershipMigrated".to_string()
+                        }
+                        ah_rest_api_contract::types::SessionEvent::AgentQuestion(_) => {
+                            "AgentQuestion".to_string()
+                        }
                     };
                     tracing::trace!(
                         "Received session event from recorder for session {}: {}",
@@ -3552,6 +3558,10 @@ fn convert_api_session_event(
             response_summary: String::from_utf8_lossy(&event.response_summary).to_string(),
             has_tool_calls: event.has_tool_calls,
             usage: event.usage.as_ref().map(crate::task_manager::TokenUsage::from).map(Box::new),
+            serving_credential_account: event
+                .serving_credential_account
+                .as_ref()
+                .map(|a| String::from_utf8_lossy(a).to_string()),
             is_session_tied: event.is_session_tied,
             ts: datetime_ts,
         }),
@@ -3582,7 +3592,9 @@ fn convert_api_session_event(
         | ApiSessionEvent::ProxyCredentialRotated(_)
         | ApiSessionEvent::ProxyRateLimitAbsorbed(_)
         | ApiSessionEvent::DispatcherRestarted(_)
-        | ApiSessionEvent::AntiHaltingResumeConfirmed(_) => None,
+        | ApiSessionEvent::AntiHaltingResumeConfirmed(_)
+        | ApiSessionEvent::SessionLeadershipMigrated(_)
+        | ApiSessionEvent::AgentQuestion(_) => None,
     }
 }
 

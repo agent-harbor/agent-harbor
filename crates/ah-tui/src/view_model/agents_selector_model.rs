@@ -4974,7 +4974,7 @@ impl ViewModel {
     }
 
     /// Select the best available agent from the catalog based on priority:
-    /// Claude > Codex > OpenCode > anything else.
+    /// Claude > Codex > OpenCode > Grok Build > anything else.
     ///
     /// Returns the first (latest/highest-priority) model entry for the
     /// highest-priority agent software that is present in the catalog.
@@ -4987,6 +4987,7 @@ impl ViewModel {
             AgentSoftware::Claude,
             AgentSoftware::Codex,
             AgentSoftware::Opencode,
+            AgentSoftware::Grok,
         ];
 
         for &software in PRIORITY {

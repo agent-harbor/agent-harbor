@@ -23,6 +23,7 @@
 use ah_agents::claude_code::ClaudeCodeSessionWriter;
 use ah_agents::codex_session::CodexSessionWriter;
 use ah_agents::goose::GooseSessionWriter;
+use ah_agents::grok_session::{GrokSessionWriter, validate_grok_session_structure};
 use ah_agents::opencode_session::OpenCodeSessionWriter;
 use ah_core::AgentSessionWriter;
 use ah_core::observed_events::{
@@ -284,7 +285,7 @@ fn create_claude_style_timeline() -> ObservedEventTimeline {
 /// Verify that all session writers handle timelines containing every
 /// ObservedEventKind variant without panicking or producing invalid output.
 ///
-/// For each writer (Claude Code, Codex, OpenCode, Goose):
+/// For each writer (Claude Code, Codex, OpenCode, Goose, Grok):
 /// 1. Call generate_session_file with the full taxonomy timeline
 /// 2. Assert it succeeds (no panic/error)
 /// 3. Assert the generated content is non-empty (or at least valid)
@@ -431,7 +432,96 @@ fn session_writer_handles_new_event_types() {
         assert!(content.verify_checksum());
     }
 
-    tracing::info!("All four session writers handled the full event taxonomy successfully");
+    // ---- Grok ----
+    {
+        let writer = GrokSessionWriter::new();
+        let content = writer
+            .generate_session_file(&timeline, timeline.len(), &timeline.session)
+            .expect("GrokSessionWriter should handle all event types");
+
+        let content_str = content.as_str().expect("Should be valid UTF-8");
+        tracing::info!(
+            "Grok: {} bytes, {} lines",
+            content.len(),
+            content_str.lines().count()
+        );
+
+        let entries =
+            GrokSessionWriter::parse_jsonl(&content.bytes).expect("Grok output should be JSONL");
+        validate_grok_session_structure(&entries)
+            .expect("Grok output should be structurally valid");
+        assert!(
+            entries.iter().any(|entry| entry.entry_type == "reasoning"),
+            "Grok should preserve thinking events as reasoning entries"
+        );
+        assert!(content.verify_checksum());
+    }
+
+    tracing::info!("All five session writers handled the full event taxonomy successfully");
+}
+
+/// M20 verification: Grok session writer output parses back as a structurally
+/// valid Grok `chat_history.jsonl` file with correlated tool calls/results.
+#[test]
+fn session_format_roundtrip_grok() {
+    init_tracing();
+
+    let mut timeline = create_claude_style_timeline();
+    timeline.agent_type = AgentType::Grok;
+    timeline.session = timeline
+        .session
+        .clone()
+        .with_agent_version("grok-0.2.73")
+        .with_model("grok-composer-2.5-fast")
+        .with_provider("xai");
+
+    let writer = GrokSessionWriter::new();
+    let content = writer
+        .generate_session_file(&timeline, timeline.len(), &timeline.session)
+        .expect("Grok writer should generate chat_history.jsonl");
+    assert!(!content.is_empty(), "Grok session file should not be empty");
+    assert_eq!(
+        content.mime_type, "application/x-jsonlines",
+        "Grok writer should emit JSONL chat history content"
+    );
+
+    let entries = GrokSessionWriter::parse_jsonl(&content.bytes).expect("Grok JSONL should parse");
+    validate_grok_session_structure(&entries).expect("Grok JSONL should be structurally valid");
+
+    assert_eq!(
+        entries.first().map(|entry| entry.entry_type.as_str()),
+        Some("system"),
+        "Grok chat history must start with the system prompt"
+    );
+    assert!(
+        entries.iter().any(|entry| entry.entry_type == "user"),
+        "Grok chat history should preserve user prompts"
+    );
+    assert!(
+        entries
+            .iter()
+            .any(|entry| entry.entry_type == "assistant" && entry.content.is_some()),
+        "Grok chat history should preserve assistant text"
+    );
+
+    let tool_call_ids: Vec<_> = entries
+        .iter()
+        .filter_map(|entry| entry.tool_calls.as_ref())
+        .flatten()
+        .map(|call| call.id.as_str())
+        .collect();
+    assert!(
+        !tool_call_ids.is_empty(),
+        "Grok chat history should contain assistant tool calls"
+    );
+    for tool_call_id in tool_call_ids {
+        assert!(
+            entries.iter().any(|entry| entry.tool_call_id.as_deref() == Some(tool_call_id)),
+            "Grok tool call {tool_call_id} should have a matching tool_result"
+        );
+    }
+
+    assert!(content.verify_checksum());
 }
 
 // ============================================================================
@@ -571,6 +661,40 @@ fn cross_client_session_conversion() {
         codex_content.len(),
         opencode_content.len(),
         goose_content.len()
+    );
+
+    // ---- Generate as Grok ----
+    let grok_writer = GrokSessionWriter::new();
+    let grok_content = grok_writer
+        .generate_session_file(&timeline, timeline.len(), &timeline.session)
+        .expect("Grok writer should succeed");
+
+    let grok_str = grok_content.as_str().expect("Grok content should be UTF-8");
+    assert!(!grok_content.is_empty(), "Grok output should not be empty");
+
+    let grok_entries =
+        GrokSessionWriter::parse_jsonl(&grok_content.bytes).expect("Grok JSONL should parse");
+    validate_grok_session_structure(&grok_entries).expect("Grok JSONL should be valid");
+    assert!(
+        grok_str.contains("Read"),
+        "Grok output should contain Read tool name"
+    );
+    assert!(
+        grok_str.contains("Write"),
+        "Grok output should contain Write tool name"
+    );
+    assert!(
+        grok_str.contains("Bash"),
+        "Grok output should preserve Bash tool name from cross-client timeline"
+    );
+    assert!(
+        grok_str.contains("I fixed the bug"),
+        "Grok output should contain final agent message"
+    );
+
+    tracing::info!(
+        "Grok cross-client conversion complete: {} bytes",
+        grok_content.len()
     );
 }
 
@@ -939,6 +1063,23 @@ fn new_event_types_only_produce_valid_output() {
     assert!(
         goose_result.is_ok(),
         "Goose writer should not error on new-only events"
+    );
+
+    // Grok: should succeed and preserve user messages while skipping metadata-only variants
+    let grok_writer = GrokSessionWriter::new();
+    let grok_result =
+        grok_writer.generate_session_file(&timeline, timeline.len(), &timeline.session);
+    assert!(
+        grok_result.is_ok(),
+        "Grok writer should not error on new-only events"
+    );
+    let grok_content = grok_result.unwrap();
+    let grok_entries =
+        GrokSessionWriter::parse_jsonl(&grok_content.bytes).expect("Grok new-only JSONL parses");
+    validate_grok_session_structure(&grok_entries).expect("Grok new-only JSONL is valid");
+    assert!(
+        grok_entries.iter().any(|entry| entry.entry_type == "user"),
+        "Grok should preserve UserMessage entries"
     );
 
     tracing::info!("All writers handle new-event-types-only timelines gracefully");

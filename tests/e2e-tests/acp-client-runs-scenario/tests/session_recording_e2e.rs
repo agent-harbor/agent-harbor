@@ -218,6 +218,7 @@ async fn create_task_with_scenario(
         delivery: None,
         output: OutputConfig::default(),
         task_executor: None,
+        manager: None,
         labels: Default::default(),
         webhooks: vec![],
         fleet: None,

@@ -21,6 +21,7 @@ We'll aim to collect the following information for all agent types supported by 
 - OpenHands
 - Amp
 - Groq Code CLI
+- Grok Build CLI
 
 # <Agent Tool> — Integration Notes
 

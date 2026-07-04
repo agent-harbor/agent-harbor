@@ -10,8 +10,9 @@
 //! URL, optionally route known inference endpoints to a deterministic custom
 //! backend, and stream the upstream response back to the client. Unknown and
 //! non-LLM provider traffic is forwarded to the original upstream route.
-//! CONNECT proxying and streaming request bodies are intentionally left for
-//! follow-up work.
+//! The listener also accepts HTTP CONNECT before the TLS handshake, which lets
+//! statically linked agents that honor `HTTPS_PROXY` use the same capture path
+//! when `LD_PRELOAD`/`DYLD_INSERT_LIBRARIES` cannot interpose `connect(2)`.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -32,7 +33,7 @@ use http::{HeaderName, HeaderValue};
 use rcgen::{BasicConstraints, CertificateParams, DistinguishedName, DnType, IsCa, KeyPair};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
-    net::TcpListener,
+    net::{TcpListener, TcpStream},
     sync::broadcast,
 };
 use tokio_rustls::{
@@ -90,6 +91,9 @@ pub struct TlsMitmConfig {
     pub routes: HashMap<String, MitmRoute>,
     /// Optional CA PEM trusted only by the MITM's upstream HTTP client.
     pub upstream_ca_cert_path: Option<PathBuf>,
+    /// Whether the listener advertises HTTP/2 via ALPN. Disable this for clients
+    /// whose CONNECT+HTTP/2 streaming behavior is known to wedge the raw MITM.
+    pub enable_http2: bool,
     /// Optional in-process metadata sink, used by focused integration tests.
     pub capture_tx: Option<broadcast::Sender<MitmCapture>>,
     /// Optional Agent Harbor event sink. When set, the MITM emits semantic
@@ -237,10 +241,16 @@ impl TlsMitmProxy {
                     PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(server_cert.key_der)),
                 )
                 .context("build MITM TLS server config")?;
-        // Advertise both protocols. Some provider clients, especially modern
-        // Node and Rust stacks, request h2 explicitly and will fail the TLS
-        // handshake if the MITM endpoint does not negotiate it.
-        tls_config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+        // Advertise both protocols by default. Some provider clients, especially
+        // modern Node and Rust stacks, request h2 explicitly and will fail the TLS
+        // handshake if the MITM endpoint does not negotiate it. The launcher can
+        // opt specific agents down to HTTP/1.1-only when their h2 streaming path
+        // does not complete cleanly through the raw MITM.
+        tls_config.alpn_protocols = if config.enable_http2 {
+            vec![b"h2".to_vec(), b"http/1.1".to_vec()]
+        } else {
+            vec![b"http/1.1".to_vec()]
+        };
 
         let http_client = build_upstream_client(config.upstream_ca_cert_path.as_deref())?;
         let plaintext_recorder = match config.plaintext_dir {
@@ -300,27 +310,8 @@ impl TlsMitmProxy {
             };
 
             let connection_task = async move {
-                match acceptor.accept(stream).await {
-                    Ok(mut tls_stream) => {
-                        let alpn_protocol =
-                            tls_stream.get_ref().1.alpn_protocol().map(<[u8]>::to_vec);
-                        if let Err(error) = handle_tls_connection(
-                            &mut tls_stream,
-                            alpn_protocol.as_deref(),
-                            context,
-                        )
-                        .await
-                        {
-                            tracing::warn!(%peer_addr, %error, "raw TLS MITM connection failed");
-                            if alpn_protocol.as_deref() != Some(b"h2") {
-                                let _ =
-                                    write_error_response(&mut tls_stream, 502, "Bad Gateway").await;
-                            }
-                        }
-                    }
-                    Err(error) => {
-                        tracing::warn!(%peer_addr, %error, "raw TLS MITM handshake failed");
-                    }
+                if let Err(error) = handle_tcp_mitm_connection(stream, acceptor, context).await {
+                    tracing::warn!(%peer_addr, %error, "raw TLS MITM connection failed");
                 }
             };
 
@@ -334,6 +325,90 @@ impl TlsMitmProxy {
             }
         }
     }
+}
+
+async fn handle_tcp_mitm_connection(
+    stream: TcpStream,
+    acceptor: TlsAcceptor,
+    context: MitmProxyContext,
+) -> Result<()> {
+    let mut prefix = [0_u8; 8];
+    let read = stream.peek(&mut prefix).await.context("peek MITM connection")?;
+    if prefix[..read].starts_with(b"CONNECT ") {
+        return handle_connect_proxy_connection(stream, acceptor, context).await;
+    }
+
+    handle_raw_tls_connection(stream, acceptor, context).await
+}
+
+async fn handle_connect_proxy_connection(
+    mut stream: TcpStream,
+    acceptor: TlsAcceptor,
+    context: MitmProxyContext,
+) -> Result<()> {
+    let request = read_http11_request(&mut stream).await.context("read CONNECT request")?;
+    if !request.method.eq_ignore_ascii_case("CONNECT") {
+        bail!("expected CONNECT request, got {}", request.method);
+    }
+
+    let host = connect_authority_host(&request.target)
+        .ok_or_else(|| anyhow!("CONNECT target is not host:port: {}", request.target))?;
+    if !context.routes.contains_key(&host) {
+        bail!("no MITM route configured for CONNECT host {}", host);
+    }
+
+    stream
+        .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+        .await
+        .context("write CONNECT response")?;
+    handle_raw_tls_connection(stream, acceptor, context).await
+}
+
+async fn handle_raw_tls_connection<S>(
+    stream: S,
+    acceptor: TlsAcceptor,
+    context: MitmProxyContext,
+) -> Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let mut tls_stream = acceptor.accept(stream).await.context("accept MITM TLS")?;
+    let alpn_protocol = tls_stream.get_ref().1.alpn_protocol().map(<[u8]>::to_vec);
+    if let Err(error) =
+        handle_tls_connection(&mut tls_stream, alpn_protocol.as_deref(), context).await
+    {
+        if alpn_protocol.as_deref() != Some(b"h2") {
+            let _ = write_error_response(&mut tls_stream, 502, "Bad Gateway").await;
+        }
+        return Err(error);
+    }
+    Ok(())
+}
+
+fn connect_authority_host(target: &str) -> Option<String> {
+    let authority = target.trim();
+    if authority.is_empty() {
+        return None;
+    }
+
+    if let Some(rest) = authority.strip_prefix('[') {
+        let (host, tail) = rest.split_once(']')?;
+        let port = tail.strip_prefix(':')?;
+        if host.is_empty() || port.is_empty() {
+            return None;
+        }
+        return Some(normalize_authority_host(host));
+    }
+
+    let (host, port) = authority.rsplit_once(':')?;
+    if host.is_empty() || port.is_empty() || host.contains(':') {
+        return None;
+    }
+    Some(normalize_authority_host(host))
+}
+
+fn normalize_authority_host(host: &str) -> String {
+    host.trim().trim_end_matches('.').to_ascii_lowercase()
 }
 
 /// Generate a process/test-scoped local CA.
@@ -519,6 +594,7 @@ where
         &headers,
         response,
         plaintext_response_body.as_mut(),
+        inference_endpoint && response_is_event_stream(&headers),
         rehydrator_for(&context, inference_endpoint),
         &context,
         &origin_host,
@@ -708,6 +784,7 @@ async fn handle_h2_request(
         &mut send_stream,
         response,
         plaintext_response_body.as_mut(),
+        inference_endpoint && response_is_event_stream(&headers),
         rehydrator_for(&context, inference_endpoint),
         &context,
         &origin_host,
@@ -1406,11 +1483,13 @@ fn is_known_llm_inference_endpoint(origin_host: &str, method: &str, target: &str
         .map(|url| url.path().to_string())
         .unwrap_or_else(|| target.split('?').next().unwrap_or(target).to_string());
     let host = normalize_host(origin_host);
+    let grok_inference_host = matches!(host.as_str(), "cli-chat-proxy.grok.com" | "api.x.ai");
 
     if method.eq_ignore_ascii_case("GET") {
         return matches!(path.as_str(), "/v1/responses")
             || path.starts_with("/v1/responses/") && path.ends_with("/events")
-            || host == "chatgpt.com" && path.contains("/backend-api/codex/responses");
+            || host == "chatgpt.com" && path.contains("/backend-api/codex/responses")
+            || grok_inference_host && grok_responses_event_path(&path);
     }
 
     if !method.eq_ignore_ascii_case("POST") {
@@ -1426,6 +1505,9 @@ fn is_known_llm_inference_endpoint(origin_host: &str, method: &str, target: &str
     ) {
         return true;
     }
+    if grok_inference_host && grok_openai_compatible_inference_path(&path) {
+        return true;
+    }
     if host == "chatgpt.com" && path.contains("/backend-api/codex/responses") {
         return true;
     }
@@ -1438,6 +1520,29 @@ fn is_known_llm_inference_endpoint(origin_host: &str, method: &str, target: &str
             || path.contains("RunSSE");
     }
     false
+}
+
+fn grok_openai_compatible_inference_path(path: &str) -> bool {
+    matches!(
+        path,
+        "/responses"
+            | "/chat/completions"
+            | "/completions"
+            | "/api/responses"
+            | "/api/chat/completions"
+            | "/api/v1/responses"
+            | "/api/v1/chat/completions"
+            | "/rpc/responses"
+            | "/rpc/chat/completions"
+            | "/v1/cli-chat-proxy/responses"
+            | "/v1/cli-chat-proxy/chat/completions"
+    )
+}
+
+fn grok_responses_event_path(path: &str) -> bool {
+    path.starts_with("/responses/") && path.ends_with("/events")
+        || path.starts_with("/api/v1/responses/") && path.ends_with("/events")
+        || path.starts_with("/rpc/responses/") && path.ends_with("/events")
 }
 
 fn origin_form_target(target: &str) -> String {
@@ -1527,6 +1632,13 @@ fn should_forward_response_header(name: &str) -> bool {
     )
 }
 
+fn response_is_event_stream(headers: &reqwest::header::HeaderMap) -> bool {
+    headers
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.to_ascii_lowercase().contains("text/event-stream"))
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn write_http11_upstream_response_stream<W>(
     writer: &mut W,
@@ -1534,6 +1646,7 @@ async fn write_http11_upstream_response_stream<W>(
     headers: &reqwest::header::HeaderMap,
     response: reqwest::Response,
     mut plaintext_body: Option<&mut tokio::fs::File>,
+    terminate_on_sse_terminal: bool,
     rehydrator: Option<&ResponseRehydrator>,
     context: &MitmProxyContext,
     session_id: &str,
@@ -1566,6 +1679,7 @@ where
     let mut response_summary = Vec::new();
     let mut upstream_stream = response.bytes_stream();
     let mut stream_rehydrate = rehydrator.filter(|r| !r.is_noop()).map(|r| r.stream());
+    let mut terminal_detector = terminate_on_sse_terminal.then(SseTerminalDetector::default);
     while let Some(chunk) = upstream_stream.next().await {
         let chunk = chunk.context("read upstream response chunk")?;
         response_body_bytes += chunk.len();
@@ -1583,6 +1697,9 @@ where
             writer.write_all(&outbound).await?;
             writer.write_all(b"\r\n").await?;
             writer.flush().await?;
+        }
+        if terminal_detector.as_mut().is_some_and(|detector| detector.observe(&chunk)) {
+            break;
         }
     }
     if let Some(state) = stream_rehydrate {
@@ -1604,6 +1721,7 @@ async fn send_h2_upstream_response_stream(
     send_stream: &mut h2::SendStream<Bytes>,
     response: reqwest::Response,
     mut plaintext_body: Option<&mut tokio::fs::File>,
+    terminate_on_sse_terminal: bool,
     rehydrator: Option<&ResponseRehydrator>,
     context: &MitmProxyContext,
     session_id: &str,
@@ -1612,6 +1730,7 @@ async fn send_h2_upstream_response_stream(
     let mut response_summary = Vec::new();
     let mut upstream_stream = response.bytes_stream();
     let mut stream_rehydrate = rehydrator.filter(|r| !r.is_noop()).map(|r| r.stream());
+    let mut terminal_detector = terminate_on_sse_terminal.then(SseTerminalDetector::default);
     while let Some(chunk) = upstream_stream.next().await {
         let chunk = chunk.context("read upstream response chunk")?;
         response_body_bytes += chunk.len();
@@ -1626,6 +1745,9 @@ async fn send_h2_upstream_response_stream(
         };
         if !outbound.is_empty() {
             send_h2_data(send_stream, Bytes::from(outbound), false).await?;
+        }
+        if terminal_detector.as_mut().is_some_and(|detector| detector.observe(&chunk)) {
+            break;
         }
     }
     if let Some(state) = stream_rehydrate {
@@ -1841,6 +1963,33 @@ fn append_response_summary(summary: &mut Vec<u8>, chunk: &[u8]) {
     }
 }
 
+#[derive(Default)]
+struct SseTerminalDetector {
+    tail: Vec<u8>,
+}
+
+impl SseTerminalDetector {
+    fn observe(&mut self, chunk: &[u8]) -> bool {
+        self.tail.extend_from_slice(chunk);
+        const MAX_TERMINAL_SCAN_BYTES: usize = 8 * 1024;
+        if self.tail.len() > MAX_TERMINAL_SCAN_BYTES {
+            let extra = self.tail.len() - MAX_TERMINAL_SCAN_BYTES;
+            self.tail.drain(..extra);
+        }
+
+        std::str::from_utf8(&self.tail).ok().is_some_and(sse_text_has_terminal_event)
+    }
+}
+
+fn sse_text_has_terminal_event(text: &str) -> bool {
+    text.lines().any(|line| {
+        let line = line.trim_end_matches('\r');
+        line.strip_prefix("data:")
+            .map(str::trim)
+            .is_some_and(|data| data == "[DONE]" || data.contains(r#""type":"message_stop""#))
+    })
+}
+
 async fn write_error_response<W>(writer: &mut W, status: u16, reason: &str) -> Result<()>
 where
     W: AsyncWrite + Unpin,
@@ -1988,6 +2137,10 @@ fn llm_api_call_data(
         latency_ms: capture.timing.latency_ms,
         credential_wait_ms: capture.timing.credential_wait_ms,
         rate_limit_wait_ms: capture.timing.rate_limit_wait_ms,
+        // The raw-TLS MITM path does not resolve the proxy's active credential
+        // account (that state lives on the session/auto-switch path), so this
+        // capture leaves it unattributed (PM1).
+        serving_credential_account: Vec::new(),
     }
 }
 
@@ -2328,13 +2481,18 @@ fn emit_mitm_events(
         }
     }
 
-    for event in expected_events_from_response(response_body, session_id, &capture.path) {
-        if let Ok(tool_use_id) = event.tool_use_id_str() {
-            if let Ok(mut tools) = expected_tools.lock() {
-                tools.insert(tool_use_id.to_string(), event.clone());
+    let suppress_expected_events = request_json
+        .as_ref()
+        .is_some_and(|request| is_grok_responses_session_title_request(request, &capture.path));
+    if !suppress_expected_events {
+        for event in expected_events_from_response(response_body, session_id, &capture.path) {
+            if let Ok(tool_use_id) = event.tool_use_id_str() {
+                if let Ok(mut tools) = expected_tools.lock() {
+                    tools.insert(tool_use_id.to_string(), event.clone());
+                }
             }
+            let _ = tx.send(ExpectedEventRequest::Event(event));
         }
-        let _ = tx.send(ExpectedEventRequest::Event(event));
     }
 
     if should_emit_llm_api_call(capture, request_body) {
@@ -2344,6 +2502,35 @@ fn emit_mitm_events(
             response_body,
         )));
     }
+}
+
+fn is_grok_responses_session_title_request(request: &serde_json::Value, path: &str) -> bool {
+    if !path.contains("/responses") {
+        return false;
+    }
+
+    let Some(model) = request.get("model").and_then(|value| value.as_str()) else {
+        return false;
+    };
+    if !model.to_ascii_lowercase().contains("grok") {
+        return false;
+    }
+
+    let Some(tool_choice) = request.get("tool_choice").and_then(|value| value.as_object()) else {
+        return false;
+    };
+    if tool_choice.get("type").and_then(|value| value.as_str()) != Some("function")
+        || tool_choice.get("name").and_then(|value| value.as_str()) != Some("session_title")
+    {
+        return false;
+    }
+
+    request.get("tools").and_then(|value| value.as_array()).is_some_and(|tools| {
+        tools.iter().any(|tool| {
+            tool.get("type").and_then(|value| value.as_str()) == Some("function")
+                && tool.get("name").and_then(|value| value.as_str()) == Some("session_title")
+        })
+    })
 }
 
 fn cursor_exec_tool_key(request_id: &str, exec_id: u32) -> String {
@@ -2986,6 +3173,58 @@ mod tests {
     }
 
     #[test]
+    fn connect_authority_host_extracts_route_host() {
+        assert_eq!(
+            connect_authority_host("api.x.ai:443").as_deref(),
+            Some("api.x.ai")
+        );
+        assert_eq!(
+            connect_authority_host(" CLI-CHAT-PROXY.GROK.COM:443 ").as_deref(),
+            Some("cli-chat-proxy.grok.com")
+        );
+        assert_eq!(
+            connect_authority_host("[2001:db8::1]:443").as_deref(),
+            Some("2001:db8::1")
+        );
+
+        assert_eq!(connect_authority_host("api.x.ai"), None);
+        assert_eq!(connect_authority_host("api.x.ai:"), None);
+        assert_eq!(connect_authority_host("2001:db8::1:443"), None);
+    }
+
+    #[test]
+    fn sse_terminal_detector_recognizes_split_done_marker() {
+        let mut detector = SseTerminalDetector::default();
+
+        assert!(!detector.observe(b"event: response.output_text.delta\n"));
+        assert!(
+            !detector
+                .observe(b"data: {\"type\":\"response.output_text.delta\",\"delta\":\"hi\"}\n\n")
+        );
+        assert!(!detector.observe(b"data: [DO"));
+        assert!(detector.observe(b"NE]\n\n"));
+    }
+
+    #[test]
+    fn sse_terminal_detector_waits_for_responses_done_marker() {
+        let mut detector = SseTerminalDetector::default();
+
+        assert!(!detector.observe(b"event: response.output_item.done\n"));
+        assert!(!detector.observe(
+            b"event: response.done\ndata: {\"type\":\"response.done\",\"response\":{}}\n\n"
+        ));
+        assert!(detector.observe(b"data: [DONE]\n\n"));
+    }
+
+    #[test]
+    fn sse_terminal_detector_recognizes_anthropic_message_stop_data() {
+        let mut detector = SseTerminalDetector::default();
+
+        assert!(!detector.observe(b"event: message_stop\n"));
+        assert!(detector.observe(b"data: {\"type\":\"message_stop\"}\n\n"));
+    }
+
+    #[test]
     fn llm_api_call_data_preserves_detailed_json_usage() {
         let request = br#"{"model":"test-model","messages":[{"role":"user","content":"hi"}]}"#;
         let response = br#"{
@@ -3073,6 +3312,44 @@ data: {"type":"response.completed","response":{"id":"resp_1","status":"completed
     }
 
     #[test]
+    fn llm_api_call_data_reads_grok_xai_responses_usage() {
+        let mut capture = test_capture();
+        capture.origin_host = "api.x.ai".to_string();
+        capture.upstream_url = "https://api.x.ai/v1/responses".to_string();
+        capture.path = "/v1/responses".to_string();
+        let request = br#"{
+            "model": "grok-build",
+            "input": [
+                {"role": "user", "content": "write a file"},
+                {"type": "function_call_output", "call_id": "grok-write-1", "output": "ok"}
+            ]
+        }"#;
+        let response = br#"{
+            "id": "resp_grok_usage",
+            "object": "response",
+            "model": "grok-build",
+            "output": [
+                {"type": "message", "content": [{"type": "output_text", "text": "done"}]}
+            ],
+            "usage": {
+                "prompt_tokens": 31,
+                "completion_tokens": 12,
+                "total_tokens": 43
+            }
+        }"#;
+
+        let data = llm_api_call_data(&capture, request, response);
+
+        assert_eq!(data.model_str().expect("model"), "grok-build");
+        assert_eq!(data.message_count, 2);
+        assert_eq!(data.input_tokens, 31);
+        assert_eq!(data.output_tokens, 12);
+        let usage: serde_json::Value =
+            serde_json::from_slice(&data.raw_usage_json).expect("raw usage json");
+        assert_eq!(usage["total_tokens"], 43);
+    }
+
+    #[test]
     fn inference_classifier_recognizes_codex_subscription_endpoint() {
         assert!(is_known_llm_inference_endpoint(
             "chatgpt.com",
@@ -3088,6 +3365,39 @@ data: {"type":"response.completed","response":{"id":"resp_1","status":"completed
             "chatgpt.com",
             "GET",
             "/backend-api/accounts/check"
+        ));
+    }
+
+    #[test]
+    fn inference_classifier_recognizes_grok_xai_endpoints() {
+        for (host, path) in [
+            ("cli-chat-proxy.grok.com", "/v1/chat/completions"),
+            ("cli-chat-proxy.grok.com", "/v1/responses"),
+            ("cli-chat-proxy.grok.com", "/responses"),
+            ("cli-chat-proxy.grok.com", "/rpc/chat/completions"),
+            ("api.x.ai", "/v1/chat/completions"),
+            ("api.x.ai", "/api/v1/responses"),
+        ] {
+            assert!(
+                is_known_llm_inference_endpoint(host, "POST", path),
+                "{host} {path} should be classified as Grok/xAI inference"
+            );
+        }
+
+        assert!(is_known_llm_inference_endpoint(
+            "api.x.ai",
+            "GET",
+            "/responses/resp_123/events"
+        ));
+        assert!(!is_known_llm_inference_endpoint(
+            "auth.x.ai",
+            "POST",
+            "/oauth/token"
+        ));
+        assert!(!is_known_llm_inference_endpoint(
+            "cli-chat-proxy.grok.com",
+            "GET",
+            "/v1/models"
         ));
     }
 
@@ -3265,6 +3575,141 @@ data: [DONE]
             }
             other => panic!("expected ToolResult, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn emit_mitm_events_correlates_grok_responses_tool_result_by_call_id() {
+        let (tx, mut rx) = broadcast::channel(8);
+        let expected_tools = Arc::new(Mutex::new(HashMap::new()));
+        let completed_tools = Arc::new(Mutex::new(HashSet::new()));
+        let mut capture = test_capture();
+        capture.origin_host = "cli-chat-proxy.grok.com".to_string();
+        capture.upstream_url = "https://cli-chat-proxy.grok.com/v1/responses".to_string();
+        capture.path = "/v1/responses".to_string();
+        let request =
+            br#"{"model":"grok-build","input":[{"role":"user","content":"write strings"}]}"#;
+        let response = br#"{
+            "id": "resp_grok_tool",
+            "object": "response",
+            "model": "grok-build",
+            "output": [
+                {
+                    "type": "function_call",
+                    "call_id": "grok-write-strings",
+                    "name": "write",
+                    "arguments": "{\"path\":\"src/strings.rs\"}"
+                }
+            ],
+            "usage": {"input_tokens": 10, "output_tokens": 4, "total_tokens": 14}
+        }"#;
+
+        emit_mitm_events(
+            &tx,
+            &expected_tools,
+            &completed_tools,
+            &capture,
+            request,
+            response,
+        );
+
+        match rx.try_recv().expect("expected event") {
+            ExpectedEventRequest::Event(data) => {
+                assert_eq!(data.tool_name_str().expect("tool name"), "write");
+                assert_eq!(
+                    data.tool_use_id_str().expect("tool id"),
+                    "grok-write-strings"
+                );
+                assert!(data.may_modify_fs);
+            }
+            other => panic!("expected Event, got {other:?}"),
+        }
+        let _ = rx.try_recv().expect("llm api call event");
+
+        let tool_result_request = br#"{
+            "model": "grok-build",
+            "input": [
+                {
+                    "type": "function_call_output",
+                    "call_id": "grok-write-strings",
+                    "output": "File written"
+                }
+            ]
+        }"#;
+        emit_mitm_events(
+            &tx,
+            &expected_tools,
+            &completed_tools,
+            &capture,
+            tool_result_request,
+            br#"{"output":[]}"#,
+        );
+
+        match rx.try_recv().expect("tool result event") {
+            ExpectedEventRequest::ToolResult(data) => {
+                assert_eq!(data.tool_name_str().expect("tool name"), "write");
+                assert_eq!(
+                    data.tool_use_id_str().expect("tool id"),
+                    "grok-write-strings"
+                );
+                assert!(data.may_modify_fs);
+            }
+            other => panic!("expected ToolResult, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn emit_mitm_events_suppresses_grok_session_title_expected_event() {
+        let (tx, mut rx) = broadcast::channel(8);
+        let expected_tools = Arc::new(Mutex::new(HashMap::new()));
+        let completed_tools = Arc::new(Mutex::new(HashSet::new()));
+        let mut capture = test_capture();
+        capture.origin_host = "api.x.ai".to_string();
+        capture.upstream_url = "https://api.x.ai/v1/responses".to_string();
+        capture.path = "/v1/responses".to_string();
+        let request = br#"{
+            "model": "grok-build",
+            "stream": true,
+            "tool_choice": {"type": "function", "name": "session_title"},
+            "tools": [
+                {"type": "function", "name": "session_title", "parameters": {"type": "object"}}
+            ],
+            "input": [
+                {"type": "message", "role": "user", "content": "title this session"}
+            ]
+        }"#;
+        let response = br#"event: response.output_item.done
+data: {"type":"response.output_item.done","response_id":"resp_title","output_index":0,"item":{"type":"function_call","id":"fc_title","call_id":"call_title","name":"session_title","arguments":"{\"session_title\":\"Test session\"}","status":"completed"}}
+
+event: response.completed
+data: {"type":"response.completed","response":{"id":"resp_title","object":"response","status":"completed","output":[{"type":"function_call","id":"fc_title","call_id":"call_title","name":"session_title","arguments":"{\"session_title\":\"Test session\"}","status":"completed"}],"usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2}}}
+
+data: [DONE]
+"#;
+
+        emit_mitm_events(
+            &tx,
+            &expected_tools,
+            &completed_tools,
+            &capture,
+            request,
+            response,
+        );
+
+        match rx.try_recv().expect("llm api call event") {
+            ExpectedEventRequest::LlmApiCall(data) => {
+                assert_eq!(data.session_id_str().expect("session id"), "api.x.ai");
+                assert_eq!(data.model_str().expect("model"), "grok-build");
+            }
+            other => panic!("session_title should only emit LlmApiCall, got {other:?}"),
+        }
+        assert!(
+            rx.try_recv().is_err(),
+            "session_title utility must not register a pending expected tool event"
+        );
+        assert!(
+            expected_tools.lock().expect("expected tools").is_empty(),
+            "session_title utility must not be available for later tool-result correlation"
+        );
     }
 
     fn test_proto_key(out: &mut Vec<u8>, field: u32, wire_type: u8) {

@@ -1088,6 +1088,28 @@ mod unit_tests {
         assert!(write_event.may_modify_fs, "write_file should modify fs");
     }
 
+    /// Documents Grok native tool names for expected-event extraction (M11).
+    #[test]
+    fn test_grok_expected_event_tool_names() {
+        let read_event = ExpectedEvent::new(
+            "call_grok_read1".to_string(),
+            0,
+            "Read".to_string(),
+            json!({"path": "src/main.rs"}),
+            ApiFormat::OpenAi,
+        );
+        assert!(!read_event.may_modify_fs, "Grok Read should not modify fs");
+
+        let shell_event = ExpectedEvent::new(
+            "call_grok_shell1".to_string(),
+            1,
+            "Shell".to_string(),
+            json!({"command": "cargo test", "description": "Run tests"}),
+            ApiFormat::OpenAi,
+        );
+        assert!(shell_event.may_modify_fs, "Grok Shell may modify fs");
+    }
+
     /// Test expected event scenarios exist.
     #[test]
     fn test_expected_event_scenarios_exist() {

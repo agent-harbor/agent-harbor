@@ -139,6 +139,44 @@ mod session_event_json {
         value.map(value_to_json_bytes).transpose().map_err(serde::de::Error::custom)
     }
 
+    /// Serialize a JSON-array byte string as the array itself (always an array,
+    /// never a string). Unlike [`serialize_json_bytes`], this is dedicated to a
+    /// field whose bytes are *always* a JSON array, so an EMPTY array
+    /// round-trips as `[]` rather than being ambiguously read back as an empty
+    /// byte string.
+    pub fn serialize_json_array<S>(bytes: &[u8], serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let value: Value =
+            serde_json::from_slice(bytes).unwrap_or_else(|_| Value::Array(Vec::new()));
+        let array = match value {
+            Value::Array(_) => value,
+            _ => Value::Array(Vec::new()),
+        };
+        array.serialize(serializer)
+    }
+
+    /// Deserialize a JSON array into its canonical JSON-array byte string. The
+    /// counterpart of [`serialize_json_array`]; a missing/empty array yields the
+    /// canonical `[]` bytes so the SSZ payload is stable under round-trip.
+    pub fn deserialize_json_array<'de, D>(deserializer: D) -> Result<Vec<u8>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let value = Value::deserialize(deserializer)?;
+        let array = match value {
+            Value::Array(items) => Value::Array(items),
+            Value::Null => Value::Array(Vec::new()),
+            other => {
+                return Err(serde::de::Error::custom(format!(
+                    "expected a JSON array of options, got {other}"
+                )));
+            }
+        };
+        serde_json::to_vec(&array).map_err(serde::de::Error::custom)
+    }
+
     pub fn serialize_utf8_vec<S>(items: &[Vec<u8>], serializer: S) -> Result<S::Ok, S::Error>
     where
         S: Serializer,
@@ -1007,6 +1045,23 @@ pub struct CreateTaskRequest {
         default
     )]
     pub task_executor: Option<TaskExecutorRequest>,
+    /// Per-task Manager Agent autonomy surface.
+    ///
+    /// Carries the `autoAnswer` set — the categories Agent Harbor may answer
+    /// automatically (via the Manager) instead of asking a human — the REST
+    /// surface of the `--auto-answer` knob. Omitting it (serde default) falls
+    /// through to the engine-derived default (`all` for agent-harbor /
+    /// manager-harness, `none` for native), applied server-side after the
+    /// execution engine is resolved.
+    ///
+    /// Example:
+    /// ```json
+    /// {
+    ///   "manager": { "autoAnswer": ["questions", "permissions"] }
+    /// }
+    /// ```
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub manager: Option<ManagerRequest>,
     #[serde(skip_serializing_if = "HashMap::is_empty", default)]
     pub labels: HashMap<String, String>,
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
@@ -2230,6 +2285,23 @@ pub struct SessionLlmRequestEvent {
     pub has_tool_calls: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub usage: Option<TokenUsage>,
+    /// The serving credentials-account name the proxy used for THIS request
+    /// (Platform-Analytics **PM1**). The proxy tracks the active account
+    /// internally (`active_credential_account` / `CredentialSwitchEvent`) and may
+    /// switch mid-session under throttling, so attribution of served tokens to a
+    /// subscription/credentials account MUST be per-request, not per-session.
+    /// UTF-8 encoded account name; `None` when the capture path did not record it
+    /// (legacy fixtures, non-proxy paths) — such requests are attributable only
+    /// globally, never to an account. Optional + `#[serde(default)]` so existing
+    /// JSON fixtures/SSZ payloads remain valid.
+    #[serde(
+        rename = "servingCredentialAccount",
+        default,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "session_event_json::serialize_option_utf8",
+        deserialize_with = "session_event_json::deserialize_option_utf8"
+    )]
+    pub serving_credential_account: Option<Vec<u8>>,
     #[serde(rename = "isSessionTied")]
     pub is_session_tied: bool,
     pub timestamp: u64,
@@ -2628,6 +2700,171 @@ pub struct SessionAntiHaltingResumeConfirmedEvent {
     pub timestamp: u64,
 }
 
+/// Session-leadership-migration event: the session's authoritative ("leader")
+/// execution was handed off from one executor to another (typically a different
+/// OS) via `ah agent command switch-os`.
+///
+/// Emitted by the server after it has provisioned the target-OS executor and
+/// retired the source lease (see
+/// `specs/Public/Session-Leadership-Migration.md` step 7). It records the
+/// source/target executors, the target OS, and the flushed-sequence
+/// high-water-mark the server held when it confirmed the switch — so the UI and
+/// analytics can show the handoff and the session graph stays coherent across
+/// the OS boundary.
+#[derive(
+    Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ssz_derive::Encode, ssz_derive::Decode,
+)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct SessionLeadershipMigratedEvent {
+    /// The source executor the session's leader ran on before the handoff.
+    /// UTF-8 encoded for SSZ compatibility. Empty when the source executor id
+    /// was not resolvable at handoff time.
+    #[serde(
+        rename = "sourceExecutor",
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub source_executor: Vec<u8>,
+    /// The target executor the fresh leader is provisioned/launched on. UTF-8
+    /// encoded for SSZ compatibility.
+    #[serde(
+        rename = "targetExecutor",
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub target_executor: Vec<u8>,
+    /// The target operating system for the new leader executor (`linux` /
+    /// `macos` / `windows`). UTF-8 encoded for SSZ compatibility.
+    #[serde(
+        rename = "targetOs",
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub target_os: Vec<u8>,
+    /// The flushed AHR sequence high-water-mark the server held when it
+    /// confirmed the switch (the server had the complete recorded history up to
+    /// this sequence before any handoff).
+    #[serde(rename = "flushedSeq")]
+    pub flushed_seq: u64,
+    /// Unix timestamp.
+    pub timestamp: u64,
+}
+
+/// The kind of a live blocking [`SessionEvent::AgentQuestion`], mirroring
+/// `QuestionKind` in `crates/ah-scenario-format/src/model.rs` so the contract
+/// timeline event and the scenario-format event agree on the taxonomy:
+///
+/// - `free_form` — a bare text prompt (no options);
+/// - `single_choice` — pick exactly one of `options`;
+/// - `multi_choice` — pick one or more of `options`;
+/// - `confirmation` — a yes/no approval.
+///
+/// See `specs/Public/Agent-Question-Automation.md` §"Synchronous Blocking
+/// Questions vs. Async Feedback Requests".
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    PartialEq,
+    Eq,
+    Serialize,
+    Deserialize,
+    ssz_derive::Encode,
+    ssz_derive::Decode,
+)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+#[ssz(enum_behaviour = "tag")]
+pub enum SessionAgentQuestionKind {
+    /// A bare free-form text prompt.
+    FreeForm,
+    /// Pick exactly one option.
+    SingleChoice,
+    /// Pick one or more options.
+    MultiChoice,
+    /// A yes/no approval.
+    Confirmation,
+}
+
+/// A single selectable option carried by a [`SessionAgentQuestionEvent`] for a
+/// choice-kind question, mirroring `QuestionOption` in
+/// `crates/ah-scenario-format/src/model.rs` (same field names / camelCase serde)
+/// so the contract event and the scenario-format event stay consistent.
+///
+/// This is the value-level shape the [`crate::SessionEvent::agent_question`]
+/// constructor takes; it is JSON-encoded into
+/// [`SessionAgentQuestionEvent::options_json`] for the SSZ wire.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct SessionAgentQuestionOption {
+    /// Optional stable id (used by Codex/ACP; else keyed by label).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    /// Human-readable label (required).
+    pub label: String,
+    /// Optional longer description.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// Optional example/artifact preview.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview: Option<String>,
+    /// Optional recommendation hint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recommended: Option<bool>,
+}
+
+/// Session-lifecycle event: the native/third-party agent is **blocked on a
+/// question** and the session has parked awaiting an answer.
+///
+/// This is the first-class contract signal for a synchronous, blocking
+/// `agentQuestion` — a category distinct from an async feedback request. It is
+/// emitted **alongside** [`SessionEvent::SessionAwaitingInput`] when the session
+/// parks on a question (see [`crate::SessionEvent::agent_question`]) and is
+/// released **only** by delivering an answer through `Session::deliver` (which
+/// emits `SessionResumed{deliverer}`). The inline human-answer card (WebUI/TUI)
+/// and the analytics key off this event; see
+/// `specs/Public/Agent-Question-Automation.md`.
+///
+/// The [`options`](Self::options) are stored as a JSON-encoded byte string (an
+/// array of `{ id?, label, description?, preview?, recommended? }` objects,
+/// mirroring the scenario-format `QuestionOption`) so the SSZ union stays a flat
+/// list of byte-string / scalar fields while the JSON surface round-trips the
+/// structured option list.
+#[derive(
+    Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ssz_derive::Encode, ssz_derive::Decode,
+)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct SessionAgentQuestionEvent {
+    /// The originating request that opened the wait — correlates with the
+    /// [`SessionAwaitingInputEvent::request`] emitted for the same park. UTF-8
+    /// encoded for SSZ compatibility.
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub request: Vec<u8>,
+    /// The kind of question the agent is blocked on.
+    pub kind: SessionAgentQuestionKind,
+    /// The question text shown to the user. UTF-8 encoded for SSZ compatibility.
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub prompt: Vec<u8>,
+    /// The selectable options (for choice kinds), JSON-encoded (an array of
+    /// option objects). An empty array for `free_form` / `confirmation`. The
+    /// JSON surface renders this as the array itself, not a string.
+    #[serde(
+        rename = "options",
+        serialize_with = "session_event_json::serialize_json_array",
+        deserialize_with = "session_event_json::deserialize_json_array"
+    )]
+    pub options_json: Vec<u8>,
+    /// Unix timestamp.
+    pub timestamp: u64,
+}
+
 #[derive(
     Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ssz_derive::Encode, ssz_derive::Decode,
 )]
@@ -2695,6 +2932,14 @@ pub enum SessionEvent {
     /// Objective: an anti-halting intervention resumed forward progress after a
     /// detected stall (Prevented-Halts source).
     AntiHaltingResumeConfirmed(SessionAntiHaltingResumeConfirmedEvent),
+    /// Session-leadership-migration: the session's leader execution was handed
+    /// off to a target-OS executor via `ah agent command switch-os`.
+    SessionLeadershipMigrated(SessionLeadershipMigratedEvent),
+    /// Session-lifecycle: the native/third-party agent parked on a **blocking
+    /// question** of a given kind, awaiting an answer delivered via
+    /// `Session::deliver`. Emitted alongside `SessionAwaitingInput`. See
+    /// `specs/Public/Agent-Question-Automation.md`.
+    AgentQuestion(SessionAgentQuestionEvent),
 }
 
 /// Text fragments that represent either the full diff or truncated head/tail sections.
@@ -2743,6 +2988,8 @@ impl SessionEvent {
             SessionEvent::ProxyRateLimitAbsorbed(event) => event.timestamp,
             SessionEvent::DispatcherRestarted(event) => event.timestamp,
             SessionEvent::AntiHaltingResumeConfirmed(event) => event.timestamp,
+            SessionEvent::SessionLeadershipMigrated(event) => event.timestamp,
+            SessionEvent::AgentQuestion(event) => event.timestamp,
         }
     }
 
@@ -3222,6 +3469,53 @@ impl SessionEvent {
         Self::AntiHaltingResumeConfirmed(SessionAntiHaltingResumeConfirmedEvent {
             intervention_id: intervention_id.into().into_bytes(),
             stall_type: stall_type.into().into_bytes(),
+            timestamp,
+        })
+    }
+
+    /// Create a `SessionLeadershipMigrated` event recording a `switch-os`
+    /// handoff (source/target executors, target OS, flushed high-water-mark).
+    /// See `specs/Public/Session-Leadership-Migration.md`.
+    pub fn session_leadership_migrated(
+        source_executor: impl Into<String>,
+        target_executor: impl Into<String>,
+        target_os: impl Into<String>,
+        flushed_seq: u64,
+        timestamp: u64,
+    ) -> Self {
+        Self::SessionLeadershipMigrated(SessionLeadershipMigratedEvent {
+            source_executor: source_executor.into().into_bytes(),
+            target_executor: target_executor.into().into_bytes(),
+            target_os: target_os.into().into_bytes(),
+            flushed_seq,
+            timestamp,
+        })
+    }
+
+    /// Create an `AgentQuestion` lifecycle event — the native/third-party agent
+    /// parked on a **blocking question** of `kind` with `prompt` and `options`,
+    /// correlated with the `request` that opened the wait (the same id carried by
+    /// the `SessionAwaitingInput` emitted for the same park). The `options` are
+    /// JSON-encoded into the event; pass an empty slice for `free_form` /
+    /// `confirmation` kinds. See `specs/Public/Agent-Question-Automation.md`.
+    pub fn agent_question(
+        request: impl Into<String>,
+        kind: SessionAgentQuestionKind,
+        prompt: impl Into<String>,
+        options: &[SessionAgentQuestionOption],
+        timestamp: u64,
+    ) -> Self {
+        // Normalize through `serde_json::Value` so the stored bytes match the
+        // canonical form the deserialize path produces (object keys sorted),
+        // keeping the SSZ payload stable under JSON round-trip.
+        let options_json = serde_json::to_value(options)
+            .and_then(|value| serde_json::to_vec(&value))
+            .unwrap_or_else(|_| b"[]".to_vec());
+        Self::AgentQuestion(SessionAgentQuestionEvent {
+            request: request.into().into_bytes(),
+            kind,
+            prompt: prompt.into().into_bytes(),
+            options_json,
             timestamp,
         })
     }
@@ -3887,6 +4181,31 @@ impl TaskExecutorRequest {
 
         Ok(warnings)
     }
+}
+
+/// Per-task Manager Agent autonomy surface, carried on
+/// [`CreateTaskRequest::manager`].
+///
+/// Mirrors the `[manager]` config section / the `--auto-answer` CLI flag: it
+/// carries the resolved set of categories Agent Harbor may answer automatically
+/// (via the Manager) instead of asking a human. Compiled server-side into the
+/// Manager's `ConsentBoundary` (`questions`/`permissions` →
+/// `allow_answer_blocking`; `feedback` → `allow_async_feedback`;
+/// `product-decisions` → `allow_product_decision`; `allow_continue` always
+/// true). Omitting `autoAnswer` (serde default → empty) means "no explicit set
+/// on this surface", so the engine-derived default applies.
+///
+/// ## Example JSON
+/// ```json
+/// { "autoAnswer": ["questions", "permissions"] }
+/// ```
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct ManagerRequest {
+    /// The set of categories Agent Harbor may auto-answer for this task.
+    #[serde(default)]
+    pub auto_answer: Vec<ah_domain_types::AutoAnswerCategory>,
 }
 
 // =============================================================================

@@ -118,8 +118,8 @@ pub use settings_dialog::{
 pub use sudo_approval_model::{SudoApprovalAction, SudoApprovalFocus, SudoApprovalViewModel};
 pub use task_entry::{SubmissionState, TaskEntryControlsViewModel, TaskEntryViewModel};
 pub use task_execution::{
-    AgentActivityRow, TaskCardType, TaskExecutionFocusState, TaskExecutionInfoViewModel,
-    TaskExecutionViewModel, TaskMetadataViewModel,
+    AgentActivityRow, AgentQuestionRow, InboxBucket, TaskCardType, TaskExecutionFocusState,
+    TaskExecutionInfoViewModel, TaskExecutionViewModel, TaskMetadataViewModel,
 };
 pub use token_usage::TokenUsageVM;
 

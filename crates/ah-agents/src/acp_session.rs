@@ -50,6 +50,7 @@
 use ah_config_types::sandbox::SandboxConfig;
 use ah_core::task_manager::{OutputStats, SessionEvent};
 use ah_domain_types::{AcpLaunchCommand, AgentActivitySink, AgentActivitySource, SessionState};
+use ah_running_agent::CommandRedirect;
 use anyhow::{Context, Result};
 use chrono::Utc;
 use futures::{SinkExt, StreamExt};
@@ -89,6 +90,17 @@ fn resolve_acp_file_path(workspace_dir: &Option<PathBuf>, path_str: &str) -> Pat
     }
 }
 
+fn jsonrpc_error_summary(value: &Value) -> Option<String> {
+    let error = value.get("error")?;
+    let message = error.get("message").and_then(|v| v.as_str()).unwrap_or("unknown error");
+    let data = error.get("data").map(Value::to_string);
+
+    Some(match data {
+        Some(data) => format!("{message}: {data}"),
+        None => message.to_string(),
+    })
+}
+
 fn write_acp_text_file(
     workspace_dir: &Option<PathBuf>,
     path_str: &str,
@@ -102,27 +114,22 @@ fn write_acp_text_file(
     Ok(full_path)
 }
 
-/// The remote command-exec socket wired into this process's environment by an
-/// `ah ssh` / `ah task --remote` in-place `RemoteSession` (M3 selection hook,
-/// `AH_REMOTE_COMMAND_EXEC_SOCKET`). When present, the ACP client must NOT touch
-/// the local filesystem for the agent's file ops — the agent's view lives on the
-/// REMOTE host. Returns the socket path when remote routing is active.
-///
-/// SSH-Remote-Sessions M12 — fs-write routing: the ACP `fs/write_text_file`
-/// handler runs **in the ACP client process** (`ah agent start` → this crate),
-/// which does NOT carry the AgentFS interpose `LD_PRELOAD` shim — the shim is
-/// forwarded only to the third-party *agent* subprocess (via `--agent-flags`),
-/// never to this writer. So a bare `std::fs::write` here always lands on the
-/// LOCAL disk, even in a remote session. We therefore route the write to the
-/// REMOTE command-exec service (the same leg fix #1 routes ACP `terminal/create`
-/// through), which lands it on the same filesystem view the agent's commands act
-/// on: the real remote disk in in-place mode (provable by an independent SSH
-/// probe), or the shared FsCore overlay in provisioned mode.
-fn remote_command_exec_socket() -> Option<PathBuf> {
-    std::env::var_os("AH_REMOTE_COMMAND_EXEC_SOCKET")
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from)
-}
+// Remote command-exec socket resolution now lives in
+// `terminal_executor::resolve_remote_command_exec_socket`, which gives a
+// session-held `CommandRedirect` precedence over the legacy
+// `AH_REMOTE_COMMAND_EXEC_SOCKET` env var (the M3 selection hook set by an
+// `ah ssh` / `ah task --remote` in-place `RemoteSession`).
+//
+// SSH-Remote-Sessions M12 — fs-write/fs-read routing: the ACP `fs/*` handlers
+// run **in the ACP client process** (`ah agent start` → this crate), which does
+// NOT carry the AgentFS interpose `LD_PRELOAD` shim — the shim is forwarded only
+// to the third-party *agent* subprocess (via `--agent-flags`), never to this
+// writer. So a bare `std::fs::write`/`read` here always lands on the LOCAL disk,
+// even in a remote session. We therefore route file ops to the REMOTE
+// command-exec service (the same leg ACP `terminal/create` routes through),
+// which lands them on the same filesystem view the agent's commands act on: the
+// real remote disk in in-place mode (provable by an independent SSH probe), or
+// the shared FsCore overlay in provisioned mode.
 
 /// Encode bytes as standard (RFC 4648) base64 — a tiny dependency-free encoder so
 /// arbitrary file content travels safely inside an argv-embedded shell command
@@ -416,6 +423,25 @@ pub struct AcpAgentSession {
     /// When Some, this session shares a process with other sessions
     /// When None, this session owns its own subprocess (current behavior)
     shared_process: Option<Arc<SharedAgentProcess>>,
+
+    /// Session-held command redirect. Shared (same `Arc`) with the session's
+    /// [`TerminalCommandExecutor`] so that `set_command_redirect` steers both
+    /// the agent's `terminal/create` routing and the ACP `fs/*` handlers.
+    ///
+    /// Defaults to [`CommandRedirect::Local`], in which case the legacy
+    /// `AH_REMOTE_COMMAND_EXEC_SOCKET` env var remains the transport/fallback —
+    /// so an unset redirect leaves today's behavior unchanged.
+    command_redirect: Arc<std::sync::Mutex<CommandRedirect>>,
+
+    /// SSH-Remote-Sessions per-command allowlist file (M12). When `Some`, this
+    /// session's agent runs in command-trace *allowlist mode*: the same path is
+    /// exported to the agent as `AH_CMDTRACE_ALLOWLIST_FILE` so its command-trace
+    /// shim rewrite-routes ONLY the declared tool commands the client appends
+    /// here (from the agent's `session/update` `tool_call`), leaving the agent's
+    /// internal helper execs local. Set for self-exec agents that also fork many
+    /// helpers (claude-agent-acp) under a remote session; `None` otherwise, so
+    /// local sessions and always-route agents (codex) are unaffected.
+    allowlist_file: Arc<Option<PathBuf>>,
 }
 
 impl AcpAgentSession {
@@ -445,6 +471,15 @@ impl AcpAgentSession {
             .initial_state(SessionState::Created)
             .build();
 
+        // Share the redirect slot with the terminal executor so `set_command_redirect`
+        // steers command routing and the fs/* handlers from a single source of truth.
+        // The executor was just created and is uncontended, so `try_lock` succeeds.
+        let command_redirect = entry
+            .executor()
+            .try_lock()
+            .expect("freshly-built terminal executor is uncontended")
+            .command_redirect_handle();
+
         Ok(Self {
             entry,
             config,
@@ -457,6 +492,8 @@ impl AcpAgentSession {
             pending_prompt_request_ids: Arc::new(Mutex::new(HashSet::new())),
             ended: Arc::new(Mutex::new(false)),
             shared_process: None,
+            command_redirect,
+            allowlist_file: Arc::new(None),
         })
     }
 
@@ -499,6 +536,14 @@ impl AcpAgentSession {
             shared_process_clone.add_session(session_id_clone).await;
         });
 
+        // Share the redirect slot with the terminal executor (freshly built,
+        // uncontended) so `set_command_redirect` and the fs/* handlers agree.
+        let command_redirect = entry
+            .executor()
+            .try_lock()
+            .expect("freshly-built terminal executor is uncontended")
+            .command_redirect_handle();
+
         Ok(Self {
             entry,
             config,
@@ -513,12 +558,38 @@ impl AcpAgentSession {
             pending_prompt_request_ids: Arc::new(Mutex::new(HashSet::new())),
             ended: Arc::new(Mutex::new(false)),
             shared_process: Some(shared_process),
+            command_redirect,
+            allowlist_file: Arc::new(None),
         })
     }
 
     /// Check if this session uses a shared process
     pub fn is_shared_process(&self) -> bool {
         self.shared_process.is_some()
+    }
+
+    /// Declare where this session's intercepted commands / file ops must run.
+    ///
+    /// Steers the shared redirect slot that both the terminal executor
+    /// (`terminal/create`) and the ACP `fs/*` handlers consult. Passing
+    /// [`CommandRedirect::Local`] restores the legacy env-var fallback.
+    pub fn set_command_redirect(&self, redirect: CommandRedirect) {
+        if let Ok(mut guard) = self.command_redirect.lock() {
+            *guard = redirect;
+        }
+    }
+
+    /// Resolve the effective remote command-exec socket for this session.
+    ///
+    /// Precedence: the session-held [`CommandRedirect`] wins when set to
+    /// `Remote`; otherwise falls back to the `AH_REMOTE_COMMAND_EXEC_SOCKET`
+    /// env var. Returns `None` when neither is active (local execution).
+    ///
+    /// This is the instance-level analogue of the module's
+    /// `remote_command_exec_socket()` free fn and is what proves the fallback
+    /// precedence in tests.
+    pub fn remote_command_exec_socket(&self) -> Option<PathBuf> {
+        crate::terminal_executor::resolve_remote_command_exec_socket(&self.command_redirect)
     }
 
     /// Start the agent subprocess and perform ACP initialization.
@@ -605,6 +676,42 @@ impl AcpAgentSession {
             "Spawning ACP agent subprocess"
         );
 
+        // SSH-Remote-Sessions per-command allowlist (M12): for a self-exec agent
+        // that also forks many internal helpers (claude-agent-acp) under a remote
+        // session, we cannot route ALL of its execs to the remote (its helpers
+        // must stay local or ACP init breaks). Instead we hand the agent's
+        // command-trace shim a per-command allowlist file: it rewrite-routes ONLY
+        // the tool commands we append here (learned from the agent's
+        // `session/update` `tool_call`), leaving helpers local. Create the (empty)
+        // file now and export its path to the agent as `AH_CMDTRACE_ALLOWLIST_FILE`
+        // so its shim consults it; the client-side writer lives in
+        // `process_agent_line_static`. Gated on a real remote session so local
+        // behavior is byte-for-byte unchanged.
+        let mut agent_env_vars = self.config.agent_env_vars.clone();
+        let remote_session = std::env::var_os("AH_REMOTE_COMMAND_EXEC_SOCKET").is_some()
+            || matches!(
+                self.command_redirect.lock().ok().as_deref(),
+                Some(CommandRedirect::Remote { .. })
+            );
+        if remote_session
+            && crate::agent_init::agent_uses_command_allowlist(&self.config.agent_command.binary)
+        {
+            let path = std::env::temp_dir().join(format!(
+                "ah-cmdtrace-allowlist-{}-{}.list",
+                std::process::id(),
+                self.entry.session_id()
+            ));
+            // Truncate/create so a stale file from a crashed prior run cannot
+            // pre-authorize an unrelated command.
+            let _ = std::fs::write(&path, b"");
+            agent_env_vars.retain(|(k, _)| k != "AH_CMDTRACE_ALLOWLIST_FILE");
+            agent_env_vars.push((
+                "AH_CMDTRACE_ALLOWLIST_FILE".to_string(),
+                path.display().to_string(),
+            ));
+            self.allowlist_file = Arc::new(Some(path));
+        }
+
         let mut init_config = AgentInitConfig::new()
             .protocol_version(self.config.protocol_version as u32)
             .client_capabilities(serde_json::json!({
@@ -620,7 +727,7 @@ impl AcpAgentSession {
                 "terminal": true
             }))
             .request_id(1)
-            .env_vars(self.config.agent_env_vars.clone());
+            .env_vars(agent_env_vars);
 
         // Pass workspace directory to the agent subprocess.
         // This is essential for `in_place` working copy mode where the REST client
@@ -804,8 +911,14 @@ impl AcpAgentSession {
             "Received session/new response"
         );
 
-        // Parse session/new response to extract agent's session ID
+        // Parse session/new response to extract agent's session ID.
         if let Ok(response_val) = serde_json::from_str::<Value>(&session_new_response) {
+            if let Some(error) = jsonrpc_error_summary(&response_val) {
+                self.entry.set_state(SessionState::Failed).await;
+                *self.ended.lock().await = true;
+                return Err(anyhow::anyhow!("ACP session/new failed: {error}"));
+            }
+
             if let Some(result) = response_val.get("result") {
                 if let Some(agent_sid) = result.get("sessionId").and_then(|s| s.as_str()) {
                     if agent_sid != self.entry.session_id() {
@@ -861,6 +974,7 @@ impl AcpAgentSession {
                     &self.entry,
                     &self.agent_process,
                     &init_end_turn,
+                    &self.allowlist_file,
                 )
                 .await;
             }
@@ -1204,6 +1318,7 @@ impl AcpAgentSession {
         let workspace_dir = self.config.workspace_dir.clone();
         let shared_stdout_receiver = self.shared_stdout_receiver.clone();
         let entry = self.entry.clone();
+        let allowlist_file = self.allowlist_file.clone();
         // In shared mode, we don't have direct access to agent stdin.
         // Terminal/create responses are handled by the access point's message routing.
         let agent_process: Arc<Mutex<Option<AgentProcessHandle>>> = Arc::new(Mutex::new(None));
@@ -1244,6 +1359,7 @@ impl AcpAgentSession {
                     &entry,
                     &agent_process,
                     &end_turn_received,
+                    &allowlist_file,
                 )
                 .await;
             }
@@ -1324,6 +1440,7 @@ impl AcpAgentSession {
         let agent_process = self.agent_process.clone();
         let workspace_dir = self.config.workspace_dir.clone();
         let entry = self.entry.clone();
+        let allowlist_file = self.allowlist_file.clone();
 
         // Track whether the agent was intentionally killed after receiving an EndTurn
         // prompt response. On Unix, SIGKILL causes ExitStatus::code() to return None,
@@ -1359,6 +1476,7 @@ impl AcpAgentSession {
                     &entry,
                     &agent_process,
                     &end_turn_received,
+                    &allowlist_file,
                 )
                 .await;
             }
@@ -1467,6 +1585,93 @@ impl AcpAgentSession {
         });
     }
 
+    /// If `line` is a `session/update` `tool_call` / `tool_call_update` carrying
+    /// a shell command, append that command string to the per-command allowlist
+    /// `path` so the agent's command-trace shim will rewrite-route it to the
+    /// remote command-exec service (see the `allowlist_file` field). Extracts the
+    /// command from either `params.update.rawInput.command` (the structured tool
+    /// input) or `params.update.title` (which the claude-agent-acp Bash tool sets
+    /// verbatim to the command). Best-effort and idempotent: a command already
+    /// present is not re-appended, so repeated `tool_call_update`s for the same
+    /// tool-use don't bloat the file. Fails open (never blocks message
+    /// processing).
+    fn maybe_append_allowlisted_command(path: &std::path::Path, line: &str) {
+        let Ok(v) = serde_json::from_str::<Value>(line) else {
+            return;
+        };
+        // Two frames carry the declared shell command, both BEFORE the agent
+        // self-execs it:
+        //   * `session/update` `tool_call` / `tool_call_update` → `params.update`
+        //   * `session/request_permission` (the agent blocks on our response
+        //     before running the tool) → `params.toolCall`
+        // Handle both so the entry is present regardless of which arrives first.
+        let carrier = if v.pointer("/method").and_then(|m| m.as_str())
+            == Some("session/request_permission")
+        {
+            v.pointer("/params/toolCall")
+        } else {
+            v.pointer("/params/update").filter(|u| {
+                matches!(
+                    u.get("sessionUpdate").and_then(|s| s.as_str()),
+                    Some("tool_call") | Some("tool_call_update")
+                )
+            })
+        };
+        let Some(update) = carrier else {
+            return;
+        };
+        // Prefer the structured command; fall back to the human title (the
+        // claude Bash tool sets `title` to the command string itself).
+        let cmd = update
+            .pointer("/rawInput/command")
+            .and_then(|c| c.as_str())
+            .or_else(|| update.get("title").and_then(|t| t.as_str()));
+        let Some(cmd) = cmd else {
+            return;
+        };
+        let cmd = cmd.trim();
+        if cmd.is_empty() {
+            return;
+        }
+        // The streaming `tool_call` frame (before the command is known) carries a
+        // placeholder `title: "Terminal"` with an empty `rawInput`. Don't
+        // allowlist the placeholder — the real command arrives in the following
+        // `tool_call_update` / permission frame.
+        if cmd == "Terminal" {
+            return;
+        }
+        // Idempotency: skip if this exact command is already allowlisted.
+        if let Ok(existing) = std::fs::read_to_string(path) {
+            if existing.lines().any(|l| l == cmd) {
+                return;
+            }
+        }
+        use std::io::Write as _;
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+            let _ = writeln!(f, "{cmd}");
+        }
+    }
+
+    /// From a `session/request_permission` request value, pick the `optionId` of
+    /// an offered option that GRANTS the permission, preferring a one-shot allow
+    /// (`kind == "allow_once"`) over a persistent allow (`kind == "allow_always"`).
+    /// Returns `None` when the request carries no options or none is an allow
+    /// variant (the caller then falls back to a best-effort default). Reading the
+    /// id from the request's own `options` keeps auto-approval correct across
+    /// agents that use different option ids (e.g. claude-agent-acp offers `allow`,
+    /// not `allow_once`).
+    fn select_permission_allow_option(val: &Value) -> Option<String> {
+        let options = val.pointer("/params/options").and_then(|o| o.as_array())?;
+        let id_for_kind = |want: &str| -> Option<String> {
+            options
+                .iter()
+                .find(|o| o.get("kind").and_then(|k| k.as_str()) == Some(want))
+                .and_then(|o| o.get("optionId").and_then(|i| i.as_str()))
+                .map(|s| s.to_string())
+        };
+        id_for_kind("allow_once").or_else(|| id_for_kind("allow_always"))
+    }
+
     /// Process a line from agent stdout (static version for spawn).
     ///
     /// This parses the line as a JSON-RPC message, checks for terminal/create
@@ -1491,7 +1696,22 @@ impl AcpAgentSession {
         entry: &UnifiedSessionEntry,
         agent_process: &Arc<Mutex<Option<AgentProcessHandle>>>,
         end_turn_received: &Arc<AtomicBool>,
+        allowlist_file: &Arc<Option<PathBuf>>,
     ) {
+        // SSH-Remote-Sessions per-command allowlist (M12): when this session runs
+        // a self-exec agent under allowlist mode, learn the declared tool command
+        // from the agent's `session/update` `tool_call` and append it to the
+        // allowlist file BEFORE the agent self-execs it. The agent's command-trace
+        // shim then rewrite-routes only that command to the remote command-exec
+        // service; its internal helper execs stay local. The `tool_call`
+        // notification is emitted when the tool-use content block starts streaming
+        // — well before the embedded CLI runs the command — so the entry is in
+        // place in time. No-op when `allowlist_file` is `None` (local sessions /
+        // always-route agents), keeping their behavior unchanged.
+        if let Some(path) = allowlist_file.as_ref() {
+            Self::maybe_append_allowlisted_command(path, line);
+        }
+
         // Parse method for logging and later processing
         let method = serde_json::from_str::<serde_json::Value>(line)
             .ok()
@@ -1865,7 +2085,20 @@ impl AcpAgentSession {
                             // leak onto THIS host's disk. Route to the remote
                             // command-exec service so the agent's edit lands on the
                             // REMOTE filesystem view (see `write_remote_text_file`).
-                            if let Some(socket) = remote_command_exec_socket() {
+                            //
+                            // The socket honors the session-held `CommandRedirect`
+                            // first, then falls back to `AH_REMOTE_COMMAND_EXEC_SOCKET`
+                            // — resolved from the same executor slot the agent's
+                            // `terminal/create` commands use, keeping fs-writes on
+                            // the same filesystem view.
+                            let redirect_socket = {
+                                let handle =
+                                    terminal_executor.lock().await.command_redirect_handle();
+                                crate::terminal_executor::resolve_remote_command_exec_socket(
+                                    &handle,
+                                )
+                            };
+                            if let Some(socket) = redirect_socket {
                                 match write_remote_text_file(&socket, path_str, content).await {
                                     Ok(()) => {
                                         debug!(session_id = %session_id, path = %path_str, socket = %socket.display(), "Wrote file on remote host");
@@ -1929,7 +2162,18 @@ impl AcpAgentSession {
                             // content. Route to the remote command-exec service so
                             // the read reflects the same filesystem view the
                             // agent's writes and commands act on.
-                            if let Some(socket) = remote_command_exec_socket() {
+                            //
+                            // Same precedence as the write path: session-held
+                            // `CommandRedirect` first, then the
+                            // `AH_REMOTE_COMMAND_EXEC_SOCKET` env var.
+                            let redirect_socket = {
+                                let handle =
+                                    terminal_executor.lock().await.command_redirect_handle();
+                                crate::terminal_executor::resolve_remote_command_exec_socket(
+                                    &handle,
+                                )
+                            };
+                            if let Some(socket) = redirect_socket {
                                 match read_remote_text_file(&socket, path_str).await {
                                     Ok(content) => {
                                         debug!(session_id = %session_id, path = %path_str, socket = %socket.display(), "Read file from remote host");
@@ -1996,14 +2240,34 @@ impl AcpAgentSession {
 
                 // Auto-respond to permission requests to unblock the agent.
                 // In a real TUI, this would prompt the user. For tests/headless mode,
-                // we auto-approve with "allow_once".
+                // we auto-approve.
+                //
+                // Two things must be right or the agent treats the response as a
+                // refusal ("User refused permission to run tool") and never runs its
+                // tool command:
+                //   1. The ACP `RequestPermissionOutcome` is a tagged enum: an
+                //      approval is `{"outcome": "selected", "optionId": "<id>"}` — a
+                //      bare `{"optionId": …}` is NOT a valid outcome.
+                //   2. The `optionId` must be one the agent actually OFFERED. The
+                //      offered ids are agent-specific (claude-agent-acp 0.52 offers
+                //      `allow_always` / `allow` / `reject`, NOT `allow_once`), so a
+                //      hardcoded `allow_once` selects a non-existent option and is
+                //      rejected. We therefore pick the offered option whose `kind`
+                //      is an allow-variant (`allow_once` preferred, else
+                //      `allow_always`), reading it from the request's `options`.
+                // Schema: vendor/agent-client-protocol-schema RequestPermissionOutcome.
                 // Use the ORIGINAL request ID (before rewriting) for the response.
                 if let Some(request_id) = &original_request_id {
+                    let option_id = Self::select_permission_allow_option(&val)
+                        .unwrap_or_else(|| "allow_once".to_string());
                     let response = serde_json::json!({
                         "jsonrpc": "2.0",
                         "id": request_id,
                         "result": {
-                            "optionId": "allow_once"
+                            "outcome": {
+                                "outcome": "selected",
+                                "optionId": option_id
+                            }
                         }
                     });
 
@@ -2614,6 +2878,60 @@ mod tests {
     }
 
     #[test]
+    fn jsonrpc_error_summary_includes_message_and_data() {
+        let value = json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "error": {
+                "code": -32602,
+                "message": "Invalid params",
+                "data": "invalid session id"
+            }
+        });
+
+        assert_eq!(
+            jsonrpc_error_summary(&value).as_deref(),
+            Some("Invalid params: \"invalid session id\"")
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn start_fails_when_session_new_returns_error() {
+        let script = r#"
+while IFS= read -r line; do
+  case "$line" in
+    *'"id":1'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}'
+      ;;
+    *'"id":2'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":2,"error":{"code":-32602,"message":"Invalid params","data":"Invalid UUID format for _meta.sessionId"}}'
+      exit 0
+      ;;
+  esac
+done
+"#;
+        let config = AcpSessionConfig {
+            agent_command: AcpLaunchCommand {
+                binary: PathBuf::from("sh"),
+                args: vec!["-c".to_string(), script.to_string()],
+            },
+            ..Default::default()
+        };
+
+        let mut session = AcpAgentSession::new("not-a-uuid".to_string(), config).expect("session");
+        let err = session.start().await.expect_err("session/new error should fail start");
+        let message = err.to_string();
+
+        assert!(
+            message.contains("ACP session/new failed: Invalid params"),
+            "unexpected error: {message}"
+        );
+        assert_eq!(session.state(), SessionState::Failed);
+        assert!(session.is_ended());
+    }
+
+    #[test]
     fn acp_text_file_write_creates_nested_workspace_parents() {
         let temp_dir = tempfile::TempDir::new().expect("temp dir");
         let workspace_dir = Some(temp_dir.path().to_path_buf());
@@ -2663,6 +2981,74 @@ mod tests {
         assert_eq!(session.session_id(), "test-session");
         assert_eq!(session.state(), SessionState::Created);
         assert!(!session.is_ended());
+    }
+
+    /// Proves the command-redirect precedence on `AcpAgentSession`:
+    /// session-held `CommandRedirect::Remote` wins; when `Local`, the
+    /// `AH_REMOTE_COMMAND_EXEC_SOCKET` env var is the fallback; when neither is
+    /// set, `None`.
+    ///
+    /// NOTE: this test mutates a process-global env var, so it is deliberately
+    /// self-contained and restores the prior value on exit. The env var name is
+    /// specific enough that no other test in this crate touches it concurrently.
+    #[tokio::test]
+    async fn command_redirect_precedence_over_env_fallback() {
+        const ENV: &str = "AH_REMOTE_COMMAND_EXEC_SOCKET";
+        let prior = std::env::var_os(ENV);
+        // Start from a clean slate: neither redirect nor env set.
+        unsafe {
+            std::env::remove_var(ENV);
+        }
+
+        let config = AcpSessionConfig::default();
+        let session =
+            AcpAgentSession::new("redirect-session".to_string(), config).expect("create session");
+
+        // 1. Redirect Local + env unset => None (today's plain-local behavior).
+        assert_eq!(
+            session.remote_command_exec_socket(),
+            None,
+            "no redirect and no env should resolve to None"
+        );
+
+        // 2. Redirect Local + env set => env value (the legacy fallback).
+        let env_socket = PathBuf::from("/tmp/env-command-exec.sock");
+        unsafe {
+            std::env::set_var(ENV, &env_socket);
+        }
+        assert_eq!(
+            session.remote_command_exec_socket(),
+            Some(env_socket.clone()),
+            "with Local redirect the env var must be the fallback"
+        );
+
+        // 3. Redirect Remote => redirect wins even though the env is still set.
+        let redirect_socket = PathBuf::from("/tmp/redirect-command-exec.sock");
+        session.set_command_redirect(CommandRedirect::Remote {
+            command_exec_socket: redirect_socket.clone(),
+            exec_nonce: Some("nonce-123".to_string()),
+        });
+        assert_eq!(
+            session.remote_command_exec_socket(),
+            Some(redirect_socket),
+            "an explicit Remote redirect must take precedence over the env var"
+        );
+
+        // 4. Back to Local => env fallback again (redirect is not sticky).
+        session.set_command_redirect(CommandRedirect::Local);
+        assert_eq!(
+            session.remote_command_exec_socket(),
+            Some(env_socket),
+            "resetting the redirect to Local restores the env fallback"
+        );
+
+        // Restore the prior env state.
+        unsafe {
+            match prior {
+                Some(v) => std::env::set_var(ENV, v),
+                None => std::env::remove_var(ENV),
+            }
+        }
     }
 
     /// Verifies emitted events are buffered in the session.
@@ -2885,6 +3271,7 @@ mod tests {
             &entry,
             &agent_process,
             &end_turn_flag,
+            &Arc::new(None),
         )
         .await;
 
@@ -2977,6 +3364,7 @@ mod tests {
             &entry,
             &agent_process,
             &end_turn_flag,
+            &Arc::new(None),
         )
         .await;
 
@@ -3111,6 +3499,7 @@ mod tests {
             entry,
             agent_process,
             &end_turn_flag,
+            &Arc::new(None),
         )
         .await;
     }

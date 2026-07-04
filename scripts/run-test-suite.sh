@@ -222,6 +222,9 @@ probe_agent_binary() {
 probe_agent_binary opencode-local AH_TEST_OPENCODE_INCOMPATIBLE \
   "OpenCode binary pre-flight"
 
+probe_agent_binary grok AH_TEST_GROK_INCOMPATIBLE \
+  "Grok Build CLI binary pre-flight"
+
 # ── Pre-flight: FUSE runtime availability ────────────────────────────────
 # Most macOS developers do NOT have macFUSE installed (it needs a system
 # extension that requires user approval through System Settings and a
@@ -233,21 +236,17 @@ probe_agent_binary opencode-local AH_TEST_OPENCODE_INCOMPATIBLE \
 # `skip_if_env_set!` so a missing macFUSE produces a tracked, transparent
 # skip instead of a panic or hang.
 #
-# Detection: presence of the macFUSE bundle's Info.plist. The bundle is
-# only installed by macFUSE's `.pkg` (or homebrew's `macfuse` cask), so
-# this is robust against stub `.dylib`s that may exist for build-time
-# linking. On Linux we assume FUSE is available (it's a kernel module
-# the distro normally ships; if it's missing the test infra will tell
-# us in a different way).
+# Detection lives in scripts/lib/detect-fuse.sh (the shared source of truth,
+# also sourced by the dev shell and the FUSE dev-workflow scripts). Sourcing it
+# populates AH_TEST_FUSE_UNAVAILABLE via the same macFUSE-bundle probe. It
+# honors an already-set value, so a reason cached by the dev shell survives.
+# On Linux the richer probe below (ah health --fuse-preflight) refines this.
 probe_macfuse_runtime() {
-  if [[ "$(uname -s)" != "Darwin" ]]; then
-    return 0
+  local prev="${AH_TEST_FUSE_UNAVAILABLE:-}"
+  source "$(dirname "$0")/lib/detect-fuse.sh"
+  if [[ "$(uname -s)" == "Darwin" && -z "$prev" && -n "${AH_TEST_FUSE_UNAVAILABLE:-}" ]]; then
+    echo "WARN: macFUSE runtime pre-flight: not installed; FUSE-dependent tests will skip (tracked)" >&2
   fi
-  if [[ -f /Library/Filesystems/macfuse.fs/Contents/Info.plist ]]; then
-    return 0
-  fi
-  export AH_TEST_FUSE_UNAVAILABLE="macFUSE bundle not present at /Library/Filesystems/macfuse.fs (install via 'brew install --cask macfuse' and reboot to enable the system extension)"
-  echo "WARN: macFUSE runtime pre-flight: not installed; FUSE-dependent tests will skip (tracked)" >&2
 }
 
 probe_macfuse_runtime

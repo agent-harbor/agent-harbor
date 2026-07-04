@@ -651,6 +651,44 @@ mod tests {
         }
     }
 
+    #[test]
+    fn test_grok_expected_event_ids_correlate_with_session_file_events() {
+        let mut buf = EventFusionBuffer::new(default_config());
+
+        buf.register_expected_event("grok-write-strings", "write", 7);
+        let output = buf.register_session_event(
+            Some("grok-write-strings"),
+            EVENT_TAG_TOOL_EXECUTION,
+            br#"{"type":"tool_result","tool_call_id":"grok-write-strings"}"#.to_vec(),
+            true,
+        );
+        assert!(output.records.is_empty());
+
+        let output =
+            buf.register_snapshot("grok-write-strings", 123, 4096, SnapshotTriggerSource::Shim);
+
+        assert_eq!(output.records.len(), 2);
+        match &output.records[0] {
+            Record::Snapshot(snap) => {
+                assert_eq!(snap.snapshot_id, 123);
+                assert_eq!(snap.anchor_byte, 4096);
+                assert_eq!(snap.expected_event_idx, 7);
+                assert_eq!(snap.label, "write");
+            }
+            other => panic!("Expected Snapshot, got {:?}", other),
+        }
+        match &output.records[1] {
+            Record::AgentEvent(event) => {
+                assert_eq!(event.event_kind_tag, EVENT_TAG_TOOL_EXECUTION);
+                assert_eq!(
+                    event.payload,
+                    br#"{"type":"tool_result","tool_call_id":"grok-write-strings"}"#
+                );
+            }
+            other => panic!("Expected AgentEvent, got {:?}", other),
+        }
+    }
+
     /// Timed-out pending items are flushed alone.
     #[test]
     fn test_timeout_flush_orphaned_items() {

@@ -167,6 +167,20 @@ fn create_agent_request_with_feedback(feedback: &str) -> serde_json::Value {
     })
 }
 
+/// Creates a Grok Build Responses API request with feedback returned as a tool output.
+fn create_grok_responses_request_with_feedback(feedback: &str) -> serde_json::Value {
+    json!({
+        "model": "grok-composer-2.5-fast",
+        "input": [
+            {
+                "type": "function_call_output",
+                "call_id": "call_npm_init",
+                "output": feedback
+            }
+        ]
+    })
+}
+
 // ============================================================================
 // Test: Request contains interactive feedback
 // ============================================================================
@@ -221,6 +235,37 @@ fn test_request_contains_interactive_feedback() {
         .action_contains("npm init -y")
         .secrets_redacted()
         .assert();
+}
+
+/// Verifies Grok Build's Responses API tool-output shape preserves anti-halting feedback.
+#[test]
+fn test_grok_responses_function_call_output_feedback() {
+    let request = create_grok_responses_request_with_feedback(INTERACTIVE_FEEDBACK_SAMPLE);
+
+    assert!(
+        contains_anti_halting_feedback(&request),
+        "Should detect Grok Responses function_call_output feedback"
+    );
+    assert!(
+        contains_anti_halting_feedback(request.get("input").unwrap()),
+        "Should also detect feedback when called with the input array directly"
+    );
+
+    let blocks = extract_feedback_blocks(&request);
+    assert_eq!(
+        blocks.len(),
+        1,
+        "Should extract exactly one Grok feedback block"
+    );
+
+    let feedback = &blocks[0];
+    assert!(feedback.is_valid(), "Grok feedback block should be valid");
+    assert!(
+        feedback.has_classification(HangClassification::Interactive),
+        "Grok tool output should preserve Interactive classification"
+    );
+    assert_eq!(feedback.command, Some("npm init".to_string()));
+    assert_eq!(feedback.command_id, Some("cmd-456".to_string()));
 }
 
 // ============================================================================

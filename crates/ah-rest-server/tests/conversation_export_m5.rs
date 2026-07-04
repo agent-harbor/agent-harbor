@@ -292,6 +292,7 @@ fn sample_task_request() -> CreateTaskRequest {
         delivery: None,
         output: OutputConfig::default(),
         task_executor: None,
+        manager: None,
         labels: HashMap::new(),
         webhooks: Vec::new(),
         fleet: None,

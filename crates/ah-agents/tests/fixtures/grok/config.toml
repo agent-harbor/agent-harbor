@@ -1,0 +1,12 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# Minimal synthetic GROK_HOME config for Agent Harbor automated launches (M2).
+# Copy into $GROK_HOME/config.toml alongside pre-seeded auth.json.
+
+[ui]
+permission_mode = "always-approve"
+yolo = true
+
+[hints]
+project_picker_disabled = true

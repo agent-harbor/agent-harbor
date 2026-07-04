@@ -17,7 +17,7 @@ use ah_domain_types::starting_point::StartingPointMode;
 #[allow(unused_imports)]
 use ah_domain_types::{
     AcpLaunchCommand, AgentChoice, AgentOutputConfig, AgentSoftware, AgentSoftwareBuild,
-    AgentUiStyle, OutputFormat,
+    AgentUiStyle, AutoAnswerCategory, OutputFormat,
 };
 use ah_fs_snapshots::PreparedWorkspace;
 use ah_local_db::{SessionRecord, TaskLaunchParamsRecord, connection::Database};
@@ -433,6 +433,21 @@ pub struct TaskCreateArgs {
     )]
     pub agent_ui_style: AgentUiStyle,
 
+    /// Categories Agent Harbor may answer automatically (via the Manager)
+    /// instead of asking a human. Comma-separated set of
+    /// `questions,permissions,feedback,product-decisions` (or the shortcuts
+    /// `all` / `none`). Precedence-participating: declared as
+    /// `Option<Vec<_>>` with no clap default; the default is engine-derived and
+    /// applied after config merge. See
+    /// `specs/Public/Agent-Question-Automation.md`.
+    #[arg(
+        long = "auto-answer",
+        value_enum,
+        value_delimiter = ',',
+        value_name = "SET"
+    )]
+    pub auto_answer: Option<Vec<AutoAnswerCategory>>,
+
     /// Run task in a local sandbox
     #[arg(long = "sandbox", value_name = "TYPE", default_value = "none")]
     pub sandbox: String,
@@ -671,6 +686,7 @@ impl Default for TaskCreateArgs {
             non_interactive: false,
             output_format: OutputFormat::Text,
             agent_ui_style: AgentUiStyle::Native,
+            auto_answer: None,
             sandbox: "none".to_string(),
             allow_network: "no".to_string(),
             allow_containers: "no".to_string(),
@@ -824,6 +840,24 @@ impl TaskCommands {
 }
 
 impl TaskCreateArgs {
+    /// The execution engine this task submission defaults to.
+    ///
+    /// `ah task` defaults its execution engine to `agent-harbor` (the
+    /// task-command default per `specs/Public/Agent-Question-Automation.md`),
+    /// so — via the engine-derived default — it defaults to `--auto-answer
+    /// all`. (`ah task` does not expose `--task-executor`; the orchestrated
+    /// engine is implied.)
+    pub fn effective_engine(&self) -> ah_domain_types::TaskExecutorEngine {
+        crate::auto_answer::TASK_COMMAND_DEFAULT_ENGINE
+    }
+
+    /// The resolved `--auto-answer` set fed into the Manager's
+    /// `ConsentBoundary`: the explicit CLI/env/config value if any, otherwise
+    /// the engine-derived default (`all` for the `agent-harbor` engine).
+    pub fn resolved_auto_answer(&self) -> Vec<AutoAnswerCategory> {
+        crate::auto_answer::resolve_auto_answer(self.auto_answer.clone(), self.effective_engine())
+    }
+
     /// Execute the task creation
     pub async fn run(
         self,
@@ -1749,9 +1783,24 @@ impl TaskCreateArgs {
             .await
             .map_err(|e| anyhow::anyhow!("Failed to open remote session: {e}"))?;
 
+        // Single source of truth for "where do the agent's commands go": build
+        // ONE `CommandRedirect::Remote` from the forwarded command-exec socket
+        // (and the daemon-side nonce, which stays unset in production). Both the
+        // native exec path (via `remote_agent_env` → `CommandRedirect::agent_env`)
+        // and — once the ACP subprocess reconstructs it — the ACP session's
+        // terminal/fs routing consume this one decision. The env pair remains the
+        // transport (the command-trace shim protocol is env-based); we centralize
+        // the DECISION, not the transport.
+        let command_redirect = ah_running_agent::CommandRedirect::Remote {
+            command_exec_socket: session.local_command_exec_socket().to_path_buf(),
+            // Production leaves the routing-witness nonce unset; only loopback
+            // decisiveness tests set it (mirrors `command_exec_nonce: None` above).
+            exec_nonce: None,
+        };
+
         let env_vars = remote::remote_agent_env(
             session.local_fs_socket(),
-            session.local_command_exec_socket(),
+            &command_redirect,
             Some(shim_path.as_path()),
         );
 
@@ -2833,6 +2882,7 @@ mod tests {
             non_interactive: false,
             output_format: OutputFormat::Text,
             agent_ui_style: AgentUiStyle::Native,
+            auto_answer: None,
             sandbox: "none".to_string(),
             allow_network: "no".to_string(),
             allow_containers: "no".to_string(),
@@ -3236,6 +3286,44 @@ kind = "fixture"
                         acp_stdio_launch_command: None,
                     }]
                 );
+            }
+            _ => panic!("Expected task create command"),
+        }
+    }
+
+    /// Tests `ah task create --agent grok` maps to the Grok domain agent.
+    #[test]
+    fn parse_task_agent_grok_selection() {
+        let cli = crate::Cli::try_parse_from([
+            "ah",
+            "task",
+            "create",
+            "feature-grok",
+            "--agent",
+            "grok",
+            "--model",
+            "grok-composer-2.5-fast",
+            "--yes",
+        ])
+        .expect("Failed to parse Grok task CLI");
+
+        match cli.command {
+            Some(crate::Commands::Task {
+                subcommand: TaskCommands::Create(args),
+            }) => {
+                let selections = args.parse_agents().expect("Grok agent selection parses");
+                let choices =
+                    args.agent_choices_from_selection(&selections).expect("Grok agent choice maps");
+
+                assert_eq!(selections.len(), 1);
+                assert_eq!(selections[0].software, "grok");
+                assert_eq!(
+                    selections[0].model.as_deref(),
+                    Some("grok-composer-2.5-fast")
+                );
+                assert_eq!(choices.len(), 1);
+                assert_eq!(choices[0].agent.software, AgentSoftware::Grok);
+                assert_eq!(choices[0].model, "grok-composer-2.5-fast");
             }
             _ => panic!("Expected task create command"),
         }
@@ -3963,6 +4051,7 @@ Ensure MFA is enforced
             non_interactive: false,
             output_format: OutputFormat::Text,
             agent_ui_style: AgentUiStyle::Native,
+            auto_answer: None,
             sandbox: "none".to_string(),
             allow_network: "no".to_string(),
             allow_containers: "no".to_string(),
@@ -4120,6 +4209,7 @@ Ensure MFA is enforced
             non_interactive: false,
             output_format: OutputFormat::Text,
             agent_ui_style: AgentUiStyle::Native,
+            auto_answer: None,
             sandbox: "none".to_string(),
             allow_network: "no".to_string(),
             allow_containers: "no".to_string(),

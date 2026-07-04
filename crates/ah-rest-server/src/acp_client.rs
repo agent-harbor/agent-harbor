@@ -36,6 +36,7 @@
 //! - TUI ACP Client: `crates/ah-tui/src/acp_client.rs`
 
 use agent_client_protocol as acp;
+use ah_rest_api_contract::{SessionAgentQuestionKind, SessionAgentQuestionOption};
 use anyhow::Result;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -44,7 +45,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, Command};
-use tokio::sync::{Mutex, RwLock};
+use tokio::sync::{Mutex, RwLock, oneshot};
 use tracing::{debug, error, info, warn};
 
 /// A terminal process managed by the ACP Client.
@@ -130,6 +131,22 @@ pub struct RestAcpClient {
     /// Notification handler for session updates.
     /// This allows the client to forward session notifications to subscribers.
     notification_handler: Mutex<Option<Arc<dyn SessionNotificationHandler + Send + Sync>>>,
+
+    /// Optional park seam for a live **blocking question** (Agent-Question-
+    /// Automation M4). When attached and auto-approval is NOT selected, a
+    /// `request_permission` parks the session (via this seam) and the RPC
+    /// response is held until an answer is delivered through
+    /// [`RestAcpClient::answer_question`]. When absent, the client falls back to
+    /// the legacy behavior (auto-approve first option or cancel).
+    question_park: Mutex<Option<Arc<dyn BlockingQuestionPark>>>,
+
+    /// Pending blocking questions keyed by request id — the release side of the
+    /// park. [`RestAcpClient::answer_question`] resolves the matching sender to
+    /// release the held `request_permission` RPC.
+    pending_questions: Mutex<HashMap<String, oneshot::Sender<BlockingAnswer>>>,
+
+    /// Monotonic counter used to mint unique blocking-question request ids.
+    next_question_id: AtomicU64,
 }
 
 /// Handler for session notifications received from the agent.
@@ -140,6 +157,53 @@ pub struct RestAcpClient {
 pub trait SessionNotificationHandler: Send + Sync {
     /// Called when a session notification is received from the agent.
     fn handle_notification(&self, notification: &acp::SessionNotification);
+}
+
+/// The park seam for a live **blocking question** (Agent-Question-Automation
+/// M4).
+///
+/// When a live native/third-party agent asks a blocking question through ACP
+/// `session/request_permission` and auto-approval is NOT selected, the ACP
+/// client parks the session by emitting the canonical lifecycle events
+/// (`SessionAwaitingInput` + `SessionEvent::AgentQuestion`, correlated by the
+/// same `request_id`) and holds the RPC response until an answer is delivered.
+///
+/// `ah-rest-server`'s ACP client stays free of any `SessionRegistry` /
+/// event-store dependency: the daemon supplies a concrete implementation that
+/// resolves the `Session` and calls `Session::await_question` (which reuses the
+/// existing park machinery). Tests supply a recording double.
+///
+/// See `specs/Public/Agent-Question-Automation.md` §"Synchronous Blocking
+/// Questions vs. Async Feedback Requests".
+pub trait BlockingQuestionPark: Send + Sync {
+    /// Park `session_id` on the blocking `question`, correlated by `request_id`.
+    /// Emits `SessionAwaitingInput` + `SessionEvent::AgentQuestion`. Returning an
+    /// error means the park could not be recorded; the ACP client falls back to
+    /// cancelling the request rather than holding it indefinitely.
+    fn park(&self, session_id: &str, request_id: &str, question: &BlockingQuestion);
+}
+
+/// A blocking question the agent asked, derived from the ACP
+/// `request_permission` options, handed to [`BlockingQuestionPark::park`].
+#[derive(Debug, Clone)]
+pub struct BlockingQuestion {
+    /// The question kind (a permission gate is a single-choice among the offered
+    /// options, or a confirmation when only allow/reject are offered).
+    pub kind: SessionAgentQuestionKind,
+    /// The prompt text shown to the user.
+    pub prompt: String,
+    /// The selectable options (the concrete ACP permission options).
+    pub options: Vec<SessionAgentQuestionOption>,
+}
+
+/// The answer delivered to release a parked blocking question — the selected
+/// permission option id, or a cancellation.
+#[derive(Debug, Clone)]
+pub enum BlockingAnswer {
+    /// Select the permission option with this id (approve / choose).
+    SelectOption(String),
+    /// Cancel the request (deny).
+    Cancel,
 }
 
 impl RestAcpClient {
@@ -157,7 +221,50 @@ impl RestAcpClient {
             next_terminal_id: AtomicU64::new(0),
             permission_request_count: AtomicU64::new(0),
             notification_handler: Mutex::new(None),
+            question_park: Mutex::new(None),
+            pending_questions: Mutex::new(HashMap::new()),
+            next_question_id: AtomicU64::new(0),
         })
+    }
+
+    /// Attach the [`BlockingQuestionPark`] seam. When set (and auto-approval is
+    /// NOT selected), a live agent `request_permission` parks the session and
+    /// holds the RPC until an answer is delivered via
+    /// [`RestAcpClient::answer_question`].
+    pub async fn set_question_park(&self, park: Arc<dyn BlockingQuestionPark>) {
+        *self.question_park.lock().await = Some(park);
+    }
+
+    /// Release a parked blocking question by delivering its `answer`, keyed by
+    /// the `request_id` that opened the wait (the id carried by the
+    /// `SessionAwaitingInput` / `SessionEvent::AgentQuestion` park events). This
+    /// is the answer sink the delivery path calls once `Session::deliver` has
+    /// resumed the session; it resolves the held `request_permission` RPC so the
+    /// real agent continues. Returns `true` if a pending question was released.
+    pub async fn answer_question(&self, request_id: &str, answer: BlockingAnswer) -> bool {
+        let sender = self.pending_questions.lock().await.remove(request_id);
+        match sender {
+            Some(sender) => sender.send(answer).is_ok(),
+            None => false,
+        }
+    }
+
+    /// `true` if a blocking question is currently parked for `request_id`.
+    pub async fn has_pending_question(&self, request_id: &str) -> bool {
+        self.pending_questions.lock().await.contains_key(request_id)
+    }
+
+    /// Test-only: install a pending-question release sender directly, standing in
+    /// for the one [`RestAcpClient::request_permission`] registers when a live
+    /// agent parks. Lets the blocking-question bridge tests exercise the release
+    /// path without a real ACP agent holding the RPC.
+    #[cfg(test)]
+    pub(crate) async fn insert_pending_question_for_test(
+        &self,
+        request_id: &str,
+        sender: oneshot::Sender<BlockingAnswer>,
+    ) {
+        self.pending_questions.lock().await.insert(request_id.to_string(), sender);
     }
 
     /// Register a working directory for a session.
@@ -410,6 +517,57 @@ impl RestAcpClient {
     }
 }
 
+/// Derive a [`BlockingQuestion`] from an ACP `request_permission` request.
+///
+/// A permission gate is the agent-agnostic blocking-question surface for
+/// approvals (Agent-Question-Automation §Per-Agent Mapping): each ACP
+/// `PermissionOption` becomes a selectable option, and the `recommended` hint is
+/// set on the allow options so the human-answer card can highlight the safe
+/// default. Two options (one allow, one reject) reads as a `confirmation`;
+/// anything richer is a `single_choice`.
+fn blocking_question_from_options(args: &acp::RequestPermissionRequest) -> BlockingQuestion {
+    let options: Vec<SessionAgentQuestionOption> = args
+        .options
+        .iter()
+        .map(|opt| SessionAgentQuestionOption {
+            id: Some(opt.id.0.to_string()),
+            label: opt.name.clone(),
+            description: None,
+            preview: None,
+            recommended: Some(matches!(
+                opt.kind,
+                acp::PermissionOptionKind::AllowOnce | acp::PermissionOptionKind::AllowAlways
+            )),
+        })
+        .collect();
+
+    let is_confirmation = args.options.len() == 2
+        && args.options.iter().any(|o| {
+            matches!(
+                o.kind,
+                acp::PermissionOptionKind::AllowOnce | acp::PermissionOptionKind::AllowAlways
+            )
+        })
+        && args.options.iter().any(|o| {
+            matches!(
+                o.kind,
+                acp::PermissionOptionKind::RejectOnce | acp::PermissionOptionKind::RejectAlways
+            )
+        });
+
+    let kind = if is_confirmation {
+        SessionAgentQuestionKind::Confirmation
+    } else {
+        SessionAgentQuestionKind::SingleChoice
+    };
+
+    BlockingQuestion {
+        kind,
+        prompt: format!("Permission requested for tool call {}", args.tool_call.id.0),
+        options,
+    }
+}
+
 impl Default for RestAcpClient {
     fn default() -> Self {
         Self {
@@ -419,6 +577,9 @@ impl Default for RestAcpClient {
             next_terminal_id: AtomicU64::new(0),
             permission_request_count: AtomicU64::new(0),
             notification_handler: Mutex::new(None),
+            question_park: Mutex::new(None),
+            pending_questions: Mutex::new(HashMap::new()),
+            next_question_id: AtomicU64::new(0),
         }
     }
 }
@@ -491,14 +652,98 @@ impl acp::Client for RestAcpClient {
                 meta: None,
             })
         } else {
-            // In non-auto-approve mode, we need external input
-            // For now, cancel the request - this could be extended to prompt users
-            warn!(
-                session_id = %args.session_id,
-                "Permission request cancelled - auto-approve disabled and no handler configured"
+            // Non-auto-approve mode: a live blocking question. If a park seam is
+            // attached, PARK the session (Agent-Question-Automation M4) and HOLD
+            // this RPC until an answer is delivered through `answer_question`
+            // (wired from `Session::deliver`); otherwise fall back to cancelling.
+            let park = self.question_park.lock().await.clone();
+            let Some(park) = park else {
+                warn!(
+                    session_id = %args.session_id,
+                    "Permission request cancelled - auto-approve disabled and no park seam configured"
+                );
+                return Ok(acp::RequestPermissionResponse {
+                    outcome: acp::RequestPermissionOutcome::Cancelled,
+                    meta: None,
+                });
+            };
+
+            if args.options.is_empty() {
+                warn!(
+                    session_id = %args.session_id,
+                    "Permission request with no options - cannot park a question"
+                );
+                return Err(acp::Error::invalid_params());
+            }
+
+            // Mint a stable request id correlating the park events with this RPC.
+            let request_id = format!(
+                "acp-question-{}-{}",
+                args.session_id.0,
+                self.next_question_id.fetch_add(1, Ordering::SeqCst)
             );
+
+            let question = blocking_question_from_options(&args);
+
+            // Register the release oneshot BEFORE parking, so an answer that
+            // races the park still finds a waiter.
+            let (tx, rx) = oneshot::channel::<BlockingAnswer>();
+            self.pending_questions.lock().await.insert(request_id.clone(), tx);
+
+            // Park the session: emit SessionAwaitingInput + SessionEvent::AgentQuestion.
+            park.park(&args.session_id.0, &request_id, &question);
+
+            info!(
+                session_id = %args.session_id,
+                request_id = %request_id,
+                "Parked session on blocking question - holding request_permission until answered"
+            );
+
+            // HOLD the RPC until an answer is delivered (the only release).
+            let answer = match rx.await {
+                Ok(answer) => answer,
+                Err(_) => {
+                    // The sender was dropped without delivering (e.g. the session
+                    // ended). Ensure the pending entry is cleared and cancel.
+                    self.pending_questions.lock().await.remove(&request_id);
+                    warn!(
+                        session_id = %args.session_id,
+                        request_id = %request_id,
+                        "Blocking question released without an answer - cancelling"
+                    );
+                    return Ok(acp::RequestPermissionResponse {
+                        outcome: acp::RequestPermissionOutcome::Cancelled,
+                        meta: None,
+                    });
+                }
+            };
+
+            // Translate the delivered answer to the ACP response (approve /
+            // deny / selected option) to release the real agent.
+            let outcome = match answer {
+                BlockingAnswer::SelectOption(option_id) => {
+                    let selected = args
+                        .options
+                        .iter()
+                        .find(|opt| opt.id.0.as_ref() == option_id.as_str())
+                        .map(|opt| opt.id.clone())
+                        .unwrap_or_else(|| args.options[0].id.clone());
+                    acp::RequestPermissionOutcome::Selected {
+                        option_id: selected,
+                    }
+                }
+                BlockingAnswer::Cancel => acp::RequestPermissionOutcome::Cancelled,
+            };
+
+            info!(
+                session_id = %args.session_id,
+                request_id = %request_id,
+                ?outcome,
+                "Blocking question answered - releasing request_permission"
+            );
+
             Ok(acp::RequestPermissionResponse {
-                outcome: acp::RequestPermissionOutcome::Cancelled,
+                outcome,
                 meta: None,
             })
         }

@@ -84,6 +84,7 @@ async fn shim_redirects_https_child_to_raw_tls_mitm_and_local_upstream() {
             },
         )]),
         upstream_ca_cert_path: Some(upstream_ca_path),
+        enable_http2: true,
         capture_tx: Some(capture_tx),
         event_tx: Some(event_tx),
         request_shield_runtime: None,

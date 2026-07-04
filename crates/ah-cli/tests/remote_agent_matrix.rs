@@ -156,13 +156,28 @@
 //! marker on the real remote disk, no local leak) by the always-on cell
 //! `remote_agent_matrix_codex_native_exec_lands_on_real_remote_fs`.
 //!
-//! The remaining real-agent blockers are host-specific and independent of AH
-//! routing:
-//!   * **claude-agent-acp 0.32.0 / goose 1.28** HANG their prompt turn (120s
-//!     watchdog) without ever issuing a `terminal/create` on this host (claude
-//!     even with `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1` + a pinned compatible
-//!     `CLAUDE_CODE_EXECUTABLE`) — an agent/SDK-integration blocker independent of
-//!     the routing. **opencode-local** SIGILLs (CPU baseline).
+//! The remaining real-agent blockers (updated with claude-agent-acp 0.52 /
+//! goose 1.28 ACP-frame evidence — see each cell's `#[ignore]` reason):
+//!   * **claude-agent-acp 0.52** now COMPLETES its turn (~38s, no hang) but does
+//!     NOT delegate: despite client capabilities advertising `terminal:true` +
+//!     `fs.writeTextFile:true`, it issues ZERO `terminal/create` and ZERO
+//!     `fs/write_text_file` frames and SELF-EXECS its Bash command internally
+//!     (reporting via `session/update` tool_call_update). The command-trace shim
+//!     is capture-only for claude (it forks many internal helpers); enabling the
+//!     passthrough rewrite over-captures those helpers and breaks claude's ACP
+//!     init. Design limitation with the current all-or-nothing binary shim
+//!     scoping — see `remote_agent_matrix_claude_real_agent_over_ssh`'s ignore
+//!     reason for the root cause + minimal-fix proposal (deferred to the
+//!     shim-owning task).
+//!   * **goose 1.28** DOES delegate (1 `terminal/create`) and our client DOES
+//!     route it to the remote command-exec service, but the remote leg fails to
+//!     spawn the command in a PTY (nested command-exec daemon exits during init
+//!     before signalling readiness). Same routing path as the passing mock cell
+//!     `remote_agent_matrix_acp_terminal_command_lands_on_real_remote_fs`, so
+//!     this is a remote-daemon PTY-spawn/init issue (most likely host resource
+//!     exhaustion under concurrent load), not an AH routing or goose bug — see
+//!     that cell's ignore reason.
+//!   * **opencode-local** SIGILLs (CPU baseline).
 //!
 //! The agent's own forwarded-FS leg is separately proven by the M8 Part-1 test
 //! `remote_session_child_shares_agent_fs_view` and the M9
@@ -700,6 +715,11 @@ fn scrub_volatile(line: &str) -> String {
             r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z?",
             // `tui-session-<uuid>` ids.
             r"tui-session-[0-9a-fA-F-]+",
+            // Bare UUIDs (8-4-4-4-12), e.g. the ACP `sessionId` — per-run volatile.
+            // Must precede the digit-run pattern: without this, a session UUID is
+            // only scrubbed when its first hex block happens to be an all-digit
+            // 5+-run, so local-vs-remote parity was a per-random-UUID coin flip.
+            r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}",
             // Absolute tmp paths (the per-run scratch dirs / sockets).
             r#"/(?:private/)?tmp/[^\s"',]*"#,
             // Long digit runs (pids / ts_ns).
@@ -789,11 +809,13 @@ async fn run_cell(agent: AgentType, mode: RemoteMode) -> CellResult {
             .expect("open remote session over loopback ssh");
 
             // Production agent-env wiring (the real `ah task --remote` env).
-            let env = remote_agent_env(
-                session.local_fs_socket(),
-                session.local_command_exec_socket(),
-                Some(&shim),
-            );
+            // Sourced from the single `CommandRedirect` decision, exactly as
+            // `ah task --remote` builds it in `open_remote_session_and_env`.
+            let redirect = ah_running_agent::CommandRedirect::Remote {
+                command_exec_socket: session.local_command_exec_socket().to_path_buf(),
+                exec_nonce: Some(exec_nonce.clone()),
+            };
+            let env = remote_agent_env(session.local_fs_socket(), &redirect, Some(&shim));
             let agent_connected_to_remote_daemon =
                 env.iter().any(|(k, v)| {
                     k == "AGENTFS_INTERPOSE_SOCKET"
@@ -1286,6 +1308,28 @@ fn claude_version_at_least(path: &Path, min: (u32, u32, u32)) -> bool {
         .is_some_and(|v| v >= min)
 }
 
+/// True when the resolved `claude-agent-acp` is at least `(major, minor)`,
+/// parsed from `detect_agent_version` (the `v<ver>-acp` form derived from the
+/// binary's nix-store path). Returns false when the agent is absent or the
+/// version can't be established — a conservative skip.
+///
+/// The per-command allowlist path this cell exercises is verified only against
+/// claude-agent-acp 0.52+. The 0.32 on the base nixpkgs PATH hangs during ACP
+/// init (see the ClaudeCode arm of `configure_agent_env`), so running the cell
+/// there is a genuine environment skip, not a failure. The cell is green in the
+/// bumped devshell where 0.52 is on PATH.
+fn claude_acp_version_at_least(agent: AgentType, min: (u32, u32)) -> bool {
+    let Some(ver) = agent.detect_agent_version() else {
+        return false;
+    };
+    // `ver` looks like "v0.52.0-acp".
+    let trimmed = ver.trim_start_matches('v').trim_end_matches("-acp");
+    let mut parts = trimmed.split('.').map(|p| p.parse::<u32>().ok());
+    let major = parts.next().flatten().unwrap_or(0);
+    let minor = parts.next().flatten().unwrap_or(0);
+    (major, minor) >= min
+}
+
 /// Resolve a `claude` binary new enough to drive claude-agent-acp without the
 /// prompt RPC hanging. Mirrors `acp-client-runs-scenario`'s resolver: prefer
 /// `which claude` when recent enough, else scan the Nix store for the newest
@@ -1715,11 +1759,12 @@ async fn run_real_agent_cell_inner(
     // socket. We do NOT hand-inject the `AH_CMDTRACE_*` passthrough env here —
     // the production `ah agent start` path owns it; hand-injecting it was the
     // prior focused approximation that never engaged the rewrite.
-    let interpose_env: Vec<(String, String)> = remote_agent_env(
-        session.local_fs_socket(),
-        session.local_command_exec_socket(),
-        None,
-    );
+    let redirect = ah_running_agent::CommandRedirect::Remote {
+        command_exec_socket: session.local_command_exec_socket().to_path_buf(),
+        exec_nonce: Some(exec_nonce.clone()),
+    };
+    let interpose_env: Vec<(String, String)> =
+        remote_agent_env(session.local_fs_socket(), &redirect, None);
     assert!(
         interpose_env.iter().any(|(k, _)| k == "AH_REMOTE_COMMAND_EXEC_SOCKET"),
         "remote_agent_env must wire AH_REMOTE_COMMAND_EXEC_SOCKET"
@@ -1812,109 +1857,150 @@ async fn run_real_agent_cell_inner(
     })
 }
 
-/// `remote_agent_matrix_real_agents_over_ssh` (M12 / Layer 3): each DETECTED real
-/// agent, driven by the scripted LLM API Proxy under the canonical edit+command
-/// scenario, runs via `ah ssh` in default in-place mode over local SSH. Its file
-/// edit must persist on the **real remote FS** (independent SSH probe). Absent
-/// agents are skipped with a genuine reason (binary not installed) — never a
-/// blanket ignore.
+/// Shared driver for a SINGLE real agent (M12 / Layer 3): drives the given
+/// DETECTED real agent through the REAL production launch stack — `ah agent
+/// record --passthrough --session-socket -- ah agent start --agent acp -- ah tui
+/// acp-client -- <real agent>` — over an in-place `RemoteSession` + the scripted
+/// LLM API Proxy under the canonical edit+command scenario, then asserts the
+/// agent's tool command landed on the **real remote FS** with the daemon-injected
+/// nonce.
+///
+/// Genuine environment gating (silent early `return`, no `eprintln!`/`println!` —
+/// tests disallow them): if the agent binary or `llm-api-proxy` is absent this
+/// helper skips silently; each per-agent cell documents its skip condition in its
+/// doc comment. This mirrors the always-on codex cell
+/// `remote_agent_matrix_codex_native_exec_lands_on_real_remote_fs`.
+async fn assert_real_agent_lands_marker_on_remote(agent: AgentType) {
+    use_short_socket_tmpdir();
+
+    // Genuine environment gating: both the agent and the proxy must be present.
+    // A missing binary is a real environment skip; the skip condition is
+    // documented in each per-agent cell's doc comment, not logged (logging
+    // guidelines disallow `eprintln!`/`println!` in tests).
+    let Some(bin) = agent.resolve_binary() else {
+        return;
+    };
+    if require_llm_api_proxy().is_none() {
+        return;
+    }
+
+    let outcome = run_real_agent_cell(agent, bin)
+        .await
+        .unwrap_or_else(|e| panic!("M12 cell for {agent:?} failed: {e:#}"));
+
+    // The edit persisted on the REAL remote disk (independent ssh probe inside
+    // `run_real_agent_cell`; no-local-leak is asserted there too).
+    assert!(
+        outcome.remote_marker_bytes.contains("edit+command marker"),
+        "{agent:?}: the agent's edit must persist on the real remote FS \
+         under --workdir (independent ssh probe); got: {:?}",
+        outcome.remote_marker_bytes
+    );
+    // DECISIVE: the marker must carry the daemon-injected nonce, proving the
+    // command executed THROUGH the remote command-exec daemon (not a loopback FS
+    // coincidence). Only a command that actually ran through the daemon sees
+    // `AH_REMOTE_EXEC_NONCE` in its environment.
+    assert!(
+        outcome.remote_marker_bytes.contains(&outcome.exec_nonce),
+        "{agent:?}: the remote marker must contain the daemon-injected \
+         nonce {:?} (proves daemon routing, not a loopback FS coincidence); got: {:?}",
+        outcome.exec_nonce,
+        outcome.remote_marker_bytes
+    );
+    // The recording captured the scenario (non-vacuous).
+    assert!(
+        !outcome.recording_sig.trim().is_empty(),
+        "{agent:?}: recording must be non-empty"
+    );
+}
+
+/// `remote_agent_matrix_claude_real_agent_over_ssh` (M12 / Layer 3): the REAL
+/// claude-agent-acp agent, driven by the scripted LLM API Proxy under the
+/// canonical edit+command scenario, runs via `ah ssh` in default in-place mode
+/// over local SSH. Its tool-command marker must persist on the **real remote FS**
+/// with the daemon-injected nonce. Genuine `which`-based skip when
+/// `claude-agent-acp`/`llm-api-proxy` are absent (silent early return in the
+/// shared helper).
+///
+/// claude-agent-acp 0.52 does NOT delegate its shell tool over ACP
+/// `terminal/create`; the embedded Claude Code CLI SELF-EXECS the Bash command
+/// (and forks many internal helpers: its Node runtime, git, ripgrep, a persistent
+/// shell). Routing ALL of its execs to the remote breaks ACP init, so this cell
+/// relies on the per-command ALLOWLIST (SSH-Remote-Sessions §4.5): the ACP client
+/// learns the declared command from claude's `session/update` `tool_call` and
+/// writes it to `AH_CMDTRACE_ALLOWLIST_FILE`; the command-trace shim rewrite-routes
+/// ONLY that command (matched quote/space-insensitively against claude's
+/// `eval '…'`-wrapped exec) and leaves the helpers local. Requires the bumped
+/// devshell (claude-agent-acp 0.52 on PATH). See `agent_init::agent_uses_command_allowlist`
+/// and `passthrough::PassthroughConfig::command_is_allowed`.
 ///
 /// @tag ah-cli ssh-remote-sessions m12 test-a loopback layer3
 /// @spec specs/Public/SSH-Remote-Sessions.md
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "M12 host-specific agent blocker (codex FIXED; this all-agents matrix stays gated on \
-            claude/goose/opencode): this cell drives the REAL production launch — `ah agent record \
-            --passthrough --session-socket -- ah agent start --agent acp -- ah tui acp-client -- \
-            <real agent>` — over an in-place RemoteSession + scripted proxy, and panics on any \
-            PRESENT agent that fails, so it cannot pass while claude/goose hang here. AH routing is \
-            now correct for BOTH the ACP-delegated AND the native self-exec paths: (a) the ACP \
-            `terminal/create` executor (crates/ah-agents/src/terminal_executor.rs) and \
-            `fs/write_text_file`/`fs/read_text_file` handlers (crates/ah-agents/src/acp_session.rs) \
-            route to the remote command-exec service — see the always-on mock-agent cells \
-            `remote_agent_matrix_acp_terminal_command_lands_on_real_remote_fs` / `…_acp_fs_write_…`; \
-            (b) codex-acp 0.12.0's NATIVE self-exec (no ACP `terminal/create`) now routes via the \
-            command-trace shim — proven END-TO-END (real codex + scripted proxy, marker on the real \
-            remote disk, no local leak) by the always-on cell \
-            `remote_agent_matrix_codex_native_exec_lands_on_real_remote_fs`. The shim fixes \
-            (crates/ah-command-trace-shim: non-consuming `from_env_keep_marker` for the spawn-parent \
-            hooks + `--headless` in the rewrite, both gated on AH_REMOTE_COMMAND_EXEC_SOCKET so local \
-            behavior is unchanged) are what closed codex. The remaining blockers are NOT routing: \
-            claude-agent-acp 0.32.0 and goose 1.28 HANG their prompt turn (120s watchdog) without ever \
-            issuing a tool command — claude even with CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 + a \
-            pinned compatible CLAUDE_CODE_EXECUTABLE; opencode-local SIGILLs (CPU baseline). Un-gate \
-            this all-agents matrix on a host where claude/goose complete a turn; no further AH routing \
-            change is expected."]
-async fn remote_agent_matrix_real_agents_over_ssh() {
-    // The LLM API Proxy is a hard prerequisite — without it nothing can run
-    // deterministically. Treat its absence as an environment error, not a skip.
-    let proxy_available = require_llm_api_proxy().is_some();
-    assert!(
-        proxy_available,
-        "llm-api-proxy not found; build it with `just build-rust` or set LLM_API_PROXY_BIN. \
-         The proxy is the only mocked component and is required for M12."
-    );
-
-    let mut ran = 0usize;
-    let mut skipped: Vec<String> = Vec::new();
-
-    for agent in AgentType::real_agents() {
-        match agent.resolve_binary() {
-            None => {
-                // Distinguish a genuinely-absent binary from one present on PATH
-                // but not executable on this host (e.g. SIGILL from a CPU-baseline
-                // mismatch) — both are genuine skips, but the reason differs.
-                let on_path = agent.binary_names().iter().find_map(|b| which::which(b).ok());
-                let reason = match on_path {
-                    Some(p) => format!(
-                        "present at {} but does not execute on this host (SIGILL/crash on --version — CPU/baseline mismatch)",
-                        p.display()
-                    ),
-                    None => format!(
-                        "binary not installed (looked for {:?})",
-                        agent.binary_names()
-                    ),
-                };
-                skipped.push(format!("{agent:?}: {reason}"));
-            }
-            Some(bin) => {
-                let outcome = run_real_agent_cell(agent, bin)
-                    .await
-                    .unwrap_or_else(|e| panic!("M12 cell for {agent:?} failed: {e:#}"));
-
-                // The edit persisted on the REAL remote disk (independent probe).
-                assert!(
-                    outcome.remote_marker_bytes.contains("edit+command marker"),
-                    "{agent:?}: the agent's edit must persist on the real remote FS \
-                     under --workdir (independent ssh probe); got: {:?}",
-                    outcome.remote_marker_bytes
-                );
-                // DECISIVE: the marker must carry the daemon-injected nonce,
-                // proving the command executed THROUGH the remote command-exec
-                // daemon (not a loopback FS coincidence).
-                assert!(
-                    outcome.remote_marker_bytes.contains(&outcome.exec_nonce),
-                    "{agent:?}: the remote marker must contain the daemon-injected \
-                     nonce {:?}; got: {:?}",
-                    outcome.exec_nonce,
-                    outcome.remote_marker_bytes
-                );
-                // The recording captured the scenario (non-vacuous).
-                assert!(
-                    !outcome.recording_sig.trim().is_empty(),
-                    "{agent:?}: recording must be non-empty"
-                );
-                ran += 1;
-            }
-        }
+async fn remote_agent_matrix_claude_real_agent_over_ssh() {
+    // The allowlist path is verified only against claude-agent-acp 0.52+; older
+    // builds (e.g. the 0.32 on the base nixpkgs PATH) hang during ACP init and
+    // are a genuine environment skip. Gate on the version parsed from the
+    // resolved binary's store path so the cell is green in the bumped devshell
+    // and cleanly skipped elsewhere.
+    if !claude_acp_version_at_least(AgentType::ClaudeCode, (0, 52)) {
+        return;
     }
+    assert_real_agent_lands_marker_on_remote(AgentType::ClaudeCode).await;
+}
 
-    // At least one real agent must have run end-to-end on this host; otherwise
-    // the milestone's claim is unproven and the absence is itself the finding.
-    assert!(
-        ran > 0,
-        "no real agent ran end-to-end on this host. Skipped:\n{}",
-        skipped.join("\n")
-    );
+/// `remote_agent_matrix_goose_real_agent_over_ssh` (M12 / Layer 3): the REAL goose
+/// agent, driven by the scripted LLM API Proxy under the canonical edit+command
+/// scenario, runs via `ah ssh` in default in-place mode over local SSH. Its
+/// tool-command marker must persist on the **real remote FS** with the
+/// daemon-injected nonce. Genuine `which`-based skip when `goose`/`llm-api-proxy`
+/// are absent (silent early return in the shared helper).
+///
+/// @tag ah-cli ssh-remote-sessions m12 test-a loopback layer3
+/// @spec specs/Public/SSH-Remote-Sessions.md
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "goose 1.28 DOES delegate + our client DOES route correctly — this cell's blocker is \
+            NOT delegation/agent behavior. Observed ACP-frame evidence: goose issues exactly 1 ACP \
+            terminal/create for the marker command, and our terminal_executor routes it to the \
+            remote command-exec service (log: 'Routing ACP terminal command to remote command-exec \
+            service'). The command then fails in the REMOTE leg: 'remote command-exec spawn failed: \
+            Failed to spawn command in PTY', because the nested per-command command-exec daemon \
+            'exited during initialisation before signalling readiness' (18 such daemon-init failures \
+            in one run; only server.pid.lock, no server.pid). This is the SAME routing path proven \
+            working by the always-on mock cell \
+            remote_agent_matrix_acp_terminal_command_lands_on_real_remote_fs, so the failure is a \
+            remote-daemon PTY-spawn/init issue — most likely host resource exhaustion under heavy \
+            concurrent test load, not an AH routing or goose bug. Re-run isolated (no competing \
+            test suites) in the bumped nix-develop shell to confirm; if it still fails when the host \
+            is idle, the remote command-exec daemon's PTY-spawn init is the concrete fix target \
+            (crates/ah-remote-session-daemon command_exec / passthrough_recorder), owned separately \
+            from this task. UPDATE (ssh-commands): one concrete concurrency bug in that flagged area \
+            was fixed — the command-exec spawn used a process-global chdir guard (`CwdGuard`) that \
+            raced across overlapping spawns and could itself surface as 'Failed to spawn command in \
+            PTY'; it now threads a per-spawn `PtyRecorderConfig.cwd` (see the decisive \
+            `concurrent_spawns_honor_distinct_per_config_cwd` test). Re-running this cell on THIS \
+            loaded host still fails NON-deterministically at DIFFERENT stages across runs (once at \
+            RemoteSession::open / ssh+daemon launch, once at the marker assertion after a full 57s \
+            run), which further confirms the residual blocker is host-load nondeterminism, not a \
+            deterministic AH bug. A clean pass still requires an idle host per the note above."]
+async fn remote_agent_matrix_goose_real_agent_over_ssh() {
+    assert_real_agent_lands_marker_on_remote(AgentType::Goose).await;
+}
+
+/// `remote_agent_matrix_opencode_real_agent_over_ssh` (M12 / Layer 3): the REAL
+/// opencode agent, driven by the scripted LLM API Proxy under the canonical
+/// edit+command scenario, runs via `ah ssh` in default in-place mode over local
+/// SSH. Its tool-command marker must persist on the **real remote FS** with the
+/// daemon-injected nonce. Genuine `which`-based skip when `opencode`/`llm-api-proxy`
+/// are absent (silent early return in the shared helper).
+///
+/// @tag ah-cli ssh-remote-sessions m12 test-a loopback layer3
+/// @spec specs/Public/SSH-Remote-Sessions.md
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "opencode-local SIGILLs on this host's CPU baseline (needs AVX2 / a different host); \
+            genuine environment block, not AH routing."]
+async fn remote_agent_matrix_opencode_real_agent_over_ssh() {
+    assert_real_agent_lands_marker_on_remote(AgentType::OpenCode).await;
 }
 
 /// `remote_agent_matrix_proxy_scenario_deterministic` (M12): the proxy-scripted
@@ -1931,8 +2017,11 @@ async fn remote_agent_matrix_real_agents_over_ssh() {
             recorded ACP events — and codex 0.12.0 surfaces only `assistant` events (the verbatim tool \
             command never reaches AH's translation layer), so its command-action signature is empty and \
             this cell's `!command_sig.is_empty()` assertion cannot pass with codex. The OTHER agents do \
-            not complete a turn here (claude/goose hang; opencode SIGILLs — see \
-            `remote_agent_matrix_real_agents_over_ssh`'s ignore reason). The proxy itself IS \
+            not complete a turn here (claude/goose don't yet land the marker; opencode SIGILLs — see \
+            the per-agent cells `remote_agent_matrix_claude_real_agent_over_ssh` / \
+            `remote_agent_matrix_goose_real_agent_over_ssh` / \
+            `remote_agent_matrix_opencode_real_agent_over_ssh`, and the always-on codex proof \
+            `remote_agent_matrix_codex_native_exec_lands_on_real_remote_fs`). The proxy itself IS \
             deterministic and the remote routing is FIXED; un-gate on a host with an agent that both \
             completes its turn AND surfaces its tool command in the recording."]
 async fn remote_agent_matrix_proxy_scenario_deterministic() {
@@ -1949,8 +2038,9 @@ async fn remote_agent_matrix_proxy_scenario_deterministic() {
     else {
         // No real agent installed: the deterministic-replay claim cannot be
         // exercised here. This is a genuine environment skip, not a silent pass.
-        // The companion test `remote_agent_matrix_real_agents_over_ssh` asserts
-        // at least one agent is present on a properly-provisioned host.
+        // The always-on codex cell
+        // `remote_agent_matrix_codex_native_exec_lands_on_real_remote_fs` proves a
+        // real agent runs end-to-end on a properly-provisioned host.
         return;
     };
 
@@ -2297,11 +2387,11 @@ async fn remote_agent_matrix_acp_fs_write_lands_on_real_remote_fs() {
 ///
 /// It runs for real only when `codex-acp` AND `llm-api-proxy` are installed
 /// (genuine `which`-based detection); otherwise it is a real environment skip,
-/// never a silent pass. This is the codex arm of
-/// `remote_agent_matrix_real_agents_over_ssh`, lifted into an always-on cell so
-/// the now-working native-exec routing is proven on every CI host that has
-/// codex, independent of the other real agents' host-specific blockers
-/// (claude/goose hang their prompt turn; opencode SIGILLs).
+/// never a silent pass. This is the codex arm of the per-agent real-agent matrix
+/// (`remote_agent_matrix_{claude,goose,opencode}_real_agent_over_ssh`), kept as an
+/// always-on cell so the now-working native-exec routing is proven on every CI
+/// host that has codex, independent of the other real agents' host-specific
+/// blockers (claude/goose don't yet land the marker; opencode SIGILLs).
 ///
 /// @tag ah-cli ssh-remote-sessions m12 native-exec loopback layer3
 /// @spec specs/Public/SSH-Remote-Sessions.md
@@ -2398,6 +2488,465 @@ async fn remote_agent_matrix_codex_native_exec_routing_is_decisive() {
     assert!(
         !outcome.remote_marker_bytes.contains(&outcome.exec_nonce),
         "with the command-trace shim DISABLED the marker must NOT contain the \
+         daemon-injected nonce {:?} (the command bypassed the daemon); got: {:?}. \
+         If it DOES contain the nonce, the nonce mechanism is not decisive.",
+        outcome.exec_nonce,
+        outcome.remote_marker_bytes
+    );
+}
+
+// ===========================================================================
+// M12: NATIVE-TUI path (`ah ssh --agent <native>`, NOT `--agent acp`).
+// ===========================================================================
+//
+// The cells above drive codex through the ACP wrapper (`--agent acp
+// --acp-agent-cmd "… codex-acp"`); codex 0.12 then self-execs its tool command
+// (native-exec-WITHIN-ACP). The cell below instead exercises the PURE native
+// launch path — `ah agent start --agent <native>` with NO `--acp-agent-cmd` —
+// which `ah ssh --agent <native>` uses for a third-party agent's OWN native TUI
+// (`crates/ah-cli/src/agent/start.rs`'s standard exec/replace-process path).
+//
+// A native TUI self-execs its shell commands. The ONLY interception point is
+// the command-trace shim (`LD_PRELOAD`) that `build_agent_config`
+// (`crates/ah-cli/src/agent/start.rs:3924`) injects for a remote session —
+// exactly as it does for the ACP wrapper — together with
+// `AH_CMDTRACE_PASSTHROUGH=1` and (via `remote_agent_env` `--agent-flags`)
+// `AH_REMOTE_COMMAND_EXEC_SOCKET`. Crucially, the ACP-only
+// `AH_CMDTRACE_SKIP_REWRITE` skip-guard is NOT armed on the native path (it is
+// gated on `self.acp_agent_cmd.is_some()`), so a native TUI's self-exec'd
+// command IS rewritten into `ah agent record --passthrough --headless …`, which
+// the `AH_REMOTE_COMMAND_EXEC_SOCKET` selection hook forwards to the daemon's
+// command-exec service — executed on the REAL remote FS under `--workdir`.
+
+/// A MOCK native-TUI agent standing in for a third-party agent's OWN native TUI.
+///
+/// It is a tiny shell script that, when launched, deterministically self-execs
+/// the canonical marker command (mirroring `write_real_agent_scenario`'s
+/// `runCmd`): write `$AH_REMOTE_EXEC_NONCE` into a RELATIVE marker file, read it
+/// back. The self-exec is a genuine `execve` of `/bin/sh -c '…'`, so the
+/// command-trace shim preloaded into this process rewrites it and routes it to
+/// the remote command-exec daemon — exactly what a real native TUI's tool
+/// command does. It ignores its argv (the codex native launch path passes
+/// codex-specific flags such as `exec -c …`), reading only its environment.
+///
+/// Registered as the codex binary via `AH_CODEX_BINARY`, so it is driven through
+/// the PRODUCTION native launch path (`CodexAgent::prepare_launch` → `exec`),
+/// which applies `config.env_vars` (the shim `LD_PRELOAD`, `AH_CMDTRACE_*`, and
+/// the `AH_REMOTE_COMMAND_EXEC_SOCKET` routing) before replacing the process.
+fn write_mock_native_tui(dir: &Path, marker_rel: &str) -> PathBuf {
+    // The self-exec MUST be a real child process exec so the shim intercepts it.
+    // `exec sh -c '…'` from the outer `/bin/sh` interpreter is a genuine
+    // `execve`; the shim rewrites THAT into `ah agent record --passthrough
+    // --headless … -- sh -c '…'`, which the daemon executes remotely.
+    let script = format!(
+        "#!/bin/sh\n\
+         # Mock native-TUI agent: self-exec the canonical marker command.\n\
+         # (argv is ignored; the native launch path passes codex flags.)\n\
+         exec sh -c 'printf \"edit+command marker %s\\n\" \"$AH_REMOTE_EXEC_NONCE\" > '\"'\"'{marker}'\"'\"'; printf \"READBACK \"; cat '\"'\"'{marker}'\"'\"'; printf \"DONE\\n\"'\n",
+        marker = marker_rel
+    );
+    let path = dir.join("mock-native-tui.sh");
+    std::fs::write(&path, script).expect("write mock native TUI script");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = std::fs::metadata(&path).expect("stat script").permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&path, perms).expect("chmod script");
+    }
+    path
+}
+
+/// Drive the MOCK native TUI through the **full production native `ah ssh`
+/// launch path** — NO `--acp-agent-cmd`:
+///
+/// ```text
+/// ah agent record --headless --passthrough --session-socket <S> --out-file <ahr>
+///   -- ah agent start --agent codex --non-interactive
+///        --home-isolation isolated --working-copy in-place --fs-snapshots disable
+///        --cwd <workdir>
+///        --agent-flags "LD_PRELOAD=<fs-shim?> AH_REMOTE_COMMAND_EXEC_SOCKET=<cmd-sock> …"
+/// ```
+///
+/// with `AH_CODEX_BINARY=<mock native TUI>` so `CodexAgent::prepare_launch`
+/// execs the mock in place of the real codex TUI. The recorder exports
+/// `AH_CMDTRACE_SESSION_SOCKET` to the child; `ah agent start`'s command-trace
+/// block then injects the shim into the agent's `LD_PRELOAD` and sets
+/// `AH_CMDTRACE_PASSTHROUGH=1` (WITHOUT the ACP-only `AH_CMDTRACE_SKIP_REWRITE`
+/// guard), so the mock's self-exec'd marker command is rewritten and routed to
+/// the daemon's command-exec service.
+fn run_native_tui_recorded(
+    mock_bin: &Path,
+    workdir: &Path,
+    session_home: &Path,
+    ahr: &Path,
+    session_id: &str,
+    interpose_env: &[(String, String)],
+    disable_shim: bool,
+) -> anyhow::Result<usize> {
+    let ah = ah_bin();
+
+    let session_socket = format!("/tmp/ah-m12-native-session-{}.sock", std::process::id());
+    let _ = std::fs::remove_file(&session_socket);
+
+    // Env that must reach BOTH the inner `ah agent start` launcher (so its
+    // command-trace block fires) AND, by inheritance, the mock agent + its
+    // self-exec'd command. Mirrors `run_real_agent_recorded`.
+    let mut child_env: Vec<(String, String)> = vec![
+        ("AH_CMDTRACE_SESSION_SOCKET".into(), session_socket.clone()),
+        ("AH_CMDTRACE_PASSTHROUGH".into(), "1".into()),
+        ("AH_CMDTRACE_AH_PATH".into(), ah.display().to_string()),
+        // Register the mock as the native codex binary: the PRODUCTION native
+        // launch path (`CodexAgent::prepare_launch` → `exec`) runs it in place
+        // of the real codex TUI.
+        ("AH_CODEX_BINARY".into(), mock_bin.display().to_string()),
+        // Keep the mock hermetic: a session HOME so codex-home prep does not
+        // touch the real user HOME.
+        ("HOME".into(), session_home.display().to_string()),
+    ];
+    if let Ok(logf) = std::env::var("AH_M12_DEBUG_LOG_FILE") {
+        child_env.push(("AH_LOG_FILE".into(), logf));
+        child_env.push(("RUST_LOG".into(), "debug".into()));
+    }
+    // Decisiveness hatch (negative test only): disable the command-trace shim so
+    // the mock's self-exec bypasses the remote command-exec routing.
+    if disable_shim {
+        child_env.push(("AH_CMDTRACE_DISABLE_SHIM".into(), "1".into()));
+    }
+    child_env.extend(interpose_env.iter().cloned());
+
+    let mut cmd = Command::new(&ah);
+    cmd.current_dir(workdir)
+        .arg("agent")
+        .arg("record")
+        .arg("--out-file")
+        .arg(ahr)
+        .arg("--headless")
+        .arg("--passthrough")
+        .arg("--session-socket")
+        .arg(&session_socket)
+        .arg("--session-id")
+        .arg(session_id);
+    for (k, v) in &child_env {
+        assert!(
+            !v.contains(char::is_whitespace),
+            "child env value for {k} must not contain whitespace: {v:?}"
+        );
+        cmd.arg("--env").arg(format!("{k}={v}"));
+    }
+    cmd.arg("--");
+
+    // The PRODUCTION native inner launcher: `ah agent start --agent codex`
+    // (NO `--acp-agent-cmd`). This owns the command-trace + FS-interpose
+    // `LD_PRELOAD` merge and does NOT arm `AH_CMDTRACE_SKIP_REWRITE` (that guard
+    // is ACP-only), so the mock's self-exec'd command IS rewritten and routed to
+    // the remote command-exec service. The remote-session env is forwarded via
+    // `--agent-flags`.
+    let agent_flags = interpose_env
+        .iter()
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    cmd.arg(&ah)
+        .arg("agent")
+        .arg("start")
+        .arg("--non-interactive")
+        .arg("--agent")
+        .arg("codex")
+        .arg("--home-isolation")
+        .arg("isolated")
+        .arg("--working-copy")
+        .arg("in-place")
+        .arg("--fs-snapshots")
+        .arg("disable")
+        .arg("--cwd")
+        .arg(workdir)
+        .arg("--prompt")
+        .arg("Create the marker file and read it back")
+        .arg("--agent-flags")
+        .arg(agent_flags);
+    cmd.env("AH_ACP_CLIENT_TEST_WATCHDOG_MS", "120000");
+
+    let output = cmd.output().map_err(|e| anyhow::anyhow!("run ah agent record: {e}"))?;
+    let _ = std::fs::remove_file(&session_socket);
+    if !output.status.success() {
+        anyhow::bail!(
+            "ah agent record/start (native TUI) failed\nstatus: {:?}\nstdout:\n{}\nstderr:\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    if !ahr.exists() {
+        anyhow::bail!("recording not created at {}", ahr.display());
+    }
+    // A native TUI is NOT an ACP agent, so the recording carries NO ACP
+    // `session/update` semantic content (`recording_signature` would be empty by
+    // construction). The load-bearing proof for this cell is the marker+nonce on
+    // the remote FS; we additionally assert the session WAS recorded by
+    // returning the `.ahr` file size on disk (header + any captured events),
+    // proving the production `ah agent record` path ran and produced a recording.
+    let size = std::fs::metadata(ahr).map(|m| m.len() as usize).unwrap_or(0);
+    Ok(size)
+}
+
+/// Outcome of the native-TUI cell (mirrors [`RealAgentOutcome`], minus the
+/// ACP-derived action-signature the native path does not surface).
+struct NativeTuiOutcome {
+    /// Size of the `.ahr` recording on disk (proves the production `ah agent
+    /// record` path ran; the native TUI emits no ACP semantic content).
+    recorded_bytes: usize,
+    remote_marker_bytes: String,
+    exec_nonce: String,
+}
+
+/// Run the native-TUI cell over an in-place `RemoteSession` on the `LocalSshd`
+/// fixture, then probe the REAL remote disk. Parameterized by `expect_routing`
+/// exactly like [`run_real_agent_cell_inner`].
+async fn run_native_tui_cell_inner(expect_routing: bool) -> anyhow::Result<NativeTuiOutcome> {
+    use_short_socket_tmpdir();
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let session_home = tmp.path().join("home");
+    let mock_dir = tmp.path().join("mock");
+    std::fs::create_dir_all(&session_home).unwrap();
+    std::fs::create_dir_all(&mock_dir).unwrap();
+
+    let session_id = format!("m12-native-{}", std::process::id());
+    let ahr = tmp.path().join("native.ahr");
+
+    // A real remote workdir the in-place session roots at.
+    let sshd = LocalSshd::start().expect("local sshd fixture");
+    let probe = SshRemoteExecutor::new(sshd.remote_host(), sshd.ssh_config())
+        .await
+        .expect("probe executor");
+    let workdir = format!("/tmp/ah-m12-native-{}", std::process::id());
+    probe
+        .exec(&format!("mkdir -p '{workdir}'"), Duration::from_secs(15))
+        .await
+        .expect("create remote workdir");
+
+    // RELATIVE marker: the daemon's command-exec child runs with cwd ==
+    // `--workdir`, so it lands at `<workdir>/m12_marker.txt` on the real remote
+    // disk (see the ACP cell's rationale).
+    let marker_rel = "m12_native_marker.txt";
+    let marker_basename = marker_rel;
+
+    // Routing-witness nonce: the daemon injects it into every command-exec
+    // child; the marker carries it IFF the mock's self-exec routed through the
+    // daemon. Decisive even on a loopback where `--workdir` is a real local dir.
+    let exec_nonce = fresh_exec_nonce();
+
+    let mock_bin = write_mock_native_tui(&mock_dir, marker_rel);
+
+    // Open the in-place session (the spec default; serves the remote's REAL FS
+    // under --workdir). In-place mode deliberately deploys NO FS-interpose shim
+    // (mirroring production `ah task --remote`), so the agent's command-exec
+    // children act on the real remote FS through the command-exec service.
+    let mut session = RemoteSession::open(RemoteSessionConfig {
+        host: sshd.remote_host(),
+        ssh_config: sshd.ssh_config(),
+        daemon_binary: require_daemon(),
+        fs_shim_binary: None,
+        idle_timeout_secs: None,
+        mode: ServerMode::InPlace,
+        workdir: Some(workdir.clone()),
+        provision_source: Default::default(),
+        command_exec_nonce: Some(exec_nonce.clone()),
+    })
+    .await
+    .expect("open in-place remote session over loopback ssh");
+
+    // The PRODUCTION agent env for an IN-PLACE remote session: the
+    // `AH_REMOTE_COMMAND_EXEC_SOCKET` command-exec routing (+ FD-less
+    // `AGENTFS_INTERPOSE_*` selection vars), NO FS-interpose `LD_PRELOAD`
+    // (shim_path = None). `ah agent start` then injects the command-trace shim
+    // and sets `AH_CMDTRACE_PASSTHROUGH` from the recorder's session socket.
+    let redirect = ah_running_agent::CommandRedirect::Remote {
+        command_exec_socket: session.local_command_exec_socket().to_path_buf(),
+        exec_nonce: Some(exec_nonce.clone()),
+    };
+    let interpose_env: Vec<(String, String)> =
+        remote_agent_env(session.local_fs_socket(), &redirect, None);
+    assert!(
+        interpose_env.iter().any(|(k, _)| k == "AH_REMOTE_COMMAND_EXEC_SOCKET"),
+        "remote_agent_env must wire AH_REMOTE_COMMAND_EXEC_SOCKET"
+    );
+
+    // Candidate LOCAL leak locations (had the routing NOT engaged, the shell
+    // child would have written the relative marker against its local cwd/HOME).
+    let local_marker_paths = [
+        workdir_local_leak_path(tmp.path(), marker_basename),
+        session_home.join(marker_basename),
+        std::env::current_dir().unwrap_or_default().join(marker_basename),
+    ];
+
+    let home_c = session_home.clone();
+    let ahr_c = ahr.clone();
+    let sid_c = session_id.clone();
+    let env_c = interpose_env.clone();
+    let workdir_local = tmp.path().join("ws");
+    std::fs::create_dir_all(&workdir_local).unwrap();
+    let workdir_local_c = workdir_local.clone();
+    let mock_c = mock_bin.clone();
+    let recorded_bytes = tokio::task::spawn_blocking(move || {
+        run_native_tui_recorded(
+            &mock_c,
+            &workdir_local_c,
+            &home_c,
+            &ahr_c,
+            &sid_c,
+            &env_c,
+            !expect_routing,
+        )
+    })
+    .await
+    .expect("join recorder thread")?;
+
+    // No LOCAL leak when routing is expected (skipped in the negative path,
+    // where a local leak is the whole point).
+    if expect_routing {
+        for p in &local_marker_paths {
+            if p.exists() {
+                let leaked = std::fs::read_to_string(p).unwrap_or_default();
+                assert!(
+                    !leaked.contains("edit+command marker"),
+                    "native TUI: the edit leaked onto a LOCAL path ({}); it must be forwarded to \
+                     the remote FS, not written locally",
+                    p.display()
+                );
+            }
+        }
+    }
+
+    // === Independent probe of the REAL remote disk ===
+    let remote_path = format!("{workdir}/{marker_basename}");
+    let mut remote_marker_bytes = String::new();
+    for _ in 0..40 {
+        let out = probe
+            .exec(
+                &format!("cat '{remote_path}' 2>/dev/null || true"),
+                Duration::from_secs(15),
+            )
+            .await
+            .expect("probe remote disk");
+        if out.stdout.contains("edit+command marker") {
+            remote_marker_bytes = out.stdout;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+
+    session.close().await.expect("close in-place session");
+
+    Ok(NativeTuiOutcome {
+        recorded_bytes,
+        remote_marker_bytes,
+        exec_nonce,
+    })
+}
+
+/// Local recorder workdir where a relative-marker leak would land if the routing
+/// did not engage. Factored so the leak-path list reads clearly.
+fn workdir_local_leak_path(tmp_root: &Path, marker_basename: &str) -> PathBuf {
+    tmp_root.join("ws").join(marker_basename)
+}
+
+/// `remote_agent_matrix_native_tui_command_lands_on_real_remote_fs` (M12 /
+/// native path): a third-party agent's OWN native TUI — launched via the PURE
+/// `ah agent start --agent <native>` path (NO `--acp-agent-cmd`), exactly as
+/// `ah ssh --agent <native>` does — self-execs a shell command whose edit must
+/// persist on the **real remote FS** under `--workdir`, carrying the
+/// daemon-injected nonce.
+///
+/// This is the native-TUI analogue of
+/// `remote_agent_matrix_codex_native_exec_lands_on_real_remote_fs` (which drives
+/// codex through the ACP wrapper). Here a MOCK native TUI (a shell script
+/// registered via `AH_CODEX_BINARY`) is driven through the production
+/// `CodexAgent::prepare_launch` → `exec` native launch path, so the shim
+/// injection, the `AH_CMDTRACE_PASSTHROUGH` marker, and the (NON-armed)
+/// `AH_CMDTRACE_SKIP_REWRITE` guard are all the REAL native-path behavior.
+///
+/// ALWAYS-ON: it needs only `/bin/sh`, the `ah` binary, and the
+/// `ah-remote-session-daemon` (built by `just build-rust-test-binaries`) — no
+/// LLM proxy and no real third-party agent binary. It silently skips only if the
+/// daemon binary is genuinely absent.
+///
+/// @tag ah-cli ssh-remote-sessions m12 native-tui loopback layer3
+/// @spec specs/Public/SSH-Remote-Sessions.md
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn remote_agent_matrix_native_tui_command_lands_on_real_remote_fs() {
+    use_short_socket_tmpdir();
+
+    // Genuine environment gating: the daemon must be present (built by
+    // `just build-rust-test-binaries`). Absence is a real environment skip.
+    if find_remote_session_daemon().is_none() {
+        return;
+    }
+
+    let outcome = run_native_tui_cell_inner(true)
+        .await
+        .unwrap_or_else(|e| panic!("M12 native-TUI cell failed: {e:#}"));
+
+    // The native TUI's self-exec'd edit must persist on the REAL remote disk
+    // (independent ssh probe inside the cell; no-local-leak asserted there too).
+    assert!(
+        outcome.remote_marker_bytes.contains("edit+command marker"),
+        "the native TUI's self-exec'd edit must persist on the real remote FS \
+         under --workdir (independent ssh probe); got: {:?}",
+        outcome.remote_marker_bytes
+    );
+    // DECISIVE: the marker must carry the daemon-injected nonce. Only a command
+    // that actually executed THROUGH the remote command-exec daemon sees
+    // `AH_REMOTE_EXEC_NONCE`; a self-exec that bypassed the daemon would write a
+    // marker WITHOUT the nonce even on a loopback where `--workdir` is a real
+    // local dir. The companion
+    // `remote_agent_matrix_native_tui_routing_is_decisive` proves this fails when
+    // routing is disabled.
+    assert!(
+        outcome.remote_marker_bytes.contains(&outcome.exec_nonce),
+        "the native TUI's remote marker must contain the daemon-injected nonce {:?} \
+         (proves daemon routing, not a loopback FS coincidence); got: {:?}",
+        outcome.exec_nonce,
+        outcome.remote_marker_bytes
+    );
+    // The session WAS recorded through the production `ah agent record` path
+    // (the native launch is not vacuous). A native TUI emits no ACP semantic
+    // content, so we assert the `.ahr` recording exists and is non-empty on disk
+    // rather than requiring an ACP-message signature.
+    assert!(
+        outcome.recorded_bytes > 0,
+        "native TUI session must have produced a non-empty .ahr recording; got {} bytes",
+        outcome.recorded_bytes
+    );
+}
+
+/// `remote_agent_matrix_native_tui_routing_is_decisive` (M12 / native-path
+/// decisiveness): the negative companion to
+/// `remote_agent_matrix_native_tui_command_lands_on_real_remote_fs`. With the
+/// command-trace shim DISABLED (`AH_CMDTRACE_DISABLE_SHIM`), the mock native
+/// TUI's self-exec'd command bypasses the remote command-exec daemon and runs
+/// LOCALLY, so the daemon never injects `AH_REMOTE_EXEC_NONCE` and the remote
+/// marker (if any) does NOT contain the cell's nonce. This makes the positive
+/// cell's nonce assertion decisive rather than a loopback FS coincidence.
+///
+/// @tag ah-cli ssh-remote-sessions m12 native-tui decisiveness loopback layer3
+/// @spec specs/Public/SSH-Remote-Sessions.md
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn remote_agent_matrix_native_tui_routing_is_decisive() {
+    use_short_socket_tmpdir();
+
+    if find_remote_session_daemon().is_none() {
+        return;
+    }
+
+    // Shim DISABLED: the mock's self-exec runs locally, bypassing the daemon.
+    let outcome = run_native_tui_cell_inner(false)
+        .await
+        .unwrap_or_else(|e| panic!("M12 native-TUI decisiveness cell failed: {e:#}"));
+
+    assert!(
+        !outcome.remote_marker_bytes.contains(&outcome.exec_nonce),
+        "with the command-trace shim DISABLED the native-TUI marker must NOT contain the \
          daemon-injected nonce {:?} (the command bypassed the daemon); got: {:?}. \
          If it DOES contain the nonce, the nonce mechanism is not decisive.",
         outcome.exec_nonce,

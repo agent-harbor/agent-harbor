@@ -66,6 +66,7 @@ ah-domain-types = { workspace = true, features = ["clap"] }
 # enrollment QUIC channel.
 ah-executor-control-proto = { workspace = true }
 ah-fs-snapshots = { workspace = true }
+ah-fs-snapshots-traits = { workspace = true }
 ah-ipc = { workspace = true }
 # Configurable Sudo Broker (Sudo-Broker M6 — REST integration). Provides the
 # in-broker PendingRegistry seam (list_pending/resolve) and the Decision /

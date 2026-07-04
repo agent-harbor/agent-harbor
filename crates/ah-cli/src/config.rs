@@ -106,6 +106,33 @@ pub struct Config {
     /// Mirrors the `--remote*` flags for non-interactive use. See
     /// `specs/Public/SSH-Remote-Sessions.md`.
     pub remote: Option<RemoteConfig>,
+
+    /// Manager Agent autonomy surface (`[manager]` section).
+    ///
+    /// Today the only knob is `auto-answer`, the user-facing surface over the
+    /// Manager's internal `ConsentBoundary`. See
+    /// `specs/Public/Configuration.md` §"[manager] Section" and
+    /// `specs/Public/Agent-Question-Automation.md` §"Answering Policy".
+    pub manager: Option<ManagerConfig>,
+}
+
+/// Manager Agent autonomy configuration (`[manager]` section).
+///
+/// The `auto-answer` key controls which classes of interaction Agent Harbor
+/// answers automatically (via the Manager) instead of asking a human. It
+/// participates in the standard precedence chain (CLI flag > `AH_AUTO_ANSWER`
+/// env > repo-user > repo > user > system) and is compiled into the Manager's
+/// `ConsentBoundary`. There is intentionally **no default here**: the default
+/// set is engine-derived and applied after the layers merge (see
+/// [`crate::auto_answer::resolve_auto_answer`]).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct ManagerConfig {
+    /// The resolved set of categories Agent Harbor may auto-answer.
+    ///
+    /// TOML: `[manager] auto-answer = ["questions", "permissions"]`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_answer: Option<Vec<ah_domain_types::AutoAnswerCategory>>,
 }
 
 /// Default remote-session configuration for `ah task --remote`.
@@ -226,7 +253,15 @@ pub fn load_config(
     }
 
     // Load and merge all configuration layers
-    let resolved = load_all(&paths, cli_overrides)?;
+    let mut resolved = load_all(&paths, cli_overrides)?;
+
+    // Reconcile the `auto-answer` knob's env/CLI surface with its config-file
+    // surface. The env var is `AH_AUTO_ANSWER` (and the CLI overlay writes
+    // `auto-answer`), which land as the *top-level* `auto-answer` key, whereas
+    // the TOML surface is `[manager] auto-answer` (nested under `manager`). The
+    // env/CLI layers sit ABOVE the config file in the precedence chain, so a
+    // top-level `auto-answer` (when present) overrides `manager.auto-answer`.
+    reconcile_auto_answer_key(&mut resolved.json);
 
     // Extract typed configuration from the merged JSON
     let config: Config = serde_json::from_value(resolved.json.clone())?;
@@ -239,6 +274,26 @@ pub fn load_config(
     })
 }
 
+/// Fold a top-level `auto-answer` key (produced by the `AH_AUTO_ANSWER` env
+/// var / the CLI overlay) into `manager.auto-answer`, so the single
+/// `--auto-answer` knob resolves through one nested config path regardless of
+/// which surface set it. The top-level value wins because env/CLI outrank the
+/// config file in the precedence chain. The top-level key is then removed so it
+/// does not leak into the deserialized `Config` (whose subsystems ignore it).
+fn reconcile_auto_answer_key(json: &mut serde_json::Value) {
+    let serde_json::Value::Object(root) = json else {
+        return;
+    };
+    if let Some(top) = root.remove("auto-answer") {
+        let manager = root
+            .entry("manager".to_string())
+            .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
+        if let serde_json::Value::Object(manager_obj) = manager {
+            manager_obj.insert("auto-answer".to_string(), top);
+        }
+    }
+}
+
 /// Extract subsystem configuration objects from the root config
 impl Config {
     /// Get startup configuration
@@ -249,6 +304,18 @@ impl Config {
     /// Get TUI configuration
     pub fn tui(&self) -> &TuiConfig {
         &self.tui
+    }
+
+    /// Get Manager Agent configuration (`[manager]` section), if present.
+    pub fn manager(&self) -> Option<&ManagerConfig> {
+        self.manager.as_ref()
+    }
+
+    /// The `manager.auto-answer` set from the merged config, if any layer set
+    /// it. This is the config-file/env value that feeds the CLI-flag override
+    /// in [`crate::auto_answer::resolve_auto_answer`].
+    pub fn auto_answer(&self) -> Option<Vec<ah_domain_types::AutoAnswerCategory>> {
+        self.manager.as_ref().and_then(|m| m.auto_answer.clone())
     }
 
     /// Get repository configuration
@@ -475,6 +542,7 @@ mod tests {
             starting_point: None,
             ah_lib_config: None,
             remote: None,
+            manager: None,
         };
 
         // Test subsystem access methods
@@ -1526,5 +1594,85 @@ editor = "vim"
         });
 
         assert_eq!(json, expected);
+    }
+
+    /// M5 (Agent-Question-Automation): the `--auto-answer` knob resolves through
+    /// the full precedence chain (CLI > env-shaped top-level > config `[manager]
+    /// auto-answer`) and, when unset by every layer, falls back to the
+    /// engine-derived default (all for agent-harbor/manager-harness, none for
+    /// native) applied AFTER engine resolution.
+    #[test]
+    #[serial]
+    fn test_auto_answer_precedence_and_engine_default() {
+        use crate::auto_answer::resolve_auto_answer;
+        use ah_domain_types::{AutoAnswerCategory as Cat, TaskExecutorEngine as Eng};
+
+        // ---- Layer 1: the config-file surface deserializes from nested TOML. --
+        let cfg: Config = serde_json::from_value(serde_json::json!({
+            "manager": { "auto-answer": ["questions", "permissions"] }
+        }))
+        .unwrap();
+        assert_eq!(
+            cfg.auto_answer(),
+            Some(vec![Cat::Questions, Cat::Permissions]),
+            "[manager] auto-answer deserializes into the manager config"
+        );
+
+        // ---- Reconciliation: a top-level `auto-answer` (as produced by the ----
+        // AH_AUTO_ANSWER env layer / the CLI overlay) is folded into
+        // `manager.auto-answer`, and — since env/CLI outrank the config file —
+        // it WINS over a nested config value.
+        let mut merged = serde_json::json!({
+            "auto-answer": ["all"],                                   // env/CLI layer
+            "manager": { "auto-answer": ["questions"] }               // config file
+        });
+        reconcile_auto_answer_key(&mut merged);
+        let reconciled: Config = serde_json::from_value(merged).unwrap();
+        assert_eq!(
+            reconciled.auto_answer(),
+            Some(vec![Cat::All]),
+            "env/CLI top-level auto-answer overrides the config-file [manager] value"
+        );
+
+        // ---- Precedence at the resolver: an explicit set (already merged by ----
+        // the precedence engine) always wins over the engine default …
+        assert_eq!(
+            resolve_auto_answer(reconciled.auto_answer(), Eng::Native),
+            vec![Cat::All],
+            "an explicit set wins over the native engine default"
+        );
+
+        // … and the config-file value survives when no higher layer set it.
+        assert_eq!(
+            resolve_auto_answer(cfg.auto_answer(), Eng::AgentHarbor),
+            vec![Cat::Questions, Cat::Permissions],
+            "the config-file value survives when CLI/env are absent"
+        );
+
+        // ---- Engine-derived default: applied only when NO layer set the knob. -
+        assert_eq!(
+            resolve_auto_answer(None, Eng::AgentHarbor),
+            vec![Cat::All],
+            "agent-harbor default is all"
+        );
+        assert_eq!(
+            resolve_auto_answer(None, Eng::ManagerHarness),
+            vec![Cat::All],
+            "manager-harness default is all"
+        );
+        assert_eq!(
+            resolve_auto_answer(None, Eng::Native),
+            vec![Cat::None],
+            "native default is none"
+        );
+
+        // A config with no [manager] section leaves the knob unset → engine
+        // default governs.
+        let empty: Config = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert_eq!(empty.auto_answer(), None);
+        assert_eq!(
+            resolve_auto_answer(empty.auto_answer(), Eng::AgentHarbor),
+            vec![Cat::All]
+        );
     }
 }

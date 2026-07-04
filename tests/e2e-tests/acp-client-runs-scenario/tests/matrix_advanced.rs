@@ -169,7 +169,12 @@ async fn matrix_file_edits() -> Result<()> {
     // Define agent matrix - test across all supported agent types.
     // Note: Goose is excluded from tests with tool calls because the proxy's
     // handling of Goose tool calls is incomplete and causes hangs.
-    let agents: Vec<AgentType> = vec![AgentType::OpenCode, AgentType::Codex, AgentType::ClaudeCode];
+    let agents: Vec<AgentType> = vec![
+        AgentType::OpenCode,
+        AgentType::Codex,
+        AgentType::ClaudeCode,
+        AgentType::Grok,
+    ];
 
     info!(
         "Running matrix test across {} agent types: {:?}",
@@ -293,7 +298,12 @@ async fn matrix_permissions() -> Result<()> {
     //
     // Note: Goose is excluded from tests with tool calls because the proxy's
     // handling of Goose tool calls is incomplete and causes hangs.
-    let agents: Vec<AgentType> = vec![AgentType::OpenCode, AgentType::Codex, AgentType::ClaudeCode];
+    let agents: Vec<AgentType> = vec![
+        AgentType::OpenCode,
+        AgentType::Codex,
+        AgentType::ClaudeCode,
+        AgentType::Grok,
+    ];
 
     info!(
         "Running matrix test across {} agent types: {:?}",
@@ -401,7 +411,12 @@ async fn matrix_cancellation() -> Result<()> {
     info!("Scenario file: {}", scenario_file.display());
 
     // Define agent matrix - cancellation doesn't require tool calls, so include all agents
-    let agents: Vec<AgentType> = vec![AgentType::OpenCode, AgentType::Codex, AgentType::ClaudeCode];
+    let agents: Vec<AgentType> = vec![
+        AgentType::OpenCode,
+        AgentType::Codex,
+        AgentType::ClaudeCode,
+        AgentType::Grok,
+    ];
 
     info!(
         "Running matrix test across {} agent types: {:?}",
@@ -510,7 +525,12 @@ async fn matrix_mode_change() -> Result<()> {
     info!("Scenario file: {}", scenario_file.display());
 
     // Define agent matrix - mode changes don't require tool calls, so include all agents
-    let agents: Vec<AgentType> = vec![AgentType::OpenCode, AgentType::Codex, AgentType::ClaudeCode];
+    let agents: Vec<AgentType> = vec![
+        AgentType::OpenCode,
+        AgentType::Codex,
+        AgentType::ClaudeCode,
+        AgentType::Grok,
+    ];
 
     info!(
         "Running matrix test across {} agent types: {:?}",
@@ -626,7 +646,12 @@ mod tests {
         //
         // Note: Goose is excluded from tests with tool calls because the proxy's
         // handling of Goose tool calls is incomplete and causes hangs.
-        let agents = [AgentType::OpenCode, AgentType::Codex, AgentType::ClaudeCode];
+        let agents = [
+            AgentType::OpenCode,
+            AgentType::Codex,
+            AgentType::ClaudeCode,
+            AgentType::Grok,
+        ];
 
         // Verify we're testing the tool-call-compatible agent types
         // (MockAgent is excluded as it's for infrastructure testing only)
@@ -634,10 +659,11 @@ mod tests {
         assert!(agents.contains(&AgentType::OpenCode));
         assert!(agents.contains(&AgentType::Codex));
         assert!(agents.contains(&AgentType::ClaudeCode));
+        assert!(agents.contains(&AgentType::Grok));
         assert_eq!(
             agents.len(),
-            3,
-            "Should test 3 agent types for advanced features"
+            4,
+            "Should test 4 agent types for advanced features"
         );
     }
 

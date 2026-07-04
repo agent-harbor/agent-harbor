@@ -37,7 +37,7 @@
   response payloads.
 - `ah-command-trace-e2e-tests::transparent_request_capture_ahr_matrix_records_llm_requests`
   proves the AHR production path against a local, no-provider matrix shaped
-  like Claude, Codex, Cursor, Gemini, and OpenCode traffic. Each case runs
+  like Claude, Codex, Cursor, Gemini, OpenCode, and Grok traffic. Each case runs
   through `ah agent record`, `raw-tls-mitm-launch`, command-trace connect
   redirection, scoped CA injection, provider-shaped local TLS upstream
   pass-through for non-LLM traffic, custom-backend routing for inference
@@ -52,11 +52,17 @@
   snapshot/event-fusion behavior through the existing per-agent structural
   validators, and require the AHR recording to contain full monitoring
   capabilities plus token-usage-bearing `LlmRequest` records.
+- `ah-tui::test_grok_monitoring_capability_full` covers Grok Build through the
+  direct `ah grok` launcher with transparent request capture, xAI/Grok routes,
+  full monitoring capability metadata, and token-bearing `LlmRequest` records.
 - `ah-tui::snapshot_indicator_{claude,codex,cursor,gemini,opencode}_agent_start_transparent_request_capture`
   runs the same transparent-capture checks through
   `ah agent record -- ah agent start --agent <agent> ...`, covering the
   non-direct-launcher surface and proving the recorder notification socket
   activates the final process wrapper there as well.
+- `ah-tui::snapshot_indicator_grok_agent_start_transparent_request_capture`
+  covers the same Grok transparent-capture path through
+  `ah agent record -- ah agent start --agent grok ...`.
 
 Example local/fake usage:
 
@@ -91,8 +97,9 @@ with `AH_MITM_PROMPT`.
 In default `ah` mode, readable plaintext request/response logs are printed as
 `<capture-output-directory>/plaintext`.
 
-Supported live smoke agents are `claude`, `codex`, `cursor`, `gemini`, and
-`opencode`. Node-family clients use `NODE_EXTRA_CA_CERTS`; other clients use
+Supported live smoke agents are `claude`, `codex`, `cursor`, `gemini`,
+`opencode`, and `grok`. Node-family clients use `NODE_EXTRA_CA_CERTS`;
+Rust/native clients such as Grok use native connect redirection plus
 curl/OpenSSL-style CA environment where supported. All live smokes remain
 best-effort because effective provider hosts, CA trust behavior, auth mode,
 and model availability depend on the installed agent and local configuration.

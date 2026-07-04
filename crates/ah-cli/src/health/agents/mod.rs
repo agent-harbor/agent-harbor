@@ -9,6 +9,7 @@ mod codex;
 mod copilot;
 mod cursor;
 mod gemini;
+mod grok;
 
 pub use amp::check_amp_health;
 pub use claude::check_claude_health;
@@ -16,6 +17,7 @@ pub use codex::check_codex_health;
 pub use copilot::check_copilot_health;
 pub use cursor::check_cursor_health;
 pub use gemini::check_gemini_health;
+pub use grok::check_grok_health;
 
 use crate::health::types::AgentHealthStatus;
 use tracing::{debug, info, warn};
@@ -38,6 +40,7 @@ pub async fn collect_agent_health(supported_agents: Option<&[String]>) -> Vec<Ag
             "claude" => check_claude_health().await,
             "copilot" => check_copilot_health().await,
             "gemini" => check_gemini_health().await,
+            "grok" => check_grok_health().await,
             "amp" => check_amp_health().await,
             other => {
                 warn!(agent_type = %other, "Unknown agent type requested");
@@ -84,6 +87,7 @@ fn get_agents_to_check(supported_agents: Option<&[String]>) -> Vec<String> {
             "claude".to_string(),
             "copilot".to_string(),
             "gemini".to_string(),
+            "grok".to_string(),
             "amp".to_string(),
         ]
     }
@@ -97,5 +101,14 @@ mod tests {
     fn none_supported_agent_skips_agent_probes() {
         let agents = vec!["none".to_string()];
         assert!(get_agents_to_check(Some(&agents)).is_empty());
+    }
+
+    #[test]
+    fn default_agent_health_checks_include_grok() {
+        let agents = get_agents_to_check(None);
+        assert!(
+            agents.iter().any(|agent| agent == "grok"),
+            "default health agent probes should include Grok Build"
+        );
     }
 }

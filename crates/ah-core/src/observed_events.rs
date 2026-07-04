@@ -473,6 +473,12 @@ pub enum ObservedEventKind {
         /// Exhaustive provider token usage, when available.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         usage: Option<Box<TokenUsage>>,
+        /// Serving credentials-account name the proxy used for THIS request
+        /// (Platform-Analytics PM1). `None` when the capture path did not
+        /// record it. Carried per-request because the proxy may switch
+        /// credentials mid-session under throttling.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        serving_credential_account: Option<String>,
     },
 }
 
@@ -553,6 +559,8 @@ pub enum AgentType {
     Goose,
     /// OpenCode agent
     OpenCode,
+    /// xAI Grok Build CLI agent
+    Grok,
     /// Mock agent for testing purposes
     MockAgent,
     /// Unknown or custom agent type
@@ -567,6 +575,7 @@ impl AgentType {
             AgentType::Codex => "Codex",
             AgentType::Goose => "Goose",
             AgentType::OpenCode => "OpenCode",
+            AgentType::Grok => "Grok Build",
             AgentType::MockAgent => "Mock Agent",
             AgentType::Unknown(name) => name,
         }
@@ -1038,6 +1047,7 @@ mod tests {
                 1500,
                 350,
             ))),
+            serving_credential_account: Some("primary".to_string()),
         };
         let json = serde_json::to_string(&llm_request).expect("Failed to serialize LlmRequest");
         assert!(json.contains("\"type\":\"llm_request\""));
@@ -1049,6 +1059,7 @@ mod tests {
             response_summary,
             has_tool_calls,
             usage,
+            serving_credential_account,
         } = deserialized
         {
             assert_eq!(model, "claude-sonnet-4-20250514");
@@ -1056,6 +1067,7 @@ mod tests {
             assert_eq!(response_summary, "I'll analyze the code and...");
             assert!(!has_tool_calls);
             assert_eq!(usage.and_then(|usage| usage.total_tokens), Some(1850));
+            assert_eq!(serving_credential_account.as_deref(), Some("primary"));
         } else {
             panic!("Expected LlmRequest variant");
         }
@@ -1067,6 +1079,7 @@ mod tests {
             response_summary: "Let me read that file.".to_string(),
             has_tool_calls: true,
             usage: None,
+            serving_credential_account: None,
         };
         let json2 = serde_json::to_string(&llm_request_tools)
             .expect("Failed to serialize LlmRequest with tools");
@@ -1172,6 +1185,7 @@ mod tests {
         assert_eq!(AgentType::Codex.display_name(), "Codex");
         assert_eq!(AgentType::Goose.display_name(), "Goose");
         assert_eq!(AgentType::OpenCode.display_name(), "OpenCode");
+        assert_eq!(AgentType::Grok.display_name(), "Grok Build");
         assert_eq!(AgentType::MockAgent.display_name(), "Mock Agent");
         assert_eq!(
             AgentType::Unknown("custom-agent".to_string()).display_name(),
@@ -1195,6 +1209,7 @@ mod tests {
             AgentType::Codex,
             AgentType::Goose,
             AgentType::OpenCode,
+            AgentType::Grok,
             AgentType::MockAgent,
             AgentType::Unknown("custom".to_string()),
         ];

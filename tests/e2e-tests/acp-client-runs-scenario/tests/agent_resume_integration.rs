@@ -42,6 +42,7 @@ use acp_client_runs_scenario::*;
 use ah_agents::claude_code::ClaudeCodeSessionWriter;
 use ah_agents::codex_session::CodexSessionWriter;
 use ah_agents::goose::GooseSessionWriter;
+use ah_agents::grok_session::GrokSessionWriter;
 use ah_agents::opencode_session::OpenCodeSessionWriter;
 use ah_core::{
     AgentSessionWriter, AgentType as CoreAgentType, ObservedEvent, ObservedEventKind,
@@ -174,6 +175,7 @@ fn get_session_writer_for_agent(agent_type: &CoreAgentType) -> Result<Box<dyn Ag
         CoreAgentType::Codex => Ok(Box::new(CodexSessionWriter::new("0.1.0".to_string()))),
         CoreAgentType::Goose => Ok(Box::new(GooseSessionWriter::new())),
         CoreAgentType::OpenCode => Ok(Box::new(OpenCodeSessionWriter::new())),
+        CoreAgentType::Grok => Ok(Box::new(GrokSessionWriter::new())),
         _ => anyhow::bail!(
             "Unsupported agent type for session writing: {:?}",
             agent_type
@@ -614,6 +616,12 @@ fn validate_session_file_format(config: &AgentTestConfig, content: &str, bytes: 
 
             let messages = parsed.get("messages").unwrap();
             assert!(messages.is_array(), "messages should be an array");
+        }
+        CoreAgentType::Grok => {
+            let parsed_entries = ah_agents::grok_session::GrokSessionWriter::parse_jsonl(bytes)
+                .expect("valid jsonl");
+            ah_agents::grok_session::validate_grok_session_structure(&parsed_entries)
+                .expect("grok session structure");
         }
         _ => {
             // For unknown types, just verify it's non-empty valid UTF-8
@@ -1123,6 +1131,7 @@ fn test_session_writer_file_extensions() {
         (CoreAgentType::Codex, "rollout.jsonl"),
         (CoreAgentType::Goose, "jsonl"),
         (CoreAgentType::OpenCode, "json"),
+        (CoreAgentType::Grok, "jsonl"),
     ];
 
     for (agent_type, expected_extension) in test_cases {

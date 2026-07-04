@@ -234,7 +234,9 @@ fn session_event_kind_tag(event: &SessionEvent) -> u8 {
         | SessionEvent::ProxyCredentialRotated(_)
         | SessionEvent::ProxyRateLimitAbsorbed(_)
         | SessionEvent::DispatcherRestarted(_)
-        | SessionEvent::AntiHaltingResumeConfirmed(_) => EVENT_TAG_SESSION_INFO,
+        | SessionEvent::AntiHaltingResumeConfirmed(_)
+        | SessionEvent::SessionLeadershipMigrated(_)
+        | SessionEvent::AgentQuestion(_) => EVENT_TAG_SESSION_INFO,
     }
 }
 

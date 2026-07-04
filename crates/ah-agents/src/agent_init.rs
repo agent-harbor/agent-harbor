@@ -245,8 +245,27 @@ pub async fn spawn_and_initialize(
     // process env). The acp-client (this process) keeps AH_REMOTE_COMMAND_EXEC_SOCKET
     // in its OWN env, so delegated commands still route to the remote.
     // @spec specs/Public/SSH-Remote-Sessions.md §4.5
+    //
+    // Three agent classes under remote routing:
+    //   * SELF-EXEC, single clean tool command (codex): keep the rewrite-route
+    //     env; the shim routes its one self-exec'd command to the remote.
+    //   * SELF-EXEC but ALSO forks many internal helpers (claude-agent-acp):
+    //     keep the rewrite-route env AND rely on the per-command ALLOWLIST
+    //     (`AH_CMDTRACE_ALLOWLIST_FILE`, set by the ACP client on `config.env_vars`)
+    //     so the shim routes ONLY the declared tool command and leaves the
+    //     helpers local — routing all of them would break ACP init.
+    //   * DELEGATING (goose/opencode): deliver tool commands via ACP
+    //     `terminal/create` (routed by the acp-client) and fork many helpers that
+    //     must NOT be forced through the remote — so drop the rewrite-route env,
+    //     leaving the shim capture-only.
+    // The env_remove happens AFTER `.envs(...)` above so it wins even when these
+    // vars come from `config.env_vars`. Scoped to remote sessions; local
+    // passthrough recording is unchanged.
+    // @spec specs/Public/SSH-Remote-Sessions.md §4.5
     let remote_session = std::env::var_os("AH_REMOTE_COMMAND_EXEC_SOCKET").is_some();
-    if remote_session && !agent_self_execs_commands(&command.binary) {
+    let keep_routing =
+        agent_self_execs_commands(&command.binary) || agent_uses_command_allowlist(&command.binary);
+    if remote_session && !keep_routing {
         cmd.env_remove("AH_CMDTRACE_PASSTHROUGH");
         cmd.env_remove("AH_REMOTE_COMMAND_EXEC_SOCKET");
     }
@@ -334,6 +353,23 @@ pub async fn spawn_and_initialize(
 /// route via ACP terminal/create instead and must NOT get the rewrite-route env.
 fn agent_self_execs_commands(binary: &std::path::Path) -> bool {
     binary.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.contains("codex"))
+}
+
+/// Agents that run their tool command via their OWN exec/posix_spawn but ALSO
+/// fork many internal helper subprocesses (their language runtime, git, config
+/// reads, …). For these, routing EVERY exec to the remote command-exec service
+/// breaks ACP init (the helpers can't run remotely), yet the tool command still
+/// must reach the remote. They use a per-command ALLOWLIST instead: the ACP
+/// client learns each declared tool command from the agent's `session/update`
+/// `tool_call` and appends it to `AH_CMDTRACE_ALLOWLIST_FILE`; the command-trace
+/// shim rewrite-routes ONLY allowlisted commands, leaving helpers local.
+/// claude-agent-acp (an embedded Claude Code CLI that self-execs its Bash tool)
+/// is the canonical such agent. @spec specs/Public/SSH-Remote-Sessions.md §4.5
+pub fn agent_uses_command_allowlist(binary: &std::path::Path) -> bool {
+    binary
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.contains("claude"))
 }
 
 #[cfg(test)]

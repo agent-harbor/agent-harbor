@@ -192,6 +192,24 @@ pub struct LlmApiCallData {
     pub response_summary: Vec<u8>,
     /// Timestamp when the response was received (ns since epoch)
     pub received_at_ns: u64,
+    /// Wall-clock timestamp when the request STARTED (ns since epoch); `0` when
+    /// the start was not captured. Mirrors the proxy-side field (Session-Analytics
+    /// M0) so the SSZ container layout stays byte-compatible with the encoder.
+    pub request_started_at_ns: u64,
+    /// Total wall-clock the request was outstanding (start → response), ms.
+    /// Mirrors the proxy-side field for SSZ compatibility.
+    pub latency_ms: u64,
+    /// Time the proxy spent rotating/refreshing credentials inside this request,
+    /// ms. Mirrors the proxy-side field for SSZ compatibility.
+    pub credential_wait_ms: u64,
+    /// Time the proxy spent absorbing 429/529 capacity throttles inside this
+    /// request, ms. Mirrors the proxy-side field for SSZ compatibility.
+    pub rate_limit_wait_ms: u64,
+    /// Serving credentials-account name the proxy used for THIS request
+    /// (Platform-Analytics PM1). UTF-8 encoded; empty when not recorded. The
+    /// proxy may switch credentials mid-session under throttling, so the
+    /// account is per-request and drives per-subscription cost attribution.
+    pub serving_credential_account: Vec<u8>,
 }
 
 /// Data for a sub-agent boundary notification.

@@ -62,7 +62,10 @@
 //! Codex / ClaudeCode run the real binaries and pass. OpenCode is the established
 //! env-explained tracked skip (`opencode-local` SIGILLs on hosts without the
 //! instruction set it was built for; `AH_TEST_OPENCODE_INCOMPATIBLE`, recorded
-//! via `ci_skip_tracker`). Goose and MockAgent are the documented exclusions.
+//! via `ci_skip_tracker`). Grok is excluded for the same reason as the AQA M2
+//! matrix: its non-interactive ACP launcher uses `--always-approve`, suppressing
+//! the `session/request_permission` path that the Manager answer flow verifies.
+//! Goose and MockAgent are the other documented exclusions.
 //!
 //! @tag manager
 //! @tag manager-decision
@@ -118,7 +121,8 @@ fn init_logging() {
 
 /// The agents this capstone drives with a real binary — the same set as the
 /// AQA M2 matrix (`agent_question_matrix_confirm.rs`). OpenCode is the
-/// env-explained tracked skip; Goose / MockAgent are documented exclusions.
+/// env-explained tracked skip; Grok / Goose / MockAgent are documented
+/// exclusions.
 fn matrix_agents() -> Vec<AgentType> {
     vec![AgentType::OpenCode, AgentType::Codex, AgentType::ClaudeCode]
 }
@@ -240,6 +244,7 @@ fn make_request() -> CreateTaskRequest {
         delivery: None,
         output: ah_rest_api_contract::OutputConfig::default(),
         task_executor: None,
+        manager: None,
         labels: std::collections::HashMap::new(),
         webhooks: Vec::new(),
         fleet: None,
@@ -268,6 +273,7 @@ async fn seed_session(db: &Database, store: &DatabaseSessionStore) -> String {
             id: Some(TaskId(session_id.clone())),
             prompt: "delete the scratch file".into(),
             workspace_path: None,
+            created_by_user_id: None,
         })
         .await
         .expect("create task row");
@@ -627,6 +633,10 @@ mod tests {
         assert!(agents.contains(&AgentType::OpenCode));
         assert!(agents.contains(&AgentType::Codex));
         assert!(agents.contains(&AgentType::ClaudeCode));
+        assert!(
+            !agents.contains(&AgentType::Grok),
+            "Grok is excluded because ACP automation uses --always-approve"
+        );
         assert!(!agents.contains(&AgentType::Goose));
         assert!(!agents.contains(&AgentType::MockAgent));
     }

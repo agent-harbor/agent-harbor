@@ -357,12 +357,14 @@ async fn test_default_catalog_contents() {
     let has_cursor_cli =
         catalog.agents.iter().any(|a| a.agent.software == AgentSoftware::CursorCli);
     let has_goose = catalog.agents.iter().any(|a| a.agent.software == AgentSoftware::Goose);
+    let has_grok = catalog.agents.iter().any(|a| a.agent.software == AgentSoftware::Grok);
 
     assert!(has_claude, "Default catalog should contain Claude");
     assert!(has_copilot, "Default catalog should contain Copilot");
     assert!(has_gemini, "Default catalog should contain Gemini");
     assert!(has_cursor_cli, "Default catalog should contain Cursor CLI");
     assert!(has_goose, "Default catalog should contain Goose");
+    assert!(has_grok, "Default catalog should contain Grok Build");
 
     // Experimental agents should be marked as experimental
     let gemini = catalog
@@ -380,6 +382,7 @@ async fn test_default_catalog_contents() {
         .iter()
         .find(|a| a.agent.software == AgentSoftware::Goose)
         .unwrap();
+    let grok = catalog.agents.iter().find(|a| a.agent.software == AgentSoftware::Grok).unwrap();
 
     assert!(
         !gemini.experimental,
@@ -390,6 +393,10 @@ async fn test_default_catalog_contents() {
         "Cursor CLI should be marked as experimental"
     );
     assert!(goose.experimental, "Goose should be marked as experimental");
+    assert!(
+        !grok.experimental,
+        "Grok Build should NOT be marked as experimental"
+    );
 
     // Non-experimental agents should not be marked as experimental
     // Claude now has per-model entries; check all are non-experimental
@@ -418,6 +425,37 @@ async fn test_default_catalog_contents() {
         !copilot.experimental,
         "Copilot should not be marked as experimental"
     );
+}
+
+/// Test default catalog contains Grok Build with expected metadata.
+#[tokio::test]
+async fn test_agent_catalog_lists_grok() {
+    let catalog = RemoteAgentCatalog::default_catalog();
+    let grok = catalog
+        .agents
+        .iter()
+        .find(|a| a.agent.software == AgentSoftware::Grok)
+        .expect("default catalog must include Grok Build");
+
+    assert_eq!(grok.display_name, "Grok Build");
+    assert_eq!(grok.default_model, "grok-build");
+    assert!(
+        !grok.experimental,
+        "Grok Build should be production-listed in the catalog"
+    );
+    assert!(
+        grok.capabilities.supported_models.contains(&"grok-build".to_string()),
+        "Grok catalog entry should include the default Grok Build model"
+    );
+    assert!(
+        grok.capabilities
+            .supported_models
+            .contains(&"grok-composer-2.5-fast".to_string()),
+        "Grok catalog entry should include the fast composer model"
+    );
+    assert!(grok.capabilities.capabilities.contains(&AgentCapability::CodeGeneration));
+    assert!(grok.capabilities.capabilities.contains(&AgentCapability::FileEditing));
+    assert!(grok.capabilities.capabilities.contains(&AgentCapability::TerminalAccess));
 }
 
 /// Regression test: default catalog must have per-model entries for Claude and Codex
@@ -586,6 +624,7 @@ fn test_agent_software_display() {
     assert_eq!(format!("{}", AgentSoftware::Gemini), "gemini");
     assert_eq!(format!("{}", AgentSoftware::CursorCli), "cursor-cli");
     assert_eq!(format!("{}", AgentSoftware::Goose), "goose");
+    assert_eq!(format!("{}", AgentSoftware::Grok), "grok");
 }
 
 /// Test ExperimentalFeature Display implementation

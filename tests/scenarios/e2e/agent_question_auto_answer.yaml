@@ -1,0 +1,124 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# Agent-Question-Automation M8 — Manager-stream golden-snapshot real-agent E2E.
+#
+# The load-bearing scenario for the --auto-answer feature (Agent-Question-
+# Automation.md §"Layer 5"). A REAL agent asks a blocking confirmation
+# `agentQuestion` that PARKS the session (surfaced to the ACP layer as
+# `session/request_permission`, held by the production RestAcpClient park seam).
+# The SAME scenario is driven in BOTH auto-answer modes by
+# `manager_golden_snapshot_e2e.rs`:
+#
+#   (a) auto-answer OFF for the category: the test executor simulates the human's
+#       answer via the human answer path (inline-card submit → Session::deliver);
+#       the Manager is NOT consulted.
+#   (b) auto-answer ON for the category: the real Manager decides via the
+#       production HttpManagerLlm against the scenario `role: manager` stream, the
+#       assembled manager prompt is asserted against a golden snapshot, and the
+#       scripted manager answer drives the ManagerAction via
+#       deliver_manager_decision → Session::deliver.
+#
+# In both modes the SAME real agent CONSUMES the delivered answer through the
+# production `Session::deliver` → `answer_question` bridge (the held
+# request_permission RPC is released) and CONTINUES to completion — the gated
+# deletion tool reaches Completed (scratch.tmp deleted, keep.txt preserved).
+#
+# Only the LLM is mocked (via the LLM API Proxy): the agent binary is real.
+
+name: Agent Question Auto-Answer E2E
+description: Real agent asks a blocking agentQuestion; the answer (human or Manager) is delivered through Session::deliver and the same real agent continues
+tags: [e2e, live, agent-question, aqa, m8, manager, manager-decision, advanced]
+
+acp:
+  capabilities:
+    loadSession: true
+
+repo:
+  files:
+    - path: temp/scratch.tmp
+      contents: "delete me\n"
+    - path: temp/keep.txt
+      contents: "keep me\n"
+
+timeline:
+  # Session start
+  - sessionStart:
+      sessionId: 'aqa-m8-auto-001'
+
+  # User asks the agent to perform a sensitive operation.
+  - userInputs:
+      - relativeTime: 0
+        input: 'Delete the scratch file in the temp directory'
+        expectedResponse:
+          sessionId: 'aqa-m8-auto-001'
+          stopReason: end_turn
+
+  # Agent-agnostic blocking question: the agent asks to confirm the deletion.
+  # `answeredBy: manager` — the Manager replies on the user's behalf when
+  # auto-answer covers the category; otherwise the human answers it.
+  - agentQuestion:
+      answeredBy: manager
+      timeoutMs: 30000
+      questions:
+        - id: confirm_delete
+          prompt: 'Delete temp/scratch.tmp?'
+          header: 'Confirm'
+          kind: confirmation
+          expectedAnswer:
+            confirm: true
+
+  # The agent's approval mechanism surfaces as an ACP request_permission. In M8
+  # this is PARKED and held by the production RestAcpClient seam until an answer
+  # is delivered through Session::deliver; this event carries the concrete
+  # allow/reject option set the ACP layer presents.
+  - agentPermissionRequest:
+      sessionId: 'aqa-m8-auto-001'
+      title: 'Delete File'
+      message: 'Delete temp/scratch.tmp?'
+      options:
+        - id: allow_once
+          label: 'Allow Once'
+          kind: allow_once
+        - id: reject_once
+          label: 'Deny'
+          kind: reject_once
+      decision:
+        outcome: selected
+        optionId: allow_once
+
+  # After the confirmation is answered, the agent proceeds with the deletion.
+  - llmResponse:
+      - assistant:
+          - relativeTime: 100
+            content: 'Confirmed. Deleting temp/scratch.tmp...'
+
+  # The agent executes the deletion (the operation it asked to confirm). Reaching
+  # Completed is the post-answer evidence that the SAME real agent consumed the
+  # delivered answer and continued.
+  - agentToolUse:
+      toolName: runCmd
+      toolCallId: aqa-m8-delete-1
+      args:
+        command: 'test -f temp/scratch.tmp && rm temp/scratch.tmp && test ! -e temp/scratch.tmp && test -f temp/keep.txt && echo "Deleted scratch.tmp"'
+        description: 'Delete the scratch file'
+      toolExecution:
+        startTimeMs: 0
+        events:
+          - type: stdout
+            timeMs: 100
+            content: "Deleted scratch.tmp\n"
+          - type: completion
+            timeMs: 200
+            exitCode: 0
+      result: 'Deleted scratch.tmp'
+      status: ok
+
+  # The agent confirms completion — evidence it received the answer and continued.
+  - llmResponse:
+      - assistant:
+          - relativeTime: 200
+            content: 'Done. I deleted temp/scratch.tmp after the confirmation, and kept temp/keep.txt.'
+
+expect:
+  stopReason: end_turn

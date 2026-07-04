@@ -121,6 +121,23 @@ neither leaves `sudo` unavailable (the default, unchanged behavior).
 
 **Subsystem Config Type**: `SudoConfig`
 
+### 4b. Manager Autonomy Configuration (ah-manager-agent, ah-cli crates)
+
+**Primary Crates**: `ah-manager-agent`, `ah-cli`
+
+Configuration keys (under the `[manager]` section):
+
+- `manager.auto-answer` (array of enum strings: `questions`|`permissions`|`feedback`|`product-decisions`|`all`|`none`) - Which classes of interaction Agent Harbor answers automatically (via the Manager) instead of asking a human. Compiled into the Manager's `ConsentBoundary`.
+  - **CLI**: `--auto-answer <comma-set>` · **Env**: `AH_AUTO_ANSWER` · **REST**: `manager.autoAnswer` on `CreateTaskRequest`
+  - **Default**: engine-derived, applied after merge — `all` for engines `agent-harbor`/`manager-harness`, `none` for `native`.
+  - **Sources**: Configuration.md ("[manager] Section"), Agent-Question-Automation.md ("Answering Policy"), Manager-Agent.md ("Manager Decision-Making and Autonomy")
+
+Precedence: CLI flag > `AH_AUTO_ANSWER` env > config file (repo-user/repo/user/system).
+Declared as `Option<Vec<…>>` in clap (no `default_value`); the engine-derived default is
+applied after configuration is merged and the execution engine resolved.
+
+**Subsystem Config Type**: `ManagerConfig`
+
 ### 5. Logging/Debug Configuration (ah-logging crate)
 
 **Primary Crate**: `ah-logging`

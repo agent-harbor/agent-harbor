@@ -13,7 +13,7 @@
 
 use acp_client_runs_scenario::agent_types::AgentType;
 use acp_client_runs_scenario::sandboxed_matrix_runner::{
-    SandboxedMatrixConfig, run_sandboxed_matrix_test,
+    ExecutionMode, SandboxedMatrixConfig, run_sandboxed_matrix_test,
 };
 use acp_client_runs_scenario::test_filesystem_detection::{
     SandboxProfile, TestFilesystemCapabilities,
@@ -25,6 +25,28 @@ use tracing::{info, warn};
 
 fn scenarios_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("scenarios")
+}
+
+fn repo_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .to_path_buf()
+}
+
+fn require_grok_matrix_prerequisites() {
+    assert!(
+        which::which("grok").is_ok(),
+        "grok must be on PATH for Grok sandbox-properties matrix coverage"
+    );
+    assert!(
+        which::which("llm-api-proxy").is_ok(),
+        "llm-api-proxy must be on PATH for Grok sandbox-properties matrix coverage"
+    );
 }
 
 /// Test network isolation with sandboxed execution.
@@ -329,6 +351,60 @@ async fn test_disabled_sandbox_allows_all() {
             );
         }
     }
+}
+
+/// Covers the Grok real-agent cell in the sandbox-properties REST API matrix.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_grok_sandbox_profile_matrix_cell() {
+    require_grok_matrix_prerequisites();
+
+    let caps = TestFilesystemCapabilities::detect();
+    assert!(
+        caps.sandbox_ready,
+        "sandbox provider is required for Grok sandbox-properties matrix coverage"
+    );
+
+    let scenario_path = scenarios_dir().join("sandbox_verification/network_check_fast.yaml");
+    assert!(
+        scenario_path.exists(),
+        "Scenario file not found at {}",
+        scenario_path.display()
+    );
+
+    let config = SandboxedMatrixConfig {
+        agents: vec![AgentType::Grok],
+        working_copy_modes: vec!["in_place".to_string()],
+        sandbox_profiles: vec![SandboxProfile::NetworkIsolated],
+        timeout: Duration::from_secs(180),
+        execution_modes: vec![ExecutionMode::RestApi],
+        log_dir: Some(repo_root().join("target/m13-grok-matrix-logs/sandbox-properties")),
+    };
+
+    let results = run_sandboxed_matrix_test(&scenario_path, &config)
+        .await
+        .expect("Grok sandbox-properties REST matrix infrastructure should not fail");
+
+    info!("{}", results.detailed_report());
+
+    assert_eq!(results.cells.len(), 1);
+    assert_eq!(results.skipped_count(), 0, "Grok cell must not be skipped");
+    assert_eq!(results.failed_count(), 0, "{}", results.detailed_report());
+    assert_eq!(results.passed_count(), 1, "{}", results.detailed_report());
+
+    let sandbox_result = results.cells[0]
+        .sandbox_verification
+        .as_ref()
+        .expect("NetworkIsolated Grok cell must include sandbox verification");
+    assert!(
+        sandbox_result.network_isolation_ok,
+        "Grok NetworkIsolated cell must observe blocked network access: {:?}",
+        sandbox_result
+    );
+    assert!(
+        sandbox_result.errors.is_empty(),
+        "Grok sandbox verification must have no errors: {:?}",
+        sandbox_result.errors
+    );
 }
 
 /// Combined FS isolation AND sandbox security verification via REST API.

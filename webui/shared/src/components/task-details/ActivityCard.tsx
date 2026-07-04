@@ -45,6 +45,7 @@ export type ActivityCardTypeLabel =
   | 'user'
   | 'completed'
   | 'feedback'
+  | 'agent-question'
   | 'sub-agent'
   | 'delegation'
   | 'orchestration'
@@ -104,6 +105,7 @@ function getCardIcon(type: ActivityCardTypeLabel): string {
     user: '👤',
     completed: '✅',
     feedback: '💬',
+    'agent-question': '⚠',
     'sub-agent': '🤖',
     delegation: '📡',
     orchestration: '🎯',
@@ -129,6 +131,9 @@ function getCardAccentColor(type: ActivityCardTypeLabel): string {
     user: 'text-orange-400 border-orange-400/30',
     completed: 'text-emerald-400 border-emerald-400/30',
     feedback: 'text-teal-400 border-teal-400/30',
+    // Blocked treatment: the agent is STOPPED on this question (amber/red),
+    // visually distinct from an async feedback card (teal).
+    'agent-question': 'text-amber-400 border-amber-500/40',
     'sub-agent': 'text-indigo-400 border-indigo-400/30',
     delegation: 'text-teal-400 border-teal-400/30',
     orchestration: 'text-amber-400 border-amber-400/30',

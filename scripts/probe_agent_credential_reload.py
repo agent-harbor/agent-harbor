@@ -77,6 +77,8 @@ PRIMARY_CURSOR_TOKEN = jwt_like_token("agent-harbor-cursor-primary")
 ALTERNATE_CURSOR_TOKEN = jwt_like_token("agent-harbor-cursor-alternate")
 PRIMARY_COPILOT_TOKEN = "github_pat_agent_harbor_copilot_primary"
 ALTERNATE_COPILOT_TOKEN = "github_pat_agent_harbor_copilot_alternate"
+PRIMARY_GROK_TOKEN = "grok-primary-agent-harbor-reload-probe"
+ALTERNATE_GROK_TOKEN = "grok-alternate-agent-harbor-reload-probe"
 
 SENSITIVE_PROVIDER_ENV = {
     "ANTHROPIC_API_KEY",
@@ -99,6 +101,7 @@ SENSITIVE_PROVIDER_ENV = {
     "OPENCODE_AUTH_CONTENT",
     "OPENCODE_API_KEY",
     "QWEN_API_KEY",
+    "XAI_API_KEY",
 }
 
 ACTIVE_PROBE_AGENTS = (
@@ -110,6 +113,7 @@ ACTIVE_PROBE_AGENTS = (
     "goose",
     "cursor",
     "copilot",
+    "grok",
 )
 
 DISABLED_PROBE_REASONS = {
@@ -359,6 +363,11 @@ def claude_inference_path(target: str) -> bool:
 def openai_compatible_inference_path(target: str) -> bool:
     path = normalized_path(target)
     return path.startswith("/v1/chat/completions") or path.startswith("/v1/responses")
+
+
+def grok_inference_path(target: str) -> bool:
+    path = normalized_path(target)
+    return path.startswith("/v1/responses") or path.startswith("/v1/chat/completions")
 
 
 def gemini_inference_path(target: str) -> bool:
@@ -963,6 +972,54 @@ def write_goose_config(path: Path) -> None:
     )
 
 
+def write_grok_auth(path: Path, access_token: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        json.dumps(
+            {
+                "https://auth.x.ai::b1a00492-073a-47ea-816f-4c329264a828": {
+                    "key": access_token,
+                    "auth_mode": "oidc",
+                    "refresh_token": f"{access_token}-refresh",
+                    "expires_at": "2099-01-01T00:00:00.000Z",
+                    "create_time": "2026-01-01T00:00:00.000Z",
+                    "user_id": "agent-harbor-reload-probe",
+                    "email": "reload-probe@example.invalid",
+                    "oidc_issuer": "https://auth.x.ai",
+                    "oidc_client_id": "b1a00492-073a-47ea-816f-4c329264a828",
+                }
+            },
+            indent=2,
+        )
+        + "\n"
+    )
+    path.chmod(0o600)
+
+
+def write_grok_config(path: Path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        "\n".join(
+            [
+                "[ui]",
+                'permission_mode = "always-approve"',
+                "project_picker_disabled = true",
+                "auto_update = false",
+                "auto_update_checks = false",
+                "",
+                "[models]",
+                'default = "grok-build"',
+                "",
+                "[model.grok-build]",
+                'model = "grok-build"',
+                'api_backend = "responses"',
+                'env_key = "XAI_API_KEY"',
+                "",
+            ]
+        )
+    )
+
+
 def write_gemini_settings(path: Path) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(
@@ -1364,6 +1421,73 @@ def goose_spec(work_dir: Path, goose_bin: str) -> ProbeSpec:
     )
 
 
+def grok_spec(work_dir: Path, grok_bin: str) -> ProbeSpec:
+    home = work_dir / "home"
+    project_dir = work_dir / "project"
+    project_dir.mkdir(parents=True, exist_ok=True)
+    grok_home = home / ".grok"
+    credential_path = grok_home / "auth.json"
+    write_grok_auth(credential_path, PRIMARY_GROK_TOKEN)
+    write_grok_config(grok_home / "config.toml")
+    return ProbeSpec(
+        agent="grok",
+        binary_name=grok_bin,
+        auth_scenario="xai-auth-json-bearer",
+        billing_model="subscription-or-api-key",
+        subscription_protocol="xai-oauth-bearer",
+        origin_hosts=["cli-chat-proxy.grok.com", "api.x.ai"],
+        route_hosts=["cli-chat-proxy.grok.com", "api.x.ai"],
+        credential_path=credential_path,
+        credential_writer=write_grok_auth,
+        primary_secret=PRIMARY_GROK_TOKEN,
+        alternate_secret=ALTERNATE_GROK_TOKEN,
+        is_inference_path=grok_inference_path,
+        success_response=openai_compatible_success_response,
+        inject_ca_args=[
+            "--inject-curl-ca",
+            "--disable-http2",
+            "--child-env-template",
+            "HTTPS_PROXY=http://{mitm_addr}",
+            "--child-env-template",
+            "HTTP_PROXY=http://{mitm_addr}",
+            "--child-env-template",
+            "ALL_PROXY=http://{mitm_addr}",
+            "--child-env-template",
+            "https_proxy=http://{mitm_addr}",
+            "--child-env-template",
+            "http_proxy=http://{mitm_addr}",
+            "--child-env-template",
+            "all_proxy=http://{mitm_addr}",
+            "--child-env-template",
+            "NO_PROXY=localhost,127.0.0.1,::1",
+            "--child-env-template",
+            "no_proxy=localhost,127.0.0.1,::1",
+        ],
+        use_node_connect_shim=False,
+        env={
+            "HOME": str(home),
+            "USERPROFILE": str(home),
+            "GROK_HOME": str(grok_home),
+            "NO_COLOR": "1",
+        },
+        command=[
+            grok_bin,
+            "-p",
+            "Say hi.",
+            "--cwd",
+            str(project_dir),
+            "--always-approve",
+            "--no-subagents",
+            "--max-turns",
+            "2",
+            "--output-format",
+            "plain",
+            "-m",
+            "grok-build",
+        ],
+    )
+
+
 def cursor_spec(work_dir: Path, cursor_bin: str) -> ProbeSpec:
     home = work_dir / "home"
     project_dir = work_dir / "project"
@@ -1591,6 +1715,9 @@ def run_probe(args: argparse.Namespace) -> int:
     elif args.agent == "goose":
         reject_auth_scenario_override(args)
         spec = goose_spec(work_root, find_binary("goose", args.agent_binary))
+    elif args.agent == "grok":
+        reject_auth_scenario_override(args)
+        spec = grok_spec(work_root, find_binary("grok", args.agent_binary))
     elif args.agent == "cursor":
         reject_auth_scenario_override(args)
         spec = cursor_spec(work_root, find_binary("cursor-agent", args.agent_binary))
@@ -1817,6 +1944,7 @@ def main() -> int:
                         "gemini": ["gemini-api-key"],
                         "opencode": ["openai-api-key"],
                         "goose": ["openai-api-key"],
+                        "grok": ["xai-auth-json-bearer"],
                         "cursor": ["browser-login-bearer"],
                         "copilot": ["github-copilot-bearer"],
                     },

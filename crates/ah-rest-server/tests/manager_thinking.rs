@@ -704,6 +704,7 @@ async fn seed_task(
             id: Some(TaskId::from_string(task_id)),
             prompt: "manager thinking test task".to_string(),
             workspace_path: Some(workspace_path.to_string()),
+            created_by_user_id: None,
         })
         .await?;
     Ok(())

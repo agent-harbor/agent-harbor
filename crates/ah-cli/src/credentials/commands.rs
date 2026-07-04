@@ -7,7 +7,7 @@
 use crate::config::{self, ConfigResult};
 use ah_agents::{
     AcquisitionOptions, CredentialAcquirer, claude::ClaudeAgent, codex::CodexAgent,
-    cursor::CursorAgent, gemini::GeminiAgent,
+    cursor::CursorAgent, gemini::GeminiAgent, grok::GrokAgent,
 };
 use ah_credentials::{
     AccountRegistry, AccountStatus, AgentSoftware, CredentialsConfig,
@@ -421,6 +421,7 @@ pub enum AgentKind {
     Claude,
     Cursor,
     Gemini,
+    Grok,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -1392,6 +1393,16 @@ async fn add_account(
             )
             .await?
         }
+        AgentKind::Grok => {
+            acquire(
+                &GrokAgent::new(),
+                &account_name,
+                encrypted,
+                passphrase,
+                config,
+            )
+            .await?
+        }
     };
 
     print_add_output(&acquisition.account, &acquisition.credential_file, false);
@@ -1434,6 +1445,7 @@ fn agent_kind_to_software(agent: &AgentKind) -> ah_credentials::AgentSoftware {
         AgentKind::Claude => ah_credentials::AgentSoftware::Claude,
         AgentKind::Cursor => ah_credentials::AgentSoftware::CursorCli,
         AgentKind::Gemini => ah_credentials::AgentSoftware::Gemini,
+        AgentKind::Grok => ah_credentials::AgentSoftware::Grok,
     }
 }
 
@@ -1520,6 +1532,17 @@ async fn import_account(
                 )
             })?;
             (creds, ah_credentials::AgentSoftware::Gemini)
+        }
+        AgentKind::Grok => {
+            let agent = GrokAgent::new();
+            let creds = agent.read_system_credentials().await.map_err(|e| {
+                anyhow::anyhow!(
+                    "Failed to read Grok credentials from system: {}\n\
+                     Hint: Ensure you are logged in via 'grok login', GROK_HOME points to a directory with auth.json, ~/.grok/auth.json exists, or XAI_API_KEY/GROK_CODE_XAI_API_KEY is set.",
+                    e
+                )
+            })?;
+            (creds, ah_credentials::AgentSoftware::Grok)
         }
     };
 
@@ -1770,6 +1793,17 @@ async fn reauth_account(
         AgentSoftware::Gemini => {
             acquire_reauth(
                 &GeminiAgent::new(),
+                &existing.name,
+                existing.encrypted,
+                passphrase,
+                config,
+                web_options.clone(),
+            )
+            .await?
+        }
+        AgentSoftware::Grok => {
+            acquire_reauth(
+                &GrokAgent::new(),
                 &existing.name,
                 existing.encrypted,
                 passphrase,

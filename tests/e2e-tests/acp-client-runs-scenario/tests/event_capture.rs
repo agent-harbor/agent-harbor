@@ -57,6 +57,7 @@ fn test_timeline_construction_all_agent_types() {
         AgentType::Codex,
         AgentType::Goose,
         AgentType::OpenCode,
+        AgentType::Grok,
         AgentType::MockAgent,
         AgentType::Unknown("custom-agent".to_string()),
     ];
@@ -773,6 +774,7 @@ fn test_agent_type_properties() {
     assert!(AgentType::Codex.is_known());
     assert!(AgentType::Goose.is_known());
     assert!(AgentType::OpenCode.is_known());
+    assert!(AgentType::Grok.is_known());
     assert!(AgentType::MockAgent.is_known());
 
     // Test unknown agent type
@@ -797,6 +799,7 @@ fn test_agent_type_serialization() {
         AgentType::Codex,
         AgentType::Goose,
         AgentType::OpenCode,
+        AgentType::Grok,
         AgentType::MockAgent,
         AgentType::Unknown("test-agent".to_string()),
     ];

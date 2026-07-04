@@ -88,7 +88,8 @@ export type ActivityCardType =
   | 'sub-agent'
   | 'delegation'
   | 'orchestration'
-  | 'llm-request';
+  | 'llm-request'
+  | 'agent-question';
 
 /**
  * Represents a single activity card in the timeline.

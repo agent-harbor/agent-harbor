@@ -84,6 +84,106 @@ pub enum AgentInput {
     AcpRequest(serde_json::Value),
 }
 
+/// Where an intercepted agent command / file operation should execute.
+///
+/// A [`RunningAgent`] backend can be told, via
+/// [`RunningAgent::set_command_redirect`], to forward the agent's terminal
+/// commands and file operations somewhere other than the local host. When the
+/// redirect is [`CommandRedirect::Local`] (the default) the backend behaves
+/// exactly as it did before this facility existed — for ACP that means the
+/// legacy `AH_REMOTE_COMMAND_EXEC_SOCKET` environment variable remains the
+/// transport/fallback.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum CommandRedirect {
+    /// Run locally (today's default).
+    #[default]
+    Local,
+    /// Forward the agent's commands + file ops to a remote command-exec
+    /// service over the given (already-forwarded) socket.
+    Remote {
+        /// Path to the (already-forwarded) command-exec socket to drive.
+        command_exec_socket: std::path::PathBuf,
+        /// Optional exec nonce the remote command-exec service expects. When
+        /// present it is the same value the handlers otherwise obtain from the
+        /// environment/daemon; carried here so a later step can thread it
+        /// through the command-exec transport.
+        exec_nonce: Option<String>,
+    },
+}
+
+/// The env-var name the command-trace shim's passthrough rewrite consults to
+/// route a self-exec'd command to a remote command-exec service (the M3
+/// selection hook). Setting it on an agent process makes the shim run its
+/// rewrite headless and forward the command to the daemon instead of executing
+/// it locally.
+pub const ENV_REMOTE_COMMAND_EXEC_SOCKET: &str = "AH_REMOTE_COMMAND_EXEC_SOCKET";
+
+impl CommandRedirect {
+    /// The environment overrides an agent process needs so that its
+    /// intercepted (self-exec'd) commands and file ops route to this redirect
+    /// target.
+    ///
+    /// This is the SINGLE shared construction of the redirect env, consumed by
+    /// two callers:
+    ///
+    /// * the **native exec path** (`ah agent start --agent <native>` over
+    ///   `ah ssh`), which merges these into the agent-launch config alongside
+    ///   the command-trace shim `LD_PRELOAD` — see
+    ///   `crates/ah-cli/src/remote.rs::remote_agent_env` (which produces the
+    ///   same `AH_REMOTE_COMMAND_EXEC_SOCKET` entry for an in-place session);
+    /// * `PtyRunningAgent::spawn`, which injects them at PTY-spawn time (the
+    ///   `RunningAgent`/PTY seam — see `crates/ah-agents/src/pty_running_agent.rs`;
+    ///   a spawn-owning instance advertises `command_redirect: true` and bakes
+    ///   this env into the agent child).
+    ///
+    /// [`CommandRedirect::Local`] returns no overrides: the agent keeps its
+    /// default local behavior (and, for the ACP backend, the legacy
+    /// `AH_REMOTE_COMMAND_EXEC_SOCKET` env-var fallback still applies).
+    ///
+    /// The routing-witness nonce is injected daemon-side into each command-exec
+    /// child (`AH_REMOTE_EXEC_NONCE`), NOT into the agent process, so it is not
+    /// part of the agent env here; it is carried on the variant for a later step
+    /// that threads it through the command-exec transport directly.
+    pub fn agent_env(&self) -> Vec<(String, String)> {
+        match self {
+            CommandRedirect::Local => Vec::new(),
+            CommandRedirect::Remote {
+                command_exec_socket,
+                exec_nonce: _,
+            } => vec![(
+                ENV_REMOTE_COMMAND_EXEC_SOCKET.to_string(),
+                command_exec_socket.to_string_lossy().into_owned(),
+            )],
+        }
+    }
+
+    /// Reconstruct the redirect decision from the ambient agent env — the
+    /// inverse of [`CommandRedirect::agent_env`].
+    ///
+    /// The parent (`ah ssh` / `ah task`) builds the single [`CommandRedirect`]
+    /// and serializes its command-exec portion into the launched agent's env via
+    /// [`CommandRedirect::agent_env`]. A child that owns a `RunningAgent`/ACP
+    /// session (e.g. the `ah agent start` ACP subprocess) reconstructs the same
+    /// decision here and drives the session with it, so the routing is steered by
+    /// the redirect OBJECT rather than by scattered ad-hoc env reads. The env
+    /// remains the transport (the command-trace shim protocol is env-based) and
+    /// the session-level fallback still consults the same var, so behavior is
+    /// unchanged — the DECISION is simply single-sourced.
+    ///
+    /// Returns [`CommandRedirect::Local`] when the env var is unset/empty.
+    /// `exec_nonce` is always `None` here: the routing-witness nonce is injected
+    /// daemon-side into command-exec children, never into the agent env.
+    pub fn from_agent_env() -> Self {
+        match std::env::var_os(ENV_REMOTE_COMMAND_EXEC_SOCKET) {
+            Some(sock) if !sock.is_empty() => CommandRedirect::Remote {
+                command_exec_socket: std::path::PathBuf::from(sock),
+                exec_nonce: None,
+            },
+            _ => CommandRedirect::Local,
+        }
+    }
+}
+
 /// Static description of what a backend can do.
 ///
 /// Returned by [`RunningAgent::capabilities`]. Clients consult this struct
@@ -110,6 +210,11 @@ pub struct AgentCapabilities {
     /// network, latency applies). Useful for UI affordances and for tests
     /// that need to skip latency-sensitive assertions.
     pub remote: bool,
+
+    /// `set_command_redirect(...)` is honoured (vs. returning `NotSupported`).
+    /// Backends that can route the agent's intercepted commands / file ops to
+    /// a [`CommandRedirect`] target set this `true`.
+    pub command_redirect: bool,
 }
 
 impl AgentCapabilities {
@@ -120,6 +225,7 @@ impl AgentCapabilities {
         permission_callbacks: true,
         raw_terminal_input: false,
         remote: false,
+        command_redirect: true,
     };
 
     /// Capability profile for the PTY backend.
@@ -129,6 +235,7 @@ impl AgentCapabilities {
         permission_callbacks: false,
         raw_terminal_input: true,
         remote: false,
+        command_redirect: false,
     };
 
     /// Capability profile for an in-memory mock (used by tests).
@@ -138,6 +245,7 @@ impl AgentCapabilities {
         permission_callbacks: true,
         raw_terminal_input: true,
         remote: false,
+        command_redirect: false,
     };
 }
 
@@ -237,6 +345,18 @@ pub trait RunningAgent: Send + Sync {
     /// Cheap liveness probe. Implementations should not perform I/O here;
     /// this is intended for UI polling at human-perceptible cadence.
     async fn is_running(&self) -> bool;
+
+    /// Declare where the agent's intercepted commands / file ops must run.
+    ///
+    /// Backends that cannot honor a redirect return [`RunningAgentError::NotSupported`]
+    /// (the default). Backends advertising `command_redirect: true` in
+    /// [`AgentCapabilities`] store the redirect and consult it when routing the
+    /// agent's terminal commands and file operations. Passing
+    /// [`CommandRedirect::Local`] restores the default (local / env-fallback)
+    /// behavior.
+    async fn set_command_redirect(&self, _redirect: CommandRedirect) -> RunningAgentResult<()> {
+        Err(RunningAgentError::not_supported("set_command_redirect"))
+    }
 }
 
 /// Type alias for a dyn-trait pointer to a running agent.
@@ -282,5 +402,69 @@ mod tests {
     fn not_supported_helper_carries_message() {
         let err = RunningAgentError::not_supported("set_model");
         assert!(err.to_string().contains("set_model"));
+    }
+
+    #[test]
+    fn command_redirect_defaults_to_local() {
+        assert_eq!(CommandRedirect::default(), CommandRedirect::Local);
+    }
+
+    #[test]
+    fn command_redirect_agent_env_shared_helper() {
+        // Local: no overrides — the agent keeps its default local behavior.
+        assert!(CommandRedirect::Local.agent_env().is_empty());
+
+        // Remote: exactly the command-exec routing var the shim's passthrough
+        // rewrite consults (the same entry `remote_agent_env` produces for the
+        // native exec path). The nonce is daemon-side, so it is NOT in the env.
+        let redirect = CommandRedirect::Remote {
+            command_exec_socket: std::path::PathBuf::from("/tmp/cmd-exec.sock"),
+            exec_nonce: Some("nonce-xyz".to_string()),
+        };
+        let env = redirect.agent_env();
+        assert_eq!(
+            env,
+            vec![(
+                ENV_REMOTE_COMMAND_EXEC_SOCKET.to_string(),
+                "/tmp/cmd-exec.sock".to_string()
+            )]
+        );
+        assert!(
+            !env.iter().any(|(_, v)| v.contains("nonce-xyz")),
+            "the routing-witness nonce is injected daemon-side, not into the agent env"
+        );
+    }
+
+    #[test]
+    fn from_agent_env_is_inverse_of_agent_env() {
+        // A `Remote` redirect serialized to env and reconstructed yields an
+        // equivalent `Remote` (nonce is never in the env, so it comes back None).
+        let sock = std::path::PathBuf::from("/tmp/roundtrip-cmd.sock");
+        let redirect = CommandRedirect::Remote {
+            command_exec_socket: sock.clone(),
+            exec_nonce: Some("nonce".to_string()),
+        };
+        // SAFETY: single-threaded unit test mutating a process-global env var.
+        for (k, v) in redirect.agent_env() {
+            unsafe { std::env::set_var(&k, &v) };
+        }
+        assert_eq!(
+            CommandRedirect::from_agent_env(),
+            CommandRedirect::Remote {
+                command_exec_socket: sock,
+                exec_nonce: None,
+            }
+        );
+        unsafe { std::env::remove_var(ENV_REMOTE_COMMAND_EXEC_SOCKET) };
+
+        // Absent/empty env → Local (the default local/env-fallback behavior).
+        assert_eq!(CommandRedirect::from_agent_env(), CommandRedirect::Local);
+    }
+
+    #[test]
+    fn only_acp_preset_advertises_command_redirect() {
+        const { assert!(AgentCapabilities::ACP.command_redirect) };
+        const { assert!(!AgentCapabilities::PTY.command_redirect) };
+        const { assert!(!AgentCapabilities::MOCK.command_redirect) };
     }
 }

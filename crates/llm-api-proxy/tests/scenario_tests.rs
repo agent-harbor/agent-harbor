@@ -15,7 +15,7 @@ use llm_api_proxy::{
     },
     routing::DynamicRouter,
     scenario::{
-        ScenarioPlayer,
+        AGENT_REQUEST_FIXTURE_FILE, ScenarioPlayer,
         tool_profiles::{AgentSoftware, ToolProfiles},
     },
 };
@@ -153,6 +153,112 @@ async fn test_tool_profiles_codex_mapping() {
     assert_eq!(
         task_call.args["agent_type"],
         serde_yaml::Value::String("worker".to_string())
+    );
+}
+
+/// Tests Grok tool profiles map canonical scenario events to current native tools.
+#[tokio::test]
+async fn test_tool_profiles_grok_mapping() {
+    let profiles = ToolProfiles::new();
+
+    assert!(profiles.is_valid_tool(AgentSoftware::Grok, "Read"));
+    assert!(profiles.is_valid_tool(AgentSoftware::Grok, "Shell"));
+    assert!(profiles.is_valid_tool(AgentSoftware::Grok, "Grep"));
+    assert!(profiles.is_valid_tool(AgentSoftware::Grok, "read_file"));
+    assert!(profiles.is_valid_tool(AgentSoftware::Grok, "write"));
+    assert!(profiles.is_valid_tool(AgentSoftware::Grok, "run_terminal_command"));
+    assert!(profiles.is_valid_tool(AgentSoftware::Grok, "session_title"));
+
+    let read_args = vec![("file_path", "config.json")]
+        .into_iter()
+        .map(|(key, value)| {
+            (
+                key.to_string(),
+                serde_yaml::Value::String(value.to_string()),
+            )
+        })
+        .collect::<HashMap<_, _>>();
+
+    let read_call = profiles
+        .map_tool_call(AgentSoftware::Grok, "readFile", &read_args)
+        .expect("readFile should map to read_file");
+    assert_eq!(read_call.name, "read_file");
+    assert_eq!(
+        read_call.args["target_file"],
+        serde_yaml::Value::String("config.json".to_string())
+    );
+    assert!(
+        !read_call.args.contains_key("path"),
+        "Grok read_file parser rejects `path`; use native `target_file`"
+    );
+
+    let write_args = vec![("path", "test.txt"), ("content", "Hello World")]
+        .into_iter()
+        .map(|(key, value)| {
+            (
+                key.to_string(),
+                serde_yaml::Value::String(value.to_string()),
+            )
+        })
+        .collect::<HashMap<_, _>>();
+
+    let write_call = profiles
+        .map_tool_call(AgentSoftware::Grok, "writeFile", &write_args)
+        .expect("writeFile should map to write");
+    assert_eq!(write_call.name, "write");
+    assert_eq!(
+        write_call.args["filePath"],
+        serde_yaml::Value::String("test.txt".to_string())
+    );
+    assert_eq!(
+        write_call.args["content"],
+        serde_yaml::Value::String("Hello World".to_string())
+    );
+    assert!(
+        !write_call.args.contains_key("path"),
+        "Grok write parser rejects `path`; use native `filePath`"
+    );
+
+    let shell_args = vec![("cmd", "cargo test"), ("description", "Run tests")]
+        .into_iter()
+        .map(|(key, value)| {
+            (
+                key.to_string(),
+                serde_yaml::Value::String(value.to_string()),
+            )
+        })
+        .collect::<HashMap<_, _>>();
+
+    let shell_call = profiles
+        .map_tool_call(AgentSoftware::Grok, "runCmd", &shell_args)
+        .expect("runCmd should map to run_terminal_command");
+    assert_eq!(shell_call.name, "run_terminal_command");
+    assert_eq!(
+        shell_call.args["command"],
+        serde_yaml::Value::String("cargo test".to_string())
+    );
+
+    let grep_args = vec![
+        ("pattern", "fn.*str.*->.*String"),
+        ("path", "src/"),
+        ("include", "*.rs"),
+    ]
+    .into_iter()
+    .map(|(key, value)| {
+        (
+            key.to_string(),
+            serde_yaml::Value::String(value.to_string()),
+        )
+    })
+    .collect::<HashMap<_, _>>();
+
+    let grep_call = profiles
+        .map_tool_call(AgentSoftware::Grok, "grep", &grep_args)
+        .expect("grep should map to grep");
+    assert_eq!(grep_call.name, "grep");
+    assert_eq!(
+        grep_call.args["pattern"],
+        serde_yaml::Value::String("fn.*str.*->.*String".to_string())
     );
 }
 
@@ -1112,6 +1218,66 @@ async fn test_tool_validation() -> Result<(), Box<dyn std::error::Error>> {
             .await
             .is_ok()
     );
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn valid_tool_validation_archives_request_when_archive_dir_is_overridden()
+-> Result<(), Box<dyn std::error::Error>> {
+    use tempfile::TempDir;
+
+    let previous_archive_dir = std::env::var_os("LLM_API_PROXY_AGENT_REQUESTS_DIR");
+    let previous_force_failure = std::env::var_os("FORCE_TOOLS_VALIDATION_FAILURE");
+    std::env::remove_var("FORCE_TOOLS_VALIDATION_FAILURE");
+
+    let temp_dir = TempDir::new()?;
+    std::env::set_var("LLM_API_PROXY_AGENT_REQUESTS_DIR", temp_dir.path());
+
+    let mut config = ProxyConfig::default();
+    config.scenario.agent_type = Some("grok".to_string());
+    config.scenario.agent_version = Some("0.2.73".to_string());
+    let config = Arc::new(RwLock::new(config));
+    let player = ScenarioPlayer::new(config).await?;
+
+    let valid_tools = vec![serde_json::json!({
+        "type": "function",
+        "name": "write",
+        "description": "Write a file"
+    })];
+    let request_body = serde_json::json!({
+        "model": "grok-build",
+        "input": [{"type": "message", "role": "user", "content": "Write a greeting file"}],
+        "tools": valid_tools
+    });
+
+    player
+        .validate_tool_definitions(
+            request_body["tools"].as_array().expect("tools array"),
+            &request_body,
+            &HashMap::new(),
+        )
+        .await?;
+
+    let request_file = temp_dir.path().join("grok").join("0.2.73").join(AGENT_REQUEST_FIXTURE_FILE);
+    assert!(
+        request_file.exists(),
+        "valid Grok tool-bearing request should be archived under overridden directory"
+    );
+    let archived = std::fs::read_to_string(&request_file)?;
+    assert!(
+        archived.contains("\"write\""),
+        "archived request should contain the observed Grok write tool: {archived}"
+    );
+
+    match previous_archive_dir {
+        Some(value) => std::env::set_var("LLM_API_PROXY_AGENT_REQUESTS_DIR", value),
+        None => std::env::remove_var("LLM_API_PROXY_AGENT_REQUESTS_DIR"),
+    }
+    match previous_force_failure {
+        Some(value) => std::env::set_var("FORCE_TOOLS_VALIDATION_FAILURE", value),
+        None => std::env::remove_var("FORCE_TOOLS_VALIDATION_FAILURE"),
+    }
 
     Ok(())
 }

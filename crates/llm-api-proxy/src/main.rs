@@ -520,6 +520,10 @@ enum Commands {
         #[arg(long = "upstream-ca-cert")]
         upstream_ca_cert: Option<PathBuf>,
 
+        /// Advertise only HTTP/1.1 to redirected clients instead of h2 + HTTP/1.1.
+        #[arg(long = "disable-http2")]
+        disable_http2: bool,
+
         /// Unix socket path for sending semantic request-capture notifications.
         #[arg(long = "notification-socket")]
         notification_socket: Option<PathBuf>,
@@ -547,6 +551,10 @@ enum Commands {
         /// Optional upstream CA certificate PEM path trusted only by the MITM upstream client.
         #[arg(long = "upstream-ca-cert")]
         upstream_ca_cert: Option<PathBuf>,
+
+        /// Advertise only HTTP/1.1 to redirected clients instead of h2 + HTTP/1.1.
+        #[arg(long = "disable-http2")]
+        disable_http2: bool,
 
         /// Unix socket path for sending semantic request-capture notifications.
         #[arg(long = "notification-socket")]
@@ -721,17 +729,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             ca_key,
             routes,
             upstream_ca_cert,
+            disable_http2,
             notification_socket,
         } => {
-            run_raw_tls_mitm(
+            run_raw_tls_mitm(RawTlsMitmRunConfig {
                 port,
                 host,
                 ca_cert,
                 ca_key,
-                routes,
+                route_args: routes,
                 upstream_ca_cert,
+                enable_http2: !disable_http2,
                 notification_socket,
-            )
+            })
             .await?;
         }
         Commands::RawTlsMitmLaunch {
@@ -740,6 +750,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             out_dir,
             routes,
             upstream_ca_cert,
+            disable_http2,
             notification_socket,
             shim,
             node_connect_shim,
@@ -762,6 +773,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 out_dir,
                 routes,
                 upstream_ca_cert,
+                !disable_http2,
                 notification_socket,
                 shim,
                 node_connect_shim,
@@ -930,6 +942,7 @@ async fn run_raw_tls_mitm_launch(
     out_dir: PathBuf,
     route_args: Vec<String>,
     upstream_ca_cert: Option<PathBuf>,
+    enable_http2: bool,
     notification_socket: Option<PathBuf>,
     shim: Option<PathBuf>,
     node_connect_shim: Option<PathBuf>,
@@ -1078,6 +1091,7 @@ async fn run_raw_tls_mitm_launch(
         ca_key_path,
         routes: routes.clone(),
         upstream_ca_cert_path: upstream_ca_cert,
+        enable_http2,
         capture_tx: Some(capture_tx.clone()),
         event_tx: notification_event_tx,
         request_shield_runtime,
@@ -1113,6 +1127,7 @@ async fn run_raw_tls_mitm_launch(
         "mitm_listener": mitm_addr.to_string(),
         "redirect_rule": redirect_rule,
         "ca_cert": ca_cert_path,
+        "http2_enabled": enable_http2,
         "redirector": redirector.metadata(),
         "inherit_child_stdio": inherit_child_stdio,
         "child_stdout": out_dir.join("child.stdout.log"),
@@ -1545,15 +1560,29 @@ fn prepend_node_require(path: &std::path::Path) -> std::ffi::OsString {
     value
 }
 
-async fn run_raw_tls_mitm(
+struct RawTlsMitmRunConfig {
     port: u16,
     host: String,
     ca_cert: PathBuf,
     ca_key: PathBuf,
     route_args: Vec<String>,
     upstream_ca_cert: Option<PathBuf>,
+    enable_http2: bool,
     notification_socket: Option<PathBuf>,
-) -> Result<(), Box<dyn std::error::Error>> {
+}
+
+async fn run_raw_tls_mitm(config: RawTlsMitmRunConfig) -> Result<(), Box<dyn std::error::Error>> {
+    let RawTlsMitmRunConfig {
+        port,
+        host,
+        ca_cert,
+        ca_key,
+        route_args,
+        upstream_ca_cert,
+        enable_http2,
+        notification_socket,
+    } = config;
+
     let bind_host: IpAddr = host.parse::<IpAddr>().map_err(|e| {
         std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
@@ -1582,6 +1611,7 @@ async fn run_raw_tls_mitm(
         ca_key_path: ca_key,
         routes,
         upstream_ca_cert_path: upstream_ca_cert,
+        enable_http2,
         capture_tx: None,
         event_tx: notification_event_tx,
         request_shield_runtime: None,
@@ -2490,6 +2520,7 @@ data: [DONE]\n\n"
                 ("cache-control".to_string(), "no-cache".to_string()),
             ]),
             sse_data: Some(sse_data),
+            serving_credential_account: None,
         };
     }
 
@@ -2516,6 +2547,7 @@ data: [DONE]\n\n"
         }),
         headers: HashMap::new(),
         sse_data: None,
+        serving_credential_account: None,
     }
 }
 
@@ -2833,7 +2865,13 @@ async fn cursor_proxy_openai_request(
         })
         .await?;
     if let Some(tx) = &state.event_tx {
-        broadcast_llm_api_call_openai(&response.payload, &request_id, message_count, tx);
+        broadcast_llm_api_call_openai(
+            &response.payload,
+            &request_id,
+            message_count,
+            response.serving_credential_account.as_deref(),
+            tx,
+        );
     }
     Ok(response)
 }
@@ -3557,6 +3595,7 @@ async fn handle_gemini_generate_content(
                         ("cache-control".to_string(), "no-cache".to_string()),
                     ]),
                     sse_data: Some(gemini_sse_payload(&gemini_payload)),
+                    serving_credential_account: None,
                 })
             } else {
                 proxy_response_to_axum_response(ProxyResponse {
@@ -3564,6 +3603,7 @@ async fn handle_gemini_generate_content(
                     payload: gemini_payload,
                     headers: std::collections::HashMap::new(),
                     sse_data: None,
+                    serving_credential_account: None,
                 })
             }
         }
@@ -3671,6 +3711,7 @@ async fn handle_chat_completion(
                         &response.payload,
                         &request_id,
                         message_count,
+                        response.serving_credential_account.as_deref(),
                         tx,
                     );
                 }
@@ -4515,6 +4556,7 @@ async fn handle_anthropic_messages(
                         &response.payload,
                         &request_id,
                         message_count,
+                        response.serving_credential_account.as_deref(),
                         tx,
                     );
                 }
@@ -5198,6 +5240,7 @@ fn broadcast_llm_api_call_openai(
     payload: &serde_json::Value,
     session_id: &str,
     message_count: u32,
+    serving_credential_account: Option<&str>,
     tx: &Arc<broadcast::Sender<ExpectedEventRequest>>,
 ) {
     use llm_api_proxy::notification_socket::LlmApiCallData;
@@ -5260,6 +5303,11 @@ fn broadcast_llm_api_call_openai(
         latency_ms: 0,
         credential_wait_ms: 0,
         rate_limit_wait_ms: 0,
+        // Per-request serving credentials account (PM1). Empty when the path did
+        // not resolve one (no auto-switch / no session).
+        serving_credential_account: serving_credential_account
+            .map(|a| a.as_bytes().to_vec())
+            .unwrap_or_default(),
     };
 
     tracing::debug!(
@@ -5285,6 +5333,7 @@ fn broadcast_llm_api_call_anthropic(
     payload: &serde_json::Value,
     session_id: &str,
     message_count: u32,
+    serving_credential_account: Option<&str>,
     tx: &Arc<broadcast::Sender<ExpectedEventRequest>>,
 ) {
     use llm_api_proxy::notification_socket::LlmApiCallData;
@@ -5352,6 +5401,10 @@ fn broadcast_llm_api_call_anthropic(
         latency_ms: 0,
         credential_wait_ms: 0,
         rate_limit_wait_ms: 0,
+        // Per-request serving credentials account (PM1).
+        serving_credential_account: serving_credential_account
+            .map(|a| a.as_bytes().to_vec())
+            .unwrap_or_default(),
     };
 
     tracing::debug!(
@@ -5704,6 +5757,47 @@ mod tests {
                 "say hi",
             ])
             .expect("raw-tls-mitm-launch should accept --inject-codex-ca");
+    }
+
+    #[test]
+    fn raw_mitm_disable_http2_flags_are_supported_by_cli() {
+        let cli = Cli::try_parse_from([
+            "llm-api-proxy",
+            "raw-tls-mitm",
+            "--ca-cert",
+            "/tmp/ca.pem",
+            "--ca-key",
+            "/tmp/ca-key.pem",
+            "--route",
+            "api.openai.com=https://api.openai.com",
+            "--disable-http2",
+        ])
+        .expect("raw-tls-mitm should accept --disable-http2");
+        match cli.command {
+            Commands::RawTlsMitm { disable_http2, .. } => assert!(disable_http2),
+            _ => panic!("expected raw-tls-mitm command"),
+        }
+
+        let cli = Cli::try_parse_from([
+            "llm-api-proxy",
+            "raw-tls-mitm-launch",
+            "--origin",
+            "93.184.216.34:443",
+            "--route",
+            "api.openai.com=https://api.openai.com",
+            "--out-dir",
+            "/tmp/ah-raw-mitm",
+            "--disable-http2",
+            "--",
+            "codex",
+            "exec",
+            "say hi",
+        ])
+        .expect("raw-tls-mitm-launch should accept --disable-http2");
+        match cli.command {
+            Commands::RawTlsMitmLaunch { disable_http2, .. } => assert!(disable_http2),
+            _ => panic!("expected raw-tls-mitm-launch command"),
+        }
     }
 
     /// The real config path activates the shielding transform only when

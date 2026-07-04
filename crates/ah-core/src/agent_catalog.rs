@@ -360,6 +360,7 @@ impl RemoteAgentCatalog {
             "gemini" => AgentSoftware::Gemini,
             "cursor-cli" => AgentSoftware::CursorCli,
             "goose" => AgentSoftware::Goose,
+            "grok" => AgentSoftware::Grok,
             _ => return None,
         };
 
@@ -808,6 +809,33 @@ impl RemoteAgentCatalog {
                     binary: "goose".into(),
                     args: vec!["acp".to_string()],
                 }),
+            },
+            // xAI Grok Build CLI
+            ah_domain_types::AgentMetadata {
+                agent: ah_domain_types::AgentSoftwareBuild {
+                    software: AgentSoftware::Grok,
+                    version: "latest".to_string(),
+                },
+                display_name: "Grok Build".to_string(),
+                description: "xAI's Grok Build CLI agent with headless, native TUI, and ACP modes."
+                    .to_string(),
+                experimental: false,
+                capabilities: ah_domain_types::AgentCapabilities {
+                    supported_models: vec![
+                        "grok-build".to_string(),
+                        "grok-composer-2.5-fast".to_string(),
+                    ],
+                    supports_multi_instance: true,
+                    supports_custom_settings: true,
+                    capabilities: vec![
+                        ah_domain_types::AgentCapability::CodeGeneration,
+                        ah_domain_types::AgentCapability::FileEditing,
+                        ah_domain_types::AgentCapability::TerminalAccess,
+                        ah_domain_types::AgentCapability::AutonomousExecution,
+                    ],
+                },
+                default_model: "grok-build".to_string(),
+                acp_stdio_launch_command: None,
             },
             // Sourcegraph Amp Code
             ah_domain_types::AgentMetadata {
@@ -1379,6 +1407,21 @@ impl LocalAgentCatalog {
                 ],
                 None,
             ),
+            AgentSoftware::Grok => (
+                vec![
+                    ModelInfo {
+                        model_id: "grok-build".to_string(),
+                        name: "Grok Build".to_string(),
+                        description: Some("Default Grok Build coding model".to_string()),
+                    },
+                    ModelInfo {
+                        model_id: "grok-composer-2.5-fast".to_string(),
+                        name: "Grok Composer 2.5 Fast".to_string(),
+                        description: Some("Fast Grok composer model".to_string()),
+                    },
+                ],
+                None,
+            ),
             AgentSoftware::Copilot => (
                 vec![
                     ModelInfo {
@@ -1477,6 +1520,10 @@ impl LocalAgentCatalog {
                 binary: "goose".into(),
                 args: vec!["acp".to_string()],
             }),
+            AgentSoftware::Grok => Some(AcpLaunchCommand {
+                binary: "grok".into(),
+                args: vec!["agent".to_string(), "stdio".to_string()],
+            }),
             _ => None,
         }
     }
@@ -1498,6 +1545,7 @@ impl LocalAgentCatalog {
             AgentSoftware::CursorCli,
             AgentSoftware::Opencode,
             AgentSoftware::Goose,
+            AgentSoftware::Grok,
             AgentSoftware::Amp,
         ]
         .iter()
@@ -1628,6 +1676,18 @@ impl LocalAgentCatalog {
                         args: vec!["acp".to_string()],
                     }),
                 ),
+                AgentSoftware::Grok => (
+                    "Grok Build".to_string(),
+                    "xAI's Grok Build CLI agent".to_string(),
+                    false,
+                    vec![
+                        AgentCapability::CodeGeneration,
+                        AgentCapability::FileEditing,
+                        AgentCapability::TerminalAccess,
+                        AgentCapability::AutonomousExecution,
+                    ],
+                    None,
+                ),
                 AgentSoftware::Amp => (
                     "Amp Code".to_string(),
                     "Sourcegraph's Amp Code agent for autonomous AI coding".to_string(),
@@ -1711,6 +1771,11 @@ impl LocalAgentCatalog {
                 let model_name = model.strip_prefix("opencode/").unwrap_or(&model);
                 format!("{} {}", base_display_name, model_name).trim().to_string()
             }
+            AgentSoftware::Grok => match model.as_str() {
+                "grok-build" => "Grok Build".to_string(),
+                "grok-composer-2.5-fast" => "Grok Composer 2.5 Fast".to_string(),
+                _ => format!("{} {}", base_display_name, model),
+            },
             _ => format!("{} {}", base_display_name, model),
         };
 

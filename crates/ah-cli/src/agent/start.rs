@@ -424,7 +424,8 @@ impl ProxyProviderKind {
             AgentSoftware::Codex
             | AgentSoftware::Opencode
             | AgentSoftware::Qwen
-            | AgentSoftware::Goose => Self::OpenAi,
+            | AgentSoftware::Goose
+            | AgentSoftware::Grok => Self::OpenAi,
             AgentSoftware::Claude => Self::Anthropic,
             AgentSoftware::Gemini => Self::Google,
             AgentSoftware::Copilot => Self::GitHub,
@@ -462,6 +463,12 @@ struct StoredAccountCredentialMaterial {
     credentials: serde_json::Value,
     origin: StoredAccountCredentialOrigin,
     credential_path: PathBuf,
+}
+
+#[derive(Debug, Clone)]
+struct StoredAccountProjection {
+    credential_path: PathBuf,
+    credentials: serde_json::Value,
 }
 
 struct AgentHomeCredentialCandidate<'a> {
@@ -787,6 +794,10 @@ pub struct AgentStartArgs {
     #[arg(long)]
     pub gemini_model: Option<String>,
 
+    /// Model to use specifically for Grok agent (overrides --model)
+    #[arg(long)]
+    pub grok_model: Option<String>,
+
     /// Additional writable paths to bind mount
     #[arg(long)]
     pub mount_rw: Vec<PathBuf>,
@@ -847,6 +858,20 @@ pub struct AgentStartArgs {
         value_name = "ENGINE"
     )]
     pub task_executor: TaskExecutorEngine,
+
+    /// Categories Agent Harbor may answer automatically (via the Manager)
+    /// instead of asking a human. Comma-separated set of
+    /// `questions,permissions,feedback,product-decisions` (or `all` / `none`).
+    /// Precedence-participating (`Option<Vec<_>>`, no clap default); the default
+    /// is engine-derived and applied after config merge — `native` → `none`,
+    /// `agent-harbor`/`manager-harness` → `all`.
+    #[arg(
+        long = "auto-answer",
+        value_enum,
+        value_delimiter = ',',
+        value_name = "SET"
+    )]
+    pub auto_answer: Option<Vec<ah_domain_types::AutoAnswerCategory>>,
 
     /// Node.js interpreter for the TypeScript loop driver
     ///
@@ -1515,6 +1540,14 @@ impl AgentStartArgs {
                 "OPENCODE_API_KEY",
                 "OPENAI_BASE_URL",
             ],
+            AgentSoftware::Grok => &[
+                "XAI_API_KEY",
+                "GROK_CODE_XAI_API_KEY",
+                "GROK_HOME",
+                "GROK_CLI_CHAT_PROXY_BASE_URL",
+                "GROK_API_BASE_URL",
+                "GROK_MODELS_BASE_URL",
+            ],
             AgentSoftware::Copilot => &["GITHUB_TOKEN", "GITHUB_COPILOT_TOKEN"],
             AgentSoftware::CursorCli => &["CURSOR_API_KEY", "CURSOR_AUTH_TOKEN"],
             _ => &[],
@@ -1529,6 +1562,7 @@ impl AgentStartArgs {
             }
             AgentSoftware::Gemini => Some("GEMINI_API_KEY"),
             AgentSoftware::Goose => Some("OPENAI_API_KEY"),
+            AgentSoftware::Grok => Some("XAI_API_KEY"),
             AgentSoftware::Copilot => Some("GITHUB_TOKEN"),
             AgentSoftware::CursorCli => Some("CURSOR_API_KEY"),
             _ => None,
@@ -1756,6 +1790,14 @@ impl AgentStartArgs {
                 "GEMINI_API_KEY",
                 "OPENCODE_API_KEY",
             ],
+            AgentSoftware::Grok => &[
+                "XAI_API_KEY",
+                "GROK_CODE_XAI_API_KEY",
+                "GROK_HOME",
+                "GROK_CLI_CHAT_PROXY_BASE_URL",
+                "GROK_API_BASE_URL",
+                "GROK_MODELS_BASE_URL",
+            ],
             AgentSoftware::Copilot => &["GITHUB_TOKEN", "GITHUB_COPILOT_TOKEN"],
             AgentSoftware::CursorCli => &["CURSOR_API_KEY", "CURSOR_AUTH_TOKEN"],
             _ => &[],
@@ -1783,6 +1825,7 @@ impl AgentStartArgs {
                 | AgentSoftware::Qwen
                 | AgentSoftware::Goose
                 | AgentSoftware::Opencode
+                | AgentSoftware::Grok
                 | AgentSoftware::Copilot
                 | AgentSoftware::CursorCli
         );
@@ -2212,6 +2255,7 @@ impl AgentStartArgs {
             AgentSoftware::Opencode => Box::new(ah_agents::opencode()),
             AgentSoftware::Qwen => Box::new(ah_agents::qwen()),
             AgentSoftware::Goose => Box::new(ah_agents::goose()),
+            AgentSoftware::Grok => Box::new(ah_agents::grok()),
         };
 
         // Check if we need to run an ACP agent with task manager socket forwarding.
@@ -3252,6 +3296,8 @@ impl AgentStartArgs {
             AgentSoftware::Qwen => Self::qwen_proxy_credential_info(credentials)
                 .map(|credential| (ProxyProviderKind::OpenAi, credential)),
             AgentSoftware::Goose => Self::goose_proxy_credential_info(credentials),
+            AgentSoftware::Grok => Self::grok_proxy_credential_info(credentials)
+                .map(|credential| (ProxyProviderKind::OpenAi, credential)),
             AgentSoftware::CursorCli => Self::cursor_proxy_credential_info(credentials)
                 .map(|credential| (ProxyProviderKind::Cursor, credential)),
             AgentSoftware::Copilot => Self::copilot_proxy_credential_info(credentials)
@@ -3439,6 +3485,47 @@ impl AgentStartArgs {
             .or_else(|| Self::json_string_at(credentials, &["api_key"]))
             .or_else(|| Self::json_string_at(credentials, &["apiKey"]))
             .map(|key| (provider_kind, AgentCredentialInfo::api_key(key)))
+    }
+
+    fn grok_proxy_credential_info(credentials: &serde_json::Value) -> Option<AgentCredentialInfo> {
+        if let Some(key) = Self::json_string_at(credentials, &["XAI_API_KEY"])
+            .or_else(|| Self::json_string_at(credentials, &["GROK_CODE_XAI_API_KEY"]))
+            .or_else(|| Self::json_string_at(credentials, &["api_key"]))
+            .or_else(|| Self::json_string_at(credentials, &["apiKey"]))
+        {
+            return Some(AgentCredentialInfo::api_key(key));
+        }
+
+        if let Some(token) = Self::json_string_at(credentials, &["access_token"])
+            .or_else(|| Self::json_string_at(credentials, &["accessToken"]))
+            .or_else(|| Self::json_string_at(credentials, &["key"]))
+        {
+            return Some(AgentCredentialInfo::oauth_subscription(token));
+        }
+
+        if let Some(entries) = credentials.as_object() {
+            for entry in entries.values() {
+                for field in ["XAI_API_KEY", "GROK_CODE_XAI_API_KEY", "api_key", "apiKey"] {
+                    if let Some(key) = entry.get(field).and_then(|value| value.as_str()) {
+                        if !key.trim().is_empty() {
+                            return Some(AgentCredentialInfo::api_key(key.to_string()));
+                        }
+                    }
+                }
+
+                for field in ["key", "access_token", "accessToken"] {
+                    if let Some(token) = entry.get(field).and_then(|value| value.as_str()) {
+                        if !token.trim().is_empty() {
+                            return Some(AgentCredentialInfo::oauth_subscription(
+                                token.to_string(),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+
+        None
     }
 
     fn cursor_proxy_credential_info(
@@ -3859,8 +3946,9 @@ impl AgentStartArgs {
             match resolved_credentials {
                 ResolvedCredentials::Account(account) => {
                     // Copy credentials from registry to agent home directory.
-                    let credential_path =
+                    let projection =
                         self.copy_registry_credentials(account.as_ref(), &home_dir).await?;
+                    let credential_path = projection.credential_path.clone();
 
                     // Disable default credential copying since we've already set them up
                     config = config.copy_credentials(false);
@@ -3869,6 +3957,14 @@ impl AgentStartArgs {
                             "AH_CLAUDE_CREDENTIALS_JSON_FILE",
                             credential_path.to_string_lossy().to_string(),
                         );
+                    }
+                    if account.agent == AgentSoftware::Grok {
+                        if let Some(credential) =
+                            Self::grok_proxy_credential_info(&projection.credentials)
+                                .filter(|credential| credential.auth_mode == AgentAuthMode::ApiKey)
+                        {
+                            config = config.env("XAI_API_KEY", credential.token);
+                        }
                     }
 
                     tracing::info!(
@@ -3922,9 +4018,7 @@ impl AgentStartArgs {
         // socket is present we also inject the shim into LD_PRELOAD/DYLD so
         // exec/posix_spawn calls are transparently wrapped.
         if let Ok(session_sock) = std::env::var("AH_CMDTRACE_SESSION_SOCKET") {
-            config = config
-                .env("AH_CMDTRACE_SESSION_SOCKET", &session_sock)
-                .env("AH_CMDTRACE_PASSTHROUGH", "1");
+            config = config.env("AH_CMDTRACE_SESSION_SOCKET", &session_sock);
 
             if let Ok(ah_path) = ah_full_path() {
                 config = config.env("AH_CMDTRACE_AH_PATH", ah_path);
@@ -3933,41 +4027,77 @@ impl AgentStartArgs {
                 config = config.env("AH_CMDTRACE_PARENT_SOCKET", parent_sock);
             }
 
-            if let Some(shim_path) = find_command_trace_shim() {
-                let preload_var = if cfg!(target_os = "macos") {
-                    "DYLD_INSERT_LIBRARIES"
-                } else {
-                    "LD_PRELOAD"
-                };
-                // Merge against the value already pending on the agent config
-                // (NOT `ah`'s process env): for a remote session
-                // `remote_agent_env` has set `LD_PRELOAD=<agentfs-interpose-shim>`
-                // on the config, and the agent must carry BOTH the FS-interpose
-                // and command-trace shims. Seeding from the process env (empty)
-                // would overwrite the FS shim and the agent's file edits would
-                // leak to the local disk.
-                let merged = prepend_path_var_in_config(&config, preload_var, &shim_path);
-                config = config.env(preload_var, merged);
-
-                // ACP launch (`--agent acp` / `--acp-agent-cmd`) execs an
-                // intermediate `ah tui acp-client` that SPAWNS the real agent.
-                // That wrapper would otherwise consume the one-shot passthrough
-                // rewrite on ITS launch of the agent (wrapping the agent itself
-                // in `ah agent record --passthrough` and clearing the flag), so
-                // the agent's OWN launched commands would never be rewritten and
-                // would not forward to the remote command-exec service. Arm the
-                // skip-guard on the wrapper so it does not rewrite/consume its
-                // agent launch; `spawn_and_initialize` strips the guard from the
-                // agent's env so the agent's command children ARE rewritten.
-                // @spec specs/Public/SSH-Remote-Sessions.md §4.5
-                if self.acp_agent_cmd.is_some() {
-                    config = config.env("AH_CMDTRACE_SKIP_REWRITE", "1");
-                }
+            // Single-source the native command-redirection env (the passthrough
+            // marker + `AH_REMOTE_COMMAND_EXEC_SOCKET` selection hook + the
+            // command-trace shim `LD_PRELOAD`/`DYLD` merge) through the SAME
+            // builder that `PtyRunningAgent::spawn` uses. This makes the native
+            // `ah ssh --agent <native>` redirect DECISION + injection defined on
+            // top of the `CommandRedirect`/`RunningAgent` seam rather than
+            // hand-built here.
+            //
+            // NOTE ON PROCESS MECHANICS: this live native path stays
+            // exec-replace (see `AgentExecutor::exec`) instead of constructing a
+            // spawn-owning `PtyRunningAgent`. `ah agent start` runs INSIDE
+            // `ah agent record` (the `PassthroughRecorder`), which already OWNS
+            // the one-and-only PTY and spawned `ah agent start` as its child;
+            // exec-replace puts the agent into THAT PTY. A `PtyRunningAgent::spawn`
+            // here would open a SECOND, nested PTY inside the recorder's PTY
+            // (double raw-mode/echo/resize hazard), regressing interactivity and
+            // the working native-TUI redirection. So we single-source the ENV
+            // build (via `command_redirect_agent_env`) while keeping the safe
+            // exec-replace process model for this non-nested interactive case.
+            //
+            // The redirect DECISION is reconstructed from the socket already
+            // pending on the agent config (set from `remote_agent_env` →
+            // `CommandRedirect::agent_env` via `--agent-flags`, or from the
+            // process env for a local passthrough session).
+            let preload_var = if cfg!(target_os = "macos") {
+                "DYLD_INSERT_LIBRARIES"
             } else {
+                "LD_PRELOAD"
+            };
+            let command_redirect = command_redirect_from_config(&config);
+            // Seed the shim merge from the value ALREADY pending on the agent
+            // config (NOT `ah`'s process env): for a remote session
+            // `remote_agent_env` has set `LD_PRELOAD=<agentfs-interpose-shim>` on
+            // the config, and the agent must carry BOTH the FS-interpose and
+            // command-trace shims. Seeding from the process env (empty) would
+            // overwrite the FS shim and the agent's file edits would leak to the
+            // local disk.
+            let base_preload = config
+                .env_vars
+                .iter()
+                .rev()
+                .find(|(k, _)| k == preload_var)
+                .map(|(_, v)| v.clone())
+                .unwrap_or_else(|| std::env::var(preload_var).unwrap_or_default());
+            let shim_found = find_command_trace_shim().is_some();
+            for (k, v) in ah_agents::pty_running_agent::command_redirect_agent_env(
+                &command_redirect,
+                &base_preload,
+            ) {
+                config = config.env(k, v);
+            }
+            if !shim_found {
                 tracing::warn!(
                     "AH_CMDTRACE_SESSION_SOCKET set but command-trace shim not found; \
                      passthrough rewrite will be skipped"
                 );
+            }
+
+            // ACP launch (`--agent acp` / `--acp-agent-cmd`) execs an
+            // intermediate `ah tui acp-client` that SPAWNS the real agent.
+            // That wrapper would otherwise consume the one-shot passthrough
+            // rewrite on ITS launch of the agent (wrapping the agent itself
+            // in `ah agent record --passthrough` and clearing the flag), so
+            // the agent's OWN launched commands would never be rewritten and
+            // would not forward to the remote command-exec service. Arm the
+            // skip-guard on the wrapper so it does not rewrite/consume its
+            // agent launch; `spawn_and_initialize` strips the guard from the
+            // agent's env so the agent's command children ARE rewritten.
+            // @spec specs/Public/SSH-Remote-Sessions.md §4.5
+            if shim_found && self.acp_agent_cmd.is_some() {
+                config = config.env("AH_CMDTRACE_SKIP_REWRITE", "1");
             }
         }
         if let Ok(ah_path) = std::env::var("AH_CMDTRACE_AH_PATH") {
@@ -4015,6 +4145,10 @@ impl AgentStartArgs {
             AgentSoftware::Gemini => {
                 // gemini-model takes precedence over model
                 self.gemini_model.clone().or_else(|| self.model.clone())
+            }
+            AgentSoftware::Grok => {
+                // grok-model takes precedence over model
+                self.grok_model.clone().or_else(|| self.model.clone())
             }
             AgentSoftware::Acp => self.model.clone(),
             // For other agents, use the general model flag or None
@@ -4164,6 +4298,7 @@ impl AgentStartArgs {
             AgentSoftware::Codex => PathBuf::from(".codex/auth.json"),
             AgentSoftware::CursorCli => PathBuf::from(".cursor/credentials.json"),
             AgentSoftware::Copilot => PathBuf::from(".config/github-copilot/hosts.json"),
+            AgentSoftware::Grok => PathBuf::from(".grok/auth.json"),
             _ => PathBuf::from(format!(".credentials/{}.json", agent.cli_arg())),
         }
     }
@@ -4301,6 +4436,15 @@ impl AgentStartArgs {
             }
         }
 
+        if agent == AgentSoftware::Grok {
+            if let Ok(grok_home) = std::env::var("GROK_HOME") {
+                let grok_home = grok_home.trim();
+                if !grok_home.is_empty() {
+                    paths.push(PathBuf::from(grok_home).join("auth.json"));
+                }
+            }
+        }
+
         if let Some(real_home) = ah_core::user_home::resolve_real_user_home() {
             match agent {
                 AgentSoftware::Claude => {
@@ -4322,6 +4466,9 @@ impl AgentStartArgs {
                 AgentSoftware::Gemini => {
                     paths.push(real_home.join(".gemini/oauth_creds.json"));
                     paths.push(real_home.join(".gemini/settings.json"));
+                }
+                AgentSoftware::Grok => {
+                    paths.push(real_home.join(".grok/auth.json"));
                 }
                 _ => {
                     paths.push(real_home.join(Self::agent_home_credential_relative_path(agent)));
@@ -5014,7 +5161,7 @@ impl AgentStartArgs {
         &self,
         account: &ah_credentials::Account,
         agent_home: &Path,
-    ) -> anyhow::Result<PathBuf> {
+    ) -> anyhow::Result<StoredAccountProjection> {
         use tokio::fs;
 
         let credentials_config = self.load_credentials_config()?;
@@ -5027,15 +5174,30 @@ impl AgentStartArgs {
             fs::create_dir_all(parent).await?;
         }
 
+        let credentials_for_agent_home = if account.agent == AgentSoftware::Grok {
+            match Self::grok_proxy_credential_info(&material.credentials) {
+                Some(credential) if credential.auth_mode == AgentAuthMode::ApiKey => {
+                    serde_json::json!({})
+                }
+                _ => material.credentials.clone(),
+            }
+        } else {
+            material.credentials.clone()
+        };
+
         match material.origin {
-            StoredAccountCredentialOrigin::AgentHome(path) if path == target_path => {
+            StoredAccountCredentialOrigin::AgentHome(path)
+                if path == target_path && credentials_for_agent_home == material.credentials =>
+            {
                 Self::set_owner_read_write_permissions(&target_path).await?;
             }
-            StoredAccountCredentialOrigin::HostHome(path) if path == target_path => {
+            StoredAccountCredentialOrigin::HostHome(path)
+                if path == target_path && credentials_for_agent_home == material.credentials =>
+            {
                 Self::set_owner_read_write_permissions(&target_path).await?;
             }
             _ => {
-                let credentials_json = serde_json::to_string_pretty(&material.credentials)
+                let credentials_json = serde_json::to_string_pretty(&credentials_for_agent_home)
                     .context("Failed to serialize credentials")?;
 
                 fs::write(&target_path, credentials_json)
@@ -5054,7 +5216,10 @@ impl AgentStartArgs {
             "Projected stored account credentials to AH-managed agent home"
         );
 
-        Ok(target_path)
+        Ok(StoredAccountProjection {
+            credential_path: target_path,
+            credentials: material.credentials,
+        })
     }
 
     fn agent_home_session_cleanup_target(
@@ -5120,6 +5285,7 @@ impl AgentStartArgs {
                 PathBuf::from(".local/share/opencode/storage/message"),
                 PathBuf::from(".local/share/opencode/storage/part"),
             ],
+            AgentSoftware::Grok => vec![PathBuf::from(".grok/sessions")],
             _ => Vec::new(),
         }
     }
@@ -5287,6 +5453,7 @@ impl AgentStartArgs {
             AgentSoftware::Copilot => "copilot",
             AgentSoftware::Gemini => "gemini",
             AgentSoftware::Goose => "goose",
+            AgentSoftware::Grok => "grok",
             AgentSoftware::Acp => "acp",
             AgentSoftware::Opencode => "opencode",
             _ => "unknown",
@@ -5385,6 +5552,25 @@ impl AgentStartArgs {
         let mut session = ah_agents::AcpAgentSession::new(session_id.clone(), session_config)
             .context("Failed to create ACP session")?;
         info!("AcpAgentSession created successfully");
+
+        // Drive the session's terminal/fs routing via the single `CommandRedirect`
+        // DECISION rather than only the ambient env. The parent (`ah ssh` /
+        // `ah task`) built one `CommandRedirect::Remote` and serialized its
+        // command-exec socket into this subprocess's env (via
+        // `CommandRedirect::agent_env`); we reconstruct the same decision here and
+        // hand it to the session so the terminal/create + fs/read|write handlers
+        // are steered by the redirect object. The env remains the transport (the
+        // command-trace shim protocol is env-based) and the session's own
+        // resolver still falls back to the same var, so behavior is unchanged for
+        // `Local` — this centralizes the decision, it does not move the transport.
+        let command_redirect = ah_running_agent::CommandRedirect::from_agent_env();
+        if command_redirect != ah_running_agent::CommandRedirect::Local {
+            info!(
+                ?command_redirect,
+                "ACP session command routing driven by CommandRedirect"
+            );
+        }
+        session.set_command_redirect(command_redirect);
 
         // Create channel for events
         let (event_tx, mut event_rx) =
@@ -7502,6 +7688,7 @@ fn task_event_to_session_event(
             response_summary,
             has_tool_calls,
             usage,
+            serving_credential_account,
             is_session_tied,
             ts,
         } => Some(ApiSessionEvent::LlmRequest(
@@ -7511,9 +7698,25 @@ fn task_event_to_session_event(
                 response_summary: response_summary.clone().into_bytes(),
                 has_tool_calls: *has_tool_calls,
                 usage: usage.as_deref().map(ah_rest_api_contract::types::TokenUsage::from),
+                serving_credential_account: serving_credential_account
+                    .as_ref()
+                    .map(|a| a.clone().into_bytes()),
                 is_session_tied: *is_session_tied,
                 timestamp: ts.timestamp_millis() as u64,
             },
+        )),
+        CoreSessionEvent::AgentQuestion {
+            request,
+            kind,
+            prompt,
+            options,
+            ts,
+        } => Some(ApiSessionEvent::agent_question(
+            request.clone(),
+            *kind,
+            prompt.clone(),
+            options,
+            ts.timestamp_millis() as u64,
         )),
     }
 }
@@ -8041,6 +8244,37 @@ fn raw_connect_redirect_shim_path() -> Option<PathBuf> {
         .map(PathBuf::from)
         .filter(|path| path.is_file())
         .or_else(find_command_trace_shim)
+}
+
+/// Reconstruct the [`CommandRedirect`] governing the native agent launch from
+/// the `AH_REMOTE_COMMAND_EXEC_SOCKET` selection hook.
+///
+/// The socket is sourced from the value already pending on the agent config
+/// (set from `remote_agent_env` → [`CommandRedirect::agent_env`] via
+/// `--agent-flags` for a remote `ah ssh` session), falling back to the ambient
+/// process env for a local passthrough session. This is the inverse of
+/// [`CommandRedirect::agent_env`] applied to the config, so the native exec
+/// path and `PtyRunningAgent::spawn` steer routing from the same redirect
+/// OBJECT (`ah_running_agent::CommandRedirect`) rather than scattered env reads.
+///
+/// The routing-witness nonce (`AH_REMOTE_EXEC_NONCE`) is injected daemon-side
+/// into command-exec children, never into the agent env, so it is `None` here.
+fn command_redirect_from_config(config: &AgentLaunchConfig) -> ah_running_agent::CommandRedirect {
+    const ENV: &str = ah_running_agent::ENV_REMOTE_COMMAND_EXEC_SOCKET;
+    let pending = config
+        .env_vars
+        .iter()
+        .rev()
+        .find(|(k, _)| k == ENV)
+        .map(|(_, v)| v.clone())
+        .or_else(|| std::env::var(ENV).ok());
+    match pending {
+        Some(sock) if !sock.is_empty() => ah_running_agent::CommandRedirect::Remote {
+            command_exec_socket: std::path::PathBuf::from(sock),
+            exec_nonce: None,
+        },
+        _ => ah_running_agent::CommandRedirect::Local,
+    }
 }
 
 fn propagate_raw_connect_redirect_env(mut config: AgentLaunchConfig) -> AgentLaunchConfig {
@@ -8742,6 +8976,18 @@ mod tests {
                 ProxyProviderKind::Google,
                 ("x-goog-api-key", "AIza-gemini"),
             ),
+            (
+                AgentSoftware::Grok,
+                serde_json::json!({"XAI_API_KEY": "xai-grok-test-key"}),
+                ProxyProviderKind::OpenAi,
+                ("authorization", "Bearer xai-grok-test-key"),
+            ),
+            (
+                AgentSoftware::Grok,
+                serde_json::json!({"api_key": "xai-grok-oauth-token"}),
+                ProxyProviderKind::OpenAi,
+                ("authorization", "Bearer xai-grok-oauth-token"),
+            ),
         ] {
             let (provider_kind, credential) =
                 AgentStartArgs::proxy_credential_from_stored_credentials(agent, &credentials)
@@ -8754,6 +9000,49 @@ mod tests {
                 Some(expected_header.1),
                 "unexpected proxy auth header for {agent:?}"
             );
+        }
+    }
+
+    #[test]
+    fn proxy_credential_info_extracts_grok_api_keys_and_oauth_bearers() {
+        let _log = create_test_log("grok-proxy-credential-auth-modes");
+
+        let cases = [
+            (
+                serde_json::json!({"GROK_CODE_XAI_API_KEY": "xai-legacy-env-key"}),
+                AgentAuthMode::ApiKey,
+                "xai-legacy-env-key",
+            ),
+            (
+                serde_json::json!({
+                    "https://auth.x.ai::client": {
+                        "api_key": "xai-nested-api-key"
+                    }
+                }),
+                AgentAuthMode::ApiKey,
+                "xai-nested-api-key",
+            ),
+            (
+                serde_json::json!({
+                    "https://auth.x.ai::client": {
+                        "key": "grok-oauth-bearer"
+                    }
+                }),
+                AgentAuthMode::OAuthSubscription,
+                "grok-oauth-bearer",
+            ),
+        ];
+
+        for (credentials, expected_mode, expected_token) in cases {
+            let (provider_kind, credential) =
+                AgentStartArgs::proxy_credential_from_stored_credentials(
+                    AgentSoftware::Grok,
+                    &credentials,
+                )
+                .expect("Grok credential should be extracted");
+            assert_eq!(provider_kind, ProxyProviderKind::OpenAi);
+            assert_eq!(credential.auth_mode, expected_mode);
+            assert_eq!(credential.token, expected_token);
         }
     }
 
@@ -8983,6 +9272,69 @@ mod tests {
         assert_eq!(launch.args, vec!["--flag-a", "foo"]);
     }
 
+    /// Direct `ah grok --non-interactive` goes through `AgentStartArgs`, then
+    /// `GrokAgent::prepare_launch()`, before transparent capture wraps the
+    /// child command. Keep the memory-disabling flag on that direct path so
+    /// Grok does not perform background memory work between title generation
+    /// and the main inference request.
+    #[tokio::test]
+    async fn direct_grok_launcher_prepares_no_memory_headless_command() {
+        use super::super::account_resolution::ResolvedCredentials;
+
+        #[derive(Parser)]
+        struct Wrapper {
+            #[command(flatten)]
+            args: AgentStartArgs,
+        }
+
+        let home = tempfile::tempdir().expect("temp HOME");
+        let work = tempfile::tempdir().expect("temp cwd");
+        let _test_home = EnvVarGuard::set_path("_AH_TEST_HOME", home.path());
+        let wrapper = Wrapper::parse_from([
+            "cmd",
+            "--agent",
+            "grok",
+            "--home-isolation",
+            "isolated",
+            "--working-copy",
+            "in-place",
+            "--cwd",
+            work.path().to_str().expect("utf-8 cwd"),
+            "--prompt",
+            "hello",
+            "--non-interactive",
+        ]);
+
+        let config = wrapper
+            .args
+            .build_agent_config(
+                AgentSoftware::Grok,
+                &ResolvedCredentials::EnvironmentFallback,
+            )
+            .await
+            .expect("direct grok config builds");
+
+        let cmd = ah_agents::grok()
+            .prepare_launch(config)
+            .await
+            .expect("direct grok launch prepares");
+        let args: Vec<String> =
+            cmd.as_std().get_args().map(|arg| arg.to_string_lossy().to_string()).collect();
+
+        assert!(
+            args.windows(2).any(|pair| pair == ["-p", "hello"]),
+            "direct Grok launcher must pass the prompt in headless mode: {args:?}"
+        );
+        assert!(
+            args.iter().any(|arg| arg == "--no-memory"),
+            "direct Grok launcher must disable Grok memory before MITM wrapping: {args:?}"
+        );
+        assert!(
+            args.iter().any(|arg| arg == "--no-subagents"),
+            "direct Grok launcher should keep deterministic headless execution: {args:?}"
+        );
+    }
+
     /// Verifies host home-isolation preserves the real HOME and disables
     /// fallback credential copying.
     #[tokio::test]
@@ -9190,6 +9542,175 @@ mod tests {
         assert_eq!(copied_credentials, stored_credentials);
     }
 
+    #[tokio::test]
+    #[serial_test::serial(grok_credentials_env)]
+    async fn test_grok_managed_home_projection() {
+        use super::super::account_resolution::ResolvedCredentials;
+
+        let _log = create_test_log("grok-managed-home-projection");
+        let ah_home = tempfile::TempDir::new().expect("temp AH_HOME should be created");
+        let host_home = tempfile::TempDir::new().expect("temp host HOME should be created");
+        let _ah_home = EnvVarGuard::set_path("AH_HOME", ah_home.path());
+        let _test_home = EnvVarGuard::set_path("_AH_TEST_HOME", host_home.path());
+        let _grok_home = EnvVarGuard::remove("GROK_HOME");
+        let _xai_key = EnvVarGuard::remove("XAI_API_KEY");
+        let _legacy_xai_key = EnvVarGuard::remove("GROK_CODE_XAI_API_KEY");
+
+        let account =
+            ah_credentials::Account::new("work".to_string(), ah_credentials::AgentSoftware::Grok);
+        let stored_credentials = serde_json::json!({
+            "https://auth.x.ai::agent-harbor": {
+                "key": "grok-oauth-stored-token",
+                "auth_mode": "oidc",
+                "refresh_token": "grok-oauth-refresh-token",
+                "expires_at": "2099-01-01T00:00:00.000Z"
+            }
+        });
+        ah_credentials::storage::write_account_credentials(
+            &ah_credentials::CredentialsConfig::default(),
+            &account,
+            &stored_credentials,
+            None,
+            None,
+        )
+        .await
+        .expect("stored Grok account credentials should be written");
+
+        #[derive(Parser)]
+        struct Wrapper {
+            #[command(flatten)]
+            args: AgentStartArgs,
+        }
+
+        let wrapper = Wrapper::parse_from([
+            "cmd",
+            "--agent",
+            "grok",
+            "--account",
+            "work",
+            "--prompt",
+            "hello",
+            "--non-interactive",
+        ]);
+
+        let config = wrapper
+            .args
+            .build_agent_config(
+                AgentSoftware::Grok,
+                &ResolvedCredentials::Account(Box::new(account)),
+            )
+            .await
+            .expect("config builds and stored Grok credentials are projected");
+
+        let env_map: std::collections::HashMap<String, String> =
+            config.env_vars.iter().cloned().collect();
+        assert!(
+            !env_map.contains_key("XAI_API_KEY"),
+            "OAuth/session Grok credentials should project through auth.json, not API-key env"
+        );
+
+        let projected_path = config.home_dir.join(".grok/auth.json");
+        let projected_credentials: serde_json::Value = serde_json::from_slice(
+            &tokio::fs::read(&projected_path)
+                .await
+                .expect("projected Grok credentials should exist"),
+        )
+        .expect("projected Grok credentials should be valid JSON");
+        assert_eq!(projected_credentials, stored_credentials);
+        assert!(
+            !config.home_dir.join(".credentials/grok.json").exists(),
+            "Grok stored accounts must project to the native ~/.grok/auth.json path"
+        );
+
+        let marker_path = AgentStartArgs::agent_home_projection_marker_path(&config.home_dir);
+        let marker: serde_json::Value = serde_json::from_slice(
+            &tokio::fs::read(&marker_path).await.expect("projection marker should exist"),
+        )
+        .expect("projection marker should be valid JSON");
+        assert_eq!(
+            marker.get("credential_path").and_then(serde_json::Value::as_str),
+            Some(".grok/auth.json")
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(grok_credentials_env)]
+    async fn test_grok_api_key_managed_home_sets_xai_env() {
+        use super::super::account_resolution::ResolvedCredentials;
+
+        let _log = create_test_log("grok-api-key-managed-home-env");
+        let ah_home = tempfile::TempDir::new().expect("temp AH_HOME should be created");
+        let host_home = tempfile::TempDir::new().expect("temp host HOME should be created");
+        let _ah_home = EnvVarGuard::set_path("AH_HOME", ah_home.path());
+        let _test_home = EnvVarGuard::set_path("_AH_TEST_HOME", host_home.path());
+        let _grok_home = EnvVarGuard::remove("GROK_HOME");
+        let _xai_key = EnvVarGuard::remove("XAI_API_KEY");
+        let _legacy_xai_key = EnvVarGuard::remove("GROK_CODE_XAI_API_KEY");
+
+        let account = ah_credentials::Account::new(
+            "api-key".to_string(),
+            ah_credentials::AgentSoftware::Grok,
+        );
+        let stored_credentials = serde_json::json!({
+            "api_key": "xai-stored-grok-key"
+        });
+        ah_credentials::storage::write_account_credentials(
+            &ah_credentials::CredentialsConfig::default(),
+            &account,
+            &stored_credentials,
+            None,
+            None,
+        )
+        .await
+        .expect("stored Grok API-key account credentials should be written");
+
+        #[derive(Parser)]
+        struct Wrapper {
+            #[command(flatten)]
+            args: AgentStartArgs,
+        }
+
+        let wrapper = Wrapper::parse_from([
+            "cmd",
+            "--agent",
+            "grok",
+            "--account",
+            "api-key",
+            "--prompt",
+            "hello",
+            "--non-interactive",
+        ]);
+
+        let config = wrapper
+            .args
+            .build_agent_config(
+                AgentSoftware::Grok,
+                &ResolvedCredentials::Account(Box::new(account)),
+            )
+            .await
+            .expect("config builds and stored Grok API key is projected");
+
+        let env_map: std::collections::HashMap<String, String> =
+            config.env_vars.iter().cloned().collect();
+        assert_eq!(
+            env_map.get("XAI_API_KEY").map(String::as_str),
+            Some("xai-stored-grok-key")
+        );
+
+        let projected_path = config.home_dir.join(".grok/auth.json");
+        let projected_credentials: serde_json::Value = serde_json::from_slice(
+            &tokio::fs::read(&projected_path)
+                .await
+                .expect("projected Grok auth file should exist"),
+        )
+        .expect("projected Grok auth file should be valid JSON");
+        assert_eq!(
+            projected_credentials,
+            serde_json::json!({}),
+            "Grok API-key accounts launch via XAI_API_KEY; flat api_key auth.json is not native Grok syntax"
+        );
+    }
+
     /// Verifies remote VM/devcontainer launches serialize only scoped
     /// credential material for the selected agent.
     #[tokio::test]
@@ -9247,6 +9768,44 @@ mod tests {
             !format!("{:?}", env).contains("sk-config-key"),
             "Debug output must redact credential env values"
         );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(grok_credentials_env)]
+    async fn remote_credentials_for_config_allows_grok_legacy_api_key_env() {
+        let _log = create_test_log("remote-credentials-grok-legacy-env");
+        let _xai_key = EnvVarGuard::remove("XAI_API_KEY");
+        let _grok_home = EnvVarGuard::remove("GROK_HOME");
+        let _chat_proxy = EnvVarGuard::remove("GROK_CLI_CHAT_PROXY_BASE_URL");
+        let _api_base = EnvVarGuard::remove("GROK_API_BASE_URL");
+        let _models_base = EnvVarGuard::remove("GROK_MODELS_BASE_URL");
+        let _legacy_xai_key = EnvVarGuard::set("GROK_CODE_XAI_API_KEY", "xai-legacy-remote-key");
+        let home = tempfile::TempDir::new().expect("temp agent home should be created");
+        let config = AgentLaunchConfig::new(home.path()).copy_credentials(false);
+
+        let (files, env) =
+            AgentStartArgs::remote_credentials_for_config(AgentSoftware::Grok, &config)
+                .await
+                .expect("remote Grok credentials should build");
+
+        assert!(
+            files.is_empty(),
+            "test must prove env auth path without host credential-file fallback"
+        );
+        assert!(
+            env.iter().all(|entry| entry.name != "XAI_API_KEY"),
+            "legacy-env coverage should not be masked by primary XAI_API_KEY"
+        );
+        assert!(env.iter().any(|entry| {
+            entry.name == "GROK_CODE_XAI_API_KEY" && entry.value == "xai-legacy-remote-key"
+        }));
+        AgentStartArgs::ensure_remote_noninteractive_credentials(
+            AgentSoftware::Grok,
+            &config,
+            &files,
+            &env,
+        )
+        .expect("legacy GROK_CODE_XAI_API_KEY should satisfy noninteractive remote auth gate");
     }
 
     #[tokio::test]
@@ -10239,6 +10798,7 @@ trust_level = "trusted"
             copilot_model: None,
             claude_model: None,
             gemini_model: None,
+            grok_model: None,
             mount_rw: vec![],
             overlay: vec![],
             prompt: Some("test".to_string()),
@@ -10247,6 +10807,7 @@ trust_level = "trusted"
             task_manager_socket: None,
             session_id: None,
             task_executor: TaskExecutorEngine::Native,
+            auto_answer: None,
             nodejs_interpreter: "auto".to_string(),
             vm_orchestrator: "auto".to_string(),
             vm_guest_os: "auto".to_string(),
@@ -10349,6 +10910,7 @@ trust_level = "trusted"
             copilot_model: None,
             claude_model: None,
             gemini_model: None,
+            grok_model: None,
             mount_rw: vec![],
             overlay: vec![],
             prompt: Some("test".to_string()),
@@ -10357,6 +10919,7 @@ trust_level = "trusted"
             task_manager_socket: None,
             session_id: None,
             task_executor: TaskExecutorEngine::Native,
+            auto_answer: None,
             nodejs_interpreter: "auto".to_string(),
             vm_orchestrator: "auto".to_string(),
             vm_guest_os: "auto".to_string(),
@@ -11476,6 +12039,7 @@ trust_level = "trusted"
             copilot_model: None,
             claude_model: None,
             gemini_model: None,
+            grok_model: None,
             mount_rw: vec![],
             overlay: vec![],
             prompt: Some("test".to_string()),
@@ -11484,6 +12048,7 @@ trust_level = "trusted"
             task_manager_socket: None,
             session_id: None,
             task_executor: TaskExecutorEngine::Native,
+            auto_answer: None,
             nodejs_interpreter: "auto".to_string(),
             vm_orchestrator: vm_orchestrator.to_string(),
             vm_guest_os: vm_guest_os.to_string(),

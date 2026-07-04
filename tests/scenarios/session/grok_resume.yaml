@@ -1,0 +1,41 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# Grok Build Session Resume Test Scenario
+#
+# Historical events are generated from AHR and written into
+# $GROK_HOME/sessions/<url-encoded-cwd>/<session-uuid>/chat_history.jsonl.
+# The live phase serves a single continuation response; the test verifies the
+# first Grok provider request contains the historical AHR markers.
+
+name: grok_resume_test
+description: 'Grok resume test - validates UUID resume with historical context'
+tags:
+  - session
+  - resume
+  - grok
+  - integration
+
+server:
+  mode: mock
+  llmApiStyle: openai
+
+timeline:
+  - sessionStart:
+      sessionId: 'grok-resume-test-001'
+      expectedPromptResponse:
+        sessionId: 'grok-resume-test-001'
+        stopReason: end_turn
+
+  - userInputs:
+      - relativeTime: 0
+        input: 'Continue from where you left off'
+
+  - llmResponse:
+      - assistant:
+          - relativeTime: 100
+            content: |
+              I can continue from the migrated AHR checkpoint. The prior
+              session context is available.
+
+  - complete: true
