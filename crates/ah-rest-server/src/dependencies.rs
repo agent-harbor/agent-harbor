@@ -760,6 +760,9 @@ fn build_default_task_executor(
         config.config_file.clone(),
         config.execution.agent_env_overrides.clone(),
     )
+    .with_provider_native_image_launcher(Arc::new(
+        crate::devcontainer_image_launcher::DevcontainerOciImageLauncher::new(),
+    ))
     .with_source_only_delta_applier(Arc::new(crate::executor::RestSourceOnlyDeltaApplier::new()))
 }
 
@@ -1146,6 +1149,25 @@ mod tests {
         assert!(
             executor.has_source_only_delta_applier(),
             "production default launch must wire the REST source-only delta applier"
+        );
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn default_task_executor_wires_provider_native_image_launcher() -> anyhow::Result<()> {
+        let config = ServerConfig {
+            database_path: ":memory:".to_string(),
+            ..Default::default()
+        };
+        let db = Arc::new(Database::open_in_memory().await?);
+        let session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+
+        let executor = build_default_task_executor(db, session_store, &config);
+
+        assert!(
+            executor.has_provider_native_image_launcher(),
+            "production default launch must wire the devcontainer/OCI provider-native image launcher"
         );
 
         Ok(())

@@ -26,6 +26,7 @@ pub mod chat_rbac;
 pub mod config;
 pub mod conversation_export;
 pub mod dependencies;
+pub mod devcontainer_image_launcher;
 pub mod editor_retarget;
 pub mod email_inbound;
 pub mod enrollment;

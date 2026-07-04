@@ -787,8 +787,9 @@ pub struct TaskExecutor {
     launch_layer4_build_service: Option<Arc<BranchMaintenanceService>>,
     /// Optional provider-native launcher for image-backed starting points.
     ///
-    /// Production/default dependencies leave this unset so selecting an image
-    /// artifact still fails closed until Docker, VM, or cloud launchers are wired.
+    /// Production/default dependencies wire the devcontainer/OCI launcher.
+    /// Other image families continue to fail closed until their launchers are
+    /// explicitly added.
     provider_native_image_launcher: Option<Arc<dyn ProviderNativeImageLauncher>>,
     /// Optional boundary for applying a host-computed source-only delta to a
     /// provider-native workspace that was materialized from a compatible clean image.
@@ -961,6 +962,11 @@ impl TaskExecutor {
     #[cfg(test)]
     pub(crate) fn has_source_only_delta_applier(&self) -> bool {
         self.source_only_delta_applier.is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_provider_native_image_launcher(&self) -> bool {
+        self.provider_native_image_launcher.is_some()
     }
 
     /// Configure a launch-time Layer-4 build service for image-backed starts.

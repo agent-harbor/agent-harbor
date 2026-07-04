@@ -2645,6 +2645,7 @@ dependencies = [
  "ah-core",
  "ah-delegated-agent-session",
  "ah-delegated-agent-workspace",
+ "ah-devcontainer",
  "ah-domain-types",
  "ah-executor-control-proto",
  "ah-followerd",

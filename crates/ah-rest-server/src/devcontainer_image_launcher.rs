@@ -1,0 +1,729 @@
+// Copyright 2025 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Devcontainer-backed provider-native launcher for OCI starting-point images.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use ah_devcontainer::bootstrap::{BootstrapConfig, bootstrap_access_point};
+use ah_devcontainer::config::DevcontainerConfig;
+use ah_devcontainer::manager::{DevcontainerManager, WorkspaceMountMode};
+use ah_domain_types::starting_point::StartingPointArtifactKind;
+use ah_rest_api_contract::RuntimeType;
+use anyhow::{Context, Result, bail};
+use async_trait::async_trait;
+use tokio::sync::Mutex;
+
+use crate::starting_point_image_launcher::{
+    ProviderNativeImageLaunchOutcome, ProviderNativeImageLaunchRequest, ProviderNativeImageLauncher,
+};
+
+const IMAGE_WORKSPACE_IDENTITY: &str = "/workspace";
+
+/// Registry retaining running devcontainer image launches for the server lifetime.
+#[derive(Default)]
+pub struct DevcontainerImageLaunchRegistry {
+    launches: Mutex<HashMap<String, RetainedDevcontainerImageLaunch>>,
+}
+
+impl DevcontainerImageLaunchRegistry {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    async fn retain(&self, launch_id: String, launch: RetainedDevcontainerImageLaunch) {
+        self.launches.lock().await.insert(launch_id, launch);
+    }
+
+    pub async fn len(&self) -> usize {
+        self.launches.lock().await.len()
+    }
+
+    pub async fn is_empty(&self) -> bool {
+        self.len().await == 0
+    }
+
+    pub async fn contains_launch(&self, launch_id: &str) -> bool {
+        self.launches.lock().await.contains_key(launch_id)
+    }
+
+    pub async fn launch_infos(&self) -> Vec<DevcontainerImageLaunchInfo> {
+        let mut infos: Vec<_> =
+            self.launches.lock().await.values().map(|launch| launch.info.clone()).collect();
+        infos.sort_by(|left, right| left.launch_id.cmp(&right.launch_id));
+        infos
+    }
+}
+
+/// Test-visible summary of a retained image launch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DevcontainerImageLaunchInfo {
+    pub launch_id: String,
+    pub session_id: Option<String>,
+    pub image_reference: String,
+    pub target_rest_url: String,
+    pub target_workspace_identity: String,
+}
+
+struct RetainedDevcontainerImageLaunch {
+    info: DevcontainerImageLaunchInfo,
+    _handle: Box<dyn RetainedDevcontainerHandle>,
+}
+
+trait RetainedDevcontainerHandle: Send {}
+
+impl<T: Send> RetainedDevcontainerHandle for T {}
+
+/// Provider-native launcher for devcontainer OCI image starting points.
+pub struct DevcontainerOciImageLauncher {
+    runtime: Arc<dyn DevcontainerOciLaunchRuntime>,
+    registry: Arc<DevcontainerImageLaunchRegistry>,
+}
+
+impl DevcontainerOciImageLauncher {
+    pub fn new() -> Self {
+        Self::with_registry(Arc::new(DevcontainerImageLaunchRegistry::new()))
+    }
+
+    pub fn with_registry(registry: Arc<DevcontainerImageLaunchRegistry>) -> Self {
+        Self {
+            runtime: Arc::new(RealDevcontainerOciLaunchRuntime),
+            registry,
+        }
+    }
+
+    pub fn retained_launch_registry(&self) -> Arc<DevcontainerImageLaunchRegistry> {
+        Arc::clone(&self.registry)
+    }
+
+    pub async fn retained_launch_count(&self) -> usize {
+        self.registry.len().await
+    }
+
+    #[cfg(test)]
+    fn with_runtime_for_testing(
+        runtime: Arc<dyn DevcontainerOciLaunchRuntime>,
+        registry: Arc<DevcontainerImageLaunchRegistry>,
+    ) -> Self {
+        Self { runtime, registry }
+    }
+}
+
+impl Default for DevcontainerOciImageLauncher {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[async_trait]
+impl ProviderNativeImageLauncher for DevcontainerOciImageLauncher {
+    async fn launch_image_starting_point(
+        &self,
+        request: ProviderNativeImageLaunchRequest,
+    ) -> Result<ProviderNativeImageLaunchOutcome> {
+        let image_reference = validate_launch_request(&request)?;
+        let launch_id = request
+            .session_id
+            .as_deref()
+            .filter(|session_id| !session_id.trim().is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+
+        let launch_spec = DevcontainerOciLaunchSpec {
+            config: devcontainer_config_for_image(&image_reference),
+            source_workspace_path: request.source_workspace_path.clone(),
+            workspace_mount_mode: WorkspaceMountMode::ImageWorkspace,
+            bootstrap_config: BootstrapConfig::default(),
+        };
+
+        let launched = self.runtime.launch(launch_spec).await.with_context(|| {
+            format!("failed to launch devcontainer OCI starting-point image `{image_reference}`")
+        })?;
+
+        if !launched.bootstrap_success {
+            bail!("devcontainer OCI starting-point image bootstrap reported failure");
+        }
+
+        let target_rest_url = format!("http://127.0.0.1:{}", launched.host_port);
+        let target_workspace_identity = IMAGE_WORKSPACE_IDENTITY.to_string();
+        let retained_launch = RetainedDevcontainerImageLaunch {
+            info: DevcontainerImageLaunchInfo {
+                launch_id: launch_id.clone(),
+                session_id: request.session_id.clone(),
+                image_reference,
+                target_rest_url: target_rest_url.clone(),
+                target_workspace_identity: target_workspace_identity.clone(),
+            },
+            _handle: launched.retained_handle,
+        };
+        self.registry.retain(launch_id, retained_launch).await;
+
+        Ok(ProviderNativeImageLaunchOutcome::remote_rest_access_point(
+            target_rest_url,
+            target_workspace_identity,
+        ))
+    }
+}
+
+#[derive(Clone)]
+struct DevcontainerOciLaunchSpec {
+    config: DevcontainerConfig,
+    source_workspace_path: PathBuf,
+    workspace_mount_mode: WorkspaceMountMode,
+    bootstrap_config: BootstrapConfig,
+}
+
+struct DevcontainerOciRuntimeLaunch {
+    host_port: u16,
+    bootstrap_success: bool,
+    retained_handle: Box<dyn RetainedDevcontainerHandle>,
+}
+
+#[async_trait]
+trait DevcontainerOciLaunchRuntime: Send + Sync {
+    async fn launch(&self, spec: DevcontainerOciLaunchSpec)
+    -> Result<DevcontainerOciRuntimeLaunch>;
+}
+
+struct RealDevcontainerOciLaunchRuntime;
+
+#[async_trait]
+impl DevcontainerOciLaunchRuntime for RealDevcontainerOciLaunchRuntime {
+    async fn launch(
+        &self,
+        spec: DevcontainerOciLaunchSpec,
+    ) -> Result<DevcontainerOciRuntimeLaunch> {
+        let mut manager = DevcontainerManager::new(spec.config, spec.source_workspace_path)
+            .context("failed to create devcontainer manager")?
+            .with_workspace_mount_mode(spec.workspace_mount_mode)
+            .context("failed to configure image-workspace devcontainer mount mode")?;
+
+        manager.start().await.context("failed to start devcontainer")?;
+        let bootstrap = bootstrap_access_point(&manager, &spec.bootstrap_config)
+            .await
+            .context("failed to bootstrap REST access point inside devcontainer")?;
+
+        Ok(DevcontainerOciRuntimeLaunch {
+            host_port: bootstrap.host_port,
+            bootstrap_success: bootstrap.success,
+            retained_handle: Box::new(manager),
+        })
+    }
+}
+
+fn validate_launch_request(request: &ProviderNativeImageLaunchRequest) -> Result<String> {
+    if request.runtime_type != RuntimeType::Devcontainer {
+        bail!(
+            "devcontainer OCI image launcher supports only runtime_type=devcontainer, got {:?}",
+            request.runtime_type
+        );
+    }
+
+    if request.artifact_kind != StartingPointArtifactKind::OciImage {
+        bail!(
+            "devcontainer OCI image launcher supports only artifact_kind=oci-image, got {}",
+            request.artifact_kind.as_str()
+        );
+    }
+
+    let provider = request.provider_ref.provider.trim().to_ascii_lowercase();
+    if provider.is_empty() {
+        bail!("devcontainer OCI image launcher requires a non-empty provider");
+    }
+
+    if !matches!(
+        provider.as_str(),
+        "docker" | "podman" | "oci" | "devcontainer"
+    ) {
+        bail!(
+            "unsupported OCI image provider `{}` for devcontainer launcher; \
+             supported providers are docker, podman, oci, and devcontainer",
+            request.provider_ref.provider
+        );
+    }
+
+    let image_reference = request.provider_ref.reference.trim();
+    if image_reference.is_empty() {
+        bail!("devcontainer OCI image launcher requires a non-empty OCI image reference");
+    }
+
+    Ok(image_reference.to_string())
+}
+
+fn devcontainer_config_for_image(image_reference: &str) -> DevcontainerConfig {
+    DevcontainerConfig {
+        name: Some("Agent Harbor starting-point image".to_string()),
+        image: Some(image_reference.to_string()),
+        build: None,
+        container_env: HashMap::new(),
+        mounts: Vec::new(),
+        forward_ports: Vec::new(),
+        post_create_command: None,
+        post_start_command: None,
+        remote_user: None,
+        features: HashMap::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::starting_point_image_launcher::ProviderNativeImageLaunchHandoff;
+    use ah_core::WorkingCopyMode;
+    use ah_domain_types::starting_point::ProviderNativeArtifactRef;
+    use ah_local_db::TenantContext;
+    use std::collections::BTreeMap;
+    use std::io::Write as _;
+    use std::path::Path;
+    use std::sync::Mutex as StdMutex;
+
+    struct TestLog {
+        path: PathBuf,
+        file: std::fs::File,
+    }
+
+    impl TestLog {
+        fn create(test_name: &str) -> Self {
+            let log_dir = PathBuf::from("target")
+                .join("test-logs")
+                .join("ah-rest-server")
+                .join("devcontainer-image-launcher");
+            std::fs::create_dir_all(&log_dir).expect("create test log directory");
+            let path = log_dir.join(format!("{}-{}.log", test_name, uuid::Uuid::new_v4()));
+            let file = std::fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .open(&path)
+                .expect("create test log file");
+            Self { path, file }
+        }
+
+        fn record(&mut self, line: impl AsRef<str>) {
+            writeln!(self.file, "{}", line.as_ref()).expect("write test log line");
+        }
+
+        fn context(&self) -> String {
+            format!(
+                "log={} ({} bytes)",
+                self.path.display(),
+                log_size(&self.path)
+            )
+        }
+    }
+
+    fn log_size(path: &Path) -> u64 {
+        std::fs::metadata(path).map(|metadata| metadata.len()).unwrap_or(0)
+    }
+
+    #[derive(Default)]
+    struct FakeDevcontainerOciLaunchRuntime {
+        calls: StdMutex<Vec<DevcontainerOciLaunchSpec>>,
+        fail_message: StdMutex<Option<String>>,
+        bootstrap_success: StdMutex<bool>,
+        host_port: u16,
+    }
+
+    impl FakeDevcontainerOciLaunchRuntime {
+        fn new(host_port: u16) -> Self {
+            Self {
+                host_port,
+                bootstrap_success: StdMutex::new(true),
+                ..Self::default()
+            }
+        }
+
+        fn calls(&self) -> Vec<DevcontainerOciLaunchSpec> {
+            self.calls.lock().expect("calls mutex").clone()
+        }
+
+        fn fail_with(&self, message: &str) {
+            *self.fail_message.lock().expect("fail mutex") = Some(message.to_string());
+        }
+
+        fn set_bootstrap_success(&self, success: bool) {
+            *self.bootstrap_success.lock().expect("bootstrap mutex") = success;
+        }
+    }
+
+    #[async_trait]
+    impl DevcontainerOciLaunchRuntime for FakeDevcontainerOciLaunchRuntime {
+        async fn launch(
+            &self,
+            spec: DevcontainerOciLaunchSpec,
+        ) -> Result<DevcontainerOciRuntimeLaunch> {
+            self.calls.lock().expect("calls mutex").push(spec);
+
+            if let Some(message) = self.fail_message.lock().expect("fail mutex").clone() {
+                bail!("{message}");
+            }
+
+            Ok(DevcontainerOciRuntimeLaunch {
+                host_port: self.host_port,
+                bootstrap_success: *self.bootstrap_success.lock().expect("bootstrap mutex"),
+                retained_handle: Box::new(FakeRetainedHandle),
+            })
+        }
+    }
+
+    struct FakeRetainedHandle;
+
+    fn provider_ref(provider: &str, reference: &str) -> ProviderNativeArtifactRef {
+        ProviderNativeArtifactRef {
+            provider: provider.to_string(),
+            reference: reference.to_string(),
+            metadata: BTreeMap::new(),
+        }
+    }
+
+    fn launch_request(
+        runtime_type: RuntimeType,
+        artifact_kind: StartingPointArtifactKind,
+        provider: &str,
+        reference: &str,
+    ) -> ProviderNativeImageLaunchRequest {
+        ProviderNativeImageLaunchRequest {
+            session_id: Some("session-devcontainer-oci".to_string()),
+            tenant: TenantContext::default(),
+            project_id: Some("project-1".to_string()),
+            runtime_type,
+            source_workspace_path: PathBuf::from("/host/source"),
+            working_copy_mode: WorkingCopyMode::Isolated,
+            selected_starting_point_id: "sp-1".to_string(),
+            selected_artifact_id: "artifact-1".to_string(),
+            artifact_kind,
+            provider_ref: provider_ref(provider, reference),
+        }
+    }
+
+    #[tokio::test]
+    async fn launches_devcontainer_oci_image_with_image_workspace_mount_mode() {
+        let mut log =
+            TestLog::create("launches_devcontainer_oci_image_with_image_workspace_mount_mode");
+        let runtime = Arc::new(FakeDevcontainerOciLaunchRuntime::new(49152));
+        let registry = Arc::new(DevcontainerImageLaunchRegistry::new());
+        let launcher =
+            DevcontainerOciImageLauncher::with_runtime_for_testing(runtime.clone(), registry);
+        let request = launch_request(
+            RuntimeType::Devcontainer,
+            StartingPointArtifactKind::OciImage,
+            "oci",
+            "registry.example.test/app:sp",
+        );
+        log.record(format!(
+            "launching provider_ref={}:{}",
+            request.provider_ref.provider, request.provider_ref.reference
+        ));
+
+        let outcome = launcher
+            .launch_image_starting_point(request)
+            .await
+            .expect("launch should succeed");
+        log.record(format!("outcome={outcome:?}"));
+
+        assert_eq!(
+            outcome.handoff,
+            ProviderNativeImageLaunchHandoff::RemoteRestAccessPoint {
+                target_rest_url: "http://127.0.0.1:49152".to_string(),
+                target_workspace_identity: IMAGE_WORKSPACE_IDENTITY.to_string(),
+            },
+            "{}",
+            log.context()
+        );
+        assert_eq!(
+            outcome.delta_apply_rest_url.as_deref(),
+            Some("http://127.0.0.1:49152"),
+            "{}",
+            log.context()
+        );
+
+        let calls = runtime.calls();
+        assert_eq!(calls.len(), 1, "{}", log.context());
+        assert_eq!(
+            calls[0].config.image.as_deref(),
+            Some("registry.example.test/app:sp"),
+            "{}",
+            log.context()
+        );
+        assert_eq!(
+            calls[0].source_workspace_path,
+            PathBuf::from("/host/source"),
+            "{}",
+            log.context()
+        );
+        assert_eq!(
+            calls[0].workspace_mount_mode,
+            WorkspaceMountMode::ImageWorkspace,
+            "{}",
+            log.context()
+        );
+        assert_eq!(
+            calls[0].bootstrap_config.access_point_port,
+            BootstrapConfig::default().access_point_port,
+            "{}",
+            log.context()
+        );
+
+        let infos = launcher.retained_launch_registry().launch_infos().await;
+        assert_eq!(infos.len(), 1, "{}", log.context());
+        assert_eq!(
+            infos[0].launch_id,
+            "session-devcontainer-oci",
+            "{}",
+            log.context()
+        );
+        assert_eq!(
+            infos[0].session_id.as_deref(),
+            Some("session-devcontainer-oci"),
+            "{}",
+            log.context()
+        );
+        assert_eq!(
+            infos[0].image_reference,
+            "registry.example.test/app:sp",
+            "{}",
+            log.context()
+        );
+        assert_eq!(
+            infos[0].target_rest_url,
+            "http://127.0.0.1:49152",
+            "{}",
+            log.context()
+        );
+        assert_eq!(
+            infos[0].target_workspace_identity,
+            IMAGE_WORKSPACE_IDENTITY,
+            "{}",
+            log.context()
+        );
+    }
+
+    #[tokio::test]
+    async fn rejects_non_devcontainer_runtime_before_runtime_launch() {
+        let mut log = TestLog::create("rejects_non_devcontainer_runtime_before_runtime_launch");
+        let runtime = Arc::new(FakeDevcontainerOciLaunchRuntime::new(49152));
+        let launcher = DevcontainerOciImageLauncher::with_runtime_for_testing(
+            runtime.clone(),
+            Arc::new(DevcontainerImageLaunchRegistry::new()),
+        );
+
+        let error = launcher
+            .launch_image_starting_point(launch_request(
+                RuntimeType::Local,
+                StartingPointArtifactKind::OciImage,
+                "oci",
+                "repo/app:tag",
+            ))
+            .await
+            .expect_err("local runtime must be rejected");
+        log.record(format!("error={error:#}"));
+
+        assert!(
+            error.to_string().contains("runtime_type=devcontainer"),
+            "{}",
+            log.context()
+        );
+        assert!(runtime.calls().is_empty(), "{}", log.context());
+        assert_eq!(
+            launcher.retained_launch_count().await,
+            0,
+            "{}",
+            log.context()
+        );
+    }
+
+    #[tokio::test]
+    async fn rejects_non_oci_artifact_before_runtime_launch() {
+        let mut log = TestLog::create("rejects_non_oci_artifact_before_runtime_launch");
+        let runtime = Arc::new(FakeDevcontainerOciLaunchRuntime::new(49152));
+        let launcher = DevcontainerOciImageLauncher::with_runtime_for_testing(
+            runtime.clone(),
+            Arc::new(DevcontainerImageLaunchRegistry::new()),
+        );
+
+        let error = launcher
+            .launch_image_starting_point(launch_request(
+                RuntimeType::Devcontainer,
+                StartingPointArtifactKind::CloudVmImage,
+                "oci",
+                "repo/app:tag",
+            ))
+            .await
+            .expect_err("cloud VM artifact must be rejected");
+        log.record(format!("error={error:#}"));
+
+        assert!(
+            error.to_string().contains("artifact_kind=oci-image"),
+            "{}",
+            log.context()
+        );
+        assert!(runtime.calls().is_empty(), "{}", log.context());
+        assert_eq!(
+            launcher.retained_launch_count().await,
+            0,
+            "{}",
+            log.context()
+        );
+    }
+
+    #[tokio::test]
+    async fn rejects_empty_provider_ref_fields_and_unsupported_provider() {
+        let mut log = TestLog::create("rejects_empty_provider_ref_fields_and_unsupported_provider");
+        let runtime = Arc::new(FakeDevcontainerOciLaunchRuntime::new(49152));
+        let launcher = DevcontainerOciImageLauncher::with_runtime_for_testing(
+            runtime.clone(),
+            Arc::new(DevcontainerImageLaunchRegistry::new()),
+        );
+
+        let empty_reference_error = launcher
+            .launch_image_starting_point(launch_request(
+                RuntimeType::Devcontainer,
+                StartingPointArtifactKind::OciImage,
+                "docker",
+                " ",
+            ))
+            .await
+            .expect_err("empty image reference must be rejected");
+        log.record(format!("empty_reference_error={empty_reference_error:#}"));
+        assert!(
+            empty_reference_error.to_string().contains("non-empty OCI image reference"),
+            "{}",
+            log.context()
+        );
+
+        let empty_provider_error = launcher
+            .launch_image_starting_point(launch_request(
+                RuntimeType::Devcontainer,
+                StartingPointArtifactKind::OciImage,
+                " ",
+                "repo/app:tag",
+            ))
+            .await
+            .expect_err("empty provider must be rejected");
+        log.record(format!("empty_provider_error={empty_provider_error:#}"));
+        assert!(
+            empty_provider_error.to_string().contains("non-empty provider"),
+            "{}",
+            log.context()
+        );
+
+        let unsupported_provider_error = launcher
+            .launch_image_starting_point(launch_request(
+                RuntimeType::Devcontainer,
+                StartingPointArtifactKind::OciImage,
+                "aws-ec2",
+                "ami-123",
+            ))
+            .await
+            .expect_err("unsupported provider must be rejected");
+        log.record(format!(
+            "unsupported_provider_error={unsupported_provider_error:#}"
+        ));
+        assert!(
+            unsupported_provider_error
+                .to_string()
+                .contains("unsupported OCI image provider"),
+            "{}",
+            log.context()
+        );
+
+        assert!(runtime.calls().is_empty(), "{}", log.context());
+        assert_eq!(
+            launcher.retained_launch_count().await,
+            0,
+            "{}",
+            log.context()
+        );
+    }
+
+    #[tokio::test]
+    async fn does_not_retain_launch_when_runtime_launch_fails() {
+        let mut log = TestLog::create("does_not_retain_launch_when_runtime_launch_fails");
+        let runtime = Arc::new(FakeDevcontainerOciLaunchRuntime::new(49152));
+        runtime.fail_with("runtime unavailable");
+        let launcher = DevcontainerOciImageLauncher::with_runtime_for_testing(
+            runtime.clone(),
+            Arc::new(DevcontainerImageLaunchRegistry::new()),
+        );
+
+        let error = launcher
+            .launch_image_starting_point(launch_request(
+                RuntimeType::Devcontainer,
+                StartingPointArtifactKind::OciImage,
+                "podman",
+                "repo/app:tag",
+            ))
+            .await
+            .expect_err("runtime failure should propagate");
+        log.record(format!("error={error:#}"));
+
+        assert!(
+            format!("{error:#}").contains("runtime unavailable"),
+            "{}",
+            log.context()
+        );
+        assert_eq!(runtime.calls().len(), 1, "{}", log.context());
+        assert_eq!(
+            launcher.retained_launch_count().await,
+            0,
+            "{}",
+            log.context()
+        );
+    }
+
+    #[tokio::test]
+    async fn does_not_retain_launch_when_bootstrap_reports_failure() {
+        let mut log = TestLog::create("does_not_retain_launch_when_bootstrap_reports_failure");
+        let runtime = Arc::new(FakeDevcontainerOciLaunchRuntime::new(49152));
+        runtime.set_bootstrap_success(false);
+        let launcher = DevcontainerOciImageLauncher::with_runtime_for_testing(
+            runtime.clone(),
+            Arc::new(DevcontainerImageLaunchRegistry::new()),
+        );
+
+        let error = launcher
+            .launch_image_starting_point(launch_request(
+                RuntimeType::Devcontainer,
+                StartingPointArtifactKind::OciImage,
+                "podman",
+                "repo/app:tag",
+            ))
+            .await
+            .expect_err("bootstrap failure should fail closed");
+        log.record(format!("error={error:#}"));
+
+        assert!(
+            error.to_string().contains("bootstrap reported failure"),
+            "{}",
+            log.context()
+        );
+        assert_eq!(runtime.calls().len(), 1, "{}", log.context());
+        assert_eq!(
+            launcher.retained_launch_count().await,
+            0,
+            "{}",
+            log.context()
+        );
+    }
+
+    #[test]
+    fn accepts_supported_oci_provider_names_case_insensitively() {
+        let mut log = TestLog::create("accepts_supported_oci_provider_names_case_insensitively");
+        for provider in ["docker", "podman", "oci", "devcontainer", "Docker"] {
+            let request = launch_request(
+                RuntimeType::Devcontainer,
+                StartingPointArtifactKind::OciImage,
+                provider,
+                "repo/app:tag",
+            );
+            log.record(format!("validating provider={provider}"));
+            assert_eq!(
+                validate_launch_request(&request).expect("provider should be accepted"),
+                "repo/app:tag",
+                "{}",
+                log.context()
+            );
+        }
+    }
+}
