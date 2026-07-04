@@ -41,6 +41,7 @@ use ah_rest_api_contract::{FilterQuery, Session, SessionStatus};
 use ah_rest_client::{RestClient, auth::AuthConfig};
 
 use crate::agent::start::HomeIsolationMode;
+use crate::agent_launchers::REVIEW_ACCEPTED_REPORT_FILE_ENV;
 
 const DEFAULT_REVIEWERS: &[&str] = &[
     "goal-adherence",
@@ -3025,13 +3026,12 @@ async fn wait_for_parallel_reviewers(plans: &[ParallelReviewerRun]) -> anyhow::R
                 continue;
             }
 
-            // Gate-then-nudge for the parallel/tmux path. The wrapper
-            // script has already killed the original reviewer process by
-            // the time we get here (it polls the report file and SIGTERMs
-            // the agent once the JSON stabilizes), but the driver below
-            // re-launches `ah <agent>` against the same workspace +
-            // prompt-file with the nudge text appended, which is the
-            // simpler scope-C strategy preferred over converting the
+            // Gate-then-nudge for the parallel/tmux path. The recorded
+            // launcher exits once its review-specific child wrapper accepts a
+            // stable report and cleans up the no-record agent descendants.
+            // The driver below re-launches `ah <agent>` against the same
+            // workspace + prompt-file with the nudge text appended, which is
+            // the simpler scope-C strategy preferred over converting the
             // reviewer to a long-lived ACP session.
             let mut driver = LocalReviewerGateDriver::new(LocalReviewerGateDriverParams {
                 reviewer: plan.reviewer.clone(),
@@ -5144,63 +5144,8 @@ fn build_review_shell_script(
     let status_tmp = status_file.with_extension("status.tmp");
     format!(
         r#"cd {cwd}
-collect_review_process_tree() {{
-  root_pid="$1"
-  seen="$root_pid"
-  frontier="$root_pid"
-  while [ -n "$frontier" ]; do
-    next_frontier=
-    for parent_pid in $frontier; do
-      children=$(pgrep -P "$parent_pid" 2>/dev/null || true)
-      for child_pid in $children; do
-        case " $seen " in
-          *" $child_pid "*) ;;
-          *)
-            seen="$seen $child_pid"
-            next_frontier="$next_frontier $child_pid"
-            ;;
-        esac
-      done
-    done
-    frontier="$next_frontier"
-  done
-  printf '%s\n' $seen
-}}
-terminate_review_process_tree() {{
-  root_pid="$1"
-  tracked=$(collect_review_process_tree "$root_pid" | tr '\n' ' ')
-  for pid in $tracked; do
-    kill "$pid" 2>/dev/null || true
-  done
-  cleanup_start=$(date +%s)
-  cleanup_timeout_seconds={cleanup_timeout_seconds}
-  while :; do
-    fresh=$(collect_review_process_tree "$root_pid" | tr '\n' ' ')
-    tracked="$tracked $fresh"
-    survivors=
-    for pid in $tracked; do
-      case " $survivors " in
-        *" $pid "*) continue ;;
-      esac
-      if kill -0 "$pid" 2>/dev/null; then
-        survivors="$survivors $pid"
-      fi
-    done
-    if [ -z "$survivors" ]; then
-      break
-    fi
-    now=$(date +%s)
-    if [ $((now - cleanup_start)) -ge "$cleanup_timeout_seconds" ]; then
-      for pid in $survivors; do
-        kill -KILL "$pid" 2>/dev/null || true
-      done
-      break
-    fi
-    sleep 1
-  done
-  wait "$root_pid" 2>/dev/null || true
-}}
-{env_prelude}{command} &
+{env_prelude}export {report_env}={output_file}
+{command} &
 review_pid=$!
 status=
 while kill -0 "$review_pid" 2>/dev/null; do
@@ -5209,8 +5154,8 @@ while kill -0 "$review_pid" 2>/dev/null; do
     sleep 5
     report_size_after=$(wc -c < {output_file} 2>/dev/null || printf '0')
     if [ "$report_size_before" = "$report_size_after" ] && [ "$report_size_after" -gt 0 ]; then
-      terminate_review_process_tree "$review_pid"
-      status=0
+      wait "$review_pid"
+      status=$?
       break
     fi
   else
@@ -5223,14 +5168,15 @@ if [ -z "$status" ]; then
 fi
 printf '%s\n' "$status" > {status_tmp}
 mv {status_tmp} {status_file}
+unset {report_env}
 cd {return_cwd}
 echo 'ah review finished with status' "$status"
 exec ${{SHELL:-sh}}"#,
         cwd = shell_escape(&cwd.display().to_string()),
         env_prelude = env_prelude,
+        report_env = REVIEW_ACCEPTED_REPORT_FILE_ENV,
         command = command,
         output_file = shell_escape(&output_file.display().to_string()),
-        cleanup_timeout_seconds = REVIEWER_PROCESS_TERM_GRACE_SECONDS,
         status_tmp = shell_escape(&status_tmp.display().to_string()),
         status_file = shell_escape(&status_file.display().to_string()),
         return_cwd = shell_escape(&return_cwd.display().to_string()),
@@ -8547,7 +8493,7 @@ mod tests {
     }
 
     #[test]
-    fn review_shell_command_exits_after_stable_report_file() {
+    fn review_shell_command_waits_for_launcher_after_stable_report_file() {
         let recording_env = vec![
             (
                 OsString::from(REVIEW_RECORDING_AH_BIN_ENV),
@@ -8577,12 +8523,108 @@ mod tests {
         assert!(!command.contains("timeout_seconds=1800"));
         assert!(!command.contains("timed out after"));
         assert!(command.contains("report_size_before=$(wc -c <"));
-        assert!(command.contains("terminate_review_process_tree \"$review_pid\""));
-        assert!(command.contains("collect_review_process_tree()"));
-        assert!(command.contains("fresh=$(collect_review_process_tree \"$root_pid\""));
-        assert!(command.contains("cleanup_timeout_seconds=5"));
-        assert!(command.contains("kill -KILL \"$pid\""));
+        assert!(command.contains("export AH_REVIEW_ACCEPTED_REPORT_FILE="));
+        assert!(command.contains("wait \"$review_pid\"\n      status=$?"));
+        assert!(!command.contains("terminate_review_process_tree \"$review_pid\""));
         assert!(command.contains("ah-review-security.json"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn review_shell_script_accepts_stable_report_without_killing_recorded_launcher() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let output_file = dir.path().join("ah-review-security.json");
+        let status_file = dir.path().join("ah-review-security.status");
+        let child_pid_file = dir.path().join("reviewer-grandchild.pid");
+        let log_file = dir.path().join(format!(
+            "review-shell-stable-report-{}.log",
+            uuid::Uuid::new_v4()
+        ));
+        fs::write(
+            &log_file,
+            "starting stable-report shell wrapper regression\n",
+        )
+        .expect("write log");
+
+        let reviewed_child = format!(
+            "sleep 30 & child=$!; printf '%s\\n' \"$child\" > {}; wait \"$child\"",
+            shell_escape(&child_pid_file.display().to_string())
+        );
+        let reviewed_child = format!("sh -c {}", shell_escape(&reviewed_child));
+        let recorded_launcher_wrapper =
+            crate::agent_launchers::build_review_accepted_report_wrapper_script(
+                &reviewed_child,
+                &output_file,
+            );
+        let command = format!("sh -lc {}", shell_escape(&recorded_launcher_wrapper));
+        let script = build_review_shell_script(
+            &command,
+            dir.path(),
+            &output_file,
+            &status_file,
+            dir.path(),
+            "",
+        );
+
+        let log = fs::OpenOptions::new().append(true).open(&log_file).expect("open log");
+        let mut child = Command::new("sh")
+            .arg("-c")
+            .arg(script)
+            .env("SHELL", "true")
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(log.try_clone().expect("clone stdout log")))
+            .stderr(Stdio::from(log))
+            .spawn()
+            .expect("run shell script");
+
+        let child_pid_text = wait_for_text_file(&child_pid_file, Duration::from_secs(5))
+            .await
+            .unwrap_or_else(|| {
+                panic!(
+                    "reviewer child pid file was not written; {}",
+                    log_failure_hint(&log_file)
+                )
+            });
+        let child_pid: libc::pid_t = child_pid_text.trim().parse().unwrap_or_else(|err| {
+            panic!(
+                "reviewer child pid should parse: {err}; {}",
+                log_failure_hint(&log_file)
+            )
+        });
+
+        fs::write(
+            &output_file,
+            r#"{"reviewer":"security","verdict":"pass","blocking_issues":[]}"#,
+        )
+        .expect("write stable report");
+
+        let status = tokio::time::timeout(Duration::from_secs(15), child.wait())
+            .await
+            .unwrap_or_else(|_| {
+                let _ = child.start_kill();
+                panic!(
+                    "stable-report wrapper did not exit; {}",
+                    log_failure_hint(&log_file)
+                )
+            })
+            .expect("wait shell script");
+
+        assert!(
+            status.success(),
+            "outer review shell should exit cleanly; {}",
+            log_failure_hint(&log_file)
+        );
+        assert_eq!(
+            fs::read_to_string(&status_file).expect("status").trim(),
+            "0",
+            "accepted stable report must produce status 0; {}",
+            log_failure_hint(&log_file)
+        );
+        assert!(
+            !process_is_live(child_pid),
+            "stable report cleanup must terminate child process {child_pid}; {}",
+            log_failure_hint(&log_file)
+        );
     }
 
     #[test]
@@ -8960,6 +9002,21 @@ mod tests {
             log_file.display(),
             size
         );
+    }
+
+    #[cfg(unix)]
+    async fn wait_for_text_file(path: &Path, timeout: Duration) -> Option<String> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            match fs::read_to_string(path) {
+                Ok(contents) if !contents.trim().is_empty() => return Some(contents),
+                Ok(_) | Err(_) => {}
+            }
+            if Instant::now() >= deadline {
+                return None;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
     }
 
     #[cfg(unix)]

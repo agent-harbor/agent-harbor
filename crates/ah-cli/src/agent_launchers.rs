@@ -41,6 +41,8 @@
 //! - Unified E2E test (tests/unified-e2e/) passes with the new flow
 //! - `ah agent start --agent codex` continues to work (backward compatibility)
 
+#[cfg(unix)]
+use std::path::Path;
 use std::{
     net::{SocketAddr, ToSocketAddrs},
     path::PathBuf,
@@ -52,6 +54,14 @@ use ah_core::task_manager_wire::task_manager_socket_path;
 use ah_domain_types::AgentSoftware;
 
 use crate::common_agent_flags::CommonAgentFlags;
+
+pub(crate) const REVIEW_ACCEPTED_REPORT_FILE_ENV: &str = "AH_REVIEW_ACCEPTED_REPORT_FILE";
+#[cfg(unix)]
+const REVIEW_ACCEPTED_REPORT_STABLE_SECONDS: u64 = 5;
+#[cfg(unix)]
+const REVIEW_ACCEPTED_REPORT_POLL_SECONDS: u64 = 2;
+#[cfg(unix)]
+const REVIEW_ACCEPTED_REPORT_CLEANUP_SECONDS: u64 = 5;
 
 /// Compute an auto-generated AHR recording output path.
 ///
@@ -124,6 +134,144 @@ fn build_no_record_command_from_args(
     }
 
     (program, env_args)
+}
+
+#[cfg(unix)]
+fn wrap_no_record_command_for_review_report_acceptance(
+    command: &str,
+    args: &[String],
+) -> Option<(String, Vec<String>)> {
+    let report_file = std::env::var_os(REVIEW_ACCEPTED_REPORT_FILE_ENV)
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)?;
+    let child_command = shell_join_command(command, args);
+    Some((
+        "sh".to_string(),
+        vec![
+            "-lc".to_string(),
+            build_review_accepted_report_wrapper_script(&child_command, &report_file),
+        ],
+    ))
+}
+
+#[cfg(not(unix))]
+fn wrap_no_record_command_for_review_report_acceptance(
+    _command: &str,
+    _args: &[String],
+) -> Option<(String, Vec<String>)> {
+    None
+}
+
+#[cfg(unix)]
+pub(crate) fn build_review_accepted_report_wrapper_script(
+    child_command: &str,
+    report_file: &Path,
+) -> String {
+    format!(
+        r#"collect_review_process_tree() {{
+  root_pid="$1"
+  seen="$root_pid"
+  frontier="$root_pid"
+  while [ -n "$frontier" ]; do
+    next_frontier=
+    for parent_pid in $frontier; do
+      children=$(pgrep -P "$parent_pid" 2>/dev/null || true)
+      for child_pid in $children; do
+        case " $seen " in
+          *" $child_pid "*) ;;
+          *)
+            seen="$seen $child_pid"
+            next_frontier="$next_frontier $child_pid"
+            ;;
+        esac
+      done
+    done
+    frontier="$next_frontier"
+  done
+  printf '%s\n' $seen
+}}
+terminate_review_process_tree() {{
+  root_pid="$1"
+  tracked=$(collect_review_process_tree "$root_pid" | tr '\n' ' ')
+  for pid in $tracked; do
+    kill "$pid" 2>/dev/null || true
+  done
+  cleanup_start=$(date +%s)
+  cleanup_timeout_seconds={cleanup_timeout_seconds}
+  while :; do
+    fresh=$(collect_review_process_tree "$root_pid" | tr '\n' ' ')
+    tracked="$tracked $fresh"
+    survivors=
+    for pid in $tracked; do
+      case " $survivors " in
+        *" $pid "*) continue ;;
+      esac
+      if kill -0 "$pid" 2>/dev/null; then
+        survivors="$survivors $pid"
+      fi
+    done
+    if [ -z "$survivors" ]; then
+      break
+    fi
+    now=$(date +%s)
+    if [ $((now - cleanup_start)) -ge "$cleanup_timeout_seconds" ]; then
+      for pid in $survivors; do
+        kill -KILL "$pid" 2>/dev/null || true
+      done
+      break
+    fi
+    sleep 1
+  done
+  wait "$root_pid" 2>/dev/null || true
+}}
+unset {report_env}
+{child_command} &
+review_child_pid=$!
+status=
+while kill -0 "$review_child_pid" 2>/dev/null; do
+  if [ -s {report_file} ]; then
+    report_size_before=$(wc -c < {report_file} 2>/dev/null || printf '0')
+    sleep {stable_seconds}
+    report_size_after=$(wc -c < {report_file} 2>/dev/null || printf '0')
+    if [ "$report_size_before" = "$report_size_after" ] && [ "$report_size_after" -gt 0 ]; then
+      terminate_review_process_tree "$review_child_pid"
+      status=0
+      break
+    fi
+  else
+    sleep {poll_seconds}
+  fi
+done
+if [ -z "$status" ]; then
+  wait "$review_child_pid"
+  status=$?
+fi
+exit "$status""#,
+        report_env = REVIEW_ACCEPTED_REPORT_FILE_ENV,
+        child_command = child_command,
+        report_file = shell_escape(&report_file.display().to_string()),
+        stable_seconds = REVIEW_ACCEPTED_REPORT_STABLE_SECONDS,
+        poll_seconds = REVIEW_ACCEPTED_REPORT_POLL_SECONDS,
+        cleanup_timeout_seconds = REVIEW_ACCEPTED_REPORT_CLEANUP_SECONDS,
+    )
+}
+
+#[cfg(unix)]
+fn shell_join_command(command: &str, args: &[String]) -> String {
+    let mut rendered = shell_escape(command);
+    for arg in args {
+        rendered.push(' ');
+        rendered.push_str(&shell_escape(arg));
+    }
+    rendered
+}
+
+#[cfg(unix)]
+fn shell_escape(value: &str) -> String {
+    if value.is_empty() {
+        return "''".to_string();
+    }
+    format!("'{}'", value.replace('\'', "'\\''"))
 }
 
 fn recording_env_vars_for_agent(agent: AgentSoftware) -> Vec<String> {
@@ -998,7 +1146,13 @@ macro_rules! define_agent_launcher {
                 prompt: Option<String>,
             ) -> anyhow::Result<()> {
                 let session_id = uuid::Uuid::new_v4().to_string();
-                let (command, args) = build_no_record_command();
+                let (mut command, mut args) = build_no_record_command();
+                if let Some((wrapped_command, wrapped_args)) =
+                    wrap_no_record_command_for_review_report_acceptance(&command, &args)
+                {
+                    command = wrapped_command;
+                    args = wrapped_args;
+                }
                 let out_file = std::env::var_os("AH_RECORD_OUT_FILE")
                     .map(PathBuf::from)
                     .or_else(|| compute_ahr_path(Some(&session_id)));
@@ -1181,6 +1335,10 @@ define_agent_launcher!(GrokArgs, AgentSoftware::Grok, "Launch Grok Build agent")
 mod tests {
     use super::*;
     use std::path::{Path, PathBuf};
+    #[cfg(unix)]
+    use std::process::Stdio;
+    #[cfg(unix)]
+    use std::time::{Duration, Instant};
     use std::time::{SystemTime, UNIX_EPOCH};
 
     struct EnvGuard {
@@ -1256,6 +1414,62 @@ mod tests {
         format!("test log: {} ({size} bytes)", path.display())
     }
 
+    #[cfg(unix)]
+    fn wait_for_text_file(path: &Path, timeout: Duration) -> Option<String> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            match std::fs::read_to_string(path) {
+                Ok(contents) if !contents.trim().is_empty() => return Some(contents),
+                Ok(_) | Err(_) => {}
+            }
+            if Instant::now() >= deadline {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    #[cfg(unix)]
+    fn wait_for_child_exit(
+        child: &mut std::process::Child,
+        timeout: Duration,
+        log: &Path,
+    ) -> std::process::ExitStatus {
+        let deadline = Instant::now() + timeout;
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => return status,
+                Ok(None) => {}
+                Err(err) => {
+                    panic!(
+                        "failed to poll child status: {err}; {}",
+                        log_failure_hint(log)
+                    );
+                }
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("child did not exit; {}", log_failure_hint(log));
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    #[cfg(unix)]
+    fn process_is_live(pid: libc::pid_t) -> bool {
+        let output = std::process::Command::new("ps")
+            .args(["-o", "stat=", "-p", &pid.to_string()])
+            .output()
+            .expect("ps should run");
+        if !output.status.success() {
+            return false;
+        }
+        let state = String::from_utf8_lossy(&output.stdout);
+        let state = state.trim();
+        !state.is_empty() && !state.starts_with('Z')
+    }
+
     fn existing_test_file() -> String {
         std::env::current_exe()
             .expect("current test executable")
@@ -1297,6 +1511,65 @@ mod tests {
                 "/tmp/review.prompt.md".to_string(),
             ],
             "argv0 must be removed before inserting --no-record; {}",
+            log_failure_hint(&log)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn review_accepted_report_wrapper_exits_zero_and_cleans_child_process_tree() {
+        let log = write_test_log(
+            "review-accepted-report-wrapper-cleanup",
+            "verifies the review report wrapper exits 0 after stable report acceptance and cleans child processes\n",
+        );
+        let dir = tempfile::tempdir().expect("temp dir");
+        let report_file = dir.path().join("ah-review-security.json");
+        let child_pid_file = dir.path().join("reviewer-child.pid");
+        let child_command = format!(
+            "sleep 30 & child=$!; printf '%s\\n' \"$child\" > {}; wait \"$child\"",
+            shell_escape(&child_pid_file.display().to_string())
+        );
+        let child_command = shell_join_command("sh", &["-c".to_string(), child_command]);
+        let script = build_review_accepted_report_wrapper_script(&child_command, &report_file);
+        let output = std::fs::OpenOptions::new().append(true).open(&log).expect("open log");
+        let mut child = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(script)
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(output.try_clone().expect("clone stdout log")))
+            .stderr(Stdio::from(output))
+            .spawn()
+            .expect("spawn wrapper");
+
+        let child_pid_text = wait_for_text_file(&child_pid_file, Duration::from_secs(5))
+            .unwrap_or_else(|| {
+                panic!(
+                    "reviewer child pid file was not written; {}",
+                    log_failure_hint(&log)
+                )
+            });
+        let child_pid: libc::pid_t = child_pid_text.trim().parse().unwrap_or_else(|err| {
+            panic!(
+                "reviewer child pid should parse: {err}; {}",
+                log_failure_hint(&log)
+            )
+        });
+
+        std::fs::write(
+            &report_file,
+            r#"{"reviewer":"security","verdict":"pass","blocking_issues":[]}"#,
+        )
+        .expect("write stable report");
+
+        let status = wait_for_child_exit(&mut child, Duration::from_secs(15), &log);
+        assert!(
+            status.success(),
+            "stable report wrapper should exit 0; {}",
+            log_failure_hint(&log)
+        );
+        assert!(
+            !process_is_live(child_pid),
+            "stable report wrapper must terminate child process {child_pid}; {}",
             log_failure_hint(&log)
         );
     }
