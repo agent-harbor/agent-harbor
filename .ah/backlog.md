@@ -1028,6 +1028,20 @@ STATUS: Preserve unrelated user or generated working-tree changes.
    - New issues uncovered: none.
    - Remaining failures: expected unresolved drops from 3 to 2 before a fresh `just test-rust`.
 
+1.74 completed - Complete REST M16 browser temp root:
+   - Root cause: the complete REST M16 browser journey inherited the campaign harness `TMPDIR`, so Playwright created Chromium's temporary profile under a long `.agent-harbor/.../run-*` path. The Nix Chromium launched from Playwright then crashed with `SIGTRAP` and `crashpad ... read out of range` before any page assertions ran. A minimal Playwright launch reproduced inside `scripts/run-test-suite.sh` with the long `TMPDIR`, and the same probe passed when `TMPDIR=/tmp` was set for Node.
+   - Closed: `unified-e2e::complete_rest_m16_final_gate::e2e_complete_rest_task_details_full_surface`.
+   - Changed files: `tests/unified-e2e/tests/complete_rest_m16_final_gate.rs`, `.ah/backlog.md`.
+   - Regression coverage: `browser_journey_tmpdir_uses_short_unix_root` verifies the M16 browser journey helper creates a short Unix browser temp root under `/tmp`. The full M16 Task Details journey now writes `browser-tmpdir.txt` into the evidence bundle and passes that short temp root only to the Node Playwright process.
+   - Tests run:
+     - `CARGO_TARGET_DIR=target/agent-1-64-remote just test-rust-package unified-e2e e2e_complete_rest_task_details_full_surface` reproduced the Chromium `SIGTRAP` launch failure twice before the fix.
+     - Minimal `scripts/run-test-suite.sh` Playwright probes showed browser launch failed under the inherited harness `TMPDIR` and passed when the Node process used `TMPDIR=/tmp`.
+     - `CARGO_TARGET_DIR=target/agent-1-64-remote just test-rust-package unified-e2e browser_journey_tmpdir_uses_short_unix_root` passed: 1 run, 1 passed, 59 skipped.
+     - `CARGO_TARGET_DIR=target/agent-1-64-remote just test-rust-package unified-e2e e2e_complete_rest_task_details_full_surface` passed after the fix: 1 run, 1 passed, 59 skipped.
+     - `just test-results`, `just test-results-failures`, and `python3 scripts/parse-test-results.py failed` after the focused M16 rerun reported the auto-detected `single` profile green: 3 total, 3 passed, no failures.
+   - New issues uncovered: none.
+   - Remaining failures: expected unresolved drops from 2 to 1 before a fresh `just test-rust`.
+
 # Active Passes
 
 - none.
@@ -1038,7 +1052,7 @@ STATUS: Preserve unrelated user or generated working-tree changes.
 - Baseline result: 17901 nextest tests run; 17802 passed; 62 failed; 37 timed out; 78 nextest-skipped; 140 total skipped according to the skip collector.
 - Parsed JUnit summary: 17903 total; 17804 passed; 99 failed; 0 errors; 0 skipped; 16812.11s.
 - Current failed tests: 99 JUnit failed entries as of 2026-07-04T05:50:18+03:00.
-- Expected unresolved tests after completed passes: 2 before a fresh full `just test-rust`.
+- Expected unresolved tests after completed passes: 1 before a fresh full `just test-rust`.
 - Failure summary: `.ah/failed-tests-2026-07-04-baseline.txt`.
 - Failure logs: `.ah/test-results-failures-2026-07-04-baseline.txt`.
 - Test summary: `.ah/test-results-2026-07-04-baseline.txt`.
@@ -1059,9 +1073,9 @@ STATUS: Preserve unrelated user or generated working-tree changes.
 
 # Open Items
 
-1. medium - Unified/browser assertion failures:
-   - Evidence: unified E2E has a browser launch SIGTRAP in complete-rest M16 and `test_ultimate_e2e` expects one feedback request but observes zero.
-   - Next pass: rerun exact unified filters to distinguish stale artifacts from live product regressions.
+1. medium - Unified ultimate feedback assertion:
+   - Evidence: `test_ultimate_e2e` expects one feedback request but observes zero.
+   - Next pass: rerun the exact unified filter to distinguish a stale artifact from a live product regression.
 # Campaign Conventions
 
 - Start each pass from the failure artifacts listed in `# Test Status`.
