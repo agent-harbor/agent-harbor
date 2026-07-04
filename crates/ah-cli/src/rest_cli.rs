@@ -510,7 +510,7 @@ fn terminate_local_daemon_process(pid: u32) -> Result<()> {
 async fn wait_for_local_daemon_to_exit(pid: u32) {
     let deadline = Instant::now() + LOCAL_DAEMON_RESTART_GRACE;
     while Instant::now() < deadline {
-        if !crate::daemon::is_pid_alive(pid) {
+        if !local_daemon_process_is_running(pid) {
             return;
         }
         tokio::time::sleep(LOCAL_DAEMON_RESTART_POLL_INTERVAL).await;
@@ -518,8 +518,58 @@ async fn wait_for_local_daemon_to_exit(pid: u32) {
     warn!(
         pid,
         grace = ?LOCAL_DAEMON_RESTART_GRACE,
-        "local daemon still appears alive after SIGTERM; continuing restart and letting socket bind fail if it retained resources"
+        "local daemon still appears alive after SIGTERM; sending SIGKILL before restart"
     );
+    force_kill_local_daemon_process(pid);
+}
+
+fn local_daemon_process_is_running(pid: u32) -> bool {
+    if !crate::daemon::is_pid_alive(pid) {
+        return false;
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        if macos_process_is_zombie(pid) {
+            return false;
+        }
+    }
+
+    true
+}
+
+#[cfg(target_os = "macos")]
+fn macos_process_is_zombie(pid: u32) -> bool {
+    let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::zeroed();
+    let expected = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+    let read = unsafe {
+        libc::proc_pidinfo(
+            pid as libc::c_int,
+            libc::PROC_PIDTBSDINFO,
+            0,
+            info.as_mut_ptr().cast(),
+            expected,
+        )
+    };
+    if read != expected {
+        return false;
+    }
+
+    let info = unsafe { info.assume_init() };
+    info.pbi_status == libc::SZOMB
+}
+
+fn force_kill_local_daemon_process(pid: u32) {
+    #[cfg(unix)]
+    {
+        let rc = unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
+        if rc != 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() != io::ErrorKind::NotFound {
+                warn!(pid, error = %err, "failed to SIGKILL stale local daemon process");
+            }
+        }
+    }
 }
 
 fn local_daemon_ensure_options(
@@ -557,6 +607,10 @@ fn local_daemon_control_socket_path(pid_file_path: &Path, fallback: PathBuf) -> 
     }
 }
 
+fn local_daemon_acp_socket_path(control_sock_path: &Path) -> PathBuf {
+    control_sock_path.with_file_name("acp.sock")
+}
+
 fn local_daemon_ensure_options_with(
     executable: PathBuf,
     log_file: PathBuf,
@@ -578,6 +632,8 @@ fn local_daemon_ensure_options_with(
         log_file.into_os_string(),
         "server".into(),
         "start".into(),
+        "--acp-uds".into(),
+        local_daemon_acp_socket_path(&control_sock_path).into_os_string(),
         "--no-access-point-loop".into(),
     ];
 
@@ -745,6 +801,8 @@ mod tests {
             "/tmp/ah-daemon.log",
             "server",
             "start",
+            "--acp-uds",
+            "/tmp/acp.sock",
             "--no-access-point-loop",
         ]
         .into_iter()

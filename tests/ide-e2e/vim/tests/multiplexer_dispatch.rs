@@ -36,8 +36,10 @@ async fn scenario_neovim_open_new_instance_zellij() -> Result<()> {
     let tmp_dir = repo.join(".tmp").join("codex-tmp");
     std::fs::create_dir_all(&tmp_dir)?;
     let ah_bin = resolve_workspace_binary(&repo, "ah", "ah-cli", "AH_BIN")?;
+    let mock_agent =
+        resolve_workspace_binary(&repo, "mock-agent", "mock-agent", "AH_MOCK_AGENT_BINARY")?;
     let workspace = prepare_workspace(harness.evidence_dir(), "nvim-m18")?;
-    let posted = post_task(&harness, "Neovim M18 mux dispatch", &workspace).await?;
+    let posted = post_task(&harness, "Neovim M18 mux dispatch", &workspace, &mock_agent).await?;
     let branch_id = create_branch_for_task(&harness, &workspace, &posted.session_id).await?;
 
     let marker = harness.evidence_dir().join("nvim-client-cwd.txt");
@@ -213,7 +215,15 @@ struct PostedTask {
     session_id: String,
 }
 
-async fn post_task(harness: &ScenarioHarness, title: &str, workspace: &Path) -> Result<PostedTask> {
+async fn post_task(
+    harness: &ScenarioHarness,
+    title: &str,
+    workspace: &Path,
+    mock_agent: &str,
+) -> Result<PostedTask> {
+    let evidence_dir = harness.evidence_dir().join("nvim-m18-agent");
+    std::fs::create_dir_all(&evidence_dir)
+        .with_context(|| format!("creating {}", evidence_dir.display()))?;
     let value = post_json(
         harness,
         "/api/v1/tasks",
@@ -228,7 +238,20 @@ async fn post_task(harness: &ScenarioHarness, title: &str, workspace: &Path) -> 
                 "type": "acp",
                 "model": "test-model",
                 "count": 1,
-                "acpStdioLaunchCommand": { "binary": "true", "args": [] }
+                "acpStdioLaunchCommand": {
+                    "binary": mock_agent,
+                    "args": [
+                        "--scenario",
+                        harness.scenario_path(),
+                        "--disable-follower",
+                        "--grace-period-ms",
+                        "0",
+                        "--log-file",
+                        evidence_dir.join("mock-agent.log"),
+                        "--log-level",
+                        "debug"
+                    ]
+                }
             }],
             "llmProvider": {
                 "apiStyle": "anthropic",
@@ -355,16 +378,12 @@ local ok, err = pcall(function()
     error("Agent Harbor daemon did not connect before mux setup: " .. tostring(daemon.last_error))
   end
   trace("daemon-connected")
-  -- Loading the task list is useful evidence, but the mux command below is
-  -- invoked with an explicit task id and can resolve that id directly through
-  -- the daemon. Under heavy CI load the async panel list can miss this gate even
-  -- while the daemon is serving `/tasks`, so avoid blocking the readiness signal
-  -- on panel cache population.
-  local tasks_loaded = vim.wait(5000, function()
-    panel.refresh()
-    return #(panel.state.tasks or {{}}) > 0
-  end, 50)
-  trace("tasks-loaded=" .. tostring(tasks_loaded) .. " count=" .. tostring(#(panel.state.tasks or {{}})))
+  -- This test exercises mux branch/workspace resolution, not panel history
+  -- hydration. `mux.open_new(task_id)` resolves explicit task ids through the
+  -- daemon when needed; seed the cache with the selected id so a slow history
+  -- refresh cannot block the readiness gate under full-suite load.
+  panel.state.tasks = {{ {{ id = {task_id} }} }}
+  trace("task-cache-seeded")
   panel.select_task({task_id})
   vim.fn.writefile({{ "ready" }}, {ready_path})
   trace("ready-written")
@@ -380,8 +399,6 @@ local ok, err = pcall(function()
     error("Timed out waiting for mux go signal")
   end
   trace("go-seen")
-  panel.refresh()
-  trace("panel-refreshed-before-dispatch")
   if daemon.state ~= "connected" then
     error("Agent Harbor daemon disconnected before mux dispatch: " .. tostring(daemon.last_error))
   end

@@ -224,6 +224,16 @@ enum AgentType {
     Codex,
     ClaudeCode,
     Goose,
+    /// Additional third-party agents (ssh-commands extension). Each is run when
+    /// its binary is installed and it can be driven over ACP against the scripted
+    /// proxy; skipped (with a reason) when absent, and `#[ignore]`d per-cell with
+    /// an honest reason where the agent cannot reliably land the marker.
+    Gemini,
+    Qwen,
+    Amp,
+    Copilot,
+    CursorCli,
+    Grok,
 }
 
 impl AgentType {
@@ -235,12 +245,18 @@ impl AgentType {
     }
 
     /// All real external agents in the M12 matrix dimension.
-    fn real_agents() -> [AgentType; 4] {
-        [
+    fn real_agents() -> Vec<AgentType> {
+        vec![
             AgentType::OpenCode,
             AgentType::Codex,
             AgentType::ClaudeCode,
             AgentType::Goose,
+            AgentType::Gemini,
+            AgentType::Qwen,
+            AgentType::Amp,
+            AgentType::Copilot,
+            AgentType::CursorCli,
+            AgentType::Grok,
         ]
     }
 
@@ -253,6 +269,12 @@ impl AgentType {
             AgentType::Codex => &["codex-acp"],
             AgentType::ClaudeCode => &["claude-agent-acp", "claude-code-acp"],
             AgentType::Goose => &["goose-local", "goose"],
+            AgentType::Gemini => &["gemini"],
+            AgentType::Qwen => &["qwen"],
+            AgentType::Amp => &["amp"],
+            AgentType::Copilot => &["copilot"],
+            AgentType::CursorCli => &["cursor-agent"],
+            AgentType::Grok => &["grok"],
             AgentType::MockAgent => &["mock-agent"],
         }
     }
@@ -308,6 +330,15 @@ impl AgentType {
             AgentType::Codex => "codex",
             AgentType::ClaudeCode => "claude-code",
             AgentType::Goose => "goose",
+            // Tokens accepted by `AgentSoftware::from_str_flexible`
+            // (crates/ah-domain-types/src/agent.rs). The proxy's scenario engine
+            // maps these to per-agent tool profiles.
+            AgentType::Gemini => "gemini",
+            AgentType::Qwen => "qwen",
+            AgentType::Amp => "amp",
+            AgentType::Copilot => "copilot",
+            AgentType::CursorCli => "cursor",
+            AgentType::Grok => "grok",
             AgentType::MockAgent => "mock-agent",
         }
     }
@@ -326,6 +357,12 @@ impl AgentType {
             AgentType::OpenCode => &["opencode-local", "opencode"],
             AgentType::Codex => &["codex-acp"],
             AgentType::Goose => &["goose-local", "goose"],
+            AgentType::Gemini => &["gemini-cli", "gemini"],
+            AgentType::Qwen => &["qwen-code", "qwen"],
+            AgentType::Amp => &["amp"],
+            AgentType::Copilot => &["github-copilot-cli", "copilot"],
+            AgentType::CursorCli => &["cursor-cli", "cursor-agent"],
+            AgentType::Grok => &["grok"],
             AgentType::MockAgent => &["mock-agent"],
         };
         for marker in markers {
@@ -348,6 +385,20 @@ impl AgentType {
             AgentType::Codex => &[],
             AgentType::ClaudeCode => &[],
             AgentType::Goose => &["acp"],
+            // gemini-cli / qwen-code / github-copilot-cli all expose a native ACP
+            // server behind `--acp` (verified in the devshell `--help`). qwen also
+            // needs `--auth-type openai` so it talks the OpenAI-compatible wire the
+            // proxy serves (its base URL is passed via `OPENAI_BASE_URL` env — no
+            // whitespace-bearing argv, per the launch re-serialization constraint).
+            AgentType::Gemini => &["--acp"],
+            AgentType::Qwen => &["--acp", "--auth-type", "openai"],
+            AgentType::Copilot => &["--acp"],
+            // amp (native TUI, no ACP server), cursor-agent (no ACP flag, cloud
+            // auth only), and grok (absent on PATH) have no ACP sub-args. Their
+            // cells are `#[ignore]`d with honest reasons.
+            AgentType::Amp => &[],
+            AgentType::CursorCli => &[],
+            AgentType::Grok => &[],
             AgentType::MockAgent => &[],
         }
     }
@@ -1265,6 +1316,90 @@ fn real_agent_acp_cmd(
             env.push(("OPENAI_API_KEY".into(), api_key));
             env.push(("HOME".into(), session_home.to_string_lossy().into_owned()));
         }
+        AgentType::Qwen => {
+            // qwen-code speaks the OpenAI wire when launched with
+            // `--auth-type openai` (set in `acp_args`) + `OPENAI_BASE_URL`. The
+            // proxy serves `/v1/chat/completions`, so the base URL carries `/v1`.
+            // All values are whitespace-free (URLs/keys), so they are safe in the
+            // agent's `config.env` (forwarded via `--agent-flags`); no argv value
+            // carries whitespace (the launch re-serialization constraint).
+            let base = format!("http://localhost:{port}/v1");
+            env.push(("OPENAI_BASE_URL".into(), base.clone()));
+            env.push(("OPENAI_API_BASE".into(), base));
+            env.push(("OPENAI_API_KEY".into(), api_key));
+            env.push(("QWEN_DEFAULT_AUTH_TYPE".into(), "openai".into()));
+            // Keep qwen from relaunching itself under a wrapper (mirrors the
+            // production `QwenAgent::prepare_launch`).
+            env.push(("QWEN_CODE_NO_RELAUNCH".into(), "true".into()));
+            env.push(("HOME".into(), session_home.to_string_lossy().into_owned()));
+        }
+        AgentType::Gemini => {
+            // gemini-cli's `--acp` server talks the NATIVE Gemini API protocol
+            // (v1beta streamGenerateContent), pointed via `GOOGLE_GEMINI_BASE_URL`.
+            // The scripted proxy serves OpenAI/Anthropic wire formats only (no
+            // native Gemini format — see crates/llm-api-proxy/src/proxy.rs
+            // `ApiFormat`), so this override does NOT actually let gemini reach the
+            // proxy; the cell is `#[ignore]`d. The wiring is present so the cell
+            // becomes live if the proxy ever grows a Gemini wire format.
+            let base = format!("http://localhost:{port}");
+            env.push(("GOOGLE_GEMINI_BASE_URL".into(), base));
+            env.push(("GEMINI_API_KEY".into(), api_key));
+            env.push(("GEMINI_CLI_TRUST_WORKSPACE".into(), "true".into()));
+            env.push(("HOME".into(), session_home.to_string_lossy().into_owned()));
+        }
+        AgentType::Copilot => {
+            // github-copilot-cli BYOK mode: `COPILOT_PROVIDER_BASE_URL` +
+            // `COPILOT_PROVIDER_TYPE=openai` route all LLM traffic to an
+            // OpenAI-compatible endpoint (the proxy's `/v1/chat/completions`).
+            // `COPILOT_ALLOW_ALL` skips the interactive approval prompts.
+            let base = format!("http://localhost:{port}/v1");
+            env.push(("COPILOT_PROVIDER_BASE_URL".into(), base));
+            env.push(("COPILOT_PROVIDER_TYPE".into(), "openai".into()));
+            env.push(("COPILOT_PROVIDER_API_KEY".into(), api_key.clone()));
+            env.push(("COPILOT_API_KEY".into(), api_key.clone()));
+            env.push(("GH_TOKEN".into(), api_key.clone()));
+            env.push(("GITHUB_TOKEN".into(), api_key));
+            env.push(("COPILOT_ALLOW_ALL".into(), "true".into()));
+            // BYOK ACP mode REQUIRES an explicit model or copilot aborts at ACP
+            // init with "BYOK providers require an explicit model" (verified in
+            // the devshell). The proxy ignores the model id, so any value works.
+            env.push(("COPILOT_MODEL".into(), "gpt-4".into()));
+            // Copilot honors XDG dirs for its config/state; point them at the
+            // hermetic session HOME so nothing touches the real user config.
+            env.push((
+                "XDG_CONFIG_HOME".into(),
+                session_home.to_string_lossy().into_owned(),
+            ));
+            env.push((
+                "XDG_STATE_HOME".into(),
+                session_home.to_string_lossy().into_owned(),
+            ));
+            env.push(("HOME".into(), session_home.to_string_lossy().into_owned()));
+        }
+        AgentType::Amp => {
+            // amp (Sourcegraph) is a native TUI with NO ACP server and a native
+            // provider protocol pointed via `AMP_URL`; it cannot be driven over
+            // the ACP `--acp-agent-cmd` path against the OpenAI/Anthropic proxy.
+            // The cell is `#[ignore]`d. Env is set best-effort for hermeticity.
+            let base = format!("http://localhost:{port}");
+            env.push(("AMP_URL".into(), base));
+            env.push(("AMP_API_KEY".into(), api_key));
+            env.push(("HOME".into(), session_home.to_string_lossy().into_owned()));
+        }
+        AgentType::CursorCli => {
+            // cursor-agent has no ACP server flag and authenticates only against
+            // Cursor's cloud (no provider base-URL override), so it cannot be
+            // pointed at the local proxy. The cell is `#[ignore]`d. Env is set
+            // best-effort for hermeticity.
+            env.push(("CURSOR_API_KEY".into(), api_key));
+            env.push(("HOME".into(), session_home.to_string_lossy().into_owned()));
+        }
+        AgentType::Grok => {
+            // grok is absent on this host's PATH, so `resolve_binary()` returns
+            // None and the shared helper early-returns before ever building this
+            // command. Set HOME for completeness.
+            env.push(("HOME".into(), session_home.to_string_lossy().into_owned()));
+        }
         AgentType::MockAgent => unreachable!("mock-agent is not proxy-driven"),
     }
 
@@ -1473,6 +1608,26 @@ fn run_real_agent_recorded(
     let ah = ah_bin();
     let (acp_cmd, provider_env) =
         real_agent_acp_cmd(agent, bin, proxy_port, session_home, session_id);
+
+    // Pre-create the isolated ACP HOME the production launch will spawn the agent
+    // with. `ah agent start --agent acp --home-isolation isolated` computes the
+    // agent HOME as `$AH_HOME/agents/acp` (`AhAgentStart::build_home_dir` for
+    // `AgentSoftware::Acp`, crates/ah-cli/src/agent/start.rs) and `ah tui
+    // acp-client --session-home` sets that as the spawned agent's `HOME`
+    // (crates/ah-tui/src/acp_client.rs `agent_env_vars_with_session_home`),
+    // OVERRIDING the `HOME=session_home` we forward via `--agent-flags`. That
+    // directory is NOT created before the agent launches, so agents that
+    // `realpathSync(os.homedir())` at startup (qwen-code, gemini-cli, copilot)
+    // abort with `ENOENT … lstat '<AH_HOME>/agents/acp'` before ever issuing
+    // their tool command. codex/opencode/claude tolerate a missing HOME (they key
+    // off CODEX_HOME / XDG / ANTHROPIC_*), which is why the existing cells never
+    // hit this. Creating the dir here is a test-only fixture fix (no production
+    // code change); the agent still runs fully hermetically under the AH-owned
+    // isolated HOME.
+    if let Some(ah_home) = std::env::var_os("AH_HOME") {
+        let isolated_acp_home = PathBuf::from(ah_home).join("agents").join("acp");
+        let _ = std::fs::create_dir_all(&isolated_acp_home);
+    }
 
     // The follower session socket the production recorder + the nested
     // passthrough recorder rendezvous on. Short path to stay under sun_path.
@@ -2001,6 +2156,185 @@ async fn remote_agent_matrix_goose_real_agent_over_ssh() {
             genuine environment block, not AH routing."]
 async fn remote_agent_matrix_opencode_real_agent_over_ssh() {
     assert_real_agent_lands_marker_on_remote(AgentType::OpenCode).await;
+}
+
+/// `remote_agent_matrix_qwen_real_agent_over_ssh` (M12 / Layer 3, ssh-commands):
+/// the REAL qwen-code agent, launched over its native `--acp` server with
+/// `--auth-type openai` + `OPENAI_BASE_URL` pointed at the scripted LLM API Proxy
+/// under the canonical edit+command scenario, runs via `ah ssh` in default
+/// in-place mode over local SSH. Its tool-command marker must persist on the
+/// **real remote FS** with the daemon-injected nonce. Genuine `which`-based skip
+/// when `qwen`/`llm-api-proxy` are absent (silent early return in the shared
+/// helper).
+///
+/// ACP mode: `qwen --acp --auth-type openai` (OpenAI-compatible wire); provider
+/// override via `OPENAI_BASE_URL` env (no whitespace-bearing argv).
+///
+/// VERIFIED green through the full ACP turn (qwen-code 0.14.5 + scripted proxy):
+/// with the isolated-HOME fixture fix (see `run_real_agent_recorded`, which
+/// pre-creates `$AH_HOME/agents/acp` — qwen `realpathSync(os.homedir())` at
+/// startup and ENOENT-crashes otherwise), qwen initializes ACP, accepts the
+/// OpenAI-wire prompt from the proxy, and RUNS its marker shell command to
+/// completion. The blocker is downstream: qwen's tool command executes on a LOCAL
+/// path (observed: the marker landed at `<recorder-workdir>/ws/m12_marker.txt`),
+/// NOT on the remote FS — so the no-local-leak assertion fires. qwen does not
+/// route its shell tool through AH's remote command-exec service in this setup:
+/// its `run_shell_command` tool is executed internally rather than delegated over
+/// ACP `terminal/create`, and the command-trace shim's passthrough rewrite (the
+/// self-exec routing path proven for codex) did not re-route it to the remote
+/// daemon here. Same *class* of routing gap as claude/goose (agent runs the
+/// command but AH's remote routing does not engage), not an AH proxy bug and not
+/// a qwen startup bug. The always-on mock cell
+/// `remote_agent_matrix_acp_terminal_command_lands_on_real_remote_fs` proves the
+/// delegated-terminal routing path itself works; wiring qwen's specific tool-exec
+/// mechanism into that path is the concrete follow-up (owned by the shim /
+/// terminal-executor task, like the claude/goose ignores).
+///
+/// @tag ah-cli ssh-remote-sessions m12 test-a loopback layer3
+/// @spec specs/Public/SSH-Remote-Sessions.md
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "qwen-code 0.14.5 completes its ACP turn and RUNS the marker command (the \
+            isolated-HOME realpathSync crash is fixed by the fixture that pre-creates \
+            $AH_HOME/agents/acp), but the command executes on a LOCAL path — observed the marker \
+            landing at <recorder-workdir>/ws/m12_marker.txt, tripping the no-local-leak assertion \
+            — instead of routing to AH's remote command-exec service. qwen runs its \
+            run_shell_command tool internally rather than delegating via ACP terminal/create, and \
+            the command-trace shim's passthrough rewrite (the codex self-exec routing path) did \
+            not re-route it to the remote daemon in this setup. Same class of gap as \
+            claude/goose (agent runs the command; AH remote routing does not engage), NOT an AH \
+            proxy bug and NOT a qwen startup bug — the delegated-terminal routing itself is proven \
+            by the always-on mock cell remote_agent_matrix_acp_terminal_command_lands_on_real_remote_fs. \
+            Un-gate once qwen's tool-exec mechanism is wired into the remote command-exec path \
+            (shim/terminal-executor follow-up)."]
+async fn remote_agent_matrix_qwen_real_agent_over_ssh() {
+    assert_real_agent_lands_marker_on_remote(AgentType::Qwen).await;
+}
+
+/// `remote_agent_matrix_copilot_real_agent_over_ssh` (M12 / Layer 3,
+/// ssh-commands): the REAL github-copilot-cli agent, launched over its native
+/// `--acp` server in BYOK mode (`COPILOT_PROVIDER_BASE_URL` +
+/// `COPILOT_PROVIDER_TYPE=openai`) pointed at the scripted proxy, runs via
+/// `ah ssh` in default in-place mode over local SSH. Its tool-command marker must
+/// persist on the **real remote FS** with the daemon-injected nonce. Genuine
+/// `which`-based skip when `copilot`/`llm-api-proxy` are absent.
+///
+/// ACP mode: `copilot --acp`; provider override via `COPILOT_PROVIDER_*` env
+/// (OpenAI-compatible wire). `COPILOT_ALLOW_ALL=true` skips approval prompts;
+/// `COPILOT_MODEL=gpt-4` is required or copilot aborts BYOK ACP init with "BYOK
+/// providers require an explicit model".
+///
+/// github-copilot-cli 1.0.40's ACP server initializes cleanly (verified: it
+/// answers `initialize` with a valid ACP frame) but REJECTS `session/new` with
+/// `Authentication required`: its ACP init advertises only the `copilot-login`
+/// auth method and expects the client to complete an `authenticate` handshake
+/// (interactive `copilot login`) BEFORE opening a session — the BYOK
+/// `COPILOT_PROVIDER_*` env configures the LLM backend but does NOT satisfy
+/// copilot's ACP session-auth gate. AH's ACP client (crates/ah-agents/src/
+/// acp_session.rs) does not perform copilot's `authenticate` flow, so
+/// `session/new` fails before any tool command runs. This is a copilot ACP
+/// auth-handshake gap, not an AH routing or proxy bug.
+///
+/// @tag ah-cli ssh-remote-sessions m12 test-a loopback layer3
+/// @spec specs/Public/SSH-Remote-Sessions.md
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "github-copilot-cli 1.0.40's ACP server initializes (answers `initialize` with a \
+            valid frame once COPILOT_MODEL is set — BYOK ACP otherwise aborts with 'BYOK \
+            providers require an explicit model') but REJECTS session/new with 'Authentication \
+            required'. Observed end-to-end: the cell fails at `ah agent record/start` with \
+            'ACP session/new failed: Authentication required'. copilot's ACP init advertises only \
+            the copilot-login auth method and expects the client to complete an `authenticate` \
+            handshake (interactive `copilot login`) before opening a session; the BYOK \
+            COPILOT_PROVIDER_BASE_URL/TYPE/API_KEY env configures the LLM backend but does NOT \
+            satisfy copilot's ACP session-auth gate, and AH's ACP client \
+            (crates/ah-agents/src/acp_session.rs) does not perform copilot's authenticate flow. \
+            Agent-capability/auth-handshake gap, NOT an AH routing or proxy bug. Un-gate once \
+            AH's ACP client performs copilot's `authenticate` step (or copilot honors BYOK env \
+            for ACP session auth without an interactive login)."]
+async fn remote_agent_matrix_copilot_real_agent_over_ssh() {
+    assert_real_agent_lands_marker_on_remote(AgentType::Copilot).await;
+}
+
+/// `remote_agent_matrix_gemini_real_agent_over_ssh` (M12 / Layer 3, ssh-commands):
+/// the REAL gemini-cli agent over its native `--acp` server. gemini-cli's ACP
+/// server talks the NATIVE Gemini API protocol (v1beta streamGenerateContent),
+/// pointed via `GOOGLE_GEMINI_BASE_URL` — but the scripted LLM API Proxy serves
+/// only OpenAI/OpenAI-Responses/Anthropic wire formats (see
+/// crates/llm-api-proxy/src/proxy.rs `ApiFormat`), so gemini cannot actually
+/// complete a turn against it. The wiring is present; the cell becomes live once
+/// the proxy grows a native Gemini wire format.
+///
+/// @tag ah-cli ssh-remote-sessions m12 test-a loopback layer3
+/// @spec specs/Public/SSH-Remote-Sessions.md
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "gemini-cli's `--acp` server speaks the NATIVE Gemini API protocol \
+            (v1beta streamGenerateContent), pointed via GOOGLE_GEMINI_BASE_URL. The scripted \
+            llm-api-proxy serves only OpenAI/OpenAI-Responses/Anthropic wire formats \
+            (crates/llm-api-proxy/src/proxy.rs ApiFormat has no Gemini variant), so gemini \
+            cannot complete a turn against it and never issues its tool command. Not an AH \
+            routing bug and not a gemini bug — a proxy wire-format gap. gemini-cli 0.40.1 also \
+            exposes no OpenAI-compatible base-URL override (verified `gemini --help` in the \
+            devshell: no --openai-base-url / OPENAI_BASE_URL support), so it cannot be re-pointed \
+            at the OpenAI endpoint the proxy serves. Un-gate once the proxy grows a native Gemini \
+            wire format (add ApiFormat::Gemini + request-path detection for \
+            /v1beta/models/*:streamGenerateContent)."]
+async fn remote_agent_matrix_gemini_real_agent_over_ssh() {
+    assert_real_agent_lands_marker_on_remote(AgentType::Gemini).await;
+}
+
+/// `remote_agent_matrix_amp_real_agent_over_ssh` (M12 / Layer 3, ssh-commands):
+/// the REAL amp (Sourcegraph) agent. amp is a native TUI with NO ACP server and a
+/// native provider protocol pointed via `AMP_URL`; it cannot be driven over the
+/// ACP `--acp-agent-cmd` path against the OpenAI/Anthropic scripted proxy.
+///
+/// @tag ah-cli ssh-remote-sessions m12 test-a loopback layer3
+/// @spec specs/Public/SSH-Remote-Sessions.md
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "amp 0.7.1 exposes NO Agent Client Protocol server: it is a native TUI \
+            (interactive `amp`, single-shot `amp -x`, stream-json `amp --execute --stream-json`), \
+            with no `--acp`/`--experimental-acp` flag (its production module \
+            crates/ah-agents/src/amp.rs drives the native `-x` path, not ACP). The M12 real-agent \
+            harness drives agents through `ah agent start --agent acp --acp-agent-cmd`, which \
+            requires the agent to speak ACP over stdio; amp cannot. amp also uses a native \
+            provider protocol (AMP_URL / AMP_API_KEY against Amp Server), not the OpenAI/Anthropic \
+            wire the scripted proxy serves. Driving amp would need a separate native-TUI cell \
+            (like remote_agent_matrix_native_tui_command_lands_on_real_remote_fs) plus a proxy \
+            that speaks amp's provider protocol — out of scope for this ACP-matrix task."]
+async fn remote_agent_matrix_amp_real_agent_over_ssh() {
+    assert_real_agent_lands_marker_on_remote(AgentType::Amp).await;
+}
+
+/// `remote_agent_matrix_cursor_real_agent_over_ssh` (M12 / Layer 3, ssh-commands):
+/// the REAL cursor-cli (`cursor-agent`) agent. cursor-agent exposes no ACP server
+/// flag and authenticates only against Cursor's cloud (no provider base-URL
+/// override), so it cannot be pointed at the local scripted proxy.
+///
+/// @tag ah-cli ssh-remote-sessions m12 test-a loopback layer3
+/// @spec specs/Public/SSH-Remote-Sessions.md
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "cursor-cli (cursor-agent, unstable-2026-04-08) exposes NO Agent Client Protocol \
+            server flag (verified `cursor-agent --help` in the devshell: only `mcp`/`--api-key`/ \
+            `--model`, no `--acp`), so it cannot be driven through `ah agent start --agent acp \
+            --acp-agent-cmd`. It also authenticates only against Cursor's cloud via CURSOR_API_KEY \
+            / a bundled credential helper, with no provider base-URL override to re-point LLM \
+            traffic at the local scripted proxy (its production module \
+            crates/ah-agents/src/cursor.rs configures cloud auth, never a custom endpoint). Both \
+            blockers are agent-capability gaps, not AH routing or proxy bugs. Un-gate if a future \
+            cursor-agent build adds an ACP server AND an OpenAI-compatible base-URL override."]
+async fn remote_agent_matrix_cursor_real_agent_over_ssh() {
+    assert_real_agent_lands_marker_on_remote(AgentType::CursorCli).await;
+}
+
+/// `remote_agent_matrix_grok_real_agent_over_ssh` (M12 / Layer 3, ssh-commands):
+/// the REAL grok agent. grok is not installed on this host's PATH, so
+/// `resolve_binary()` returns None and the shared helper silently early-returns
+/// (a genuine `which`-based environment skip). The cell is kept so grok runs
+/// automatically on any host where the `grok` binary is present.
+///
+/// @tag ah-cli ssh-remote-sessions m12 test-a loopback layer3
+/// @spec specs/Public/SSH-Remote-Sessions.md
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn remote_agent_matrix_grok_real_agent_over_ssh() {
+    assert_real_agent_lands_marker_on_remote(AgentType::Grok).await;
 }
 
 /// `remote_agent_matrix_proxy_scenario_deterministic` (M12): the proxy-scripted

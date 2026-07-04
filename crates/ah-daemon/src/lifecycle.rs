@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use std::pin::Pin;
 use std::time::Duration;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use tracing::warn;
 
 #[cfg(unix)]
@@ -175,16 +175,23 @@ pub fn bind_paths(paths: Vec<PathBuf>) -> Result<PreBoundListeners> {
     let mut cleanups: Vec<SocketCleanup> = Vec::with_capacity(paths.len());
 
     for path in paths {
-        ensure_parent_dir(&path)?;
+        ensure_parent_dir(&path)
+            .with_context(|| format!("creating parent directory for {}", path.display()))?;
         if path.exists() {
             let _ = std::fs::remove_file(&path);
         }
-        let l = bind_unix_listener_private(&path)?;
+        let l = bind_unix_listener_private(&path)
+            .with_context(|| format!("binding Unix listener {}", path.display()))?;
         if let Err(err) = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)) {
             let _ = std::fs::remove_file(&path);
-            return Err(err.into());
+            return Err(err).with_context(|| {
+                format!("setting permissions on Unix listener {}", path.display())
+            });
         }
-        cleanups.push(SocketCleanup::for_existing(path.clone())?);
+        cleanups.push(
+            SocketCleanup::for_existing(path.clone())
+                .with_context(|| format!("recording cleanup metadata for {}", path.display()))?,
+        );
         listeners.push(PreBoundListener {
             socket_path: path,
             listener: l,

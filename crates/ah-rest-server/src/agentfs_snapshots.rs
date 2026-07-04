@@ -3265,7 +3265,7 @@ fn macos_command_output_contains_macfuse(program: &str, args: &[&str]) -> bool {
         .unwrap_or(false)
 }
 
-#[cfg(all(target_os = "macos", agentfs_fuse))]
+#[cfg(all(target_os = "macos", any(agentfs_fuse, test)))]
 fn macos_loaded_extensions_include_macfuse(output: &str) -> bool {
     let output = output.to_ascii_lowercase();
     output.contains("macfuse") || output.contains("osxfuse")

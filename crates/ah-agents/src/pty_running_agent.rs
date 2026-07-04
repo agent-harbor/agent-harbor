@@ -154,6 +154,14 @@ impl PtyRunningAgent {
     /// The child inherits the current process environment; then `extra_env`,
     /// then the redirect env, then the shim `LD_PRELOAD` (merged, not
     /// overwritten) are layered on top.
+    ///
+    /// Unix-only. The Windows analogue requires a ConPTY-based spawn plus the
+    /// `pre_exec`-less setup-controlling-terminal path — tracked separately
+    /// under Windows-support milestones. Until then the Windows build gets a
+    /// stub `spawn` that returns an `Unsupported` error so callers surface a
+    /// clear signal instead of the compile failing on `pre_exec` /
+    /// `IntoRawFd`.
+    #[cfg(unix)]
     pub fn spawn(
         session_id: impl Into<String>,
         command: impl AsRef<std::ffi::OsStr>,
@@ -257,6 +265,22 @@ impl PtyRunningAgent {
                 reader_task: Some(reader_task),
             })),
         })
+    }
+
+    /// Windows stub for [`PtyRunningAgent::spawn`]. See the unix impl above
+    /// for the intended semantics; a ConPTY-based equivalent lives under
+    /// Windows-support work items.
+    #[cfg(not(unix))]
+    pub fn spawn(
+        _session_id: impl Into<String>,
+        _command: impl AsRef<std::ffi::OsStr>,
+        _args: &[String],
+        _extra_env: &[(String, String)],
+        _redirect: CommandRedirect,
+    ) -> anyhow::Result<Self> {
+        Err(anyhow::anyhow!(
+            "PtyRunningAgent::spawn is not yet implemented on this platform (needs ConPTY-based spawn)"
+        ))
     }
 
     /// The [`CommandRedirect`] currently injected into the owned spawn. For

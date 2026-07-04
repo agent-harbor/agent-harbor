@@ -885,6 +885,8 @@ impl SandboxRunArgs {
         for key in [
             "AGENTFS_INTERPOSE_SOCKET",
             "AGENTFS_INTERPOSE_RUNTIME_DIR",
+            "AGENTFS_INTERPOSE_WORKSPACE_ROOT",
+            "AGENTFS_INTERPOSE_BACKSTORE_ROOT",
             "AGENTFS_BRANCH_ID",
         ] {
             if let Ok(val) = std::env::var(key) {
@@ -1121,8 +1123,10 @@ impl SandboxRunArgs {
                 tracing::info!("Using macOS sandbox Approach 2 (Seatbelt without chroot)");
             }
 
-            // Prefer running commands from the prepared workspace. This path is
-            // also used as the default workdir when no chroot is requested.
+            // Prefer running commands from the prepared workspace. The
+            // AgentFS daemon treats that prepared path as the writable
+            // workspace root, so local approach-2 launches must build the
+            // Seatbelt profile around the same path used as the child cwd.
             let mut chroot_workdir: Option<PathBuf> = Some(exec_dir.clone());
             // The daemon (running as root) can chroot even when the CLI is
             // unprivileged. Track a daemon chroot separately from the local
@@ -1455,10 +1459,15 @@ impl SandboxRunArgs {
                 }
             }
 
+            let launcher_workdir = if use_approach_2 {
+                Some(exec_dir.as_path())
+            } else {
+                chroot_workdir.as_deref().or(Some(exec_dir.as_path()))
+            };
             let launcher_config = configure_macos_launcher(
                 command,
                 allow_network,
-                chroot_workdir.as_deref(),
+                launcher_workdir,
                 daemon_chroot_root.as_deref(),
                 &launcher_mounts,
                 mmap_exec_policy_launcher,

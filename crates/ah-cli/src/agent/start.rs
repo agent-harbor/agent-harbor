@@ -1096,6 +1096,39 @@ impl AgentStartArgs {
             .unwrap_or(false)
     }
 
+    fn request_capture_codex_home(session_id: &str) -> anyhow::Result<PathBuf> {
+        let sanitized_session_id: String = session_id
+            .chars()
+            .map(|ch| {
+                if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_') {
+                    ch
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let base = dirs::cache_dir()
+            .map(|cache| cache.join("agent-harbor"))
+            .filter(|candidate| {
+                let temp_dir =
+                    std::env::temp_dir().canonicalize().unwrap_or_else(|_| std::env::temp_dir());
+                let canonical =
+                    candidate.canonicalize().unwrap_or_else(|_| candidate.to_path_buf());
+                !canonical.starts_with(temp_dir)
+            })
+            .unwrap_or_else(|| {
+                std::env::current_dir()
+                    .unwrap_or_else(|_| PathBuf::from("."))
+                    .join("target")
+                    .join("agent-harbor")
+            });
+        let codex_home = base.join("request-capture-codex-homes").join(sanitized_session_id);
+        fs::create_dir_all(&codex_home).with_context(|| {
+            format!("create Codex request-capture home {}", codex_home.display())
+        })?;
+        Ok(codex_home)
+    }
+
     async fn run_prepared_command_and_exit(
         mut cmd: tokio::process::Command,
         context: &'static str,
@@ -1131,17 +1164,67 @@ impl AgentStartArgs {
             unreachable!("exec() should replace the current process")
         }
 
-        let prepared = agent.prepare_launch(config).await?;
+        if matches!(
+            agent_software,
+            AgentSoftware::Codex | AgentSoftware::CloudCodex
+        ) {
+            // Transparent capture is implemented by raw TCP/TLS redirection to
+            // a local MITM. Prepare Codex for its OpenAI-compatible HTTPS
+            // Responses path before building the command; otherwise ChatGPT
+            // account auth can select the fixed WebSocket endpoint and bypass
+            // capture. The key is intentionally non-secret: if redirect setup
+            // is broken, the real provider rejects the request. Tests may
+            // override it with a mock-scenario key such as `test-key-main_agent`.
+            let codex_api_key = std::env::var("AH_REQUEST_CAPTURE_CODEX_API_KEY")
+                .ok()
+                .map(|value| value.trim().to_string())
+                .filter(|value| !value.is_empty())
+                .unwrap_or_else(|| "ah-mock-api-key".to_string());
+            for (key, value) in [
+                ("AH_CODEX_DISABLE_WEBSOCKETS", "1"),
+                ("OPENAI_BASE_URL", "https://api.openai.com/v1"),
+                ("OPENAI_API_BASE", "https://api.openai.com/v1"),
+                ("CODEX_API_BASE", "https://api.openai.com/v1"),
+            ] {
+                std::env::set_var(key, value);
+            }
+            std::env::set_var("OPENAI_API_KEY", &codex_api_key);
+            std::env::set_var("CODEX_API_KEY", &codex_api_key);
+        }
+
+        let session_id = self
+            .session_id
+            .clone()
+            .unwrap_or_else(|| format!("agent-start-{}", uuid::Uuid::new_v4()));
+        let mut prepared = agent.prepare_launch(config).await?;
+        if matches!(
+            agent_software,
+            AgentSoftware::Codex | AgentSoftware::CloudCodex
+        ) {
+            let codex_home = Self::request_capture_codex_home(&session_id)
+                .with_context(|| "Failed to prepare Codex home for transparent request capture")?;
+            prepared.as_std_mut().env("CODEX_HOME", &codex_home);
+
+            let existing_args: Vec<String> = prepared
+                .as_std()
+                .get_args()
+                .map(|arg| arg.to_string_lossy().to_string())
+                .collect();
+            for feature in ["responses_websockets", "responses_websockets_v2"] {
+                let already_disabled = existing_args
+                    .windows(2)
+                    .any(|pair| pair[0] == "--disable" && pair[1] == feature);
+                if !already_disabled {
+                    prepared.as_std_mut().arg("--disable").arg(feature);
+                }
+            }
+        }
         let child_program = prepared.as_std().get_program().to_string_lossy().to_string();
         let child_args: Vec<String> = prepared
             .as_std()
             .get_args()
             .map(|arg| arg.to_string_lossy().to_string())
             .collect();
-        let session_id = self
-            .session_id
-            .clone()
-            .unwrap_or_else(|| format!("agent-start-{}", uuid::Uuid::new_v4()));
 
         // Outbound Secret Shielding activation for `ah agent start`: resolve the
         // EFFECTIVE config (the layered `[secret-shielding]` manifest; `ah agent
@@ -9220,6 +9303,28 @@ mod tests {
         assert!(
             !socket_only.args.request_capture_should_wrap_agent(),
             "a notification socket alone is also used by config-override monitoring and must not imply transparent request capture"
+        );
+    }
+
+    #[test]
+    #[serial_test::serial(env)]
+    fn agent_start_request_capture_codex_home_avoids_temp_home() {
+        let temp_home = tempfile::TempDir::new().expect("temp home");
+        let _home = EnvVarGuard::set_path("HOME", temp_home.path());
+        let _xdg_cache_home = EnvVarGuard::remove("XDG_CACHE_HOME");
+
+        let codex_home = AgentStartArgs::request_capture_codex_home("session/with spaces")
+            .expect("request-capture Codex home should be created");
+        let temp_dir = std::env::temp_dir().canonicalize().unwrap_or_else(|_| std::env::temp_dir());
+        let canonical = codex_home.canonicalize().expect("created Codex home should canonicalize");
+
+        assert!(
+            !canonical.starts_with(&temp_dir),
+            "Codex 0.128 refuses helper setup when CODEX_HOME is under std::env::temp_dir(): {canonical:?}"
+        );
+        assert!(
+            canonical.ends_with("session_with_spaces"),
+            "session ids should be path-safe: {canonical:?}"
         );
     }
 

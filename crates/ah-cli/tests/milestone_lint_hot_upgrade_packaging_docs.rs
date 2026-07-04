@@ -712,6 +712,8 @@ fn add_path_component(
         "voice-models".to_string()
     } else if normalized.contains("sandbox-tools") {
         "sandbox-tools".to_string()
+    } else if normalized.contains("cli/lib") || normalized.contains("onnxruntime") {
+        "onnxruntime-portable".to_string()
     } else if normalized.contains("AgentFSKitExtension.appex") {
         "AgentFSKitExtension.appex".to_string()
     } else if normalized.contains("electron") {
@@ -941,14 +943,20 @@ fn requirement_for(component: &str) -> Option<ComponentRequirement> {
         | "ah-admin-api"
         | "ah-admin-api-binary"
         | "ah-access-pointd"
+        | "ah-platform-access-point"
         | "ah-billing" => ComponentRequirement {
             canonical: "`ah-rest-server`, `ah-admin-api`, `ah-access-pointd`, `ah-billing`",
             aliases: &[
                 "`ah-rest-server`",
                 "`ah-admin-api`",
                 "`ah-access-pointd`",
+                "`ah-platform-access-point`",
                 "`ah-billing`",
             ],
+        },
+        "onnxruntime" | "onnxruntime-portable" => ComponentRequirement {
+            canonical: "ONNX Runtime dylib closure",
+            aliases: &["onnx runtime dylib closure", "onnxruntime"],
         },
         _ => return None,
     };

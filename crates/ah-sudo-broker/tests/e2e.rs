@@ -1,6 +1,12 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
+// This whole file exercises the unix-socket broker + PATH shim, which is
+// only compiled on unix targets in `lib.rs`. Gate the file so a Windows
+// build (release-workflow's `x86_64-pc-windows-msvc` job) does not try to
+// name types that are not present in the crate there.
+#![cfg(unix)]
+
 //! End-to-end tests for the M1 PATH-shim broker.
 //!
 //! These exercise the full round-trip — shim `sudo` script → `ah-sudo-broker

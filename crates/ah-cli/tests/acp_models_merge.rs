@@ -123,6 +123,7 @@ impl IsolatedOpenCode {
         let wait_for_ready = async {
             while let Some(line) = reader.next_line().await? {
                 if line.contains("service=acp-command setup connection")
+                    || line.contains("message=\"setup connection\"")
                     || line.contains("service=server")
                     || line.contains("Database migration complete")
                 {

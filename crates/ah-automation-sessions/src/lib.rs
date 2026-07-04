@@ -131,14 +131,18 @@ pub struct ProcessRef {
 /// Read `(pid, ppid, start_time)` for a single PID.
 ///
 /// Returns `None` if the process does not exist or cannot be inspected.
-/// On platforms other than Linux this returns `Err(UnsupportedPlatform)`
-/// until macOS / Windows implementations land.
+/// On unsupported platforms this returns `Err(UnsupportedPlatform)` until an
+/// implementation lands for that OS.
 pub fn read_process_info(pid: u32) -> Result<Option<ProcessInfo>> {
     #[cfg(target_os = "linux")]
     {
         linux::read_process_info(pid)
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
+    {
+        macos::read_process_info(pid)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         let _ = pid;
         Err(Error::UnsupportedPlatform)
@@ -191,6 +195,49 @@ pub fn process_alive(reference: ProcessRef) -> bool {
     match read_process_info(reference.pid) {
         Ok(Some(info)) => info.start_time == reference.start_time,
         _ => false,
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod macos {
+    use super::*;
+
+    pub fn read_process_info(pid: u32) -> Result<Option<ProcessInfo>> {
+        let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::zeroed();
+        let expected = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+        let read = unsafe {
+            libc::proc_pidinfo(
+                pid as libc::c_int,
+                libc::PROC_PIDTBSDINFO,
+                0,
+                info.as_mut_ptr().cast(),
+                expected,
+            )
+        };
+        if read == 0 {
+            return Ok(None);
+        }
+        if read < 0 {
+            return Err(Error::io(
+                format!("proc_pidinfo({pid})"),
+                std::io::Error::last_os_error(),
+            ));
+        }
+        if read != expected {
+            return Err(Error::Json {
+                path: format!("proc_pidinfo({pid})").into(),
+                source: serde::de::Error::custom("short proc_pidinfo(PROC_PIDTBSDINFO) read"),
+            });
+        }
+        let info = unsafe { info.assume_init() };
+        Ok(Some(ProcessInfo {
+            pid: info.pbi_pid,
+            ppid: info.pbi_ppid,
+            start_time: info
+                .pbi_start_tvsec
+                .saturating_mul(1_000_000)
+                .saturating_add(info.pbi_start_tvusec),
+        }))
     }
 }
 
@@ -580,7 +627,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn test_read_process_info_self() {
         let me = std::process::id();
         let info = read_process_info(me).expect("ok").expect("alive");
@@ -598,7 +645,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn test_ancestor_walk_reaches_init() {
         let me = std::process::id();
         let walk = ancestor_walk(me);

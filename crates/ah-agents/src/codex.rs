@@ -327,6 +327,17 @@ impl CodexAgent {
         Ok(())
     }
 
+    fn configure_no_websocket_api_key_provider(cmd: &mut Command, api_server: &str) {
+        const PROVIDER_ID: &str = "agent_harbor_openai_http";
+        cmd.arg("-c");
+        cmd.arg(format!(
+            "model_providers.{PROVIDER_ID}={{ name = \"Agent Harbor OpenAI HTTP\", base_url = {}, env_key = \"OPENAI_API_KEY\", wire_api = \"responses\" }}",
+            Self::toml_string_literal(api_server)
+        ));
+        cmd.arg("-c");
+        cmd.arg(format!("model_provider=\"{PROVIDER_ID}\""));
+    }
+
     /// Read the Codex auth file from a provided HOME directory.
     ///
     /// This centralizes the path and error handling so both runtime status checks
@@ -1004,7 +1015,11 @@ impl AgentExecutor for CodexAgent {
             .map(|value| matches!(value.as_str(), "1" | "true" | "yes" | "on"))
             .unwrap_or(false)
         {
-            Self::configure_no_websocket_provider(&mut cmd, &codex_home).await?;
+            if let Some(api_server) = api_server.as_deref() {
+                Self::configure_no_websocket_api_key_provider(&mut cmd, api_server);
+            } else {
+                Self::configure_no_websocket_provider(&mut cmd, &codex_home).await?;
+            }
             for feature in ["responses_websockets", "responses_websockets_v2"] {
                 cmd.arg("--disable");
                 cmd.arg(feature);
@@ -1597,6 +1612,56 @@ mod tests {
         assert_eq!(
             env_map.get("AH_CODEX_CHATGPT_ACCOUNT_ID"),
             Some(&"test-account".to_string())
+        );
+    }
+
+    /// Verifies monitored API-key smoke launches use a custom HTTP-only
+    /// provider so Codex request capture does not leak through WebSocket side
+    /// channels.
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn test_prepare_launch_disables_websockets_for_custom_openai_base_url() {
+        use tempfile::TempDir;
+
+        let _websocket_guard = EnvVarGuard::set("AH_CODEX_DISABLE_WEBSOCKETS", "1");
+        let _openai_base_guard = EnvVarGuard::set("OPENAI_BASE_URL", "https://api.openai.com/v1");
+        let _openai_api_base_guard =
+            EnvVarGuard::set("OPENAI_API_BASE", "https://api.openai.com/v1");
+        let _codex_api_base_guard = EnvVarGuard::set("CODEX_API_BASE", "https://api.openai.com/v1");
+        let _openai_guard = EnvVarGuard::set("OPENAI_API_KEY", "ah-mock-api-key");
+        let _codex_guard = EnvVarGuard::set("CODEX_API_KEY", "ah-mock-api-key");
+
+        let agent = CodexAgent {
+            binary_path: "true".to_string(),
+        };
+        let temp_home = TempDir::new().unwrap();
+        let temp_work = TempDir::new().unwrap();
+
+        let config = AgentLaunchConfig::new(temp_home.path())
+            .working_dir(temp_work.path())
+            .copy_credentials(false)
+            .interactive(false)
+            .prompt("test");
+
+        let cmd = agent.prepare_launch(config).await.unwrap();
+        let args: Vec<String> =
+            cmd.as_std().get_args().map(|arg| arg.to_string_lossy().to_string()).collect();
+
+        assert!(
+            args.windows(2)
+                .any(|pair| pair[0] == "--disable" && pair[1] == "responses_websockets")
+        );
+        assert!(
+            args.windows(2)
+                .any(|pair| pair[0] == "--disable" && pair[1] == "responses_websockets_v2")
+        );
+        assert!(
+            args.iter().any(|arg| arg == "model_providers.agent_harbor_openai_http={ name = \"Agent Harbor OpenAI HTTP\", base_url = \"https://api.openai.com/v1\", env_key = \"OPENAI_API_KEY\", wire_api = \"responses\" }"),
+            "Codex monitored launch should select a custom HTTP-only API-key provider: {args:?}"
+        );
+        assert!(
+            args.iter().any(|arg| arg == "model_provider=\"agent_harbor_openai_http\""),
+            "Codex monitored launch should select the custom HTTP-only API-key provider: {args:?}"
         );
     }
 

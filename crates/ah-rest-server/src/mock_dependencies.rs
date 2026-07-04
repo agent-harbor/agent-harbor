@@ -1164,8 +1164,8 @@ impl ScenarioSessionStore {
                 // concrete mechanism (Claude `AskUserQuestion`) so the RestTask
                 // harness surfaces the structured question rather than dropping it
                 // (Agent-Question-Automation M1). No real agent is launched.
-                use ah_scenario_format::agent_question::{QuestionAgent, translate};
-                let translation = translate(QuestionAgent::Claude, &data);
+                use ah_scenario_format::agent_question::{QuestionAgent, build_tool_call};
+                let call = build_tool_call(QuestionAgent::Claude, &data);
                 let meta_str = meta
                     .as_ref()
                     .and_then(|m| serde_yaml::to_string(m).ok())
@@ -1175,9 +1175,9 @@ impl ScenarioSessionStore {
                     SessionEvent::log(
                         SessionLogLevel::Info,
                         format!(
-                            "agent question ({}): mechanism={:?}{}",
-                            translation.agent.label(),
-                            translation.mechanism,
+                            "agent question ({}): tool={}{}",
+                            call.agent.label(),
+                            call.tool_name,
                             meta_str.map(|m| format!(" meta={}", m.trim())).unwrap_or_default()
                         ),
                         None,

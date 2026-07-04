@@ -3009,6 +3009,7 @@ dependencies = [
  "clap",
  "dirs 5.0.1",
  "ethereum_ssz",
+ "getrandom 0.3.4",
  "globset",
  "libc",
  "nix 0.30.1",

@@ -907,18 +907,18 @@ async fn e2e_live_mode_change() -> Result<()> {
                 }
             }
 
-            let target_mode = session_response
-                .modes
-                .as_ref()
-                .and_then(|mode_state| {
-                    mode_state
-                        .available_modes
-                        .iter()
-                        .find(|mode| mode.id.0.as_ref() == "code")
-                        .or_else(|| mode_state.available_modes.first())
-                        .map(|mode| mode.id.0.to_string())
-                })
-                .unwrap_or_else(|| "code".to_string());
+            let Some(target_mode) = session_response.modes.as_ref().and_then(|mode_state| {
+                mode_state
+                    .available_modes
+                    .iter()
+                    .find(|mode| mode.id.0.as_ref() == "code")
+                    .or_else(|| mode_state.available_modes.first())
+                    .map(|mode| mode.id.0.to_string())
+            }) else {
+                ci_skip_tracker::skip!(
+                    "OpenCode did not advertise ACP session modes; cannot exercise session/set_mode without inventing an unsupported mode id"
+                );
+            };
 
             // Step 1: Call set_session_mode to change to an advertised mode.
             info!(

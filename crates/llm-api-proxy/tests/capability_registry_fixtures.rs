@@ -1,0 +1,212 @@
+// Copyright 2025 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Agent-Question-Automation **M9** — the authored capability registry is
+//! validated against the captured fixtures.
+//!
+//! Decision 2 (spec §"Fixture-Grounded Capability Registry & Validity (no
+//! substitution)"): the per-agent, version-aware capability registry in
+//! `ah_scenario_format::agent_question::capabilities` is the SOURCE OF TRUTH, and
+//! this test asserts it stays CONSISTENT with every captured
+//! `agent-requests/{agent}/{version}/tools.json`. When `tools.json` is absent
+//! (e.g. grok, which only captures `request.json`), we fall back to the request
+//! body and canonicalize its `tools` array with the same production path
+//! (`canonical_tool_definitions`).
+//!
+//! The consistency contract is: for every captured `(agent, version)`, the
+//! registry's claim about whether the agent's genuine question tool is present
+//! must match the fixture's actual tool declarations. If a version's fixture
+//! contradicts the registry, this test FAILS — prompting a human to update the
+//! registry deliberately (that is the whole point of "validated against
+//! fixtures").
+//!
+//! Reuses the ARF-M2 helpers (`extract_question_tool` /
+//! `fixture_declares_question_tool`) and mirrors the tracked-tool survey in
+//! `question_tools.rs`.
+
+use std::path::{Path, PathBuf};
+
+use ah_scenario_format::agent_question::{QuestionAgent, capabilities};
+use llm_api_proxy::scenario::canonical_tool_definitions;
+use llm_api_proxy::scenario::question_tools::fixture_declares_question_tool;
+use serde_json::Value as JsonValue;
+
+/// Repository root (the crate lives at `<root>/crates/llm-api-proxy`).
+fn repo_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(|p| p.parent())
+        .expect("crate is nested under <root>/crates/llm-api-proxy")
+        .to_path_buf()
+}
+
+/// The committed canonical fixture root.
+fn fixtures_root() -> PathBuf {
+    repo_root().join("agent-requests")
+}
+
+/// The genuine question tool the registry claims for `(agent, version)`, if any.
+fn registry_tool_for(agent: QuestionAgent, version: &str) -> Option<&'static str> {
+    capabilities::capability_for(agent, Some(version)).and_then(|c| c.question_tool)
+}
+
+/// Read a fixture's canonicalized tool-definition array for one `(agent,
+/// version)` directory. Prefers `tools.json` (the canonical artifact); falls back
+/// to `request.json` (grok) by canonicalizing its `tools` array through the
+/// production capture path. Returns `None` when neither artifact is present or
+/// declares a tools array.
+fn fixture_tool_definitions(version_dir: &Path) -> Option<JsonValue> {
+    let tools_json = version_dir.join("tools.json");
+    if tools_json.is_file() {
+        let contents = std::fs::read_to_string(&tools_json).ok()?;
+        return serde_json::from_str(&contents).ok();
+    }
+    // Fall back to request.json: canonicalize its `tools` array exactly as the
+    // capture path would, so the artifact nuance is handled uniformly.
+    let request_json = version_dir.join("request.json");
+    if request_json.is_file() {
+        let contents = std::fs::read_to_string(&request_json).ok()?;
+        let body: JsonValue = serde_json::from_str(&contents).ok()?;
+        return canonical_tool_definitions(&body);
+    }
+    None
+}
+
+/// Every captured `(agent, version_dir)` under the fixture root for a registry
+/// agent that has a fixture key.
+fn captured_versions(agent: QuestionAgent) -> Vec<(String, PathBuf)> {
+    let Some(key) = agent.fixture_key() else {
+        return Vec::new();
+    };
+    let agent_dir = fixtures_root().join(key);
+    let Ok(entries) = std::fs::read_dir(&agent_dir) else {
+        return Vec::new();
+    };
+    let mut out: Vec<(String, PathBuf)> = entries
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .filter(|p| p.is_dir())
+        .map(|p| (p.file_name().unwrap().to_string_lossy().to_string(), p))
+        .collect();
+    out.sort();
+    out
+}
+
+/// The M9 verification test
+/// `test_capability_registry_matches_captured_fixtures`.
+///
+/// For every captured `agent-requests/{agent}/{version}/`, assert the registry's
+/// claim about the agent's genuine question-tool presence is consistent with the
+/// fixture's actual tool declarations: the registry names a tool for that version
+/// IFF the fixture declares it. Handles the tools.json-vs-request.json artifact
+/// nuance (grok). Fails on drift.
+///
+/// @tag agent-question
+/// @spec specs/Public/Agent-Question-Automation.md
+#[test]
+fn test_capability_registry_matches_captured_fixtures() {
+    let root = fixtures_root();
+    assert!(
+        root.join("README.md").exists(),
+        "must run against the committed canonical fixture root"
+    );
+
+    // Every agent whose fixtures we can inspect must be surveyed. `claude` (the
+    // raw-model capture key) is not a registry agent; the registry keys Claude on
+    // `claude-code`, so we only survey registry agents' fixture keys here.
+    let mut surveyed_any = false;
+
+    for &agent in QuestionAgent::ALL {
+        let versions = captured_versions(agent);
+        for (version, dir) in versions {
+            // Skip captures we cannot interpret (no tools/request artifact, or an
+            // `unknown` capture that carries a different, incidental tool set).
+            let Some(tools) = fixture_tool_definitions(&dir) else {
+                continue;
+            };
+            surveyed_any = true;
+
+            let registry_tool = registry_tool_for(agent, &version);
+
+            match registry_tool {
+                // The registry claims a genuine tool for this version → the
+                // fixture MUST declare exactly that tool.
+                Some(tool_name) => {
+                    assert!(
+                        fixture_declares_question_tool(&tools, tool_name),
+                        "REGISTRY DRIFT: registry claims {} ({}) declares `{tool_name}`, \
+                         but the captured fixture at {} does NOT. Update the registry \
+                         (crates/ah-scenario-format/src/agent_question/capabilities.rs) to \
+                         match the capture, or add a version scope excluding this version.",
+                        agent.label(),
+                        version,
+                        dir.display()
+                    );
+                }
+                // The registry claims NO genuine tool for this version → the
+                // fixture must not declare any of the agent's known question
+                // tools. Otherwise the registry is understating the capability.
+                None => {
+                    for candidate in known_tool_names(agent) {
+                        assert!(
+                            !fixture_declares_question_tool(&tools, candidate),
+                            "REGISTRY DRIFT: registry claims {} ({}) has NO genuine question \
+                             tool, but the captured fixture at {} declares `{candidate}`. \
+                             Update the registry to record this version's capability.",
+                            agent.label(),
+                            version,
+                            dir.display()
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    assert!(
+        surveyed_any,
+        "the fixture corpus must contain at least one interpretable capture to validate against"
+    );
+
+    // Anchor a few load-bearing ground-truth claims explicitly so a corpus
+    // reshuffle cannot silently make the survey vacuous.
+    let codex_all = capabilities::capability_for(QuestionAgent::Codex, Some("v0.9.2-acp"));
+    assert_eq!(
+        codex_all.and_then(|c| c.question_tool),
+        Some("request_user_input"),
+        "Codex request_user_input must be present in every captured version incl. -acp"
+    );
+    let claude_acp = capabilities::capability_for(QuestionAgent::Claude, Some("v0.16.1-acp"));
+    assert_eq!(
+        claude_acp.and_then(|c| c.question_tool),
+        None,
+        "Claude v0.16.1-acp must NOT claim AskUserQuestion (absent in that capture)"
+    );
+    let opencode_dropped = capabilities::capability_for(QuestionAgent::OpenCode, Some("1.14.35"));
+    assert_eq!(
+        opencode_dropped.and_then(|c| c.question_tool),
+        None,
+        "OpenCode 1.14.35 dropped `question`; registry must not claim it"
+    );
+    let grok = capabilities::capability_for(QuestionAgent::Grok, Some("0.2.73"));
+    assert_eq!(
+        grok.and_then(|c| c.question_tool),
+        Some("ask_user_question"),
+        "Grok 0.2.73 declares ask_user_question (via request.json)"
+    );
+}
+
+/// The set of question-tool names an agent might declare, used to detect a
+/// registry that understates a capability (fixture declares a tool the registry
+/// claims is absent).
+fn known_tool_names(agent: QuestionAgent) -> &'static [&'static str] {
+    match agent {
+        QuestionAgent::Claude => &["AskUserQuestion"],
+        QuestionAgent::Codex => &["request_user_input"],
+        QuestionAgent::Gemini => &["ask_user"],
+        QuestionAgent::Cline => &["ask_followup_question"],
+        QuestionAgent::Grok => &["ask_user_question"],
+        QuestionAgent::OpenCode => &["question"],
+        QuestionAgent::Goose | QuestionAgent::Continue | QuestionAgent::Aider => &[],
+    }
+}

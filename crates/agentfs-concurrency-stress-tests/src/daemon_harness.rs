@@ -274,7 +274,7 @@ impl DaemonHarness {
     /// Launch an Interpose mode daemon (macOS only).
     #[cfg(target_os = "macos")]
     fn launch_interpose_daemon(inner: &mut DaemonHarnessInner) -> Result<DaemonSetupResult> {
-        use ah_fs_snapshots::{AgentFsProvider, FsSnapshotProvider};
+        use ah_fs_snapshots::{AgentFsMode, AgentFsProvider, FsSnapshotProvider};
         use ah_fs_snapshots_traits::WorkingCopyMode;
 
         // Create temp directory for test repo if not provided
@@ -303,7 +303,7 @@ impl DaemonHarness {
 
         // Create AgentFS provider and prepare workspace
         // This will automatically launch the daemon via ah-fs-snapshots-daemon
-        let provider = AgentFsProvider::new();
+        let provider = AgentFsProvider::with_mode(AgentFsMode::Interpose);
 
         let _workspace = provider
             .prepare_writable_workspace(&working_dir, WorkingCopyMode::Isolated)

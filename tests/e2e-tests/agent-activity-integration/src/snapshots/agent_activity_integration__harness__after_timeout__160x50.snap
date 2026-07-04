@@ -1,5 +1,6 @@
 ---
 source: tests/e2e-tests/agent-activity-integration/src/harness.rs
+assertion_line: 400
 expression: screenshot.normalized_content.clone()
 ---
  Agent Activity  s10_fork_tooltip_timeout
@@ -51,4 +52,4 @@ expression: screenshot.normalized_content.clone()
   │ ╭─────────┬───────────╮                                                                                                             ╭──────┬───────────╮ │
   ╰─┤ ⚔ ARENA │ 🤖  AGENTS ├─────────────────────────────────────────────────────────────────────────────────────────────────────────────┤ ⏎ GO │ ≡ OPTIONS ├─╯
     ╰─────────┴───────────╯                                                                                                             ╰──────┴───────────╯
-  F1 Dashboard   F2 Context   Alt+↑↓ Select   Ctrl+↑↓ Fork                                                                          Target: main   Context: 45%
+  F1 Dashboard   F2 Context   Alt+↑↓ Select   Ctrl+↑↓ Fork  ⛨ 0 halts prevented   ◳ 0 changes recorded · 0 MB                       Target: main   Context: 45%

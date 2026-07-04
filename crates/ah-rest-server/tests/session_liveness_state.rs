@@ -148,15 +148,15 @@ async fn test_session_state_persisted_and_exposed() {
         "queued session must expose liveness=dormant; body={body}"
     );
 
-    // Materializing a process is the transient Resuming state; persisting it on
-    // the record surfaces over REST.
+    // Explicit resume materializes a live process and persists Running; the
+    // REST liveness projection surfaces that as Live.
     post_lifecycle(&client, &base_url, &session_id, "resume").await;
     let (_, body) = get_session(&client, &base_url, &session_id).await;
-    assert_eq!(body["status"].as_str(), Some("resuming"));
+    assert_eq!(body["status"].as_str(), Some("running"));
     assert_eq!(
         body["liveness"].as_str(),
-        Some("resuming"),
-        "resuming session must expose liveness=resuming; body={body}"
+        Some("live"),
+        "running session must expose liveness=live; body={body}"
     );
 
     // Parking the session returns it to Dormant; it stays addressable.

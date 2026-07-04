@@ -802,6 +802,27 @@ pub(crate) fn wrap_command_with_transparent_request_capture(
             wrapper_args.push(assignment.to_string());
         }
     }
+    if matches!(agent, AgentSoftware::Codex | AgentSoftware::CloudCodex) {
+        // Codex prefers ChatGPT-account WebSockets when OAuth credentials are
+        // available. Transparent capture needs the OpenAI-compatible HTTPS
+        // Responses path so the native connect redirect can MITM
+        // api.openai.com:443 and emit request events. Use a non-secret API key:
+        // if redirection fails, the real provider rejects the request instead
+        // of leaking a user's account token. Tests may override this with a
+        // mock-scenario key such as `test-key-main_agent`.
+        let codex_api_key = request_capture_codex_api_key();
+        for assignment in [
+            "AH_CODEX_DISABLE_WEBSOCKETS=1",
+            "OPENAI_BASE_URL=https://api.openai.com/v1",
+            "OPENAI_API_BASE=https://api.openai.com/v1",
+            "CODEX_API_BASE=https://api.openai.com/v1",
+            &format!("OPENAI_API_KEY={codex_api_key}"),
+            &format!("CODEX_API_KEY={codex_api_key}"),
+        ] {
+            wrapper_args.push("--child-env-template".to_string());
+            wrapper_args.push(assignment.to_string());
+        }
+    }
     if let Some(upstream_ca_cert) = std::env::var_os("AH_REQUEST_CAPTURE_UPSTREAM_CA_CERT")
         .map(PathBuf::from)
         .filter(|path| path.is_file())
@@ -821,7 +842,10 @@ pub(crate) fn wrap_command_with_transparent_request_capture(
         wrapper_args.push("--node-connect-shim".to_string());
         wrapper_args.push(path.to_string_lossy().to_string());
     } else if let Some(path) = native_shim {
-        if matches!(agent, AgentSoftware::Claude) {
+        if matches!(
+            agent,
+            AgentSoftware::Claude | AgentSoftware::Codex | AgentSoftware::CloudCodex
+        ) {
             wrapper_args.push("--native-hide-preload-skip-count".to_string());
             wrapper_args.push("2".to_string());
         }
@@ -841,6 +865,14 @@ pub(crate) fn wrap_command_with_transparent_request_capture(
         wrapper_args,
         notification_socket.to_string_lossy().to_string(),
     ))
+}
+
+fn request_capture_codex_api_key() -> String {
+    std::env::var("AH_REQUEST_CAPTURE_CODEX_API_KEY")
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| "ah-mock-api-key".to_string())
 }
 
 fn append_loopback_mitm_route(routes: &mut Vec<String>, source_host: &str, loopback_host: &str) {
@@ -1658,6 +1690,92 @@ mod tests {
             args.windows(2)
                 .any(|pair| { pair[0] == "--notification-socket" && pair[1] == used_socket })
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial(env)]
+    fn request_capture_wrapper_disables_codex_websockets() {
+        let _capture = EnvGuard::set("AH_REQUEST_CAPTURE", "required");
+        let _active = EnvGuard::unset("AH_REQUEST_CAPTURE_ACTIVE");
+        let existing_file = existing_test_file();
+        let _proxy = EnvGuard::set("AH_LLM_API_PROXY_BIN", &existing_file);
+        let _shim = EnvGuard::set("AH_CMDTRACE_SHIM_PATH", &existing_file);
+        let _routes = EnvGuard::unset("AH_REQUEST_CAPTURE_ROUTES");
+        let _route = EnvGuard::set(
+            "AH_REQUEST_CAPTURE_ROUTE",
+            "api.openai.com=https://api.openai.com",
+        );
+        let _origins = EnvGuard::set("AH_REQUEST_CAPTURE_ORIGINS", "127.0.0.1:443");
+        let _socket = EnvGuard::unset("AH_NOTIFICATION_SOCKET");
+        let _codex_capture_key = EnvGuard::unset("AH_REQUEST_CAPTURE_CODEX_API_KEY");
+
+        let (_program, args, _used_socket) = wrap_command_with_transparent_request_capture(
+            AgentSoftware::Codex,
+            "codex".to_string(),
+            vec!["exec".to_string(), "say hi".to_string()],
+            "session",
+        )
+        .expect("wrapper should be configured");
+
+        for expected in [
+            "AH_CODEX_DISABLE_WEBSOCKETS=1",
+            "OPENAI_BASE_URL=https://api.openai.com/v1",
+            "OPENAI_API_BASE=https://api.openai.com/v1",
+            "CODEX_API_BASE=https://api.openai.com/v1",
+            "OPENAI_API_KEY=ah-mock-api-key",
+            "CODEX_API_KEY=ah-mock-api-key",
+        ] {
+            assert!(
+                args.windows(2)
+                    .any(|pair| { pair[0] == "--child-env-template" && pair[1] == expected }),
+                "Codex transparent capture must pass {expected:?} so the MITM captures requests: {args:?}"
+            );
+        }
+        assert!(
+            args.windows(2)
+                .any(|pair| { pair[0] == "--native-hide-preload-skip-count" && pair[1] == "2" }),
+            "Codex transparent capture must keep the native redirect shim through the Nix shell wrapper: {args:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial(env)]
+    fn request_capture_wrapper_allows_codex_test_api_key_override() {
+        let _capture = EnvGuard::set("AH_REQUEST_CAPTURE", "required");
+        let _active = EnvGuard::unset("AH_REQUEST_CAPTURE_ACTIVE");
+        let existing_file = existing_test_file();
+        let _proxy = EnvGuard::set("AH_LLM_API_PROXY_BIN", &existing_file);
+        let _shim = EnvGuard::set("AH_CMDTRACE_SHIM_PATH", &existing_file);
+        let _routes = EnvGuard::unset("AH_REQUEST_CAPTURE_ROUTES");
+        let _route = EnvGuard::set(
+            "AH_REQUEST_CAPTURE_ROUTE",
+            "api.openai.com=https://api.openai.com",
+        );
+        let _origins = EnvGuard::set("AH_REQUEST_CAPTURE_ORIGINS", "127.0.0.1:443");
+        let _socket = EnvGuard::unset("AH_NOTIFICATION_SOCKET");
+        let _codex_capture_key =
+            EnvGuard::set("AH_REQUEST_CAPTURE_CODEX_API_KEY", "test-key-main_agent");
+
+        let (_program, args, _used_socket) = wrap_command_with_transparent_request_capture(
+            AgentSoftware::Codex,
+            "codex".to_string(),
+            vec!["exec".to_string(), "say hi".to_string()],
+            "session",
+        )
+        .expect("wrapper should be configured");
+
+        for expected in [
+            "OPENAI_API_KEY=test-key-main_agent",
+            "CODEX_API_KEY=test-key-main_agent",
+        ] {
+            assert!(
+                args.windows(2)
+                    .any(|pair| { pair[0] == "--child-env-template" && pair[1] == expected }),
+                "Codex transparent capture should pass the scenario role key override: {args:?}"
+            );
+        }
     }
 
     // Unix-only: the transparent-capture wrapper is only configured on Unix.

@@ -2519,7 +2519,9 @@ tags = ["latest"]
             tag: None,
             cache_from: None,
             from_stage: None,
-            no_cache: false,
+            // This test asserts the build path. Force a rebuild so concurrent
+            // full-workspace runs cannot satisfy it from another test's cache.
+            no_cache: true,
             rebuild: false,
             keep_on_failure: false,
             auto: true,

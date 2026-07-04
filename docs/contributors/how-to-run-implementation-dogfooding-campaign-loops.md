@@ -87,7 +87,7 @@ these surfaces while the inner implementation agent drives the milestone work:
 - Milestone selection: a range like `M2-M7`, or omitting the range, drives the
   intended set and skips already-`completed` milestones.
 - State persistence: milestone `:status:` transitions and deliverable `[x]`
-  checkmarks are written back into the `.milestones.org` file (not a hidden DB),
+  check boxes are written back into the `.milestones.org` file (not a hidden DB),
   and survive a supervisor/dispatcher restart.
 - Iteration behavior: each milestone is implemented as understand → deliverables
   → verification → status, with logical commits along the way.

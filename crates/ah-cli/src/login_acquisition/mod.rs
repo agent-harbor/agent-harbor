@@ -13,8 +13,14 @@ use crate::cloud_coding::{self, ChatService};
 #[cfg(target_os = "linux")]
 use crate::display_session::{LinuxLocalDesktopDetector, LinuxLoginSurface};
 use crate::use_cmd::desktop::login_session_cmd::{
-    LoginService, LoginSessionBrowser, LoginSessionSurface, run_login_session_with_profile_dir,
+    LoginService, LoginSessionBrowser, LoginSessionSurface,
 };
+// `run_login_session_with_profile_dir` is `#[cfg(target_os = "linux")]` in
+// its defining module (novnc/vnc surfaces are Linux-only for now), so the
+// import must be Linux-gated too; `acquire_interactively` bails on other
+// targets below.
+#[cfg(target_os = "linux")]
+use crate::use_cmd::desktop::login_session_cmd::run_login_session_with_profile_dir;
 use ah_browser_detect::BrowserSurvey;
 use anyhow::{Context, Result, anyhow, bail};
 use async_trait::async_trait;
@@ -503,19 +509,30 @@ impl LoginAcquisitionRuntime for DefaultLoginAcquisitionRuntime {
         &self,
         request: InteractiveLoginRequest,
     ) -> Result<InteractiveLoginResult> {
-        run_login_session_with_profile_dir(
-            request.profile_path.clone(),
-            login_service_for(request.service),
-            login_session_browser_for(request.browser),
-            login_session_surface_for(request.surface),
-            "127.0.0.1:6080",
-            "127.0.0.1:5900",
-        )
-        .await?;
-        Ok(InteractiveLoginResult {
-            completed: true,
-            detail: Some("interactive login session completed".to_string()),
-        })
+        // The novnc-backed interactive login flow is Linux-only for now;
+        // on macOS/Windows we fail closed until the platform-native
+        // interactive-login surface lands (tracked separately).
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = request;
+            bail!("interactive login is not yet implemented on this platform");
+        }
+        #[cfg(target_os = "linux")]
+        {
+            run_login_session_with_profile_dir(
+                request.profile_path.clone(),
+                login_service_for(request.service),
+                login_session_browser_for(request.browser),
+                login_session_surface_for(request.surface),
+                "127.0.0.1:6080",
+                "127.0.0.1:5900",
+            )
+            .await?;
+            Ok(InteractiveLoginResult {
+                completed: true,
+                detail: Some("interactive login session completed".to_string()),
+            })
+        }
     }
 }
 

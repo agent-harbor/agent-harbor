@@ -1,6 +1,11 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
+// Same rationale as `e2e.rs`: this file uses `Broker`/`Shim`/`BrokerContext`
+// + `ah-fs-snapshots-daemon::client`, all of which are unix-only under the
+// `lib.rs` gate.
+#![cfg(unix)]
+
 //! Sudo-Broker M7: broker daemon-routing end-to-end.
 //!
 //! Proves the broker, when a privileged `ah-fs-snapshots-daemon` is reachable

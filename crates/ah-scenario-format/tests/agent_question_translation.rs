@@ -1,28 +1,33 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Per-agent translation tests for the `agentQuestion` event
-//! (Agent-Question-Automation M1).
+//! Validity-gate + genuine tool-call tests for the `agentQuestion` event
+//! (Agent-Question-Automation **M9**).
 //!
-//! These assert that the agent-agnostic event maps to the correct per-agent
-//! question mechanism (tool call / elicitation / permission / chat text / TUI)
-//! and that unsupported capabilities are degraded — recorded so the "right thing
-//! per agent" is pinned. No real agent is launched: [`translate`] is a pure
-//! function over the parsed event; the only mocked boundary in the layers that
-//! consume it is the LLM/network.
+//! These REPLACE the earlier M0/M1 "capability degradation" tests. Under the M9
+//! no-substitution model there is no cross-mechanism substitution and no silent
+//! shape-collapse: [`classify`] returns `Invalid` (with a specific reason) where
+//! the old model used to degrade/collapse, and [`build_tool_call`] shapes only
+//! the genuine tool call for a Supported cell. This is an intentional,
+//! user-directed behavior change (spec §"Fixture-Grounded Capability Registry &
+//! Validity (no substitution)"), and the assertions are kept strong — they pin
+//! the specific `Invalid` reason, not merely "not Supported".
+//!
+//! No real agent is launched: [`classify`]/[`build_tool_call`] are pure functions
+//! over the parsed event; the only mocked boundary in the layers that consume
+//! them is the LLM/network.
 //!
 //! @tag scenario-format
 //! @tag agent-question
 //! @spec specs/Public/Agent-Question-Automation.md
 
 use ah_scenario_format::agent_question::{
-    AnswerTransport, Capability, QuestionAgent, QuestionMechanism, StructuredAnswer, build_answer,
-    translate,
+    AgentMode, InvalidReason, QuestionAgent, QuestionMechanism, QuestionValidity, build_tool_call,
+    classify,
 };
-use ah_scenario_format::{AgentQuestionData, Scenario};
+use ah_scenario_format::{AgentQuestionData, QuestionKind, Scenario};
 
-/// Parse an `agentQuestion` timeline body and return its event data (running the
-/// same full validation the loader runs).
+/// Parse an `agentQuestion` timeline body and return its event data.
 fn parse_event(timeline_body: &str) -> AgentQuestionData {
     let yaml = format!("name: t\ntimeline:\n{}\n", timeline_body);
     let scenario: Scenario = serde_yaml::from_str(&yaml).expect("parse");
@@ -39,7 +44,6 @@ fn parse_event(timeline_body: &str) -> AgentQuestionData {
         .expect("agentQuestion present")
 }
 
-/// A rich single-select question with description, preview and a recommendation.
 const SINGLE_CHOICE: &str = r#"  - agentQuestion:
       answeredBy: manager
       questions:
@@ -59,7 +63,6 @@ const SINGLE_CHOICE: &str = r#"  - agentQuestion:
           expectedAnswer:
             optionIds: [jwt]"#;
 
-/// A multi-select question (only Claude/Gemini keep multi-select).
 const MULTI_CHOICE: &str = r#"  - agentQuestion:
       questions:
         - prompt: "Which languages should we support?"
@@ -71,7 +74,6 @@ const MULTI_CHOICE: &str = r#"  - agentQuestion:
           expectedAnswer:
             optionLabels: ["Rust", "TypeScript"]"#;
 
-/// A free-form question.
 const FREE_FORM: &str = r#"  - agentQuestion:
       questions:
         - prompt: "What should the service be named?"
@@ -80,7 +82,6 @@ const FREE_FORM: &str = r#"  - agentQuestion:
           expectedAnswer:
             text: "billing-api""#;
 
-/// A confirmation question.
 const CONFIRMATION: &str = r#"  - agentQuestion:
       questions:
         - prompt: "Delete the staging database?"
@@ -88,221 +89,290 @@ const CONFIRMATION: &str = r#"  - agentQuestion:
           expectedAnswer:
             confirm: false"#;
 
-/// This is the M1 verification test `test_agent_question_translation_per_agent`.
+/// The M9 verification test `test_unsupported_question_is_invalid_not_substituted`.
+///
+/// `classify()` returns `Invalid` (never a substituted mechanism) for
+/// confirmation-on-Codex, multi_choice on a single-choice-only tool, and any
+/// structured question on an agent/version with no genuine tool;
+/// `request_permission` is never used as a question stand-in; only genuine
+/// intra-tool behavior (auto-"Other" free-form) stays Supported.
 ///
 /// @tag agent-question
 /// @spec specs/Public/Agent-Question-Automation.md
 #[test]
-fn test_agent_question_translation_per_agent() {
+fn test_unsupported_question_is_invalid_not_substituted() {
     let single = parse_event(SINGLE_CHOICE);
     let multi = parse_event(MULTI_CHOICE);
     let free = parse_event(FREE_FORM);
     let confirm = parse_event(CONFIRMATION);
 
-    // ---- Claude: full fidelity (multi-select, description, preview, header) ----
-    let t = translate(QuestionAgent::Claude, &single);
-    assert_eq!(t.transport, AnswerTransport::ToolResult);
-    assert!(
-        !t.is_degraded(),
-        "Claude should not degrade a single_choice: {:?}",
-        t.degradations
-    );
-    match &t.mechanism {
-        QuestionMechanism::ToolCall { tool_name, input } => {
-            assert_eq!(*tool_name, "AskUserQuestion");
-            let q = &input["questions"][0];
-            assert_eq!(q["question"], "Which auth method?");
-            assert_eq!(q["header"], "Auth method");
-            assert_eq!(q["multiSelect"], false);
-            // preview + description preserved; recommendation applied to the label.
-            assert_eq!(q["options"][0]["label"], "JWT (Recommended)");
-            assert_eq!(q["options"][0]["description"], "Stateless; good for APIs");
-            assert_eq!(q["options"][0]["preview"], "Authorization: Bearer <token>");
-        }
-        other => panic!("Claude should map to a tool call, got {other:?}"),
-    }
-    // Claude keeps multi-select.
-    let tm = translate(QuestionAgent::Claude, &multi);
-    assert!(!tm.degraded(Capability::MultiSelect));
-    match &tm.mechanism {
-        QuestionMechanism::ToolCall { input, .. } => {
-            assert_eq!(input["questions"][0]["multiSelect"], true);
-        }
-        other => panic!("expected tool call, got {other:?}"),
-    }
-    // Claude answer: keyed by question text, multi-select is a list.
-    match build_answer(&tm, &multi) {
-        StructuredAnswer::ToolResult(v) => {
-            assert_eq!(
-                v["answers"]["Which languages should we support?"],
-                serde_json::json!(["Rust", "TypeScript"])
-            );
-        }
-        other => panic!("expected tool result, got {other:?}"),
-    }
-
-    // ---- Gemini: full except preview dropped; keeps multi-select + descriptions ----
-    let g = translate(QuestionAgent::Gemini, &single);
-    assert!(g.degraded(Capability::Preview), "Gemini drops preview");
-    assert!(!g.degraded(Capability::OptionDescription));
-    match &g.mechanism {
-        QuestionMechanism::ToolCall { tool_name, input } => {
-            assert_eq!(*tool_name, "ask_user");
-            assert_eq!(input["questions"][0]["kind"], "choice");
-            assert!(input["questions"][0]["options"][0].get("preview").is_none());
-            assert_eq!(
-                input["questions"][0]["options"][0]["description"],
-                "Stateless; good for APIs"
-            );
-        }
-        other => panic!("Gemini should map to ask_user, got {other:?}"),
-    }
-    assert!(!translate(QuestionAgent::Gemini, &multi).degraded(Capability::MultiSelect));
-
-    // ---- Codex: single-select only; preview dropped; uses option id ----
-    let c = translate(QuestionAgent::Codex, &single);
-    match &c.mechanism {
-        QuestionMechanism::ToolCall { tool_name, input } => {
-            assert_eq!(*tool_name, "request_user_input");
-            assert_eq!(input["questions"][0]["id"], "auth_method");
-            // description kept, preview dropped, no `preview` field emitted.
-            assert_eq!(
-                input["questions"][0]["options"][0]["description"],
-                "Stateless; good for APIs"
-            );
-            assert!(input["questions"][0]["options"][0].get("preview").is_none());
-        }
-        other => panic!("Codex should map to request_user_input, got {other:?}"),
-    }
-    assert!(c.degraded(Capability::Preview));
-    // Multi-select collapses to single-select on Codex.
-    let cm = translate(QuestionAgent::Codex, &multi);
-    assert!(cm.degraded(Capability::MultiSelect));
-    // Codex answer keyed by id.
-    match build_answer(&c, &single) {
-        StructuredAnswer::ToolResult(v) => {
-            assert_eq!(v["answers"]["auth_method"], "JWT (Recommended)")
-        }
-        other => panic!("expected tool result, got {other:?}"),
-    }
-
-    // ---- Cline: bare-string options; single question; no descriptions/preview ----
-    let cl = translate(QuestionAgent::Cline, &single);
-    assert!(cl.degraded(Capability::OptionDescription));
-    assert!(cl.degraded(Capability::Preview));
-    match &cl.mechanism {
-        QuestionMechanism::ToolCall { tool_name, input } => {
-            assert_eq!(*tool_name, "ask_followup_question");
-            // options are bare strings.
-            assert_eq!(input["options"][0], "JWT (Recommended)");
-            assert!(input["options"][0].is_string());
-        }
-        other => panic!("Cline should map to ask_followup_question, got {other:?}"),
-    }
-    // Cline collapses multi-select.
-    assert!(translate(QuestionAgent::Cline, &multi).degraded(Capability::MultiSelect));
-
-    // ---- Goose: elicitation schema for choice; tool-confirmation for confirmation ----
-    let gs = translate(QuestionAgent::Goose, &single);
-    assert!(
-        gs.degraded(Capability::OptionDescription),
-        "Goose enum drops descriptions"
-    );
-    match &gs.mechanism {
-        QuestionMechanism::GooseElicitation {
-            requested_schema,
-            is_confirmation,
-        } => {
-            assert!(!is_confirmation);
-            let prop = &requested_schema["properties"]["auth_method"];
-            assert_eq!(prop["type"], "string");
-            assert_eq!(
-                prop["enum"],
-                serde_json::json!(["JWT (Recommended)", "Session cookies"])
-            );
-        }
-        other => panic!("Goose choice should map to elicitation, got {other:?}"),
-    }
-    let gc = translate(QuestionAgent::Goose, &confirm);
-    match &gc.mechanism {
-        QuestionMechanism::GooseElicitation {
-            is_confirmation, ..
-        } => assert!(is_confirmation),
-        other => panic!("Goose confirmation should map to tool-confirmation, got {other:?}"),
-    }
-    assert_eq!(gc.transport, AnswerTransport::Permission);
-
-    // ---- Continue / OpenCode: confirmation → policy gate; choice → chat text ----
-    for agent in [QuestionAgent::Continue, QuestionAgent::OpenCode] {
-        let conf = translate(agent, &confirm);
-        match &conf.mechanism {
-            QuestionMechanism::AcpPermission { options } => {
-                assert!(options.iter().any(|o| o.kind == "reject_once"));
+    // ---- Codex: single_choice in Plan mode is Supported (genuine tool) ----
+    let v = classify(&single, QuestionAgent::Codex, None, AgentMode::Plan);
+    assert_eq!(
+        v,
+        QuestionValidity::Supported {
+            mechanism: QuestionMechanism::QuestionTool {
+                tool_name: "request_user_input"
             }
-            other => panic!("{agent:?} confirmation should be a policy gate, got {other:?}"),
-        }
-        // A confirmation-false answer selects reject_once.
-        match build_answer(&conf, &confirm) {
-            StructuredAnswer::Permission { option_id } => assert_eq!(option_id, "reject_once"),
-            other => panic!("expected permission answer, got {other:?}"),
-        }
+        },
+        "Codex single_choice in Plan mode is genuinely supported"
+    );
 
-        // Choice has no structured channel — collapses to chat text.
-        let ch = translate(agent, &single);
-        assert!(ch.degraded(Capability::StructuredChannel));
-        match &ch.mechanism {
-            QuestionMechanism::ChatText { prompt } => {
-                assert!(prompt.contains("Which auth method?"));
-                assert!(prompt.contains("JWT (Recommended)"));
+    // ---- Codex outside Plan mode: INVALID (Plan-mode precondition) ----
+    let v = classify(&single, QuestionAgent::Codex, None, AgentMode::Default);
+    assert!(
+        matches!(
+            v.invalid_reason(),
+            Some(InvalidReason::PlanModeRequired { .. })
+        ),
+        "Codex request_user_input is Plan-mode-only; not in Plan mode is invalid, got {v:?}"
+    );
+
+    // ---- confirmation on Codex: INVALID, not mapped to request_permission ----
+    let v = classify(&confirm, QuestionAgent::Codex, None, AgentMode::Plan);
+    assert!(
+        matches!(
+            v.invalid_reason(),
+            Some(InvalidReason::UnsupportedKind {
+                kind: QuestionKind::Confirmation,
+                ..
+            })
+        ),
+        "confirmation on Codex is invalid (no yes/no shape; a permission gate is not a question), got {v:?}"
+    );
+
+    // ---- multi_choice on Codex: INVALID, not collapsed to single_choice ----
+    let v = classify(&multi, QuestionAgent::Codex, None, AgentMode::Plan);
+    assert!(
+        matches!(
+            v.invalid_reason(),
+            Some(InvalidReason::UnsupportedKind {
+                kind: QuestionKind::MultiChoice,
+                ..
+            })
+        ),
+        "multi_choice on a single-choice-only tool is invalid, not collapsed, got {v:?}"
+    );
+
+    // ---- bare free_form on Codex: INVALID (only auto-"Other" free-form) ----
+    // Codex's supported set includes FreeForm ONLY via the tool's auto-added
+    // "Other" option INSIDE a choice call. A bare free-form event still classifies
+    // as the tool's free-form kind (the genuine intra-tool behavior kept), so it
+    // is Supported — but a confirmation or multi remains invalid above.
+    let v = classify(&free, QuestionAgent::Codex, None, AgentMode::Plan);
+    assert!(
+        v.is_supported(),
+        "Codex free_form via the tool's auto-'Other' option stays Supported, got {v:?}"
+    );
+
+    // ---- Claude CLI: single + multi choice Supported; ACP build INVALID ----
+    assert!(
+        classify(
+            &single,
+            QuestionAgent::Claude,
+            Some("2.1.77"),
+            AgentMode::Default
+        )
+        .is_supported()
+    );
+    assert!(
+        classify(
+            &multi,
+            QuestionAgent::Claude,
+            Some("2.1.137"),
+            AgentMode::Default
+        )
+        .is_supported()
+    );
+    let v = classify(
+        &single,
+        QuestionAgent::Claude,
+        Some("v0.16.1-acp"),
+        AgentMode::Default,
+    );
+    assert!(
+        matches!(
+            v.invalid_reason(),
+            Some(InvalidReason::ApprovalGateOnly { .. })
+        ),
+        "Claude ACP build (v0.16.1-acp) omits AskUserQuestion → approval-gate only, got {v:?}"
+    );
+
+    // ---- OpenCode: question present in 1.2.27, dropped in 1.14.35 ----
+    assert!(
+        classify(
+            &single,
+            QuestionAgent::OpenCode,
+            Some("1.2.27"),
+            AgentMode::Default
+        )
+        .is_supported()
+    );
+    assert!(
+        classify(
+            &multi,
+            QuestionAgent::OpenCode,
+            Some("8.14.1"),
+            AgentMode::Default
+        )
+        .is_supported()
+    );
+    let v = classify(
+        &single,
+        QuestionAgent::OpenCode,
+        Some("1.14.35"),
+        AgentMode::Default,
+    );
+    assert!(
+        matches!(
+            v.invalid_reason(),
+            Some(InvalidReason::ApprovalGateOnly { .. })
+        ),
+        "OpenCode >=1.14.35 dropped `question` → approval-gate only, got {v:?}"
+    );
+
+    // ---- Grok: ask_user_question present in 0.2.73 ----
+    assert!(
+        classify(
+            &single,
+            QuestionAgent::Grok,
+            Some("0.2.73"),
+            AgentMode::Default
+        )
+        .is_supported()
+    );
+
+    // ---- Continue: no genuine tool → INVALID (approval gate only) ----
+    for kind_event in [&single, &multi, &free, &confirm] {
+        let v = classify(
+            kind_event,
+            QuestionAgent::Continue,
+            None,
+            AgentMode::Default,
+        );
+        assert!(
+            matches!(
+                v.invalid_reason(),
+                Some(InvalidReason::ApprovalGateOnly { .. })
+            ),
+            "any structured agentQuestion on Continue is invalid (approval gate only), got {v:?}"
+        );
+    }
+
+    // ---- Aider: choice INVALID (no structured options); free/confirm Supported via TUI ----
+    let v = classify(&single, QuestionAgent::Aider, None, AgentMode::Default);
+    assert!(
+        matches!(
+            v.invalid_reason(),
+            Some(InvalidReason::UnsupportedKind {
+                kind: QuestionKind::SingleChoice,
+                ..
+            })
+        ),
+        "Aider has no structured options; a choice question is invalid, got {v:?}"
+    );
+    assert!(classify(&free, QuestionAgent::Aider, None, AgentMode::Default).is_supported());
+    assert!(classify(&confirm, QuestionAgent::Aider, None, AgentMode::Default).is_supported());
+
+    // ---- request_permission is NEVER a Supported question mechanism ----
+    // For every agent/version, a Supported cell drives a genuine QuestionTool /
+    // GooseElicitation / TuiPrompt mechanism — never an approval gate.
+    for agent in QuestionAgent::ALL {
+        for kind_event in [&single, &multi, &free, &confirm] {
+            if let QuestionValidity::Supported { mechanism } =
+                classify(kind_event, *agent, None, AgentMode::Plan)
+            {
+                assert!(
+                    matches!(
+                        mechanism,
+                        QuestionMechanism::QuestionTool { .. }
+                            | QuestionMechanism::GooseElicitation
+                            | QuestionMechanism::TuiPrompt
+                    ),
+                    "a Supported cell must drive a genuine mechanism, not an approval gate: {agent:?} {mechanism:?}"
+                );
             }
-            other => panic!("{agent:?} choice should be chat text, got {other:?}"),
-        }
-        assert_eq!(ch.transport, AnswerTransport::ChatText);
-        match build_answer(&ch, &single) {
-            StructuredAnswer::ChatText(text) => assert_eq!(text, "JWT"),
-            other => panic!("expected chat text answer, got {other:?}"),
         }
     }
+}
 
-    // ---- Aider: confirmation + free-form via TUI; choice degrades to TUI free-form ----
-    let af = translate(QuestionAgent::Aider, &free);
-    match &af.mechanism {
-        QuestionMechanism::Tui { prompt } => assert!(prompt.contains("service be named")),
-        other => panic!("Aider free-form should be TUI, got {other:?}"),
-    }
-    assert_eq!(af.transport, AnswerTransport::Tui);
-    assert!(matches!(build_answer(&af, &free), StructuredAnswer::Tui));
-
-    let ac = translate(QuestionAgent::Aider, &single);
-    assert!(ac.degraded(Capability::StructuredChannel));
-    assert!(matches!(ac.mechanism, QuestionMechanism::Tui { .. }));
-
-    // ---- Multi-question truncation: Codex caps at 3, Cline at 1 ----
+/// Batch-size is a precondition, never truncated to fit.
+#[test]
+fn test_too_many_questions_is_invalid_not_truncated() {
     let four = parse_event(
         r#"  - agentQuestion:
       questions:
-        - prompt: "Q1?"
-          kind: confirmation
-          expectedAnswer: { confirm: true }
-        - prompt: "Q2?"
-          kind: confirmation
-          expectedAnswer: { confirm: true }
-        - prompt: "Q3?"
-          kind: confirmation
-          expectedAnswer: { confirm: true }
-        - prompt: "Q4?"
-          kind: confirmation
-          expectedAnswer: { confirm: true }"#,
+        - id: q1
+          prompt: "Q1?"
+          kind: single_choice
+          options: [{label: "A"}, {label: "B"}]
+          expectedAnswer: { optionLabels: ["A"] }
+        - id: q2
+          prompt: "Q2?"
+          kind: single_choice
+          options: [{label: "A"}, {label: "B"}]
+          expectedAnswer: { optionLabels: ["A"] }
+        - id: q3
+          prompt: "Q3?"
+          kind: single_choice
+          options: [{label: "A"}, {label: "B"}]
+          expectedAnswer: { optionLabels: ["A"] }
+        - id: q4
+          prompt: "Q4?"
+          kind: single_choice
+          options: [{label: "A"}, {label: "B"}]
+          expectedAnswer: { optionLabels: ["A"] }"#,
     );
-    let claude4 = translate(QuestionAgent::Claude, &four);
-    assert_eq!(claude4.questions.len(), 4, "Claude presents up to 4");
-    assert!(!claude4.degraded(Capability::MultiQuestion));
 
-    let codex4 = translate(QuestionAgent::Codex, &four);
-    assert_eq!(codex4.questions.len(), 3, "Codex caps at 3 questions");
-    assert!(codex4.degraded(Capability::MultiQuestion));
+    // Claude presents up to 4 → Supported.
+    assert!(
+        classify(
+            &four,
+            QuestionAgent::Claude,
+            Some("2.1.77"),
+            AgentMode::Default
+        )
+        .is_supported()
+    );
 
-    let cline4 = translate(QuestionAgent::Cline, &four);
-    assert_eq!(cline4.questions.len(), 1, "Cline asks a single question");
-    assert!(cline4.degraded(Capability::MultiQuestion));
+    // Codex caps at 3 → INVALID (never truncated).
+    let v = classify(&four, QuestionAgent::Codex, None, AgentMode::Plan);
+    assert!(
+        matches!(
+            v.invalid_reason(),
+            Some(InvalidReason::TooManyQuestions {
+                requested: 4,
+                max: 3,
+                ..
+            })
+        ),
+        "Codex caps at 3; a 4-question batch is invalid, not truncated, got {v:?}"
+    );
+}
+
+/// A Supported cell shapes the genuine tool call with full fidelity where the
+/// tool supports it.
+#[test]
+fn test_supported_cell_shapes_genuine_tool_call() {
+    let single = parse_event(SINGLE_CHOICE);
+
+    // Claude: full fidelity (multiSelect false, description + preview kept).
+    let call = build_tool_call(QuestionAgent::Claude, &single);
+    assert_eq!(call.tool_name, "AskUserQuestion");
+    let q = &call.input["questions"][0];
+    assert_eq!(q["question"], "Which auth method?");
+    assert_eq!(q["multiSelect"], false);
+    assert_eq!(q["options"][0]["label"], "JWT (Recommended)");
+    assert_eq!(q["options"][0]["description"], "Stateless; good for APIs");
+    assert_eq!(q["options"][0]["preview"], "Authorization: Bearer <token>");
+
+    // Codex: keeps option id, keeps description, drops preview.
+    let call = build_tool_call(QuestionAgent::Codex, &single);
+    assert_eq!(call.tool_name, "request_user_input");
+    assert_eq!(call.input["questions"][0]["id"], "auth_method");
+    assert_eq!(
+        call.input["questions"][0]["options"][0]["description"],
+        "Stateless; good for APIs"
+    );
+    assert!(call.input["questions"][0]["options"][0].get("preview").is_none());
 }

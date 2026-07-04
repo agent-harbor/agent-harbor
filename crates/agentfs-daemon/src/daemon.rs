@@ -2275,13 +2275,22 @@ impl AgentFsDaemon {
         name: Option<String>,
         session_id: &str,
     ) -> Result<BranchCreateOutcome, String> {
+        self.handle_branch_create_blank_with_policy(name, None, session_id)
+    }
+
+    pub fn handle_branch_create_blank_with_policy(
+        &mut self,
+        name: Option<String>,
+        path_policy: Option<agentfs_core::PathPolicyConfig>,
+        session_id: &str,
+    ) -> Result<BranchCreateOutcome, String> {
         let name_bytes = name.as_ref().map(|s| s.as_bytes().to_vec());
 
         let branch_id = self
             .core
             .lock()
             .unwrap()
-            .branch_create_blank(name.as_deref())
+            .branch_create_blank_with_policy(name.as_deref(), path_policy)
             .map_err(|e| format!("branch_create_blank failed: {:?}", e))?;
 
         debug!(
@@ -4984,10 +4993,11 @@ pub fn handle_client_connection_with_options(
                                     });
 
                                 let result = if branch_req.from.is_empty() {
-                                    daemon
-                                        .lock()
-                                        .unwrap()
-                                        .handle_branch_create_blank(name, "unused-session")
+                                    daemon.lock().unwrap().handle_branch_create_blank_with_policy(
+                                        name,
+                                        path_policy,
+                                        "unused-session",
+                                    )
                                 } else {
                                     let snapshot_id =
                                         match parse_snapshot_id_bytes(&branch_req.from) {

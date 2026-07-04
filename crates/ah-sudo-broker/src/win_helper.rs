@@ -1,6 +1,13 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
+// This module wraps the Win32 ShellExecute / process / handle APIs, all of
+// which require `unsafe`. The crate as a whole denies `unsafe_code`; this
+// per-module allow keeps the discipline elsewhere while permitting the
+// small, well-commented FFI blocks below. Each `unsafe` block still carries
+// a SAFETY comment describing the invariant it relies on.
+#![allow(unsafe_code)]
+
 //! Per-session elevated helper, ConPTY stdio relay, and the session break-in
 //! launch-mode decision for Windows.
 //!

@@ -17,6 +17,12 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use tracing::{debug, info};
 
+/// Default wall-clock budget for a deployed daemon to emit its ready line.
+///
+/// Full-suite runs can put loopback SSH startup under enough load that the old
+/// 20s budget expired before a healthy daemon wrote `daemon.ready`.
+pub const DEFAULT_READY_TIMEOUT: Duration = Duration::from_secs(60);
+
 /// A launched remote daemon: its PID and the remote socket paths parsed from
 /// the ready line.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -106,15 +112,7 @@ pub async fn launch_daemon(
 
     let daemon_cmd = build_daemon_command(opts);
 
-    // Detach: nohup + background, redirect stdout (ready line) and stderr (log),
-    // print the PID. `setsid` fully detaches from the SSH session's controlling
-    // terminal so the daemon survives the launch command returning.
-    let launch = format!(
-        "setsid nohup {cmd} > {ready} 2> {log} < /dev/null & echo $!",
-        cmd = daemon_cmd,
-        ready = shell_quote(&ready_file),
-        log = shell_quote(&log_file),
-    );
+    let launch = build_launch_command(&daemon_cmd, &ready_file, &log_file);
 
     debug!(launch = %launch, "launching remote daemon detached");
     let out = executor.exec(&launch, Duration::from_secs(30)).await?;
@@ -163,8 +161,10 @@ pub async fn launch_daemon(
                 .map(|o| o.stdout)
                 .unwrap_or_default();
             return Err(ah_remote_exec::RemoteExecError::Other(anyhow::anyhow!(
-                "timed out waiting for remote daemon ready line (pid {}); daemon log:\n{}",
+                "timed out waiting for remote daemon ready line (pid {}; ready file {}; log file {}); daemon log:\n{}",
                 pid,
+                ready_file,
+                log_file,
                 log.trim()
             )));
         }
@@ -211,6 +211,20 @@ fn build_daemon_command(opts: &LaunchOptions) -> String {
     daemon_cmd
 }
 
+/// Build the remote shell wrapper that starts the daemon detached and prints
+/// the background PID. `setsid` is used where available, but macOS and other
+/// minimal remotes may not provide it.
+fn build_launch_command(daemon_cmd: &str, ready_file: &str, log_file: &str) -> String {
+    let ready = shell_quote(ready_file);
+    let log = shell_quote(log_file);
+    format!(
+        "if command -v setsid >/dev/null 2>&1; then \
+         setsid nohup {cmd} > {ready} 2> {log} < /dev/null & echo $!; \
+         else nohup {cmd} > {ready} 2> {log} < /dev/null & echo $!; fi",
+        cmd = daemon_cmd,
+    )
+}
+
 /// Minimal single-quote shell escaping for paths embedded in remote commands.
 fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', r"'\''"))
@@ -237,6 +251,19 @@ mod tests {
         assert!(parse_ready_line("some other log line").is_none());
     }
 
+    /// Keep the default startup budget above the full-suite loopback SSH latency
+    /// observed under load.
+    ///
+    /// @tag ah-remote-session ssh-remote-sessions launch timeout
+    /// @spec specs/Public/SSH-Remote-Sessions.md
+    #[test]
+    fn default_ready_timeout_allows_full_suite_startup_slack() {
+        assert!(
+            DEFAULT_READY_TIMEOUT >= Duration::from_secs(60),
+            "default remote daemon ready timeout regressed: {DEFAULT_READY_TIMEOUT:?}"
+        );
+    }
+
     fn opts_with_shim(shim: Option<&str>) -> LaunchOptions {
         LaunchOptions {
             remote_binary: "/scratch/ah-remote-session-daemon".into(),
@@ -248,7 +275,7 @@ mod tests {
             mode: "agentfs".into(),
             workdir: None,
             command_exec_nonce: None,
-            ready_timeout: Duration::from_secs(20),
+            ready_timeout: DEFAULT_READY_TIMEOUT,
         }
     }
 
@@ -333,6 +360,35 @@ mod tests {
         assert!(
             !cmd.contains("--fs-shim-path"),
             "in-place default deploys no shim; got: {cmd}"
+        );
+    }
+
+    /// Remote launches must not require Linux-only `setsid` on macOS remotes.
+    ///
+    /// @tag ah-remote-session ssh-remote-sessions launch portable-detach
+    /// @spec specs/Public/SSH-Remote-Sessions.md
+    #[test]
+    fn launch_command_falls_back_when_setsid_is_missing() {
+        let launch = build_launch_command(
+            "'/scratch/ah-remote-session-daemon' '/scratch/fs.sock'",
+            "/scratch/daemon.ready",
+            "/scratch/daemon.log",
+        );
+        assert!(
+            launch.contains("command -v setsid >/dev/null 2>&1"),
+            "launch wrapper must probe setsid availability; got: {launch}"
+        );
+        assert!(
+            launch.contains("then setsid nohup '/scratch/ah-remote-session-daemon'"),
+            "setsid branch should preserve Linux detach behavior; got: {launch}"
+        );
+        assert!(
+            launch.contains("else nohup '/scratch/ah-remote-session-daemon'"),
+            "fallback branch should work on remotes without setsid; got: {launch}"
+        );
+        assert!(
+            launch.contains("& echo $!"),
+            "each launch branch must print the background daemon PID; got: {launch}"
         );
     }
 }

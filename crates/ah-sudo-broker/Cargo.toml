@@ -26,6 +26,11 @@ chrono = { workspace = true }
 clap = { workspace = true }
 dirs = { workspace = true }
 ethereum_ssz = { workspace = true }
+# Cross-platform OS-randomness (Linux `getrandom(2)`, macOS/BSD `getentropy(2)`,
+# Windows `BCryptGenRandom`). Replaces the earlier hand-written `libc::getrandom`
+# / `libc::getentropy` branches, which had no Windows path and cfg-gated wrong
+# (matched Windows via `not(target_os = "linux")`).
+getrandom = "0.3"
 globset = "0.4"
 libc = { workspace = true }
 nix = { workspace = true, features = [
@@ -49,6 +54,10 @@ tokio = { workspace = true }
 
 # Windows support (M8). Only pulled in on Windows targets so Linux/macOS builds
 # stay free of Windows deps. Versions/features mirror `ah-sandbox-windows`.
+#
+# `Win32_System_Registry` is a windows-sys prerequisite for the Shell
+# elevation path (`SHELLEXECUTEINFOW` / `ShellExecuteExW` live under the Shell
+# module but their generated binding-file gates on the Registry feature).
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.60", features = [
   "Win32_Foundation",
@@ -59,6 +68,7 @@ windows-sys = { version = "0.60", features = [
   "Win32_System_IO",
   "Win32_System_Pipes",
   "Win32_System_RemoteDesktop",
+  "Win32_System_Registry",
   "Win32_System_Threading",
   "Win32_UI_Shell",
   "Win32_UI_WindowsAndMessaging",
