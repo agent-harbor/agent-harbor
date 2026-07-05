@@ -1354,6 +1354,10 @@ pub struct GcStartingPointsArgs {
 #[derive(Debug, Clone, Args)]
 pub struct GcZfsSnapshotsArgs {
     /// Actually destroy matching resources. Without this flag the command is a dry run.
+    ///
+    /// Destructive mode still honors `--min-age-hours`; resources that are too
+    /// recent or have missing/unparseable creation times are reported as
+    /// protected instead of being destroyed.
     #[arg(long)]
     pub apply: bool,
 
@@ -1361,9 +1365,20 @@ pub struct GcZfsSnapshotsArgs {
     ///
     /// These may be legitimate time-travel snapshots when recorded in the AH
     /// database, so the default sweep only includes temporary workspace
-    /// snapshots (`ah_snapshot_*`) plus AH clone datasets.
+    /// snapshots (`ah_snapshot_*`) plus temporary AH clone datasets.
     #[arg(long)]
     pub include_session_snapshots: bool,
+
+    /// Also include persistent `-ah_branch_` ZFS clone datasets.
+    ///
+    /// Branch clone datasets may be reused by later AH branch operations, so
+    /// they are excluded from the default temporary-resource sweep.
+    #[arg(long)]
+    pub include_branch_clones: bool,
+
+    /// Only destroy resources at least this many hours old. Use 0 for immediate cleanup.
+    #[arg(long, default_value_t = DEFAULT_ZFS_GC_MIN_AGE_HOURS)]
+    pub min_age_hours: u32,
 
     /// Restrict matching resources to this ZFS dataset prefix. Repeatable.
     #[arg(long = "dataset-prefix")]
@@ -1448,6 +1463,7 @@ impl GcStartingPointsArgs {
 // ---------------------------------------------------------------------------
 
 const AH_ZFS_TEMP_MOUNT_ROOT: &str = "/tmp/ah-zfs-clones";
+const DEFAULT_ZFS_GC_MIN_AGE_HOURS: u32 = 24;
 
 trait ZfsGcCommandRunner {
     fn zfs_list(&self, resource_type: &str) -> Result<String>;
@@ -1547,7 +1563,15 @@ impl ZfsGcCommandRunner for SystemZfsGcCommandRunner {
     fn zfs_list(&self, resource_type: &str) -> Result<String> {
         let output = self
             .run_zfs_command(
-                &["list", "-H", "-t", resource_type, "-o", "name,used"],
+                &[
+                    "list",
+                    "-H",
+                    "-p",
+                    "-t",
+                    resource_type,
+                    "-o",
+                    "name,used,creation",
+                ],
                 ZfsCommandStdout::Piped,
             )
             .map_err(|err| {
@@ -1573,7 +1597,15 @@ pub struct ZfsGcResource {
     pub kind: ZfsGcResourceKind,
     pub name: String,
     pub used: Option<String>,
+    pub creation: Option<String>,
+    pub creation_epoch: Option<i64>,
     pub reason: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ZfsGcProtectedResource {
+    pub resource: ZfsGcResource,
+    pub protection: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -1587,8 +1619,11 @@ pub struct ZfsGcError {
 pub struct ZfsGcReport {
     pub dry_run: bool,
     pub include_session_snapshots: bool,
+    pub include_branch_clones: bool,
+    pub min_age_hours: u32,
     pub dataset_prefixes: Vec<String>,
     pub candidates: Vec<ZfsGcResource>,
+    pub protected: Vec<ZfsGcProtectedResource>,
     pub destroyed: Vec<ZfsGcResource>,
     pub errors: Vec<ZfsGcError>,
 }
@@ -1610,11 +1645,18 @@ fn run_zfs_snapshot_gc(
     args: &GcZfsSnapshotsArgs,
     runner: &dyn ZfsGcCommandRunner,
 ) -> Result<ZfsGcReport> {
+    let resources = collect_zfs_gc_candidates(args, runner)?;
+    let (candidates, protected) =
+        partition_zfs_gc_resources_by_age(resources, args.min_age_hours, chrono::Utc::now())?;
+
     let mut report = ZfsGcReport {
         dry_run: !args.apply,
         include_session_snapshots: args.include_session_snapshots,
+        include_branch_clones: args.include_branch_clones,
+        min_age_hours: args.min_age_hours,
         dataset_prefixes: args.dataset_prefixes.clone(),
-        candidates: collect_zfs_gc_candidates(args, runner)?,
+        candidates,
+        protected,
         destroyed: Vec::new(),
         errors: Vec::new(),
     };
@@ -1665,34 +1707,92 @@ fn run_zfs_snapshot_gc(
     Ok(report)
 }
 
+fn partition_zfs_gc_resources_by_age(
+    resources: Vec<ZfsGcResource>,
+    min_age_hours: u32,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<(Vec<ZfsGcResource>, Vec<ZfsGcProtectedResource>)> {
+    if min_age_hours == 0 {
+        return Ok((resources, Vec::new()));
+    }
+
+    let cutoff = now
+        .checked_sub_signed(chrono::Duration::hours(i64::from(min_age_hours)))
+        .with_context(|| format!("--min-age-hours {min_age_hours} is too large"))?;
+
+    let mut candidates = Vec::new();
+    let mut protected = Vec::new();
+
+    for resource in resources {
+        match zfs_resource_creation_time(&resource) {
+            Some(creation) if creation <= cutoff => candidates.push(resource),
+            Some(creation) => protected.push(ZfsGcProtectedResource {
+                resource,
+                protection: format!(
+                    "creation time {} is newer than --min-age-hours {}",
+                    creation.to_rfc3339(),
+                    min_age_hours
+                ),
+            }),
+            None => {
+                let protection = match resource.creation.as_deref() {
+                    Some(raw) => format!(
+                        "creation time {raw:?} is unparseable; use --min-age-hours 0 for explicit immediate cleanup"
+                    ),
+                    None => {
+                        "creation time is missing; use --min-age-hours 0 for explicit immediate cleanup"
+                            .to_string()
+                    }
+                };
+                protected.push(ZfsGcProtectedResource {
+                    resource,
+                    protection,
+                });
+            }
+        }
+    }
+
+    Ok((candidates, protected))
+}
+
+fn zfs_resource_creation_time(resource: &ZfsGcResource) -> Option<chrono::DateTime<chrono::Utc>> {
+    chrono::DateTime::<chrono::Utc>::from_timestamp(resource.creation_epoch?, 0)
+}
+
 fn collect_zfs_gc_candidates(
     args: &GcZfsSnapshotsArgs,
     runner: &dyn ZfsGcCommandRunner,
 ) -> Result<Vec<ZfsGcResource>> {
     let mut candidates = Vec::new();
 
-    for (name, used) in parse_zfs_list_output(&runner.zfs_list("filesystem")?) {
-        let Some(base_dataset) = zfs_clone_base_dataset(&name) else {
+    for entry in parse_zfs_list_output(&runner.zfs_list("filesystem")?) {
+        let Some((base_dataset, clone_kind)) = zfs_clone_base_dataset(&entry.name) else {
             continue;
         };
         if !matches_dataset_prefix(base_dataset, &args.dataset_prefixes) {
             continue;
         }
-        let reason = if name.contains("-ah_branch_") {
-            "AH branch clone dataset".to_string()
-        } else {
-            "AH temporary workspace clone dataset".to_string()
+        if clone_kind == ZfsCloneDatasetKind::Branch && !args.include_branch_clones {
+            continue;
+        }
+        let reason = match clone_kind {
+            ZfsCloneDatasetKind::TemporaryWorkspace => {
+                "AH temporary workspace clone dataset".to_string()
+            }
+            ZfsCloneDatasetKind::Branch => "AH branch clone dataset".to_string(),
         };
         candidates.push(ZfsGcResource {
             kind: ZfsGcResourceKind::Clone,
-            name,
-            used,
+            name: entry.name,
+            used: entry.used,
+            creation: entry.creation,
+            creation_epoch: entry.creation_epoch,
             reason,
         });
     }
 
-    for (name, used) in parse_zfs_list_output(&runner.zfs_list("snapshot")?) {
-        let Some((dataset, snapshot_name)) = name.split_once('@') else {
+    for entry in parse_zfs_list_output(&runner.zfs_list("snapshot")?) {
+        let Some((dataset, snapshot_name)) = entry.name.split_once('@') else {
             continue;
         };
         if !matches_dataset_prefix(dataset, &args.dataset_prefixes) {
@@ -1710,8 +1810,10 @@ fn collect_zfs_gc_candidates(
         if let Some(reason) = reason {
             candidates.push(ZfsGcResource {
                 kind: ZfsGcResourceKind::Snapshot,
-                name,
-                used,
+                name: entry.name,
+                used: entry.used,
+                creation: entry.creation,
+                creation_epoch: entry.creation_epoch,
                 reason,
             });
         }
@@ -1723,6 +1825,12 @@ fn collect_zfs_gc_candidates(
     Ok(candidates)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ZfsCloneDatasetKind {
+    TemporaryWorkspace,
+    Branch,
+}
+
 fn zfs_kind_sort_key(kind: ZfsGcResourceKind) -> u8 {
     match kind {
         ZfsGcResourceKind::Clone => 0,
@@ -1730,7 +1838,15 @@ fn zfs_kind_sort_key(kind: ZfsGcResourceKind) -> u8 {
     }
 }
 
-fn parse_zfs_list_output(output: &str) -> Vec<(String, Option<String>)> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ZfsListEntry {
+    name: String,
+    used: Option<String>,
+    creation: Option<String>,
+    creation_epoch: Option<i64>,
+}
+
+fn parse_zfs_list_output(output: &str) -> Vec<ZfsListEntry> {
     output
         .lines()
         .filter_map(|line| {
@@ -1740,15 +1856,25 @@ fn parse_zfs_list_output(output: &str) -> Vec<(String, Option<String>)> {
                 return None;
             }
             let used = fields.next().map(|value| value.trim().to_string());
-            Some((name.to_string(), used))
+            let creation = fields.next().map(|value| value.trim().to_string());
+            let creation_epoch = creation.as_deref().and_then(|value| value.parse::<i64>().ok());
+            Some(ZfsListEntry {
+                name: name.to_string(),
+                used,
+                creation,
+                creation_epoch,
+            })
         })
         .collect()
 }
 
-fn zfs_clone_base_dataset(name: &str) -> Option<&str> {
-    for marker in ["-ah_clone_", "-ah_branch_"] {
+fn zfs_clone_base_dataset(name: &str) -> Option<(&str, ZfsCloneDatasetKind)> {
+    for (marker, kind) in [
+        ("-ah_clone_", ZfsCloneDatasetKind::TemporaryWorkspace),
+        ("-ah_branch_", ZfsCloneDatasetKind::Branch),
+    ] {
         if let Some(index) = name.find(marker) {
-            return Some(&name[..index]);
+            return Some((&name[..index], kind));
         }
     }
     None
@@ -1788,11 +1914,19 @@ pub fn format_zfs_gc_text(report: &ZfsGcReport) -> String {
     if report.dry_run {
         out.push_str("ZFS Snapshot GC Dry Run\n");
         out.push_str("=======================\n");
-        out.push_str("(no changes were made; pass --apply to destroy candidates)\n\n");
+        out.push_str(
+            "(no changes were made; eligible candidates would be destroyed by --apply; \
+             protected resources would be skipped)\n\n",
+        );
     } else {
         out.push_str("ZFS Snapshot GC Report\n");
         out.push_str("======================\n\n");
     }
+
+    out.push_str(&format!(
+        "Minimum age for destruction: {} hour(s)\n\n",
+        report.min_age_hours
+    ));
 
     if !report.dataset_prefixes.is_empty() {
         out.push_str("Dataset prefixes:\n");
@@ -1802,23 +1936,28 @@ pub fn format_zfs_gc_text(report: &ZfsGcReport) -> String {
         out.push('\n');
     }
 
-    if report.candidates.is_empty() {
+    if report.candidates.is_empty() && report.protected.is_empty() {
         out.push_str("No AH-created ZFS temporary snapshots or clones matched.\n");
     } else {
-        out.push_str(&format!("Candidates: {}\n", report.candidates.len()));
+        out.push_str(&format!(
+            "Eligible candidates: {}\n",
+            report.candidates.len()
+        ));
         for candidate in &report.candidates {
-            let kind = match candidate.kind {
-                ZfsGcResourceKind::Clone => "clone",
-                ZfsGcResourceKind::Snapshot => "snapshot",
-            };
-            let used =
-                candidate.used.as_deref().map(|value| format!(" ({value})")).unwrap_or_default();
-            out.push_str(&format!(
-                "  - {kind}: {}{} — {}\n",
-                candidate.name, used, candidate.reason
-            ));
+            out.push_str(&format_zfs_gc_resource_line(candidate, None));
         }
         out.push('\n');
+
+        if !report.protected.is_empty() {
+            out.push_str(&format!("Protected/skipped: {}\n", report.protected.len()));
+            for protected in &report.protected {
+                out.push_str(&format_zfs_gc_resource_line(
+                    &protected.resource,
+                    Some(&protected.protection),
+                ));
+            }
+            out.push('\n');
+        }
     }
 
     if !report.destroyed.is_empty() {
@@ -1836,6 +1975,20 @@ pub fn format_zfs_gc_text(report: &ZfsGcReport) -> String {
              needed for time-travel.\n",
         );
     }
+    if !report.include_branch_clones {
+        out.push_str(
+            "Note: -ah_branch_ clone datasets are excluded by default; pass \
+             --include-branch-clones only after confirming persistent branch \
+             workspaces are disposable.\n",
+        );
+    }
+    if report.min_age_hours > 0 {
+        out.push_str(
+            "Note: resources newer than the configured minimum age, or with \
+             missing/unparseable creation times, are protected. Use \
+             --min-age-hours 0 only for explicit immediate cleanup.\n",
+        );
+    }
 
     if !report.errors.is_empty() {
         out.push('\n');
@@ -1849,6 +2002,25 @@ pub fn format_zfs_gc_text(report: &ZfsGcReport) -> String {
     }
 
     out
+}
+
+fn format_zfs_gc_resource_line(resource: &ZfsGcResource, protection: Option<&str>) -> String {
+    let kind = match resource.kind {
+        ZfsGcResourceKind::Clone => "clone",
+        ZfsGcResourceKind::Snapshot => "snapshot",
+    };
+    let used = resource.used.as_deref().map(|value| format!(" ({value})")).unwrap_or_default();
+    let creation = resource
+        .creation
+        .as_deref()
+        .map(|value| format!(" created={value}"))
+        .unwrap_or_default();
+    let protection = protection.map(|value| format!("; protected: {value}")).unwrap_or_default();
+
+    format!(
+        "  - {kind}: {}{}{} - {}{}\n",
+        resource.name, used, creation, resource.reason, protection
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -3062,7 +3234,7 @@ for arg in "$@"; do
 done
 printf '\n' >> "$AH_FAKE_ZFS_ARGV_LOG"
 if [ "$1" = "-n" ] && [ "$2" = "zfs" ] && [ "$3" = "list" ]; then
-  printf 'pool/work@ah_snapshot_sudo\t4K\n'
+  printf 'pool/work@ah_snapshot_sudo\t4K\t1\n'
   exit 0
 fi
 if [ "$1" = "-n" ] && [ "$2" = "zfs" ] && [ "$3" = "destroy" ]; then
@@ -3082,6 +3254,26 @@ exit 1
         make_executable(&zfs_path);
         make_executable(&sudo_path);
         std::fs::write(argv_log, "").expect("initialize argv log");
+    }
+
+    fn old_zfs_creation_epoch() -> i64 {
+        (chrono::Utc::now() - chrono::Duration::hours(i64::from(DEFAULT_ZFS_GC_MIN_AGE_HOURS) + 1))
+            .timestamp()
+    }
+
+    fn recent_zfs_creation_epoch() -> i64 {
+        (chrono::Utc::now() - chrono::Duration::hours(1)).timestamp()
+    }
+
+    fn default_zfs_gc_args(apply: bool) -> GcZfsSnapshotsArgs {
+        GcZfsSnapshotsArgs {
+            apply,
+            include_session_snapshots: false,
+            include_branch_clones: false,
+            min_age_hours: DEFAULT_ZFS_GC_MIN_AGE_HOURS,
+            dataset_prefixes: Vec::new(),
+            json: false,
+        }
     }
 
     #[cfg(unix)]
@@ -3104,15 +3296,17 @@ exit 1
             &format!("output={output:?}\nargv=\n{argv}"),
         );
 
-        assert_eq!(output, "pool/work@ah_snapshot_sudo\t4K\n");
+        assert_eq!(output, "pool/work@ah_snapshot_sudo\t4K\t1\n");
         assert!(
-            argv.lines().any(|line| line == "zfs\tlist\t-H\t-t\tsnapshot\t-o\tname,used"),
+            argv.lines()
+                .any(|line| line == "zfs\tlist\t-H\t-p\t-t\tsnapshot\t-o\tname,used,creation"),
             "direct zfs list should be attempted first; log={}",
             test_log_path.display()
         );
         assert!(
-            argv.lines()
-                .any(|line| line == "sudo\t-n\tzfs\tlist\t-H\t-t\tsnapshot\t-o\tname,used"),
+            argv.lines().any(|line| {
+                line == "sudo\t-n\tzfs\tlist\t-H\t-p\t-t\tsnapshot\t-o\tname,used,creation"
+            }),
             "sudo -n fallback should retry zfs list; log={}",
             test_log_path.display()
         );
@@ -3149,61 +3343,100 @@ exit 1
     }
 
     #[test]
-    fn zfs_gc_default_excludes_session_snapshots() {
-        let _log = test_log("default-excludes-session");
+    fn zfs_gc_default_excludes_session_snapshots_and_branch_clones() {
+        let _log = test_log("default-excludes-session-and-branch");
+        let old = old_zfs_creation_epoch();
         let runner = FakeZfsRunner::default()
             .with_list(
                 "filesystem",
-                "rpool/ds-ah_clone_ah_1\t128K\nrpool/ds-ah_branch_ah_2\t256K\nrpool/ds-normal\t512K\n",
+                &format!(
+                    "rpool/ds-ah_clone_ah_1\t128K\t{old}\n\
+                     rpool/ds-ah_branch_ah_2\t256K\t{old}\n\
+                     rpool/ds-normal\t512K\t{old}\n"
+                ),
             )
             .with_list(
                 "snapshot",
-                "rpool/ds@ah_snapshot_ah_1\t4K\nrpool/ds@ah_session_ah_2\t8K\nrpool/ds@manual\t16K\n",
+                &format!(
+                    "rpool/ds@ah_snapshot_ah_1\t4K\t{old}\n\
+                     rpool/ds@ah_session_ah_2\t8K\t{old}\n\
+                     rpool/ds@manual\t16K\t{old}\n"
+                ),
             );
-        let args = GcZfsSnapshotsArgs {
-            apply: false,
-            include_session_snapshots: false,
-            dataset_prefixes: Vec::new(),
-            json: false,
-        };
+        let args = default_zfs_gc_args(false);
 
         let report = run_zfs_snapshot_gc(&args, &runner).expect("gc report");
         let names: Vec<&str> = report.candidates.iter().map(|c| c.name.as_str()).collect();
 
         assert_eq!(
             names,
-            vec![
-                "rpool/ds-ah_branch_ah_2",
-                "rpool/ds-ah_clone_ah_1",
-                "rpool/ds@ah_snapshot_ah_1",
-            ]
+            vec!["rpool/ds-ah_clone_ah_1", "rpool/ds@ah_snapshot_ah_1"]
         );
         assert!(
             !names.iter().any(|name| name.contains("@ah_session_")),
             "session snapshots must require --include-session-snapshots"
+        );
+        assert!(
+            !names.iter().any(|name| name.contains("-ah_branch_")),
+            "branch clone datasets must require --include-branch-clones"
+        );
+        assert!(
+            report.protected.is_empty(),
+            "old default candidates should not be age-protected: {:?}",
+            report.protected
         );
         assert!(report.dry_run);
         assert!(runner.commands().is_empty());
     }
 
     #[test]
-    fn zfs_gc_dataset_prefix_filters_candidates() {
-        let _log = test_log("dataset-prefix");
+    fn zfs_gc_include_branch_clones_includes_branch_clone_datasets() {
+        let _log = test_log("include-branch-clones");
+        let old = old_zfs_creation_epoch();
         let runner = FakeZfsRunner::default()
             .with_list(
                 "filesystem",
-                "rpool/keep-ah_clone_ah_1\t128K\nrpool/drop-ah_clone_ah_2\t256K\n",
+                &format!(
+                    "rpool/ds-ah_clone_ah_1\t128K\t{old}\n\
+                     rpool/ds-ah_branch_ah_2\t256K\t{old}\n"
+                ),
+            )
+            .with_list("snapshot", "");
+        let mut args = default_zfs_gc_args(false);
+        args.include_branch_clones = true;
+
+        let report = run_zfs_snapshot_gc(&args, &runner).expect("gc report");
+        let names: Vec<&str> = report.candidates.iter().map(|c| c.name.as_str()).collect();
+
+        assert_eq!(
+            names,
+            vec!["rpool/ds-ah_branch_ah_2", "rpool/ds-ah_clone_ah_1"]
+        );
+        assert!(report.protected.is_empty());
+        assert!(runner.commands().is_empty());
+    }
+
+    #[test]
+    fn zfs_gc_dataset_prefix_filters_candidates() {
+        let _log = test_log("dataset-prefix");
+        let old = old_zfs_creation_epoch();
+        let runner = FakeZfsRunner::default()
+            .with_list(
+                "filesystem",
+                &format!(
+                    "rpool/keep-ah_clone_ah_1\t128K\t{old}\n\
+                     rpool/drop-ah_clone_ah_2\t256K\t{old}\n"
+                ),
             )
             .with_list(
                 "snapshot",
-                "rpool/keep@ah_snapshot_ah_1\t4K\nrpool/drop@ah_snapshot_ah_2\t8K\n",
+                &format!(
+                    "rpool/keep@ah_snapshot_ah_1\t4K\t{old}\n\
+                     rpool/drop@ah_snapshot_ah_2\t8K\t{old}\n"
+                ),
             );
-        let args = GcZfsSnapshotsArgs {
-            apply: false,
-            include_session_snapshots: false,
-            dataset_prefixes: vec!["rpool/keep".to_string()],
-            json: false,
-        };
+        let mut args = default_zfs_gc_args(false);
+        args.dataset_prefixes = vec!["rpool/keep".to_string()];
 
         let report = run_zfs_snapshot_gc(&args, &runner).expect("gc report");
         let names: Vec<&str> = report.candidates.iter().map(|c| c.name.as_str()).collect();
@@ -3217,21 +3450,28 @@ exit 1
     #[test]
     fn zfs_gc_apply_destroys_clones_before_snapshots() {
         let _log = test_log("destroy-order");
+        let old = old_zfs_creation_epoch();
         let runner = FakeZfsRunner::default()
-            .with_list("filesystem", "rpool/ds-ah_clone_ah_1\t128K\n")
-            .with_list("snapshot", "rpool/ds@ah_snapshot_ah_1\t4K\n");
-        let args = GcZfsSnapshotsArgs {
-            apply: true,
-            include_session_snapshots: false,
-            dataset_prefixes: Vec::new(),
-            json: false,
-        };
+            .with_list(
+                "filesystem",
+                &format!("rpool/ds-ah_clone_ah_1\t128K\t{old}\n"),
+            )
+            .with_list(
+                "snapshot",
+                &format!("rpool/ds@ah_snapshot_ah_1\t4K\t{old}\n"),
+            );
+        let args = default_zfs_gc_args(true);
 
         let report = run_zfs_snapshot_gc(&args, &runner).expect("gc report");
         assert!(
             report.errors.is_empty(),
             "unexpected errors: {:?}",
             report.errors
+        );
+        assert!(
+            report.protected.is_empty(),
+            "old resources should not be protected: {:?}",
+            report.protected
         );
         assert_eq!(
             runner.commands(),
@@ -3248,6 +3488,123 @@ exit 1
                 .map(|resource| resource.name.as_str())
                 .collect::<Vec<_>>(),
             vec!["rpool/ds-ah_clone_ah_1", "rpool/ds@ah_snapshot_ah_1"]
+        );
+    }
+
+    #[test]
+    fn zfs_gc_apply_skips_too_recent_resources() {
+        let _log = test_log("apply-skips-too-recent");
+        let old = old_zfs_creation_epoch();
+        let recent = recent_zfs_creation_epoch();
+        let runner = FakeZfsRunner::default()
+            .with_list(
+                "filesystem",
+                &format!(
+                    "rpool/ds-ah_clone_old\t128K\t{old}\n\
+                     rpool/ds-ah_clone_recent\t256K\t{recent}\n"
+                ),
+            )
+            .with_list(
+                "snapshot",
+                &format!("rpool/ds@ah_snapshot_recent\t4K\t{recent}\n"),
+            );
+        let args = default_zfs_gc_args(true);
+
+        let report = run_zfs_snapshot_gc(&args, &runner).expect("gc report");
+        assert!(
+            report.errors.is_empty(),
+            "unexpected errors: {:?}",
+            report.errors
+        );
+        assert_eq!(
+            runner.commands(),
+            vec![
+                vec!["unmount", "rpool/ds-ah_clone_old"],
+                vec!["destroy", "-r", "rpool/ds-ah_clone_old"],
+            ]
+        );
+        assert_eq!(
+            report
+                .destroyed
+                .iter()
+                .map(|resource| resource.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["rpool/ds-ah_clone_old"]
+        );
+        assert_eq!(
+            report
+                .protected
+                .iter()
+                .map(|protected| protected.resource.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["rpool/ds-ah_clone_recent", "rpool/ds@ah_snapshot_recent"]
+        );
+    }
+
+    #[test]
+    fn zfs_gc_apply_protects_missing_or_unparseable_creation_times() {
+        let _log = test_log("apply-protects-missing-unparseable");
+        let runner = FakeZfsRunner::default()
+            .with_list("filesystem", "rpool/ds-ah_clone_missing\t128K\n")
+            .with_list(
+                "snapshot",
+                "rpool/ds@ah_snapshot_bad\t4K\tnot-a-timestamp\n",
+            );
+        let args = default_zfs_gc_args(true);
+
+        let report = run_zfs_snapshot_gc(&args, &runner).expect("gc report");
+        assert!(report.candidates.is_empty());
+        assert!(report.destroyed.is_empty());
+        assert!(runner.commands().is_empty());
+        assert_eq!(
+            report
+                .protected
+                .iter()
+                .map(|protected| protected.resource.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["rpool/ds-ah_clone_missing", "rpool/ds@ah_snapshot_bad"]
+        );
+        assert!(
+            report
+                .protected
+                .iter()
+                .all(|protected| protected.protection.contains("--min-age-hours 0")),
+            "protected resources should explain the explicit cleanup override: {:?}",
+            report.protected
+        );
+    }
+
+    #[test]
+    fn zfs_gc_min_age_zero_allows_immediate_destruction() {
+        let _log = test_log("min-age-zero");
+        let runner = FakeZfsRunner::default()
+            .with_list("filesystem", "rpool/ds-ah_clone_now\t128K\tbad-creation\n")
+            .with_list("snapshot", "rpool/ds@ah_snapshot_now\t4K\n");
+        let mut args = default_zfs_gc_args(true);
+        args.min_age_hours = 0;
+
+        let report = run_zfs_snapshot_gc(&args, &runner).expect("gc report");
+        assert!(
+            report.errors.is_empty(),
+            "unexpected errors: {:?}",
+            report.errors
+        );
+        assert!(report.protected.is_empty());
+        assert_eq!(
+            runner.commands(),
+            vec![
+                vec!["unmount", "rpool/ds-ah_clone_now"],
+                vec!["destroy", "-r", "rpool/ds-ah_clone_now"],
+                vec!["destroy", "rpool/ds@ah_snapshot_now"],
+            ]
+        );
+        assert_eq!(
+            report
+                .destroyed
+                .iter()
+                .map(|resource| resource.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["rpool/ds-ah_clone_now", "rpool/ds@ah_snapshot_now"]
         );
     }
 }

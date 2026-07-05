@@ -91,8 +91,12 @@ to record the planned resource names before creation, expose enough metadata to
 match them back to the owning session/snapshot, and provide an inventory/reap
 path. The local operator surface is `ah gc zfs-snapshots`, which inventories
 AH-owned ZFS resource names, previews by default, destroys clones before their
-backing snapshots, and requires explicit opt-in before considering
-`ah_session_*` time-travel snapshots.
+backing snapshots, and applies a conservative creation-time age guard before
+destructive cleanup. The default sweep considers temporary `-ah_clone_` clone
+datasets and `ah_snapshot_*` snapshots only; it requires explicit opt-in before
+considering persistent `-ah_branch_` clone datasets or `ah_session_*`
+time-travel snapshots. Resources with missing or unparseable ZFS creation times
+remain protected unless the operator explicitly disables the age guard.
 
 ```sql
 CREATE TABLE instance_leases (
