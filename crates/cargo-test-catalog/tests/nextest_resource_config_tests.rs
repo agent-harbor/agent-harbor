@@ -80,6 +80,7 @@ const ACP_SPAWN_HEAVY_FILTER_FRAGMENTS: &[&str] = &[
     "package(launcher-commands-e2e)",
     "package(acp-client-runs-scenario)",
     "binary(/sandboxed_matrix/)",
+    "binary(/^(acp_harness_tests|codetracer_contract_m0|live_api_styles)$/)",
     "binary(/^(agent_session_capture_matrix|cross_client_resume|deployed_version_real_adapter_activation|event_capture|interrupted_subagent_resume|rest_api_sandbox_matrix|resume_from_ahr_matrix|session_file_ahr_agreement|session_recording_e2e|session_resume_from_ahr)$/)",
     "test(/^matrix_/)",
     "test(/via_local_harness/)",
