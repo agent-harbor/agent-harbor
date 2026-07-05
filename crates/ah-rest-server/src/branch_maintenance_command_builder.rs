@@ -246,7 +246,7 @@ fn starting_point_invocation(
     }
 }
 
-fn child_database_url(database_path: &str) -> Result<OsString, String> {
+pub(crate) fn child_database_url(database_path: &str) -> Result<OsString, String> {
     let database_path = database_path.trim();
     if database_path.is_empty() {
         return Err("database_path is empty".to_string());

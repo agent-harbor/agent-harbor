@@ -19,6 +19,7 @@ use ah_core::channel_registry::{ChannelRegistration, ChannelRegistry};
 use ah_core::communication::ChannelRouter;
 use ah_core::task_manager_wire::TaskManagerMessage;
 use ah_local_db::{Database, TenantContext, TenantId};
+use ah_starting_point::branch_maintenance::BranchMaintenanceService;
 use anyhow::Result;
 use async_trait::async_trait;
 use std::{collections::HashMap, path::PathBuf, sync::Arc};
@@ -335,6 +336,12 @@ impl DefaultServerDependencies {
             Arc::new(DatabaseSessionStore::new(Arc::clone(&db)))
         };
 
+        let branch_maintenance_service =
+            crate::state::default_branch_maintenance_service_with_database_path(
+                Arc::clone(&db),
+                &config.database_path,
+            );
+
         let (task_controller, executor_abort_handle): (
             Option<Arc<dyn TaskController>>,
             Option<tokio::task::AbortHandle>,
@@ -343,6 +350,7 @@ impl DefaultServerDependencies {
                 Arc::clone(&db),
                 Arc::clone(&session_store),
                 &config,
+                Arc::clone(&branch_maintenance_service),
             ));
             let executor_abort_handle = task_executor.start();
             let task_controller: Arc<dyn TaskController> = task_executor.clone();
@@ -435,11 +443,6 @@ impl DefaultServerDependencies {
                 .and_then(|starting_point| starting_point.tracked_refs.clone())
                 .unwrap_or_default(),
         );
-        let branch_maintenance_service =
-            crate::state::default_branch_maintenance_service_with_database_path(
-                Arc::clone(&db),
-                &config.database_path,
-            );
         let github_per_install_concurrency = config.github_per_install_concurrency;
         let db_for_enrollment = Arc::clone(&db);
         let state = AppState {
@@ -751,13 +754,9 @@ fn build_default_task_executor(
     db: Arc<Database>,
     session_store: Arc<DatabaseSessionStore>,
     config: &ServerConfig,
+    branch_maintenance_service: Arc<BranchMaintenanceService>,
 ) -> TaskExecutor {
-    // Launch-time Layer-4 build-on-miss remains opt-in until production wires a
-    // concrete builder. The default branch-maintenance service uses the git ref
-    // resolver plus an unsupported builder for maintenance endpoints; injecting
-    // it here would make ordinary clean launch misses perform surprise ref
-    // resolution before falling back.
-    TaskExecutor::with_agent_env_overrides(
+    let executor = TaskExecutor::with_agent_env_overrides(
         db,
         session_store,
         config.config_file.clone(),
@@ -766,7 +765,25 @@ fn build_default_task_executor(
     .with_provider_native_image_launcher(Arc::new(
         crate::devcontainer_image_launcher::DevcontainerOciImageLauncher::new(),
     ))
-    .with_source_only_delta_applier(Arc::new(crate::executor::RestSourceOnlyDeltaApplier::new()))
+    .with_source_only_delta_applier(Arc::new(crate::executor::RestSourceOnlyDeltaApplier::new()));
+
+    let launch_layer4_build_service =
+        launch_layer4_build_service_for_config(branch_maintenance_service, &config.database_path);
+    match launch_layer4_build_service {
+        Some(service) => executor.with_launch_layer4_build_service(service),
+        None => executor,
+    }
+}
+
+fn launch_layer4_build_service_for_config(
+    service: Arc<BranchMaintenanceService>,
+    database_path: &str,
+) -> Option<Arc<BranchMaintenanceService>> {
+    shareable_launch_layer4_database_path(database_path).then_some(service)
+}
+
+fn shareable_launch_layer4_database_path(database_path: &str) -> bool {
+    crate::branch_maintenance_command_builder::child_database_url(database_path).is_ok()
 }
 
 /// Build the shared `ChannelRouter` for the server at startup.
@@ -1094,6 +1111,43 @@ fn load_or_generate_token_cipher(config: &ServerConfig) -> Result<TokenCipher> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::branch_maintenance_command_builder::{
+        Layer4CommandInvocation, Layer4CommandOutput, Layer4StartingPointCommandRunner,
+        install_test_command_runner,
+    };
+    use std::sync::Mutex;
+
+    #[derive(Debug, Default)]
+    struct RecordingLayer4CommandRunner {
+        calls: Mutex<Vec<Layer4CommandInvocation>>,
+    }
+
+    #[async_trait]
+    impl Layer4StartingPointCommandRunner for RecordingLayer4CommandRunner {
+        async fn run(
+            &self,
+            invocation: Layer4CommandInvocation,
+        ) -> std::result::Result<Layer4CommandOutput, String> {
+            self.calls.lock().expect("recording runner calls mutex").push(invocation);
+            Ok(Layer4CommandOutput {
+                success: true,
+                status: "exit status: 0".to_string(),
+                stdout: Vec::new(),
+                stderr: Vec::new(),
+            })
+        }
+    }
+
+    fn test_default_task_executor(db: Arc<Database>, config: &ServerConfig) -> TaskExecutor {
+        let session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+        let branch_maintenance_service =
+            crate::state::default_branch_maintenance_service_with_database_path(
+                Arc::clone(&db),
+                &config.database_path,
+            );
+
+        build_default_task_executor(db, session_store, config, branch_maintenance_service)
+    }
 
     #[tokio::test]
     async fn read_only_dependencies_do_not_start_executor_or_task_controller() -> anyhow::Result<()>
@@ -1119,20 +1173,117 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn default_task_executor_does_not_wire_unsupported_launch_layer4_service()
+    async fn read_only_file_backed_dependencies_do_not_start_executor_or_layer4_commands()
+    -> anyhow::Result<()> {
+        let temp_dir = tempfile::tempdir()?;
+        let db_path = temp_dir.path().join("rest.sqlite");
+        let runner = Arc::new(RecordingLayer4CommandRunner::default());
+        let _runner_guard = install_test_command_runner(runner.clone());
+        let config = ServerConfig {
+            database_path: db_path.display().to_string(),
+            ..Default::default()
+        };
+
+        let deps = DefaultServerDependencies::new_read_only(config).await?;
+        let (state, abort_handles) = deps.into_state_with_abort_handles();
+
+        assert!(
+            state.task_controller.is_none(),
+            "read-only dependencies should not expose live task controls"
+        );
+        assert!(
+            abort_handles.is_empty(),
+            "read-only dependencies should not start executor background tasks"
+        );
+        assert!(
+            runner.calls.lock().expect("recording runner calls mutex").is_empty(),
+            "read-only dependency construction should not invoke launch-time Layer-4 commands"
+        );
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn default_task_executor_omits_launch_layer4_service_for_in_memory_database()
     -> anyhow::Result<()> {
         let config = ServerConfig {
             database_path: ":memory:".to_string(),
             ..Default::default()
         };
         let db = Arc::new(Database::open_in_memory().await?);
-        let session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
 
-        let executor = build_default_task_executor(db, session_store, &config);
+        let executor = test_default_task_executor(db, &config);
 
         assert!(
             !executor.has_launch_layer4_build_service(),
-            "production default launch must not inject the unsupported branch-maintenance service"
+            "in-memory databases cannot be shared with the launch-time child process"
+        );
+        assert!(
+            executor.has_source_only_delta_applier(),
+            "production default launch must keep the REST source-only delta applier wired"
+        );
+        assert!(
+            executor.has_provider_native_image_launcher(),
+            "production default launch must keep the devcontainer/OCI image launcher wired"
+        );
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn default_task_executor_omits_launch_layer4_service_for_sqlite_memory_url()
+    -> anyhow::Result<()> {
+        let config = ServerConfig {
+            database_path: "sqlite::memory:".to_string(),
+            ..Default::default()
+        };
+        let db = Arc::new(Database::open("sqlite::memory:", &Default::default()).await?);
+
+        let executor = test_default_task_executor(db, &config);
+
+        assert!(
+            !executor.has_launch_layer4_build_service(),
+            "sqlite::memory: databases cannot be shared with the launch-time child process"
+        );
+        assert!(
+            executor.has_source_only_delta_applier(),
+            "production default launch must keep the REST source-only delta applier wired"
+        );
+        assert!(
+            executor.has_provider_native_image_launcher(),
+            "production default launch must keep the devcontainer/OCI image launcher wired"
+        );
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn default_task_executor_wires_launch_layer4_service_for_file_backed_database()
+    -> anyhow::Result<()> {
+        let temp_dir = tempfile::tempdir()?;
+        let db_path = temp_dir.path().join("rest.sqlite");
+        let database_path = db_path.display().to_string();
+        let config = ServerConfig {
+            database_path: database_path.clone(),
+            ..Default::default()
+        };
+        let db = Arc::new(
+            Database::open(&format!("sqlite:{database_path}"), &Default::default()).await?,
+        );
+
+        let executor = test_default_task_executor(db, &config);
+
+        assert!(
+            executor.has_launch_layer4_build_service(),
+            "file-backed SQLite databases can be shared with the launch-time child process"
+        );
+        assert!(
+            executor.has_source_only_delta_applier(),
+            "production default launch must keep the REST source-only delta applier wired"
+        );
+        assert!(
+            executor.has_provider_native_image_launcher(),
+            "production default launch must keep the devcontainer/OCI image launcher wired"
         );
 
         Ok(())
@@ -1145,9 +1296,8 @@ mod tests {
             ..Default::default()
         };
         let db = Arc::new(Database::open_in_memory().await?);
-        let session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
 
-        let executor = build_default_task_executor(db, session_store, &config);
+        let executor = test_default_task_executor(db, &config);
 
         assert!(
             executor.has_source_only_delta_applier(),
@@ -1164,9 +1314,8 @@ mod tests {
             ..Default::default()
         };
         let db = Arc::new(Database::open_in_memory().await?);
-        let session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
 
-        let executor = build_default_task_executor(db, session_store, &config);
+        let executor = test_default_task_executor(db, &config);
 
         assert!(
             executor.has_provider_native_image_launcher(),

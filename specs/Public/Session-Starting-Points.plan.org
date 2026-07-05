@@ -3651,10 +3651,10 @@
        - Completed: REST launch selects the best existing clean Layer-4 image-backed artifact.
        - Completed: REST clean/auto image-backed selection now filters Layer-4 records by the session runtime's expected artifact kind and typed execution-environment kind before recency sorting, so a newer local-host image is not selected for a devcontainer launch.
        - Completed: REST `TaskExecutor` now accepts an injectable launch-time `BranchMaintenanceService`; on clean/auto image-backed misses it derives a session repo/ref/runtime key, invokes the service, re-queries the starting-point store, selects the built artifact when present, records `baseSnapshot` / `startingPointSelection`, and then preserves the existing fail-closed no-provider-native-launcher behavior.
-       - Completed: default production task-launch dependencies deliberately leave launch-time build-on-miss unconfigured, so ordinary clean misses do not perform surprise git/network ref resolution through the unsupported branch-maintenance service.
+       - Completed: default REST task-launch dependencies now share the DB-backed branch-maintenance service with branch-maintenance endpoints for launch-time clean/auto build-on-miss when the configured database path is shareable by the `ah vm starting-point` child process (file-backed SQLite or Postgres). The default launch path uses the conservative local command-backed bridge for devcontainer/OCI and local-VM/local-vm-image builds, and deliberately leaves the launch-time service absent for `:memory:` / unshareable in-memory databases.
        - Completed: default REST/server branch-maintenance dependencies now use a tenant-scoped DB-backed Layer-4 artifact catalog over the starting-point store when a database is available. Refresh/status paths can find active image-backed Layer-4 artifacts by repo, ref, artifact kind, execution environment, architecture, and resolved commit before building.
        - Completed: DB-backed REST branch maintenance now wires a conservative local command-backed Layer-4 builder for local project checkouts. It invokes the current `ah vm starting-point --json --clean --ref <resolved_commit>` recipe path for devcontainer/OCI and local-VM/local-vm-image targets, passes only allowlisted backend names plus the configured starting-point DB URL, parses structured artifact/build JSON, and fails closed for remote repos, unsupported targets, unshareable in-memory DBs, command failures, or unusable JSON. The DB catalog also matches documented local backend aliases such as `qemu-linux` to the CLI-recorded backend id `qemu`.
-       - Missing: richer native Docker/QEMU builders, cloud-vm-image builders, launch-time default build-on-miss wiring, and live E2E coverage remain outstanding.
+       - Missing: richer native in-process Docker/QEMU builders, cloud-vm-image builders, and live E2E coverage remain outstanding.
      - [-] Make `--starting-point dirty` use source-only deltas when host and target environment differ
        - Partial: same-environment dirty image artifacts can be selected; when no compatible dirty image exists but a source-matching dirty image exists for another execution environment, REST now uses the injected source-only delta launch path when a nearest compatible clean target-runtime ancestor, provider-native launcher, and delta applier are available, and otherwise fails closed with an explicit reason instead of silently falling back to a filesystem dirty selector.
        - Completed: executor-level cross-environment dirty launch now selects the nearest compatible clean image-backed ancestor for the target runtime, computes a source-only `ah-workspace-delta` payload from the host workspace against the selected clean ancestor commit, launches the clean image via the injected `ProviderNativeImageLauncher`, and applies the payload through an injected `SourceOnlyDeltaApplier`.
@@ -3746,12 +3746,19 @@
        status: passed
        verification: `just test-rust-package ah-rest-server devcontainer_image_launcher` passed 11 matching tests, 0 failed, 0 ignored; nextest reported 1169 skipped by filter.
 
-     - test_name: default_task_executor_wires_provider_native_image_launcher
-       description: Default REST task executor dependencies wire the concrete devcontainer/OCI provider-native image launcher while preserving the source-only delta applier and leaving unsupported launch-time Layer-4 builders unwired.
+     - test_name: default_task_executor
+       description: Default REST task executor dependencies omit launch-time Layer-4 build-on-miss for unshareable in-memory databases, wire it for file-backed SQLite, and preserve the REST source-only delta applier plus concrete devcontainer/OCI provider-native image launcher.
        test_type: unit
-       mocks: in-memory database
+       mocks: in-memory database, sqlite::memory: URL, temp file-backed SQLite database
        status: passed
-       verification: `just test-rust-package ah-rest-server default_task_executor` passed 3 matching tests, 0 failed, 0 ignored; nextest reported 1167 skipped by filter.
+       verification: `just test-rust-package ah-rest-server default_task_executor` passed 5 matching tests, 0 failed, 0 ignored; nextest reported 1188 skipped by filter.
+
+     - test_name: read_only_file_backed_dependencies_do_not_start_executor_or_layer4_commands
+       description: File-backed read-only REST dependency construction leaves task controls absent, starts no executor background task, and does not invoke the launch-time Layer-4 command runner while assembling the DB-backed branch-maintenance service.
+       test_type: unit
+       mocks: temp file-backed SQLite database, fake command runner
+       status: passed
+       verification: `just test-rust-package ah-rest-server read_only_file_backed_dependencies` passed 1 matching test, 0 failed, 0 ignored; nextest reported 1192 skipped by filter.
 
      - test_name: test_launch_clean_remote_rest_handoff_returns_typed_remote_outcome
        description: A selected image-backed devcontainer artifact whose launcher returns only target REST access metadata produces a typed remote REST provisioning outcome without creating or returning a host-local workspace path.
@@ -3821,7 +3828,7 @@
        test_type: unit (REST server command-backed branch-maintenance builder)
        mocks: fake command runner
        status: passed
-       verification: `just test-rust-package ah-rest-server branch_maintenance_command_builder` passed 8 matching tests, 0 failed, 1182 skipped.
+       verification: `just test-rust-package ah-rest-server branch_maintenance_command_builder` passed 8 matching tests, 0 failed, 1185 skipped.
 
      - test_name: db_catalog_matches_command_backend_alias_environment_name
        description: A Layer-4 artifact recorded by the command path with CLI backend id `qemu` is found by a tracked-ref key using the documented `qemu-linux` local-VM environment name.
@@ -4100,7 +4107,10 @@
         passed 19 tests, 0 failed, 0 ignored; nextest reported 1171
         skipped by filter.
       - `just test-rust-package ah-rest-server branch_maintenance_command_builder`
-        passed 8 tests, 0 failed, 0 ignored; nextest reported 1182 skipped
+        passed 8 tests, 0 failed, 0 ignored; nextest reported 1185 skipped
+        by filter.
+      - `just test-rust-package ah-rest-server read_only_file_backed_dependencies`
+        passed 1 test, 0 failed, 0 ignored; nextest reported 1192 skipped
         by filter.
       - `just test-rust-package ah-cli open_starting_point_database_uses_explicit_db_url`
         passed 1 test, 0 failed, 0 ignored; nextest reported 2237 skipped
@@ -4149,7 +4159,8 @@
       - `just test-rust-single test_launch_clean_same_key_build_requests_share_layer4_artifact` passed 1 test, 0 ignored.
       - `just test-rust-single test_launch_clean_build_failure_sets_explicit_fallback_without_image_metadata` passed 1 test, 0 ignored.
       - `just test-rust-single test_launch_clean_sets_fallback_reason_when_image_artifact_missing` passed 1 test, 0 ignored.
-      - `just test-rust-single default_task_executor_does_not_wire_unsupported_launch_layer4_service` passed 1 test, 0 ignored.
+      - `just test-rust-package ah-rest-server default_task_executor` passed 5 matching tests, 0 failed, 0 ignored; nextest reported 1188 skipped by filter.
+      - `just test-rust-package ah-rest-server read_only_file_backed_dependencies` passed 1 matching test, 0 failed, 0 ignored; nextest reported 1192 skipped by filter.
       - `just test-rust-package ah-rest-server --lib test_launch_clean_remote_rest_handoff_returns_typed_remote_outcome` passed 1 test, 0 ignored.
       - `just test-rust-package ah-rest-server --lib test_start_task_clean_remote_rest_handoff_dispatches_to_target_rest test_start_task_clean_remote_rest_handoff_missing_dispatcher_fails_closed test_start_task_clean_remote_rest_handoff_dispatch_failure_fails_closed test_start_task_dirty_remote_rest_source_only_delta_applies_then_dispatches` passed 4 tests, 0 ignored.
       - `just test-rust-package ah-rest-server test_launch_clean_devcontainer_selects_devcontainer_image_over_newer_local_host` passed 1 test, 0 ignored.
@@ -4204,7 +4215,7 @@
      - webui/shared/src/viewmodel/task-details-session-resolution-vm.ts
 
 *** Outstanding Tasks
-    - Wire richer native Docker/QEMU/cloud Layer-4 builders into daemon production branch-maintenance and launch dependencies. DB-backed branch maintenance now has a local command bridge for devcontainer/OCI and local-VM/local-vm-image local checkouts, but cloud-vm-image and launch-time build-on-miss remain unconfigured by default.
+    - Wire richer native Docker/QEMU/cloud Layer-4 builders into daemon production branch-maintenance and launch dependencies. DB-backed branch maintenance and default launch-time build-on-miss now have a local command bridge for devcontainer/OCI and local-VM/local-vm-image local checkouts when the configured database is shareable, but cloud-vm-image and native in-process builders remain outstanding.
     - Wire QEMU/local-VM and cloud provider-native image launchers into REST/default production dependencies; this slice wires only devcontainer/OCI.
     - Add live Docker/Podman E2E coverage for the devcontainer/OCI launcher; unit tests cover validation, launch construction, no-host-mount semantics, retention, and executor cleanup hooks without requiring a daemon.
     - Add durable restart/reconciler cleanup for successful remote-dispatch retained target launches. In-process monitoring now keeps the retained devcontainer/OCI launch alive after successful remote REST handoff and cleans it up once all returned remote session IDs become terminal. Deterministic devcontainer/OCI container names and registry-miss cleanup provide the provider-native removal primitive for a restarted process, but crash-safe launch discovery, daemon-start reconciliation, and resuming/recreating the remote monitor across process restart remain outstanding.
