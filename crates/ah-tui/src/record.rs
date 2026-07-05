@@ -799,7 +799,7 @@ fn llm_api_call_data_from_capture(
         // has no view of the proxy's active credential account, so it is left
         // unattributed here.
         serving_credential_account: Vec::new(),
-    }
+    })
 }
 
 fn response_json_values(response_body: &[u8]) -> Vec<serde_json::Value> {
@@ -2998,14 +2998,16 @@ impl GooseRenderedToolBlockDetector {
 }
 
 impl CodexRenderedToolBlockDetector {
-    fn observe(&mut self, state: &TerminalState) -> Vec<CodexRenderedToolBlock> {
+    fn observe(&self, state: &TerminalState) -> Vec<CodexRenderedToolBlock> {
         let completed_blocks = completed_codex_rendered_tool_blocks(state);
-        let new_blocks = completed_blocks
+        completed_blocks
             .into_iter()
             .skip(self.emitted_completed_blocks)
-            .collect::<Vec<_>>();
-        self.emitted_completed_blocks += new_blocks.len();
-        new_blocks
+            .collect::<Vec<_>>()
+    }
+
+    fn mark_emitted(&mut self, count: usize) {
+        self.emitted_completed_blocks = self.emitted_completed_blocks.saturating_add(count);
     }
 }
 
@@ -6286,6 +6288,7 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                                     codex_rendered_tool_block_detector.observe(&terminal_state)
                                 };
 
+                                let mut emitted_blocks = 0usize;
                                 for block in completed_blocks {
                                     if let Some(req) = pop_pending_cmdtrace_snapshot(
                                         &pending_codex_tui_tool_result_snapshots,
@@ -6304,13 +6307,16 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                                         ) {
                                             needs_redraw = true;
                                         }
+                                        emitted_blocks += 1;
                                     } else {
                                         write_terminal_marker_trace(&format!(
                                             "CODEX_TUI_TOOL_BOUNDARY line={:?} REJECTED(no_pending_tool_result)",
                                             block.marker_line
                                         ));
+                                        break;
                                     }
                                 }
+                                codex_rendered_tool_block_detector.mark_emitted(emitted_blocks);
                             }
 
                             if !hooks_active.load(std::sync::atomic::Ordering::Relaxed)
@@ -7835,18 +7841,21 @@ mod shim_snapshot_gate_tests {
         state.process_data("  └ test.txt\r\n\r\n• Added test.txt\r\n".as_bytes());
         let first_blocks = detector.observe(&state);
         let duplicate_blocks = detector.observe(&state);
+        detector.mark_emitted(first_blocks.len());
+        let emitted_blocks = detector.observe(&state);
 
         state.process_data("\r\n• Done\r\n".as_bytes());
         let second_blocks = detector.observe(&state);
 
         let _ = writeln!(
             log.file,
-            "first_blocks={first_blocks:?}, duplicate_blocks={duplicate_blocks:?}, second_blocks={second_blocks:?}"
+            "first_blocks={first_blocks:?}, duplicate_blocks={duplicate_blocks:?}, emitted_blocks={emitted_blocks:?}, second_blocks={second_blocks:?}"
         );
         assert_eq!(first_blocks.len(), 1);
         assert_eq!(first_blocks[0].ordinal, 1);
         assert_eq!(first_blocks[0].marker_line, "• Explored");
-        assert!(duplicate_blocks.is_empty());
+        assert_eq!(duplicate_blocks, first_blocks);
+        assert!(emitted_blocks.is_empty());
         assert_eq!(second_blocks.len(), 1);
         assert_eq!(second_blocks[0].ordinal, 2);
         assert_eq!(second_blocks[0].marker_line, "• Added test.txt");

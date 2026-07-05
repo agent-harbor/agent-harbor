@@ -1512,9 +1512,61 @@ fn managed_agent_home(
     base_dir.join("agents").join(agent_name)
 }
 
-fn managed_agent_home_from_env(temp_home_fallback: &Path, agent_name: &str) -> PathBuf {
-    let ah_home = std::env::var_os("AH_HOME").map(PathBuf::from);
-    managed_agent_home(ah_home.as_deref(), temp_home_fallback, agent_name)
+#[derive(Debug, Clone)]
+struct IsolatedAhRuntime {
+    ah_home: PathBuf,
+    daemon_pid_file: PathBuf,
+    daemon_control_sock: PathBuf,
+    socket_dir: PathBuf,
+    daemon_db_path: PathBuf,
+}
+
+impl IsolatedAhRuntime {
+    fn new(root: &Path) -> anyhow::Result<Self> {
+        let ah_home = root.join("ah-home");
+        let runtime_dir = root.join("agentharbor");
+        let socket_dir = root.join("sockets");
+        std::fs::create_dir_all(&ah_home)
+            .with_context(|| format!("create AH_HOME {}", ah_home.display()))?;
+        std::fs::create_dir_all(&runtime_dir)
+            .with_context(|| format!("create AH runtime dir {}", runtime_dir.display()))?;
+        std::fs::create_dir_all(&socket_dir)
+            .with_context(|| format!("create AH socket dir {}", socket_dir.display()))?;
+
+        Ok(Self {
+            daemon_pid_file: ah_home.join("server.pid"),
+            daemon_control_sock: runtime_dir.join("daemon.sock"),
+            socket_dir,
+            daemon_db_path: ah_home.join("daemon.sqlite"),
+            ah_home,
+        })
+    }
+
+    fn agent_home(&self, agent_name: &str) -> PathBuf {
+        managed_agent_home(Some(&self.ah_home), Path::new("unused"), agent_name)
+    }
+
+    fn env_pairs(&self) -> Vec<(&'static str, String)> {
+        vec![
+            ("AH_HOME", self.ah_home.to_string_lossy().into_owned()),
+            (
+                "AH_DAEMON_PID_FILE",
+                self.daemon_pid_file.to_string_lossy().into_owned(),
+            ),
+            (
+                "AH_DAEMON_CONTROL_SOCK",
+                self.daemon_control_sock.to_string_lossy().into_owned(),
+            ),
+            (
+                "AH_SOCKET_DIR",
+                self.socket_dir.to_string_lossy().into_owned(),
+            ),
+            (
+                "AH_DAEMON_DB_PATH",
+                self.daemon_db_path.to_string_lossy().into_owned(),
+            ),
+        ]
+    }
 }
 
 fn seed_goose_telemetry_opt_out(agent_home: &Path) -> anyhow::Result<PathBuf> {
@@ -1781,6 +1833,29 @@ fn managed_agent_home_falls_back_to_temp_home_without_ah_home() {
 }
 
 #[test]
+fn isolated_ah_runtime_aligns_seeded_home_with_spawned_env() {
+    let temp_dir = tempfile::tempdir().expect("temp dir");
+    let runtime = IsolatedAhRuntime::new(temp_dir.path()).expect("runtime paths");
+    let env_pairs = runtime.env_pairs();
+
+    assert_eq!(
+        runtime.agent_home("codex"),
+        runtime.ah_home.join("agents/codex")
+    );
+    assert!(
+        env_pairs.iter().any(|(key, value)| {
+            *key == "AH_HOME" && value == &runtime.ah_home.to_string_lossy()
+        })
+    );
+    assert!(
+        !runtime
+            .agent_home("cursor-cli")
+            .starts_with(temp_dir.path().join(".agent-harbor")),
+        "interactive TUI trust seeding must target the same AH_HOME passed to the spawned ah process"
+    );
+}
+
+#[test]
 fn claude_interactive_config_submits_prompt_through_pty_input() {
     let config = claude_config();
 
@@ -1918,6 +1993,7 @@ impl TestHarness {
         // path matches what agents see after resolving their own path.
         let temp_dir = tempfile::tempdir()?;
         let temp_canonical = temp_dir.path().canonicalize()?;
+        let ah_runtime = IsolatedAhRuntime::new(&temp_canonical)?;
         let workspace = temp_canonical.join("workspace");
         std::fs::create_dir_all(&workspace)?;
 
@@ -1926,17 +2002,17 @@ impl TestHarness {
         let snapshot_name = config.snapshot_name;
         seed_snapshot_workspace(agent_cmd, &workspace)?;
         if agent_cmd == "codex" && !config.force_non_interactive {
-            let agent_home = managed_agent_home_from_env(&temp_canonical, "codex");
+            let agent_home = ah_runtime.agent_home("codex");
             let config_path = seed_codex_workspace_trust(&agent_home, &workspace)?;
             eprintln!("Seeded Codex workspace trust: {}", config_path.display());
         }
         if agent_cmd == "cursor" && !config.force_non_interactive {
-            let agent_home = managed_agent_home_from_env(&temp_canonical, "cursor-cli");
+            let agent_home = ah_runtime.agent_home("cursor-cli");
             let trust_path = seed_cursor_workspace_trust(&agent_home, &workspace)?;
             eprintln!("Seeded Cursor workspace trust: {}", trust_path.display());
         }
         if agent_cmd == "goose" {
-            let agent_home = managed_agent_home_from_env(&temp_canonical, "goose");
+            let agent_home = ah_runtime.agent_home("goose");
             let config_path = seed_goose_telemetry_opt_out(&agent_home)?;
             eprintln!("Seeded Goose telemetry opt-out: {}", config_path.display());
         }
@@ -1996,7 +2072,7 @@ impl TestHarness {
 
             // `ah claude` creates an isolated managed HOME and writes its own
             // .claude.json there.
-            let agent_home = managed_agent_home_from_env(&temp_canonical, "claude");
+            let agent_home = ah_runtime.agent_home("claude");
             let agent_claude_dir = agent_home.join(".claude");
             std::fs::create_dir_all(&agent_claude_dir)?;
             std::fs::write(agent_claude_dir.join("statsig_cache.json"), "{}")?;
@@ -2203,6 +2279,10 @@ impl TestHarness {
                 "AH_NOTIFICATION_SOCKET",
                 notification_socket_path.to_str().unwrap(),
             );
+        for (key, value) in ah_runtime.env_pairs() {
+            program = program.env(key, value);
+        }
+        program = program.env_remove("AH_TASK_MANAGER_SOCKET");
 
         if transparent_request_capture {
             let backend = format!("http://127.0.0.1:{port}");

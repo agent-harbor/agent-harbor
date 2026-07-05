@@ -978,19 +978,31 @@ pub struct AgentStartArgs {
     pub no_sudo_daemon: bool,
 }
 
-/// AH-internal env vars that must not leak to agent-spawned child processes.
+/// AH-internal control-plane env vars that must not leak to agent-spawned
+/// child processes.
 ///
-/// The values have already been captured in CLI arg fields (`task_manager_socket`,
-/// `session_id`). Leaving them in the environment causes interference when agents
-/// run test suites or other tools that spawn `ah` binaries — those children read the
-/// env fallback, connect to the REAL dashboard's task manager socket, and their eventual
-/// exit/watchdog triggers corrupt the real agent's recorder socket connection.
+/// The recorder/REST server needs these values while launching `ah agent
+/// start`, but the final third-party agent process should not inherit them.
+/// Leaving them in the environment causes interference when agents run test
+/// suites or other tools that spawn `ah` binaries: those children read the env
+/// fallbacks and attach to the real dashboard daemon, task-manager socket, REST
+/// port, or tmux socket instead of creating isolated test infrastructure.
 ///
 /// See: DS-159 — agent crash caused by env var leakage to `just test-rust`.
 /// See: DS-162 — agent SIGHUP caused by AH_TMUX_SOCKET leaking to test children.
+/// See: DS-167 — nested daemon tests hijacked a dogfood campaign REST server.
 const INTERNAL_ENV_VARS: &[&str] = &[
-    "AH_TASK_MANAGER_SOCKET",
+    "AH_DAEMON_CONTROL_SOCK",
+    "AH_DAEMON_DB_PATH",
+    "AH_DAEMON_PID_FILE",
+    "AH_HOME",
+    "AH_REST_HOST",
+    "AH_REST_PORT",
+    "AH_SERVER_PORT",
+    "AH_SOCKET_DIR",
     "AH_SESSION_ID",
+    "AH_TASK_MANAGER_PIPE",
+    "AH_TASK_MANAGER_SOCKET",
     // AH_TMUX_SOCKET is set by the dashboard launcher to direct tmux operations to
     // the correct named socket. If leaked to agent children (e.g. `just test-rust`),
     // test code calling `best_effort_kill_all_ah_tmux_sessions()` or
@@ -1000,8 +1012,9 @@ const INTERNAL_ENV_VARS: &[&str] = &[
 
 /// Scrub AH-internal env vars so they don't leak to agent-spawned child processes.
 ///
-/// Called early in [`AgentStartCommand::run`] after argument validation to prevent
-/// grandchild processes from connecting to the dashboard's task manager socket.
+/// Called in [`AgentStartArgs::run`] after Agent Harbor has resolved launch-time
+/// paths from the environment, but before the third-party agent process is
+/// spawned or exec'd.
 #[allow(unused_unsafe)] // remove_var is unsafe in Rust 2024
 fn scrub_internal_env_vars() {
     for var in INTERNAL_ENV_VARS {
@@ -2297,8 +2310,6 @@ impl AgentStartArgs {
         let socket_from_recorder_env = self.task_manager_socket.is_some()
             && std::env::var_os("AH_TASK_MANAGER_SOCKET").is_some();
 
-        scrub_internal_env_vars();
-
         // Get the agent executor from the abstraction layer
         let agent: Box<dyn AgentExecutor> = match agent_software {
             AgentSoftware::Claude => Box::new(ah_agents::claude()),
@@ -2494,6 +2505,11 @@ impl AgentStartArgs {
             "Agent execution starting"
         );
 
+        let agent_home_cleanup =
+            self.agent_home_session_cleanup_target(agent_software, &config.home_dir);
+
+        scrub_internal_env_vars();
+
         // If ACP with socket forwarding, use the special path
         if is_acp_with_socket {
             tracing::info!("Using ACP socket forwarding path");
@@ -2511,8 +2527,6 @@ impl AgentStartArgs {
                 config
             };
 
-            let agent_home_cleanup =
-                self.agent_home_session_cleanup_target(agent_software, &config.home_dir);
             let result =
                 self.run_acp_with_socket_forwarding(config, prepared_workspace.as_ref()).await;
 
@@ -11708,8 +11722,9 @@ trust_level = "trusted"
     ///
     /// The cleanup code runs early in `run()` right after argument validation.
     /// This test verifies that `scrub_internal_env_vars()` actually removes
-    /// `AH_TASK_MANAGER_SOCKET`, `AH_SESSION_ID`, and `AH_TMUX_SOCKET` from
-    /// the environment, and that `INTERNAL_ENV_VARS` covers all three.
+    /// task/session socket variables plus daemon identity and REST port
+    /// variables from the environment, and that `INTERNAL_ENV_VARS` covers the
+    /// known campaign-hijack variables.
     #[test]
     fn agent_start_removes_internal_env_vars() {
         let _log = std::fs::File::create("/tmp/ah-test-agent-start-removes-env-vars.log").unwrap();
@@ -11725,6 +11740,9 @@ trust_level = "trusted"
                 orig
             })
             .collect();
+        let preserved_var = "AH_REQUEST_CAPTURE";
+        let preserved_original = std::env::var(preserved_var).ok();
+        std::env::set_var(preserved_var, sentinel);
 
         // Call the PRODUCTION cleanup function (not a reimplementation).
         scrub_internal_env_vars();
@@ -11737,20 +11755,42 @@ trust_level = "trusted"
             );
         }
 
-        // Also verify the constant covers the three specific vars from DS-159/DS-162.
-        let expected = ["AH_TASK_MANAGER_SOCKET", "AH_SESSION_ID", "AH_TMUX_SOCKET"];
+        // Also verify the constant covers the specific vars from
+        // DS-159/DS-162/DS-167.
+        let expected = [
+            "AH_DAEMON_CONTROL_SOCK",
+            "AH_DAEMON_DB_PATH",
+            "AH_DAEMON_PID_FILE",
+            "AH_HOME",
+            "AH_REST_PORT",
+            "AH_SERVER_PORT",
+            "AH_SOCKET_DIR",
+            "AH_TASK_MANAGER_SOCKET",
+            "AH_SESSION_ID",
+            "AH_TMUX_SOCKET",
+        ];
         for var in &expected {
             assert!(
                 INTERNAL_ENV_VARS.contains(var),
                 "INTERNAL_ENV_VARS must include {var}"
             );
         }
+        assert_eq!(
+            std::env::var(preserved_var).ok().as_deref(),
+            Some(sentinel),
+            "scrub_internal_env_vars must not blanket-remove every AH_* variable"
+        );
 
         // Restore originals.
         for (var, orig) in INTERNAL_ENV_VARS.iter().zip(originals.iter()) {
             if let Some(v) = orig {
                 std::env::set_var(var, v);
             }
+        }
+        if let Some(v) = preserved_original {
+            std::env::set_var(preserved_var, v);
+        } else {
+            std::env::remove_var(preserved_var);
         }
     }
 
