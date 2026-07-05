@@ -87,7 +87,7 @@ enum PipeState {
     /// An answer was injected; awaiting the re-read screen to confirm it landed.
     Confirming {
         recognized: RecognizedQuestion,
-        spec: QuestionSpec,
+        spec: Box<QuestionSpec>,
         deliverer: SessionDeliverer,
         deadline: Instant,
     },
@@ -222,7 +222,7 @@ impl RecorderQuestionPipe {
                     Ok(spec) => {
                         self.state = PipeState::Confirming {
                             recognized,
-                            spec,
+                            spec: Box::new(spec),
                             deliverer: SessionDeliverer::Manager,
                             deadline: Instant::now() + CONFIRM_TIMEOUT,
                         };
@@ -277,7 +277,7 @@ impl RecorderQuestionPipe {
     fn settle_confirming(
         &mut self,
         recognized: RecognizedQuestion,
-        spec: QuestionSpec,
+        spec: Box<QuestionSpec>,
         deliverer: SessionDeliverer,
         deadline: Instant,
         now: u64,
@@ -324,7 +324,7 @@ impl RecorderQuestionPipe {
             Ok(spec) => {
                 self.state = PipeState::Confirming {
                     recognized,
-                    spec,
+                    spec: Box::new(spec),
                     deliverer: SessionDeliverer::Human,
                     deadline: Instant::now() + CONFIRM_TIMEOUT,
                 };

@@ -1478,6 +1478,41 @@ fn resolve_native_dirfd_at_path(dirfd: RawFd, path: &CStr) -> Option<PathBuf> {
     ))
 }
 
+fn resolve_dirfd_or_native(dirfd: RawFd) -> Option<PathBuf> {
+    resolve_dirfd(dirfd).or_else(|| {
+        if dirfd >= 0 {
+            native_dirfd_path(dirfd).map(|path| translate_backstore_path_to_workspace(&path))
+        } else {
+            None
+        }
+    })
+}
+
+fn translate_backstore_path_to_workspace(path: &Path) -> PathBuf {
+    let normalized_path = normalize_lexical_path(path);
+    let (Ok(backstore_root), Ok(workspace_root)) = (
+        std::env::var("AGENTFS_INTERPOSE_BACKSTORE_ROOT"),
+        std::env::var("AGENTFS_INTERPOSE_WORKSPACE_ROOT"),
+    ) else {
+        return normalized_path;
+    };
+
+    let workspace_root = normalize_lexical_path(Path::new(&workspace_root));
+    let backstore_root = normalize_lexical_path(Path::new(&backstore_root));
+    if let Ok(rel) = normalized_path.strip_prefix(&backstore_root) {
+        return workspace_root.join(rel);
+    }
+
+    if let Ok(canonical_backstore_root) = std::fs::canonicalize(&backstore_root) {
+        let canonical_backstore_root = normalize_lexical_path(&canonical_backstore_root);
+        if let Ok(rel) = normalized_path.strip_prefix(&canonical_backstore_root) {
+            return workspace_root.join(rel);
+        }
+    }
+
+    normalized_path
+}
+
 fn normalize_lexical_path(path: &Path) -> PathBuf {
     let mut normalized = PathBuf::new();
     for component in path.components() {
@@ -1501,12 +1536,13 @@ fn normalize_lexical_path(path: &Path) -> PathBuf {
 
 /// Resolve a path by combining dirfd + relative path with symlink and .. handling
 fn resolve_path_with_dirfd(dirfd: RawFd, path: &CStr) -> Option<PathBuf> {
-    let base_path = resolve_dirfd(dirfd)?;
     let relative_path = Path::new(path.to_str().ok()?);
-
-    // Combine base path with relative path
-    let mut resolved_path = base_path.clone();
-    resolved_path.push(relative_path);
+    let resolved_path = if relative_path.is_absolute() {
+        relative_path.to_path_buf()
+    } else {
+        let base_path = resolve_dirfd_or_native(dirfd)?;
+        base_path.join(relative_path)
+    };
 
     // Canonicalize the path to resolve . and .. components
     // Note: This follows symlinks, which is the expected behavior for most *at functions
@@ -1529,11 +1565,13 @@ fn resolve_path_with_dirfd(dirfd: RawFd, path: &CStr) -> Option<PathBuf> {
 /// is set: the daemon needs to see the symlink-as-leaf path, not its
 /// target, so it can apply the operation to the symlink inode itself.
 fn resolve_path_with_dirfd_nofollow_leaf(dirfd: RawFd, path: &CStr) -> Option<PathBuf> {
-    let base_path = resolve_dirfd(dirfd)?;
     let relative_path = Path::new(path.to_str().ok()?);
-
-    let mut resolved_path = base_path.clone();
-    resolved_path.push(relative_path);
+    let resolved_path = if relative_path.is_absolute() {
+        relative_path.to_path_buf()
+    } else {
+        let base_path = resolve_dirfd_or_native(dirfd)?;
+        base_path.join(relative_path)
+    };
 
     // Canonicalize the *parent* to handle `.` / `..` / intermediate
     // symlinks, then rejoin the original leaf.  If canonicalization
@@ -2340,6 +2378,7 @@ fn attempt_handshake(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::fd::AsRawFd;
 
     #[test]
     fn normalize_lexical_path_collapses_parent_components_without_fs_lookup() {
@@ -2357,6 +2396,53 @@ mod tests {
             PathBuf::from("/workspace/project"),
             "normalization must not turn absolute paths into relative paths"
         );
+    }
+
+    #[test]
+    fn resolve_at_path_uses_native_path_for_untracked_dirfd_duplicates() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = std::fs::File::open(tmp.path()).expect("open tempdir");
+        let native_base = native_dirfd_path(dir.as_raw_fd()).expect("native dirfd path");
+
+        let resolved = resolve_at_path(dir.as_raw_fd(), c"missing/../created.txt");
+
+        assert_eq!(
+            resolved,
+            normalize_lexical_path(&native_base.join("created.txt")),
+            "untracked positive dirfds must still anchor relative *at paths to the fd"
+        );
+    }
+
+    #[test]
+    fn translate_backstore_path_to_workspace_handles_canonical_backstore_paths() {
+        let _lock = ENV_GUARD.lock().unwrap();
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let backstore = tmp.path().join("backstore");
+        let workspace = tmp.path().join("workspace");
+        std::fs::create_dir_all(&backstore).expect("create backstore");
+        std::fs::create_dir_all(&workspace).expect("create workspace");
+        set_env_var(
+            "AGENTFS_INTERPOSE_BACKSTORE_ROOT",
+            &backstore.to_string_lossy(),
+        );
+        set_env_var(
+            "AGENTFS_INTERPOSE_WORKSPACE_ROOT",
+            &workspace.to_string_lossy(),
+        );
+
+        assert_eq!(
+            translate_backstore_path_to_workspace(&backstore.join("dir/file")),
+            workspace.join("dir/file")
+        );
+
+        let canonical_backstore = std::fs::canonicalize(&backstore).expect("canonical backstore");
+        assert_eq!(
+            translate_backstore_path_to_workspace(&canonical_backstore.join("dir/file")),
+            workspace.join("dir/file")
+        );
+
+        remove_env_var("AGENTFS_INTERPOSE_BACKSTORE_ROOT");
+        remove_env_var("AGENTFS_INTERPOSE_WORKSPACE_ROOT");
     }
 
     /// Verifies that all executables are allowed when the allowlist environment variable is not set.
@@ -5472,17 +5558,7 @@ mod interpose {
             cwd.join(p)
         };
 
-        if let (Ok(backstore_root), Ok(workspace_root)) = (
-            std::env::var("AGENTFS_INTERPOSE_BACKSTORE_ROOT"),
-            std::env::var("AGENTFS_INTERPOSE_WORKSPACE_ROOT"),
-        ) {
-            let backstore_root = Path::new(&backstore_root);
-            if let Ok(rel) = absolute.strip_prefix(backstore_root) {
-                return Path::new(&workspace_root).join(rel).to_string_lossy().into_owned();
-            }
-        }
-
-        absolute.to_string_lossy().into_owned()
+        translate_backstore_path_to_workspace(&absolute).to_string_lossy().into_owned()
     }
 
     /// Send stat request and receive file status.
