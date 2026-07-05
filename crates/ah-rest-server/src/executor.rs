@@ -1012,6 +1012,13 @@ impl TaskExecutor {
         self.provider_native_image_launcher.is_some()
     }
 
+    #[cfg(test)]
+    pub(crate) fn provider_native_image_launcher_for_testing(
+        &self,
+    ) -> Option<Arc<dyn ProviderNativeImageLauncher>> {
+        self.provider_native_image_launcher.clone()
+    }
+
     /// Configure a launch-time Layer-4 build service for image-backed starts.
     pub fn with_launch_layer4_build_service(
         mut self,

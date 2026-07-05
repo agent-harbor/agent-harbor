@@ -9,6 +9,9 @@ use crate::{
     config::ServerConfig,
     executor::TaskExecutor,
     models::{DatabaseSessionStore, SessionStore},
+    starting_point_image_launcher::{
+        ProviderNativeImageLauncher, RoutedProviderNativeImageLauncher,
+    },
     state::AppState,
 };
 use ah_bot_manager::{
@@ -762,9 +765,7 @@ fn build_default_task_executor(
         config.config_file.clone(),
         config.execution.agent_env_overrides.clone(),
     )
-    .with_provider_native_image_launcher(Arc::new(
-        crate::devcontainer_image_launcher::DevcontainerOciImageLauncher::new(),
-    ))
+    .with_provider_native_image_launcher(default_provider_native_image_launcher())
     .with_source_only_delta_applier(Arc::new(crate::executor::RestSourceOnlyDeltaApplier::new()));
 
     let launch_layer4_build_service =
@@ -773,6 +774,14 @@ fn build_default_task_executor(
         Some(service) => executor.with_launch_layer4_build_service(service),
         None => executor,
     }
+}
+
+fn default_provider_native_image_launcher() -> Arc<dyn ProviderNativeImageLauncher> {
+    let devcontainer_launcher: Arc<dyn ProviderNativeImageLauncher> =
+        Arc::new(crate::devcontainer_image_launcher::DevcontainerOciImageLauncher::new());
+    Arc::new(RoutedProviderNativeImageLauncher::devcontainer_oci(
+        devcontainer_launcher,
+    ))
 }
 
 fn launch_layer4_build_service_for_config(
@@ -1115,6 +1124,11 @@ mod tests {
         Layer4CommandInvocation, Layer4CommandOutput, Layer4StartingPointCommandRunner,
         install_test_command_runner,
     };
+    use crate::starting_point_image_launcher::ProviderNativeImageLaunchRequest;
+    use ah_core::WorkingCopyMode;
+    use ah_domain_types::starting_point::{ProviderNativeArtifactRef, StartingPointArtifactKind};
+    use ah_rest_api_contract::RuntimeType;
+    use std::collections::BTreeMap;
     use std::sync::Mutex;
 
     #[derive(Debug, Default)]
@@ -1320,6 +1334,42 @@ mod tests {
         assert!(
             executor.has_provider_native_image_launcher(),
             "production default launch must wire the devcontainer/OCI provider-native image launcher"
+        );
+        let launcher = executor
+            .provider_native_image_launcher_for_testing()
+            .expect("default executor should expose provider-native image launcher to tests");
+        let error = launcher
+            .launch_image_starting_point(ProviderNativeImageLaunchRequest {
+                session_id: Some("session-local-vm".to_string()),
+                tenant: TenantContext::default(),
+                project_id: Some("project-1".to_string()),
+                runtime_type: RuntimeType::Local,
+                source_workspace_path: PathBuf::from("/workspace/source"),
+                working_copy_mode: WorkingCopyMode::Isolated,
+                selected_starting_point_id: "sp-local-vm".to_string(),
+                selected_artifact_id: "artifact-local-vm".to_string(),
+                artifact_kind: StartingPointArtifactKind::LocalVmImage,
+                provider_ref: ProviderNativeArtifactRef {
+                    provider: "qemu".to_string(),
+                    reference: "local-vm.qcow2".to_string(),
+                    metadata: BTreeMap::new(),
+                },
+            })
+            .await
+            .expect_err("default routed launcher must fail closed for unsupported local VM images");
+        let message = error.to_string();
+        assert!(
+            message.contains("no provider-native image launcher route registered"),
+            "unexpected error: {message}"
+        );
+        assert!(
+            message.contains("local-vm-image"),
+            "unexpected error: {message}"
+        );
+        assert!(message.contains("qemu"), "unexpected error: {message}");
+        assert!(
+            message.contains("local-vm.qcow2"),
+            "unexpected error: {message}"
         );
 
         Ok(())

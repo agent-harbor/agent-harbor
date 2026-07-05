@@ -319,7 +319,9 @@ fn deterministic_container_name_for_launch_id(launch_id: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::starting_point_image_launcher::ProviderNativeImageLaunchHandoff;
+    use crate::starting_point_image_launcher::{
+        ProviderNativeImageLaunchHandoff, RoutedProviderNativeImageLauncher,
+    };
     use ah_core::WorkingCopyMode;
     use ah_domain_types::starting_point::ProviderNativeArtifactRef;
     use ah_local_db::TenantContext;
@@ -621,6 +623,54 @@ mod tests {
         assert_eq!(
             infos[0].target_workspace_identity,
             IMAGE_WORKSPACE_IDENTITY,
+            "{}",
+            log.context()
+        );
+    }
+
+    #[tokio::test]
+    async fn routed_launcher_preserves_devcontainer_oci_remote_rest_handoff() {
+        let mut log =
+            TestLog::create("routed_launcher_preserves_devcontainer_oci_remote_rest_handoff");
+        let runtime = Arc::new(FakeDevcontainerOciLaunchRuntime::new(49157));
+        let registry = Arc::new(DevcontainerImageLaunchRegistry::new());
+        let devcontainer_launcher = Arc::new(
+            DevcontainerOciImageLauncher::with_runtime_for_testing(runtime.clone(), registry),
+        );
+        let router = RoutedProviderNativeImageLauncher::devcontainer_oci(devcontainer_launcher);
+        let request = launch_request(
+            RuntimeType::Devcontainer,
+            StartingPointArtifactKind::OciImage,
+            "docker",
+            "registry.example.test/app:sp",
+        );
+
+        let outcome = router
+            .launch_image_starting_point(request)
+            .await
+            .expect("routed launch should succeed");
+        log.record(format!("outcome={outcome:?}"));
+
+        assert_eq!(
+            outcome.handoff,
+            ProviderNativeImageLaunchHandoff::RemoteRestAccessPoint {
+                target_rest_url: "http://127.0.0.1:49157".to_string(),
+                target_workspace_identity: IMAGE_WORKSPACE_IDENTITY.to_string(),
+            },
+            "{}",
+            log.context()
+        );
+        assert_eq!(
+            outcome.delta_apply_rest_url.as_deref(),
+            Some("http://127.0.0.1:49157"),
+            "{}",
+            log.context()
+        );
+        let calls = runtime.calls();
+        assert_eq!(calls.len(), 1, "{}", log.context());
+        assert_eq!(
+            calls[0].workspace_mount_mode,
+            WorkspaceMountMode::ImageWorkspace,
             "{}",
             log.context()
         );

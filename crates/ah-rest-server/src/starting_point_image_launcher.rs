@@ -11,9 +11,12 @@ use ah_core::WorkingCopyMode;
 use ah_domain_types::starting_point::{ProviderNativeArtifactRef, StartingPointArtifactKind};
 use ah_local_db::TenantContext;
 use ah_rest_api_contract::RuntimeType;
-use anyhow::Result;
+use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
+use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::Arc;
+use tokio::sync::RwLock;
 
 /// Immutable context required to launch a provider-native image artifact.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -107,5 +110,540 @@ pub trait ProviderNativeImageLauncher: Send + Sync {
     /// launch, `Ok(false)` when this launcher owns no launch for the session.
     async fn cleanup_image_launch(&self, _session_id: &str) -> Result<bool> {
         Ok(false)
+    }
+}
+
+/// Explicit route to a concrete provider-native image launcher.
+///
+/// Routes are intentionally keyed by provider-neutral artifact metadata before
+/// concrete launchers see a request. This keeps unsupported runtime/artifact
+/// combinations from falling into whichever launcher happens to be installed
+/// first.
+pub struct ProviderNativeImageLauncherRoute {
+    name: String,
+    runtime_type: RuntimeType,
+    artifact_kind: StartingPointArtifactKind,
+    provider_allowlist: Option<Vec<String>>,
+    launcher: Arc<dyn ProviderNativeImageLauncher>,
+}
+
+impl ProviderNativeImageLauncherRoute {
+    pub fn new(
+        name: impl Into<String>,
+        runtime_type: RuntimeType,
+        artifact_kind: StartingPointArtifactKind,
+        launcher: Arc<dyn ProviderNativeImageLauncher>,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            runtime_type,
+            artifact_kind,
+            provider_allowlist: None,
+            launcher,
+        }
+    }
+
+    pub fn devcontainer_oci(launcher: Arc<dyn ProviderNativeImageLauncher>) -> Self {
+        Self::new(
+            "devcontainer/oci",
+            RuntimeType::Devcontainer,
+            StartingPointArtifactKind::OciImage,
+            launcher,
+        )
+        .with_provider_allowlist(["docker", "podman", "oci", "devcontainer"])
+    }
+
+    pub fn with_provider_allowlist<I, S>(mut self, providers: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let mut normalized = providers
+            .into_iter()
+            .map(|provider| normalize_provider(provider.as_ref()))
+            .filter(|provider| !provider.is_empty())
+            .collect::<Vec<_>>();
+        normalized.sort_unstable();
+        normalized.dedup();
+        self.provider_allowlist = Some(normalized);
+        self
+    }
+
+    fn matches(&self, request: &ProviderNativeImageLaunchRequest) -> bool {
+        if self.runtime_type != request.runtime_type || self.artifact_kind != request.artifact_kind
+        {
+            return false;
+        }
+
+        match &self.provider_allowlist {
+            Some(providers) => {
+                let provider = normalize_provider(&request.provider_ref.provider);
+                providers.iter().any(|candidate| candidate == &provider)
+            }
+            None => true,
+        }
+    }
+}
+
+/// Composite provider-native launcher that routes by explicit artifact shape.
+pub struct RoutedProviderNativeImageLauncher {
+    routes: Vec<ProviderNativeImageLauncherRoute>,
+    session_routes: Arc<RwLock<HashMap<String, usize>>>,
+}
+
+impl RoutedProviderNativeImageLauncher {
+    pub fn new(routes: Vec<ProviderNativeImageLauncherRoute>) -> Self {
+        Self {
+            routes,
+            session_routes: Arc::new(RwLock::new(HashMap::new())),
+        }
+    }
+
+    pub fn devcontainer_oci(launcher: Arc<dyn ProviderNativeImageLauncher>) -> Self {
+        Self::new(vec![ProviderNativeImageLauncherRoute::devcontainer_oci(
+            launcher,
+        )])
+    }
+
+    fn find_route(
+        &self,
+        request: &ProviderNativeImageLaunchRequest,
+    ) -> Option<(usize, &ProviderNativeImageLauncherRoute)> {
+        self.routes.iter().enumerate().find(|(_, route)| route.matches(request))
+    }
+
+    fn no_route_error(request: &ProviderNativeImageLaunchRequest) -> anyhow::Error {
+        anyhow::anyhow!(
+            "no provider-native image launcher route registered for runtime {:?}, \
+             artifact_kind={}, provider `{}`, provider_ref `{}`",
+            request.runtime_type,
+            request.artifact_kind.as_str(),
+            request.provider_ref.provider,
+            request.provider_ref.reference
+        )
+    }
+}
+
+#[async_trait]
+impl ProviderNativeImageLauncher for RoutedProviderNativeImageLauncher {
+    async fn launch_image_starting_point(
+        &self,
+        request: ProviderNativeImageLaunchRequest,
+    ) -> Result<ProviderNativeImageLaunchOutcome> {
+        let session_id = request
+            .session_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|session_id| !session_id.is_empty())
+            .map(ToOwned::to_owned);
+        let Some((route_index, route)) = self.find_route(&request) else {
+            return Err(Self::no_route_error(&request));
+        };
+        let route_name = route.name.clone();
+        let launcher = Arc::clone(&route.launcher);
+
+        let outcome = launcher.launch_image_starting_point(request).await.with_context(|| {
+            format!("launch provider-native image starting point via route `{route_name}`")
+        })?;
+        if let Some(session_id) = session_id {
+            self.session_routes.write().await.insert(session_id, route_index);
+        }
+        Ok(outcome)
+    }
+
+    async fn cleanup_image_launch(&self, session_id: &str) -> Result<bool> {
+        let session_id = session_id.trim();
+        if session_id.is_empty() {
+            return Ok(false);
+        }
+
+        if let Some(route_index) = self.session_routes.read().await.get(session_id).copied() {
+            let route = &self.routes[route_index];
+            let removed = route
+                .launcher
+                .cleanup_image_launch(session_id)
+                .await
+                .with_context(|| {
+                    format!(
+                        "cleanup provider-native image launch for session `{session_id}` via route `{}`",
+                        route.name
+                    )
+                })?;
+            if removed {
+                self.session_routes.write().await.remove(session_id);
+            }
+            return Ok(removed);
+        }
+
+        let mut first_error = None;
+        for route in &self.routes {
+            match route.launcher.cleanup_image_launch(session_id).await {
+                Ok(true) => return Ok(true),
+                Ok(false) => {}
+                Err(error) => {
+                    let error = error.context(format!(
+                        "cleanup provider-native image launch for session `{session_id}` via route `{}`",
+                        route.name
+                    ));
+                    if first_error.is_none() {
+                        first_error = Some(error);
+                    }
+                }
+            }
+        }
+
+        if let Some(error) = first_error {
+            bail!(error);
+        }
+        Ok(false)
+    }
+}
+
+fn normalize_provider(provider: &str) -> String {
+    provider.trim().to_ascii_lowercase()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ah_core::WorkingCopyMode;
+    use ah_domain_types::starting_point::ProviderNativeArtifactRef;
+    use ah_local_db::TenantContext;
+    use std::collections::{BTreeMap, VecDeque};
+    use std::io::Write as _;
+    use std::path::Path;
+    use std::sync::Mutex;
+
+    struct TestLog {
+        path: PathBuf,
+        file: std::fs::File,
+    }
+
+    impl TestLog {
+        fn create(test_name: &str) -> Self {
+            let log_dir = PathBuf::from("target")
+                .join("test-logs")
+                .join("ah-rest-server")
+                .join("starting-point-image-launcher");
+            std::fs::create_dir_all(&log_dir).expect("create test log directory");
+            let path = log_dir.join(format!("{test_name}-{}.log", uuid::Uuid::new_v4()));
+            let file = std::fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .open(&path)
+                .expect("create test log file");
+            Self { path, file }
+        }
+
+        fn record(&mut self, line: impl AsRef<str>) {
+            writeln!(self.file, "{}", line.as_ref()).expect("write test log line");
+        }
+
+        fn context(&self) -> String {
+            format!(
+                "log={} ({} bytes)",
+                self.path.display(),
+                log_size(&self.path)
+            )
+        }
+    }
+
+    fn log_size(path: &Path) -> u64 {
+        std::fs::metadata(path).map(|metadata| metadata.len()).unwrap_or(0)
+    }
+
+    struct FakeImageLauncher {
+        launch_requests: Mutex<Vec<ProviderNativeImageLaunchRequest>>,
+        cleanup_calls: Mutex<Vec<String>>,
+        cleanup_results: Mutex<VecDeque<bool>>,
+        outcome: ProviderNativeImageLaunchOutcome,
+    }
+
+    impl FakeImageLauncher {
+        fn new(outcome: ProviderNativeImageLaunchOutcome) -> Self {
+            Self {
+                launch_requests: Mutex::new(Vec::new()),
+                cleanup_calls: Mutex::new(Vec::new()),
+                cleanup_results: Mutex::new(VecDeque::new()),
+                outcome,
+            }
+        }
+
+        fn launch_request_count(&self) -> usize {
+            self.launch_requests.lock().expect("launch requests mutex").len()
+        }
+
+        fn cleanup_calls(&self) -> Vec<String> {
+            self.cleanup_calls.lock().expect("cleanup calls mutex").clone()
+        }
+    }
+
+    #[async_trait]
+    impl ProviderNativeImageLauncher for FakeImageLauncher {
+        async fn launch_image_starting_point(
+            &self,
+            request: ProviderNativeImageLaunchRequest,
+        ) -> Result<ProviderNativeImageLaunchOutcome> {
+            self.launch_requests.lock().expect("launch requests mutex").push(request);
+            Ok(self.outcome.clone())
+        }
+
+        async fn cleanup_image_launch(&self, session_id: &str) -> Result<bool> {
+            self.cleanup_calls
+                .lock()
+                .expect("cleanup calls mutex")
+                .push(session_id.to_string());
+            Ok(self
+                .cleanup_results
+                .lock()
+                .expect("cleanup results mutex")
+                .pop_front()
+                .unwrap_or(false))
+        }
+    }
+
+    fn provider_ref(provider: &str, reference: &str) -> ProviderNativeArtifactRef {
+        ProviderNativeArtifactRef {
+            provider: provider.to_string(),
+            reference: reference.to_string(),
+            metadata: BTreeMap::new(),
+        }
+    }
+
+    fn launch_request(
+        session_id: &str,
+        runtime_type: RuntimeType,
+        artifact_kind: StartingPointArtifactKind,
+        provider: &str,
+        reference: &str,
+    ) -> ProviderNativeImageLaunchRequest {
+        ProviderNativeImageLaunchRequest {
+            session_id: Some(session_id.to_string()),
+            tenant: TenantContext::default(),
+            project_id: Some("project-1".to_string()),
+            runtime_type,
+            source_workspace_path: PathBuf::from("/host/source"),
+            working_copy_mode: WorkingCopyMode::Isolated,
+            selected_starting_point_id: "sp-1".to_string(),
+            selected_artifact_id: "artifact-1".to_string(),
+            artifact_kind,
+            provider_ref: provider_ref(provider, reference),
+        }
+    }
+
+    fn fake_route(
+        name: &str,
+        runtime_type: RuntimeType,
+        artifact_kind: StartingPointArtifactKind,
+        providers: impl IntoIterator<Item = &'static str>,
+        launcher: Arc<dyn ProviderNativeImageLauncher>,
+    ) -> ProviderNativeImageLauncherRoute {
+        ProviderNativeImageLauncherRoute::new(name, runtime_type, artifact_kind, launcher)
+            .with_provider_allowlist(providers)
+    }
+
+    #[tokio::test]
+    async fn local_vm_and_cloud_vm_artifacts_fail_before_devcontainer_launcher() {
+        let mut log =
+            TestLog::create("local_vm_and_cloud_vm_artifacts_fail_before_devcontainer_launcher");
+        let devcontainer = Arc::new(FakeImageLauncher::new(
+            ProviderNativeImageLaunchOutcome::remote_rest_access_point(
+                "http://127.0.0.1:49152",
+                "/workspace",
+            ),
+        ));
+        let router = RoutedProviderNativeImageLauncher::devcontainer_oci(devcontainer.clone());
+
+        let local_vm_error = router
+            .launch_image_starting_point(launch_request(
+                "session-local-vm",
+                RuntimeType::Local,
+                StartingPointArtifactKind::LocalVmImage,
+                "qemu",
+                "local.qcow2",
+            ))
+            .await
+            .expect_err("local VM image must fail before devcontainer launcher");
+        log.record(format!("local_vm_error={local_vm_error:#}"));
+        let cloud_vm_error = router
+            .launch_image_starting_point(launch_request(
+                "session-cloud-vm",
+                RuntimeType::Local,
+                StartingPointArtifactKind::CloudVmImage,
+                "aws-ec2",
+                "ami-1234567890abcdef0",
+            ))
+            .await
+            .expect_err("cloud VM image must fail before devcontainer launcher");
+        log.record(format!("cloud_vm_error={cloud_vm_error:#}"));
+
+        let local_vm_message = local_vm_error.to_string();
+        assert!(
+            local_vm_message.contains("no provider-native image launcher route registered"),
+            "{}",
+            log.context()
+        );
+        assert!(local_vm_message.contains("Local"), "{}", log.context());
+        assert!(
+            local_vm_message.contains("local-vm-image"),
+            "{}",
+            log.context()
+        );
+        assert!(local_vm_message.contains("qemu"), "{}", log.context());
+        assert!(
+            local_vm_message.contains("local.qcow2"),
+            "{}",
+            log.context()
+        );
+        let cloud_vm_message = cloud_vm_error.to_string();
+        assert!(
+            cloud_vm_message.contains("no provider-native image launcher route registered"),
+            "{}",
+            log.context()
+        );
+        assert!(
+            cloud_vm_message.contains("cloud-vm-image"),
+            "{}",
+            log.context()
+        );
+        assert!(cloud_vm_message.contains("aws-ec2"), "{}", log.context());
+        assert!(
+            cloud_vm_message.contains("ami-1234567890abcdef0"),
+            "{}",
+            log.context()
+        );
+        assert_eq!(devcontainer.launch_request_count(), 0, "{}", log.context());
+    }
+
+    #[tokio::test]
+    async fn cleanup_after_successful_route_invokes_only_owner() {
+        let mut log = TestLog::create("cleanup_after_successful_route_invokes_only_owner");
+        let owner = Arc::new(FakeImageLauncher::new(
+            ProviderNativeImageLaunchOutcome::local_workspace("/tmp/owner"),
+        ));
+        owner.cleanup_results.lock().expect("cleanup results mutex").push_back(false);
+        let unrelated = Arc::new(FakeImageLauncher::new(
+            ProviderNativeImageLaunchOutcome::local_workspace("/tmp/unrelated"),
+        ));
+        unrelated.cleanup_results.lock().expect("cleanup results mutex").push_back(true);
+        let router = RoutedProviderNativeImageLauncher::new(vec![
+            fake_route(
+                "devcontainer/oci",
+                RuntimeType::Devcontainer,
+                StartingPointArtifactKind::OciImage,
+                ["oci"],
+                owner.clone(),
+            ),
+            fake_route(
+                "local-vm/qemu",
+                RuntimeType::Local,
+                StartingPointArtifactKind::LocalVmImage,
+                ["qemu"],
+                unrelated.clone(),
+            ),
+        ]);
+
+        router
+            .launch_image_starting_point(launch_request(
+                "session-owned",
+                RuntimeType::Devcontainer,
+                StartingPointArtifactKind::OciImage,
+                "oci",
+                "repo/app:tag",
+            ))
+            .await
+            .expect("route launch should succeed");
+        let cleaned = router
+            .cleanup_image_launch("session-owned")
+            .await
+            .expect("cleanup should not error");
+        log.record(format!("cleaned={cleaned}"));
+
+        assert!(!cleaned, "{}", log.context());
+        assert_eq!(
+            owner.cleanup_calls(),
+            vec!["session-owned".to_string()],
+            "{}",
+            log.context()
+        );
+        assert!(unrelated.cleanup_calls().is_empty(), "{}", log.context());
+    }
+
+    #[tokio::test]
+    async fn unknown_cleanup_tries_routes_and_requires_true_removal() {
+        let mut log = TestLog::create("unknown_cleanup_tries_routes_and_requires_true_removal");
+        let first = Arc::new(FakeImageLauncher::new(
+            ProviderNativeImageLaunchOutcome::local_workspace("/tmp/first"),
+        ));
+        first.cleanup_results.lock().expect("cleanup results mutex").push_back(false);
+        let second = Arc::new(FakeImageLauncher::new(
+            ProviderNativeImageLaunchOutcome::local_workspace("/tmp/second"),
+        ));
+        second.cleanup_results.lock().expect("cleanup results mutex").push_back(true);
+        let router = RoutedProviderNativeImageLauncher::new(vec![
+            fake_route(
+                "devcontainer/oci",
+                RuntimeType::Devcontainer,
+                StartingPointArtifactKind::OciImage,
+                ["oci"],
+                first.clone(),
+            ),
+            fake_route(
+                "local-vm/qemu",
+                RuntimeType::Local,
+                StartingPointArtifactKind::LocalVmImage,
+                ["qemu"],
+                second.clone(),
+            ),
+        ]);
+
+        let cleaned = router
+            .cleanup_image_launch("unknown-after-restart")
+            .await
+            .expect("unknown cleanup should not error");
+        log.record(format!("cleaned={cleaned}"));
+
+        assert!(cleaned, "{}", log.context());
+        assert_eq!(
+            first.cleanup_calls(),
+            vec!["unknown-after-restart".to_string()],
+            "{}",
+            log.context()
+        );
+        assert_eq!(
+            second.cleanup_calls(),
+            vec!["unknown-after-restart".to_string()],
+            "{}",
+            log.context()
+        );
+
+        let no_removal_first = Arc::new(FakeImageLauncher::new(
+            ProviderNativeImageLaunchOutcome::local_workspace("/tmp/first"),
+        ));
+        let no_removal_second = Arc::new(FakeImageLauncher::new(
+            ProviderNativeImageLaunchOutcome::local_workspace("/tmp/second"),
+        ));
+        let no_removal_router = RoutedProviderNativeImageLauncher::new(vec![
+            fake_route(
+                "devcontainer/oci",
+                RuntimeType::Devcontainer,
+                StartingPointArtifactKind::OciImage,
+                ["oci"],
+                no_removal_first,
+            ),
+            fake_route(
+                "local-vm/qemu",
+                RuntimeType::Local,
+                StartingPointArtifactKind::LocalVmImage,
+                ["qemu"],
+                no_removal_second,
+            ),
+        ]);
+
+        let cleaned = no_removal_router
+            .cleanup_image_launch("unknown-not-owned")
+            .await
+            .expect("unknown cleanup should not error");
+        assert!(!cleaned, "{}", log.context());
     }
 }
