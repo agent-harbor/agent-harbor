@@ -1357,6 +1357,17 @@ STATUS: Preserve unrelated user or generated working-tree changes.
    - New issues uncovered: Section 5 item 9 tracks the next-layer interactive Codex TUI recording failure. The 1.97 focused run had no credential files under `/home/zahary/.agent-harbor/agents/codex/.aht-75827dbc/run-134308`, and the failing trace `/home/zahary/.agent-harbor/agents/codex/.aht-75827dbc/run-134308/.tmp6sa9NH/ah-snapshot-trace-codex_tui-279813-1783243267047490168.log` only reached `CODEX_TUI_TOOL_BOUNDARY enabled=false` and `[cmdtrace] task started`.
    - Remaining failures: expected unresolved remains 16 failed JUnit entries before a fresh `just test-rust`, plus the existing 3 leaky tests to audit after failed entries are drained.
 
+1.98 completed - Codex implicit credential metadata verification:
+   - Commit SHA(s): `3a11a8b7f`.
+   - Closed: open item 1. `3a11a8b7f` covers `crates/ah-cli/src/agent/account_resolution.rs`; this pass verified the remaining native-TUI routing cell and the failed-list Codex snapshot subset no longer emit `Failed to read credentials from registry` or `credentials/keys/work/codex`.
+   - Before/after counts: expected unresolved drops from 16 to 11 failed JUnit entries before a fresh `just test-rust`; Section 5 open items drop from 9 to 8. No fresh full baseline was run.
+   - Tests run:
+     - `env -u LD_PRELOAD -u DYLD_INSERT_LIBRARIES -u AH_CMDTRACE_SOCKET -u AH_CMDTRACE_LOG just test-rust-package ah-cli remote_agent_matrix_native_tui_routing_is_decisive` passed: 1 run, 1 passed, 2379 skipped.
+     - `env -u LD_PRELOAD -u DYLD_INSERT_LIBRARIES -u AH_CMDTRACE_SOCKET -u AH_CMDTRACE_LOG just test-rust-package ah-tui snapshot_indicator_codex` failed with only `ah-tui::snapshot_indicator_integration::snapshot_indicator_codex_tui`: 4 run, 3 passed, 1 failed, 1869 skipped.
+     - `python3 scripts/parse-test-results.py --junit-path target/nextest/single/junit.xml failed` reported only `ah-tui::snapshot_indicator_integration::snapshot_indicator_codex_tui`.
+   - New issues uncovered: none added. The remaining Codex failure is the already-open interactive TUI recording issue, now Section 5 item 8.
+   - Remaining failures: expected unresolved is 11 failed JUnit entries before a fresh `just test-rust`, plus the existing 3 leaky tests to audit after failed entries are drained.
+
 # Active Passes
 
 - No active focused pass is claimed at launch. The next inner-agent pass should
@@ -1375,7 +1386,7 @@ STATUS: Preserve unrelated user or generated working-tree changes.
 - Nextest console summary: 18377 tests run; 18360 passed; 17 failed; 94
   nextest-skipped; 20 slow; 3 leaky.
 - Current failed tests: 17 JUnit failed entries as of 2026-07-05T11:39+03:00.
-- Expected unresolved tests after completed passes: 16 before a fresh
+- Expected unresolved tests after completed passes: 11 before a fresh
   `just test-rust`.
 - Failure summary: `.ah/test-results-2026-07-05-1139-post-9bc76d787.txt`.
 - Failed test list: `.ah/failed-tests-2026-07-05-1139-post-9bc76d787.txt`.
@@ -1401,33 +1412,22 @@ STATUS: Preserve unrelated user or generated working-tree changes.
 
 # Open Items
 
-1. high - Codex implicit credential metadata can poison native-TUI and recording launches:
-   - Failed tests:
-     - `ah-cli::remote_agent_matrix::remote_agent_matrix_native_tui_command_lands_on_real_remote_fs`
-     - `ah-cli::remote_agent_matrix::remote_agent_matrix_native_tui_routing_is_decisive`
-     - `ah-tui::snapshot_indicator_integration::snapshot_indicator_codex`
-     - `ah-tui::snapshot_indicator_integration::snapshot_indicator_codex_agent_start_transparent_request_capture`
-     - `ah-tui::snapshot_indicator_integration::snapshot_indicator_codex_transparent_request_capture`
-   - Evidence: `.ah/test-results-failures-2026-07-05-1139-post-9bc76d787.txt` reports `Failed to read credentials from registry` and `File corruption detected: .../credentials/keys/work/codex.json`; the TUI recording cases then record zero snapshots.
-   - 1.97 update: `3a11a8b7f` makes implicit resolution skip task/default/active accounts whose key file is missing, while preserving explicit `--account` error behavior. Focused reruns passed `ah-cli::remote_agent_matrix::remote_agent_matrix_native_tui_command_lands_on_real_remote_fs` and the three headless Codex snapshot/request-capture tests; no credential files existed under `/home/zahary/.agent-harbor/agents/codex/.aht-75827dbc/run-134308`.
-   - Next pass: rerun the remaining remote native-TUI routing cell and, if possible, a failed-list Codex subset under the full baseline wrapper to confirm the registry error is drained; if no `Failed to read credentials from registry` remains, close this item and leave `snapshot_indicator_codex_tui` to item 9.
-
-2. high - REST task list loop-state session IDs contract:
+1. high - REST task list loop-state session IDs contract:
    - Failed test: `ah-rest-server::task_list_api::list_tasks_is_tenant_scoped_and_reports_unpaginated_total`.
    - Evidence: `.ah/test-results-failures-2026-07-05-1139-post-9bc76d787.txt` reports panic `loop_state.sessionIds array`; referenced log: `/home/zahary/.agent-harbor/agents/codex/.aht-75827dbc/run-2021755/ah-rest-task-list-tenant-scoped-pagination-74391cdc-dcba-492f-ace8-29591cded725.log`.
    - Next pass: rerun the single REST task-list test, inspect task/session serialization around `loop_state.sessionIds`, and align Rust/TypeScript REST contract expectations without weakening the tenant-scope assertions.
 
-3. medium - REST executor-resident session file metadata routing:
+2. medium - REST executor-resident session file metadata routing:
    - Failed test: `ah-rest-server::session_diff_executor_routing::session_file_metadata_routes_to_executor_when_executor_resident`.
    - Evidence: `.ah/test-results-failures-2026-07-05-1139-post-9bc76d787.txt` reports `left: 404` / `right: 200` at `crates/ah-rest-server/tests/session_diff_executor_routing.rs:575`.
    - Next pass: rerun the single session-diff routing test, inspect executor-resident session metadata lookup and fallback routing, and add lower-layer coverage for session-file metadata served by an executor.
 
-4. medium - Stale daemon restart address-in-use readiness:
+3. medium - Stale daemon restart address-in-use readiness:
    - Failed test: `ah-cli::daemon_rest::session_list_restarts_unhealthy_local_daemon_before_listing`.
    - Evidence: `.ah/test-results-failures-2026-07-05-1139-post-9bc76d787.txt` reports stale-daemon restart failed because the daemon REST server exited with `Address already in use (os error 98)` and the client timed out waiting for `/tmp/ahdicUB6J/d.sock`.
    - Next pass: rerun the single daemon REST test, inspect stale daemon port/socket cleanup and control-socket readiness, and keep the restart-success assertion intact.
 
-5. medium - Native session-file/AHR agreement gaps:
+4. medium - Native session-file/AHR agreement gaps:
    - Failed tests:
      - `acp-client-runs-scenario::session_file_ahr_agreement::session_file_agreement_claude_code`
      - `acp-client-runs-scenario::session_file_ahr_agreement::session_file_agreement_grok`
@@ -1436,19 +1436,19 @@ STATUS: Preserve unrelated user or generated working-tree changes.
    - Evidence: `.ah/test-results-failures-2026-07-05-1139-post-9bc76d787.txt` reports native session files missing for Claude Code, Grok, and OpenCode; Codex timed out waiting 120s for terminal session status with 4 events collected.
    - Next pass: rerun the narrowest failing agreement filter, inspect agent-specific native session file creation and terminal status propagation, and add coverage at the session-writer/status layer before broad matrix reruns.
 
-6. medium - Cursor TUI workspace trust seeding:
+5. medium - Cursor TUI workspace trust seeding:
    - Failed test: `ah-tui::snapshot_indicator_integration::snapshot_indicator_cursor_tui`.
    - Evidence: `.ah/test-results-failures-2026-07-05-1139-post-9bc76d787.txt` reports Cursor TUI never reached expected content within 180s and rendered the `Workspace Trust Required` dialog despite seeded workspace trust.
    - Next pass: rerun the single Cursor TUI snapshot filter, inspect Cursor trust path derivation for the isolated workspace, and add regression coverage for the trust-file location used by the launcher.
 
-7. medium - IDE stream and single-task history convergence:
+6. medium - IDE stream and single-task history convergence:
    - Failed tests:
      - `ide-e2e-harness::scenarios_stream_switching::scenario_all_editors_stream_switching`
      - `ide-e2e-vim::scenario_single_task::scenario_neovim_renders_single_task`
    - Evidence: `.ah/test-results-failures-2026-07-05-1139-post-9bc76d787.txt` reports stream switching failed because implementer and reviewer histories should belong to distinct sessions; Neovim single-task still missed timeline snippet `Review approved`.
    - Next pass: rerun `scenario_all_editors_stream_switching` first, inspect `target/ide-e2e-evidence`, and add coverage around task/session history ownership before checking the Neovim render path.
 
-8. medium - Leak markers in otherwise passing tests:
+7. medium - Leak markers in otherwise passing tests:
    - Affected tests observed in the fresh run:
      - `ah-cli::acp_models_merge::access_point_merges_models_with_prefixes`
      - `ah-tui::task_info_tests::pressing_c_in_task_info_sets_status_message`
@@ -1456,9 +1456,9 @@ STATUS: Preserve unrelated user or generated working-tree changes.
    - Evidence: the 2026-07-05T11:39 `just test-rust` console summary reported 3 leaky tests while their assertions counted as passed.
    - Next pass: after failed entries are handled, rerun the affected filters and fix leaked process/thread/resource cleanup if the leak markers reproduce.
 
-9. high - Codex interactive TUI recording exits before snapshots:
+8. high - Codex interactive TUI recording exits before snapshots:
    - Failed test: `ah-tui::snapshot_indicator_integration::snapshot_indicator_codex_tui`.
-   - Evidence: the 1.97 focused `snapshot_indicator_codex` run failed only this test after `snapshot_indicator_codex`, `snapshot_indicator_codex_agent_start_transparent_request_capture`, and `snapshot_indicator_codex_transparent_request_capture` passed. The failure reported `max_snapshot_count=0`, `pty_closed=true`, blank last screen, and AHR `/home/zahary/.agent-harbor/agents/codex/.aht-75827dbc/run-134308/.tmp6sa9NH/ah-recording-codex_tui-279813-1783243267047592041.ahr` at 2.1K.
+   - Evidence: the 1.98 focused `snapshot_indicator_codex` run failed only this test after `snapshot_indicator_codex`, `snapshot_indicator_codex_agent_start_transparent_request_capture`, and `snapshot_indicator_codex_transparent_request_capture` passed. The failure reported `max_snapshot_count=0`, `pty_closed=true`, blank last screen, and AHR `/home/zahary/.agent-harbor/agents/codex/.aht-75827dbc/run-656416/.tmpLcEDvk/ah-recording-codex_tui-733237-1783243878086671374.ahr`.
    - Next pass: rerun the single `snapshot_indicator_codex_tui` test, inspect Codex TUI launch/input timing and terminal-boundary marker enablement around `crates/ah-tui/src/record.rs` and `crates/ah-tui/tests/snapshot_indicator_integration.rs`, and add recorder/launcher coverage before changing the scripted interaction.
 
 # Campaign Conventions
