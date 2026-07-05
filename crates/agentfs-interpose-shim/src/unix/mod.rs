@@ -3375,6 +3375,26 @@ mod interpose {
             );
         }
 
+        #[test]
+        fn sandbox_tmp_paths_bypass_daemon_for_compiler_scratch() {
+            assert!(
+                should_fastpath_open("/tmp/cc123.s", libc::O_WRONLY | libc::O_CREAT),
+                "compiler scratch files under the sandbox tmpfs must stay kernel-visible"
+            );
+            assert!(
+                should_fastpath_open("/var/tmp/tool-cache", libc::O_RDWR | libc::O_CREAT),
+                "/var/tmp is a conventional sandbox scratch carve-out"
+            );
+            assert!(
+                should_fastpath_open("/dev/shm/probe", libc::O_RDWR | libc::O_CREAT),
+                "/dev/shm scratch should not be routed through the workspace daemon"
+            );
+            assert!(
+                !should_fastpath_open("/tmpdir/cc123.s", libc::O_WRONLY | libc::O_CREAT),
+                "tmp path matching must be component-aware"
+            );
+        }
+
         /// Regression test for bench-nim koch-boot's `mkdir -p` chain:
         /// the chdir hook must compute the new cwd from string ops only,
         /// not via `Path::canonicalize`. canonicalize re-enters the shim's
@@ -4494,6 +4514,11 @@ mod interpose {
             let flags = libc::O_CREAT | libc::O_TRUNC | libc::O_WRONLY;
 
             log_message(&format!("interposing creat({}, {:#o})", c_path.to_string_lossy(), mode));
+            let absolute = PathBuf::from(absolutize_path_for_daemon(c_path));
+            if is_sandbox_tmp_passthrough_path(&absolute) {
+                log_message("creat: sandbox temp path routed to native syscall");
+                return stackable_hooks::call_next!(path, mode as c_int);
+            }
 
             let (resolved_path, resolved_cpath) =
                 match resolve_fd_open_path(libc::AT_FDCWD, c_path, "creat") {
@@ -5496,9 +5521,9 @@ mod interpose {
             let path_text = c_path.to_string_lossy();
             log_message(&format!("interposing realpath({})", path_text));
 
-            if is_system_passthrough_path(&path_text) {
+            if should_passthrough_path_to_libc(&path_text) {
                 log_message(&format!(
-                    "fast-path: realpath({}) routed to libc (kernel/system path)",
+                    "fast-path: realpath({}) routed to libc (native passthrough path)",
                     path_text
                 ));
                 return stackable_hooks::call_next!(path, resolved_path);
@@ -5573,9 +5598,9 @@ mod interpose {
             let path_str = c_path.to_string_lossy();
             log_message(&format!("interposing readlink({}, bufsiz={})", path_str, bufsiz));
 
-            if is_system_passthrough_path(&path_str) {
+            if should_passthrough_path_to_libc(&path_str) {
                 log_message(&format!(
-                    "fast-path: readlink({}) routed to libc (kernel virtual fs)",
+                    "fast-path: readlink({}) routed to libc (native passthrough path)",
                     path_str
                 ));
                 return stackable_hooks::call_next!(pathname, buf, bufsiz);
@@ -5620,9 +5645,9 @@ mod interpose {
             let path_str = c_path.to_string_lossy();
             log_message(&format!("interposing readlinkat({}, {}, bufsiz={})", dirfd, path_str, bufsiz));
 
-            if is_system_passthrough_path(&path_str) {
+            if should_passthrough_path_to_libc(&path_str) {
                 log_message(&format!(
-                    "fast-path: readlinkat({}, {}) routed to libc (kernel virtual fs)",
+                    "fast-path: readlinkat({}, {}) routed to libc (native passthrough path)",
                     dirfd, path_str
                 ));
                 return stackable_hooks::call_next!(dirfd, pathname, buf, bufsiz);
@@ -6910,6 +6935,11 @@ mod interpose {
                 flags,
                 mask
             ));
+            let resolved_path = resolve_at_path(dirfd, c_path);
+            if is_sandbox_tmp_passthrough_path(&resolved_path) {
+                log_message("statx: sandbox temp path routed to native syscall");
+                return stackable_hooks::call_next!(dirfd, path, flags, mask, buf);
+            }
 
             match send_fstatat_request(dirfd, c_path, statx_flags_for_fstatat(flags)) {
                 Ok(stat_data) => {
@@ -6961,6 +6991,11 @@ mod interpose {
                 return -1;
             }
             log_message(&format!("interposing stat64({})", c_path.to_string_lossy()));
+            let absolute = PathBuf::from(absolutize_path_for_daemon(c_path));
+            if is_sandbox_tmp_passthrough_path(&absolute) {
+                log_message("stat64: sandbox temp path routed to native syscall");
+                return stackable_hooks::call_next!(path, buf);
+            }
             match send_stat_request_typed(c_path) {
                 Ok(stat_data) => {
                     let libc_stat = stat_data_to_libc_stat(&stat_data, None);
@@ -7003,6 +7038,11 @@ mod interpose {
                 return -1;
             }
             log_message(&format!("interposing lstat64({})", c_path.to_string_lossy()));
+            let absolute = PathBuf::from(absolutize_path_for_daemon(c_path));
+            if is_sandbox_tmp_passthrough_path(&absolute) {
+                log_message("lstat64: sandbox temp path routed to native syscall");
+                return stackable_hooks::call_next!(path, buf);
+            }
             match send_lstat_request_typed(c_path) {
                 Ok(stat_data) => {
                     let libc_stat = stat_data_to_libc_stat(&stat_data, None);
@@ -7086,6 +7126,11 @@ mod interpose {
                 }
             }
             log_message(&format!("interposing fstatat64({}, {}, {:#x})", dirfd, c_path.to_string_lossy(), flags));
+            let resolved_path = resolve_at_path(dirfd, c_path);
+            if is_sandbox_tmp_passthrough_path(&resolved_path) {
+                log_message("fstatat64: sandbox temp path routed to native syscall");
+                return stackable_hooks::call_next!(dirfd, path, buf, flags);
+            }
             match send_fstatat_request(dirfd, c_path, flags) {
                 Ok(stat_data) => {
                     let libc_stat = stat_data_to_libc_stat(&stat_data, None);
@@ -7123,6 +7168,11 @@ mod interpose {
                 return -1;
             }
             log_message(&format!("interposing __xstat({}, {})", version, c_path.to_string_lossy()));
+            let absolute = PathBuf::from(absolutize_path_for_daemon(c_path));
+            if is_sandbox_tmp_passthrough_path(&absolute) {
+                log_message("__xstat: sandbox temp path routed to native syscall");
+                return stackable_hooks::call_next!(version, path, buf);
+            }
             match send_stat_request_typed(c_path) {
                 Ok(stat_data) => {
                     unsafe { *buf = stat_data_to_libc_stat(&stat_data, None) };
@@ -7156,6 +7206,11 @@ mod interpose {
                 return -1;
             }
             log_message(&format!("interposing __lxstat({}, {})", version, c_path.to_string_lossy()));
+            let absolute = PathBuf::from(absolutize_path_for_daemon(c_path));
+            if is_sandbox_tmp_passthrough_path(&absolute) {
+                log_message("__lxstat: sandbox temp path routed to native syscall");
+                return stackable_hooks::call_next!(version, path, buf);
+            }
             match send_lstat_request_typed(c_path) {
                 Ok(stat_data) => {
                     unsafe { *buf = stat_data_to_libc_stat(&stat_data, None) };
@@ -7221,6 +7276,11 @@ mod interpose {
                 }
             }
             log_message(&format!("interposing __fxstatat({}, {}, {}, {:#x})", version, dirfd, c_path.to_string_lossy(), flags));
+            let resolved_path = resolve_at_path(dirfd, c_path);
+            if is_sandbox_tmp_passthrough_path(&resolved_path) {
+                log_message("__fxstatat: sandbox temp path routed to native syscall");
+                return stackable_hooks::call_next!(version, dirfd, path, buf, flags);
+            }
             match send_fstatat_request(dirfd, c_path, flags) {
                 Ok(stat_data) => {
                     unsafe { *buf = stat_data_to_libc_stat(&stat_data, None) };
@@ -8129,6 +8189,14 @@ mod interpose {
             let c_old_path = unsafe { CStr::from_ptr(old_path) };
             let c_new_path = unsafe { CStr::from_ptr(new_path) };
             log_message(&format!("interposing rename({}, {})", c_old_path.to_string_lossy(), c_new_path.to_string_lossy()));
+            let absolute_old = PathBuf::from(absolutize_path_for_daemon(c_old_path));
+            let absolute_new = PathBuf::from(absolutize_path_for_daemon(c_new_path));
+            if is_sandbox_tmp_passthrough_path(&absolute_old)
+                && is_sandbox_tmp_passthrough_path(&absolute_new)
+            {
+                log_message("rename: sandbox temp paths routed to native syscall");
+                return stackable_hooks::call_next!(old_path, new_path);
+            }
 
             match send_rename_request(c_old_path, c_new_path) {
                 Ok(()) => {
@@ -8165,6 +8233,14 @@ mod interpose {
             let c_old_path = unsafe { CStr::from_ptr(old_path) };
             let c_new_path = unsafe { CStr::from_ptr(new_path) };
             log_message(&format!("interposing renameat({}, {}, {}, {})", old_dirfd, c_old_path.to_string_lossy(), new_dirfd, c_new_path.to_string_lossy()));
+            let resolved_old = resolve_at_path(old_dirfd, c_old_path);
+            let resolved_new = resolve_at_path(new_dirfd, c_new_path);
+            if is_sandbox_tmp_passthrough_path(&resolved_old)
+                && is_sandbox_tmp_passthrough_path(&resolved_new)
+            {
+                log_message("renameat: sandbox temp paths routed to native syscall");
+                return stackable_hooks::call_next!(old_dirfd, old_path, new_dirfd, new_path);
+            }
 
             match send_renameat_request(old_dirfd, c_old_path, new_dirfd, c_new_path) {
                 Ok(()) => {
@@ -8437,13 +8513,6 @@ mod interpose {
 
             let c_path = unsafe { CStr::from_ptr(path) };
             log_message(&format!("interposing unlinkat({}, {}, {:#x})", dirfd, c_path.to_string_lossy(), flags));
-
-            let absolute = absolute_process_path(c_path);
-            if is_sandbox_tmp_passthrough_path(&absolute) {
-                log_message("unlinkat: sandbox temp path routed to native syscall");
-                return stackable_hooks::call_next!(dirfd, path, flags);
-            }
-
             let resolved_path = resolve_at_path(dirfd, c_path);
             if is_sandbox_tmp_passthrough_path(&resolved_path) {
                 log_message("unlinkat: sandbox temp path routed to native syscall");
@@ -8496,6 +8565,11 @@ mod interpose {
 
             let c_path = unsafe { CStr::from_ptr(path) };
             log_message(&format!("interposing remove({})", c_path.to_string_lossy()));
+            let absolute = PathBuf::from(absolutize_path_for_daemon(c_path));
+            if is_sandbox_tmp_passthrough_path(&absolute) {
+                log_message("remove: sandbox temp path routed to native syscall");
+                return stackable_hooks::call_next!(path);
+            }
 
             let absolute = absolute_process_path(c_path);
             if is_sandbox_tmp_passthrough_path(&absolute) {

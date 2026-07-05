@@ -169,6 +169,14 @@ pub struct AgentFsOverlayConfig {
     pub branch_id: Option<String>,
 }
 
+fn path_is_under_tmp(path: &str) -> bool {
+    path == "/tmp" || path.starts_with("/tmp/")
+}
+
+fn agentfs_overlay_target_is_under_tmp(config: &ProcessConfig) -> bool {
+    config.agentfs_overlay.is_some() && config.working_dir.as_deref().is_some_and(path_is_under_tmp)
+}
+
 impl Default for ProcessConfig {
     fn default() -> Self {
         Self {
@@ -1315,37 +1323,36 @@ impl ProcessManager {
         })?;
         debug!("Successfully mounted /proc");
 
+        // Set up AgentFS overlay bind mount before mounting tmpfs on /tmp.
+        // The AgentFS branch view commonly lives under host /tmp; once it is
+        // bind-mounted onto the sandbox working directory, the mount remains
+        // reachable even if the source path is later hidden by the isolated
+        // /tmp tmpfs.
+        self.mount_agentfs_overlay()?;
+
         // Mount a fresh tmpfs over /tmp to isolate temporary files from the host.
-        // CRITICAL: Skip this if any bind mount targets are under /tmp, because
-        // the tmpfs would shadow them. This commonly happens with ZFS/Btrfs/Git
-        // providers that create snapshots at /tmp/ah_*_mount_* paths.
+        // CRITICAL: Skip this if any sandbox-visible bind mount target is under
+        // /tmp, because the tmpfs would shadow that target. Source paths under
+        // /tmp are safe after the bind mount has been established above.
         let has_tmp_bind_mounts = self
             .filesystem_config
             .as_ref()
             .map(|fs| fs.bind_mounts.iter().any(|(_, target)| target.starts_with("/tmp/")))
             .unwrap_or(false);
 
-        // Also check if AgentFS overlay uses a path under /tmp
-        // The agentfs_overlay config specifies a FUSE/ZFS mount path that would be
-        // shadowed if we mount tmpfs on /tmp.
-        let has_tmp_agentfs = self
-            .config
-            .agentfs_overlay
-            .as_ref()
-            .map(|overlay| overlay.fuse_mount_path.starts_with("/tmp/"))
-            .unwrap_or(false);
+        let has_tmp_agentfs_target = agentfs_overlay_target_is_under_tmp(&self.config);
 
-        let tmp_interpose_preserve = if has_tmp_bind_mounts || has_tmp_agentfs {
+        let tmp_interpose_preserve = if has_tmp_bind_mounts || has_tmp_agentfs_target {
             None
         } else {
             self.preserve_tmp_agentfs_interpose_runtime()?
         };
 
-        if has_tmp_bind_mounts || has_tmp_agentfs {
-            if has_tmp_agentfs {
+        if has_tmp_bind_mounts || has_tmp_agentfs_target {
+            if has_tmp_agentfs_target {
                 debug!(
-                    "Skipping tmpfs mount on /tmp because AgentFS overlay path is under /tmp: {}",
-                    self.config.agentfs_overlay.as_ref().unwrap().fuse_mount_path
+                    "Skipping tmpfs mount on /tmp because AgentFS overlay target is under /tmp: {}",
+                    self.config.working_dir.as_deref().unwrap_or("<unset>")
                 );
             } else {
                 debug!("Skipping tmpfs mount on /tmp because bind mount targets exist under /tmp");
@@ -1399,12 +1406,6 @@ impl ProcessManager {
         //
         // The files are mounted read-only for security.
         self.mount_user_identity_files()?;
-
-        // Set up AgentFS overlay bind mount if configured.
-        // This bind-mounts the AgentFS FUSE mount to the working directory,
-        // providing filesystem isolation through the overlay. This is the
-        // "bind-mount approach" described in F18 of FUSE.status.md.
-        self.mount_agentfs_overlay()?;
 
         // Write init files (e.g. sandbox context for `ah agent fs snapshot`).
         // These are written after all mounts are set up so they land in the
@@ -1737,10 +1738,9 @@ impl ProcessManager {
     /// The tmpfs size is configurable via `ProcessConfig::tmpfs_size`. The default
     /// is "256m" (256 megabytes). Set to "0" to disable /tmp isolation entirely.
     ///
-    /// Note: The AgentFS FUSE mount should be placed outside `/tmp` (e.g.,
-    /// `$XDG_RUNTIME_DIR/agentfs`) so that this tmpfs mount doesn't hide it.
-    /// The bind-mount overlay (`mount_agentfs_overlay`) is applied after this,
-    /// so it can still access the FUSE mount from its original location.
+    /// Note: AgentFS overlay sources under `/tmp` must be bind-mounted before
+    /// this call so the source path can be hidden by the tmpfs without making
+    /// the sandbox workspace inaccessible.
     fn mount_isolated_tmp(&self) -> Result<()> {
         use std::path::Path;
 
@@ -2568,6 +2568,56 @@ mod tests {
         assert_eq!(overlay.fuse_mount_path, "/tmp/agentfs");
         assert_eq!(overlay.branch_view_path, "/tmp/agentfs");
         assert_eq!(overlay.branch_id, Some("test-branch-123".to_string()));
+    }
+
+    #[test]
+    fn agentfs_source_under_tmp_does_not_disable_tmp_isolation() {
+        let config = ProcessConfig {
+            command: vec!["echo".to_string(), "test".to_string()],
+            working_dir: Some("/home/user/repo".to_string()),
+            env: Vec::new(),
+            tmpfs_size: None,
+            net_isolation: true,
+            allow_internet: false,
+            allow_containers: false,
+            agentfs_overlay: Some(AgentFsOverlayConfig {
+                fuse_mount_path: "/tmp/ah-afs-interpose/backstore".to_string(),
+                branch_view_path: "/tmp/ah-afs-interpose/backstore".to_string(),
+                branch_id: None,
+            }),
+            agentfs_interpose_runtime_dir: None,
+            init_files: vec![],
+        };
+
+        assert!(
+            !agentfs_overlay_target_is_under_tmp(&config),
+            "host-side AgentFS source paths under /tmp are safe after the bind mount is established"
+        );
+    }
+
+    #[test]
+    fn agentfs_target_under_tmp_disables_tmp_isolation() {
+        let config = ProcessConfig {
+            command: vec!["echo".to_string(), "test".to_string()],
+            working_dir: Some("/tmp/repo".to_string()),
+            env: Vec::new(),
+            tmpfs_size: None,
+            net_isolation: true,
+            allow_internet: false,
+            allow_containers: false,
+            agentfs_overlay: Some(AgentFsOverlayConfig {
+                fuse_mount_path: "/run/user/1000/agentfs/backstore".to_string(),
+                branch_view_path: "/run/user/1000/agentfs/backstore".to_string(),
+                branch_id: None,
+            }),
+            agentfs_interpose_runtime_dir: None,
+            init_files: vec![],
+        };
+
+        assert!(
+            agentfs_overlay_target_is_under_tmp(&config),
+            "mounting tmpfs on /tmp would hide a sandbox working directory under /tmp"
+        );
     }
 
     /// `read_inside_id_from_proc` must parse the first whitespace-delimited
