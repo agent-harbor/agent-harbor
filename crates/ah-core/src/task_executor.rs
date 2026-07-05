@@ -167,6 +167,9 @@ pub struct ExecutorConfig {
     /// Whether to run in non-interactive mode.
     pub non_interactive: bool,
 
+    /// Whether to disable the execution sandbox (passes `--no-sandbox`).
+    pub no_sandbox: bool,
+
     /// Optional server port to use (for agent-harbor executor).
     pub server_port: Option<u16>,
 
@@ -213,6 +216,7 @@ pub struct ExecutorConfigBuilder {
     task_id: Option<String>,
     task_title: Option<String>,
     non_interactive: bool,
+    no_sandbox: bool,
     server_port: Option<u16>,
     config_file: Option<PathBuf>,
     mcp_config_path: Option<PathBuf>,
@@ -273,6 +277,12 @@ impl ExecutorConfigBuilder {
     /// Set non-interactive mode.
     pub fn non_interactive(mut self, non_interactive: bool) -> Self {
         self.non_interactive = non_interactive;
+        self
+    }
+
+    /// Disable the execution sandbox (passes `--no-sandbox` to the agent).
+    pub fn no_sandbox(mut self, no_sandbox: bool) -> Self {
+        self.no_sandbox = no_sandbox;
         self
     }
 
@@ -349,6 +359,7 @@ impl ExecutorConfigBuilder {
             task_id: self.task_id,
             task_title: self.task_title,
             non_interactive: self.non_interactive,
+            no_sandbox: self.no_sandbox,
             server_port: self.server_port,
             config_file: self.config_file,
             mcp_config_path: self.mcp_config_path,
@@ -517,7 +528,6 @@ impl TaskExecutor for NativeExecutor {
             // Launcher commands take prompt as a positional argument
             vec![
                 agent_cli.to_string(),
-                "--no-sandbox".to_string(),
                 config.task_prompt.clone(),
                 "--cwd".to_string(),
                 config.working_dir.to_string_lossy().to_string(),
@@ -544,6 +554,14 @@ impl TaskExecutor for NativeExecutor {
         // Add non-interactive flag if set
         if config.non_interactive {
             args.push("--non-interactive".to_string());
+        }
+
+        // Disable the sandbox when requested. Launcher agents were previously
+        // hardcoded to `--no-sandbox`; this is now driven by the executor config
+        // (the REST server sets it from the task request's `sandbox` field), so a
+        // requested sandbox is honored instead of always being disabled.
+        if config.no_sandbox {
+            args.push("--no-sandbox".to_string());
         }
 
         // Add config file if specified
