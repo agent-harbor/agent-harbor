@@ -4765,10 +4765,18 @@
          target REST access point through a fake dispatcher, proves the runtime
          container remains retained while the remote session is running, and
          observes monitor-driven cleanup plus the cleanup-completed delegation
-         event after the fake remote session becomes terminal. This still uses a
-         tiny in-image `ah` shim and fake target task dispatcher, so real AH
-         target task execution, WebUI/TUI inspection, and daemon restart/fault
-         reconciliation remain outstanding.
+         event after the fake remote session becomes terminal. A third live
+         executor smoke now launches a purpose-built image-backed devcontainer
+         target that serves the AH REST task/session contract, uses the
+         production `RestClientRemoteRestTaskDispatcher` against the launched
+         target URL for `POST /api/v1/tasks` and cleanup-monitor
+         `GET /api/v1/sessions/{id}` polling, verifies the delegated request
+         persisted inside the retained target container, and observes cleanup
+         after the contract target becomes terminal. This still uses
+         purpose-built in-image shims and does not run the real AH binary/server
+         inside the target image, so full real AH target task execution,
+         WebUI/TUI inspection, and daemon restart/fault reconciliation remain
+         outstanding.
      - [-] E2E test: local QEMU Layer-3 and Layer-4 image build, launch, and cleanup
        - Partial: the package test exercises the QEMU-style CLI path through the
          deterministic mock orchestrator and verifies artifact recording/cache
@@ -4816,6 +4824,13 @@
        test_type: package-scoped live integration smoke (Docker/Podman runtime)
        mocks: tiny in-image `ah`/`wget`/`nohup` shims and fake remote REST task dispatcher/status reads; real Docker/Podman build, launch, port publication, bootstrap, REST health, retention, and cleanup
        command: timeout 420s just test-rust-package ah-rest-server devcontainer_oci_image_task_launch_live_cleans_retained_container_after_remote_terminal
+       status: passed
+
+     - test_name: devcontainer_oci_image_task_launch_live_uses_production_rest_client_contract_target
+       description: Live executor smoke records a Layer-4 devcontainer OCI artifact, starts a source task through `TaskExecutor::start_task`, launches a retained devcontainer/OCI target image with an AH REST-compatible task/session surface, dispatches to the launched target REST URL through the production `RestClientRemoteRestTaskDispatcher`, verifies the target received the delegated `/workspace` in-place request without recursive starting-point selection, observes at least one production-client remote session status poll while the target is running, marks the contract target terminal, then waits for monitor-driven cleanup, runtime container removal, registry removal, and the cleanup-completed delegation event
+       test_type: package-scoped live integration smoke (Docker/Podman runtime)
+       mocks: purpose-built in-image AH REST-compatible Python target plus `ah`/`wget`/`nohup` shims; no fake remote REST dispatcher; real Docker/Podman build, launch, port publication, bootstrap, production REST client dispatch/status polling, retention, and cleanup
+       command: timeout 420s just test-rust-package ah-rest-server devcontainer_oci_image_task_launch_live_uses_production_rest_client_contract_target
        status: passed
 
      - test_name: e2e_image_backed_starting_points_qemu
@@ -4925,12 +4940,20 @@
        regressions for interrupted local and cloud image builds. These use
        fake provider surfaces plus SQLite stores, so they verify reconciliation
        behavior without requiring live Docker/QEMU/cloud resources.
+     - Live devcontainer task-launch coverage now exercises the production
+       REST client handoff path against a retained image-backed target that
+       implements the AH REST task/session contract. The target persists the
+       delegated request for verification and exposes terminal status through
+       `GET /api/v1/sessions/{id}`, but remains a contract-compatible shim
+       rather than a real AH server executing a real target task.
 
 *** Outstanding Tasks
-     - Add live real-AH target task execution validation from image-backed
-       devcontainer artifacts. Current live devcontainer coverage proves
-       executor handoff and cleanup with a shim target plus fake dispatcher, not
-       execution of a real target task.
+     - Replace the contract-compatible devcontainer target with live real-AH
+       target task execution validation from image-backed devcontainer
+       artifacts. Current live devcontainer coverage proves executor handoff,
+       production REST-client dispatch/status polling, and cleanup against a
+       contract target, but not execution of a real target task by a real AH
+       REST server inside the image.
      - Add live task-launch validation from image-backed VM artifacts, including
        provider cleanup after task completion.
      - Add live Linux QEMU/KVM coverage for Layer-3/Layer-4 image build, launch,
