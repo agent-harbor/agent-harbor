@@ -98,6 +98,18 @@ pub struct RecorderOptions {
 
     /// Terminal size (rows).
     pub rows: Option<u16>,
+
+    /// Agent-software identifier passed to `ah agent record --agent-software`.
+    ///
+    /// Selects the native-TUI question recognizer the recorder's question pipe
+    /// (Agent-Question-Automation M12) uses for this recording. `None` leaves the
+    /// pipe inert.
+    pub agent_software: Option<String>,
+
+    /// Enable the recorder's unattended native-TUI question pipe
+    /// (`--native-tui-auto-answer`): the Manager answers a rendered question by
+    /// injecting the selection keystrokes into the PTY.
+    pub native_tui_auto_answer: bool,
 }
 
 /// Response from a snapshot request.
@@ -235,6 +247,16 @@ impl RecorderHandle {
 
         if let Some(rows) = options.rows {
             cmd.arg("--rows").arg(rows.to_string());
+        }
+
+        // Native-TUI question pipe (Agent-Question-Automation M12): thread the
+        // agent identity so the recorder selects the right recognizer, and enable
+        // unattended auto-answer when requested.
+        if let Some(ref agent_software) = options.agent_software {
+            cmd.arg("--agent-software").arg(agent_software);
+        }
+        if options.native_tui_auto_answer {
+            cmd.arg("--native-tui-auto-answer");
         }
 
         // Add environment variables

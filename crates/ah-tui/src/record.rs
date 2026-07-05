@@ -455,6 +455,7 @@ mod session_metadata_tests {
             notification_socket: None,
             initial_input: None,
             initial_input_delay_ms: 750,
+            native_tui_auto_answer: false,
         }
     }
 
@@ -2098,6 +2099,24 @@ pub struct RecordArgs {
         env = "AH_RECORD_WORKSPACE_PROVIDER"
     )]
     pub workspace_provider: Option<String>,
+
+    /// Enable the unattended native-TUI question pipe (Agent-Question-Automation
+    /// M12): when the recorded agent renders a question on its terminal, the
+    /// recorder parks it (surfacing `SessionAwaitingInput` + `AgentQuestion`)
+    /// and, in this mode, the Manager answers it by injecting the selection
+    /// keystrokes into the PTY (the recommended option). Without this flag the
+    /// pipe still parks + surfaces the question for a human to answer directly
+    /// in the session UI.
+    ///
+    /// Hidden: launchers/the daemon set it when running a native-TUI agent
+    /// unattended (background/`--auto-answer`).
+    #[arg(
+        long = "native-tui-auto-answer",
+        hide = true,
+        default_value_t = false,
+        env = "AH_RECORD_NATIVE_TUI_AUTO_ANSWER"
+    )]
+    pub native_tui_auto_answer: bool,
 }
 
 /// Extract branch points from a recorded session
@@ -3759,6 +3778,51 @@ enum PendingState {
     NotStrippedSequence,
 }
 
+/// Map the recorded agent's software identifier onto the [`QuestionAgent`] whose
+/// native-TUI recognizer/driver the question pipe should use.
+///
+/// The identifier comes from `--agent-software` (the launcher/daemon threads the
+/// agent type through for foreground recordings) or, failing that, the wrapped
+/// command name (`ah <agent>` / a bare agent binary). Returns `None` when the
+/// agent has no native-TUI question recognizer, in which case the pipe stays
+/// inert for this recording.
+fn question_agent_from_software(
+    agent_software: Option<&str>,
+    command: &str,
+    command_args: &[String],
+) -> Option<ah_scenario_format::agent_question::QuestionAgent> {
+    use ah_scenario_format::agent_question::QuestionAgent;
+
+    // Prefer the explicit agent-software metadata; else sniff the command. When
+    // the recorder wraps `ah <agent> …`, the agent name is the first non-flag
+    // argument after `ah`.
+    let candidate = agent_software.map(|s| s.to_string()).or_else(|| {
+        let base = std::path::Path::new(command)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(command);
+        if base == "ah" {
+            command_args.iter().find(|a| !a.starts_with('-')).cloned()
+        } else {
+            Some(base.to_string())
+        }
+    })?;
+
+    let normalized = candidate.trim().to_ascii_lowercase();
+    let key = normalized.rsplit(['/', '\\']).next().unwrap_or(&normalized);
+    match key {
+        "claude" | "claude-code" | "claudecode" => Some(QuestionAgent::Claude),
+        "codex" | "codex-cli" => Some(QuestionAgent::Codex),
+        "gemini" | "gemini-cli" => Some(QuestionAgent::Gemini),
+        "cline" => Some(QuestionAgent::Cline),
+        "aider" => Some(QuestionAgent::Aider),
+        "grok" => Some(QuestionAgent::Grok),
+        "opencode" => Some(QuestionAgent::OpenCode),
+        "goose" => Some(QuestionAgent::Goose),
+        _ => None,
+    }
+}
+
 /// Execute the record command
 pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
     // Debug: verify trace log env var is visible in the recorder process
@@ -5048,6 +5112,40 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
         ));
     }
 
+    // Native-TUI question pipe (Agent-Question-Automation M12). `ah agent record`
+    // is the production native-TUI control point: it OWNS the agent's PTY, so it
+    // can OBSERVE the terminal (vt100) and INJECT keystrokes (the shared PTY
+    // writer). When the recorded agent has a native-TUI question recognizer, the
+    // pipe detects a question on the settled screen, parks it (surfacing
+    // `SessionAwaitingInput` + `AgentQuestion` to the daemon so the session UI +
+    // analytics see it), and — in unattended `--native-tui-auto-answer` mode —
+    // the Manager answers by injecting the selection keystrokes and confirming
+    // from the re-read screen before resuming.
+    let mut question_pipe =
+        question_agent_from_software(args.agent_software.as_deref(), &args.command, &args.args)
+            .map(|agent| {
+                let session_id =
+                    args.session_id.as_ref().cloned().unwrap_or_else(|| "record".to_string());
+                info!(
+                    ?agent,
+                    auto_answer = args.native_tui_auto_answer,
+                    "native-TUI question pipe enabled for recording"
+                );
+                crate::native_tui_question_pipe::RecorderQuestionPipe::new(
+                    agent,
+                    session.pty_writer.clone(),
+                    args.native_tui_auto_answer,
+                    session_id,
+                )
+            });
+    // Whether a fresh settle boundary is pending (PTY output arrived and has not
+    // yet been fed to the question pipe as a settled screen). Set on every
+    // `PtyEvent::Data`; cleared once the settle debounce fires.
+    let mut question_settle_pending = false;
+    // Debounce window after the last PTY output before the screen is considered
+    // settled enough to run question detection.
+    const QUESTION_SETTLE_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(150);
+
     // Create local task manager only when a viewer will be rendered. Headless recordings
     // don't surface the instruction UI, so avoid multiplexer initialization in that mode.
     let task_manager = if args.headless {
@@ -5877,6 +5975,36 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                     }
                 }
             }
+            // Native-TUI question pipe: fire once the agent's terminal output
+            // has settled (debounced from the last `PtyEvent::Data`). Drives
+            // detection/park/answer/confirm and forwards the resulting
+            // lifecycle events (`SessionAwaitingInput` + `AgentQuestion` on a
+            // park, `SessionResumed` on a confirmed answer) to the daemon.
+            _ = async {
+                if question_pipe.is_some() && question_settle_pending {
+                    if let Some(t) = last_pty_output_at {
+                        let elapsed = t.elapsed();
+                        if elapsed < QUESTION_SETTLE_DEBOUNCE {
+                            tokio::time::sleep(QUESTION_SETTLE_DEBOUNCE - elapsed).await;
+                        }
+                    } else {
+                        future::pending::<()>().await;
+                    }
+                } else {
+                    future::pending::<()>().await;
+                }
+            } => {
+                question_settle_pending = false;
+                if let Some(pipe) = question_pipe.as_mut() {
+                    let now = chrono::Utc::now().timestamp() as u64;
+                    for event in pipe.on_settled(now) {
+                        debug!(?event, "native-TUI question pipe emitting lifecycle event");
+                        if let Err(e) = send_sse_event(&mut daemon_client, event).await {
+                            warn!("Failed to send native-TUI question event: {}", e);
+                        }
+                    }
+                }
+            }
             // Process PTY events directly from the session
             pty_event = session.next_event() => {
                 match pty_event {
@@ -5938,6 +6066,13 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                         needs_redraw = true;
                         if let PtyEvent::Data(ref data) = pty_event {
                             last_pty_output_at = Some(std::time::Instant::now());
+                            // Feed the agent's terminal output into the native-TUI
+                            // question pipe's rolling window, and mark a settle
+                            // boundary so detection runs once the output quiesces.
+                            if let Some(pipe) = question_pipe.as_mut() {
+                                pipe.observe(data);
+                                question_settle_pending = true;
+                            }
                             let markers =
                                 if !hooks_active.load(std::sync::atomic::Ordering::Relaxed)
                                     && has_notification_socket

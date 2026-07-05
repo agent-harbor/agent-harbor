@@ -793,7 +793,9 @@ dependencies = [
  "ah-logging",
  "ah-recorder",
  "ah-repo",
+ "ah-rest-api-contract",
  "ah-running-agent",
+ "ah-scenario-format",
  "anyhow",
  "async-trait",
  "chrono",
@@ -823,6 +825,7 @@ dependencies = [
  "tracing-subscriber",
  "ureq 2.12.1",
  "uuid",
+ "vt100",
  "which 6.0.3",
  "windows 0.52.0",
 ]

@@ -126,6 +126,7 @@ fn test_recorder_options_custom() {
         env_vars: vec![("KEY".to_string(), "value".to_string())],
         cols: Some(80),
         rows: Some(24),
+        ..Default::default()
     };
 
     assert_eq!(options.out_file, Some(PathBuf::from("/tmp/test.ahr")));

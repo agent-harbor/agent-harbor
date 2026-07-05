@@ -41,8 +41,11 @@ use ah_core::task_manager::SessionEvent;
 use ah_domain_types::{LogLevel, ToolStatus};
 use ah_running_agent::{
     AgentCapabilities, AgentInput, CommandRedirect, RunningAgent, RunningAgentError,
-    RunningAgentResult,
+    RunningAgentResult, Session, SessionDeliverer,
 };
+use ah_scenario_format::QuestionSpec;
+use ah_scenario_format::agent_question::QuestionAgent;
+use ah_scenario_format::agent_question::tui::{QuestionDriver, drive, keystrokes_to_bytes};
 use async_trait::async_trait;
 use chrono::Utc;
 use tokio::io::{AsyncWrite, AsyncWriteExt};
@@ -50,7 +53,15 @@ use tokio::sync::{Mutex as TokioMutex, Notify, broadcast, mpsc};
 use tokio::task::JoinHandle;
 use tracing::debug;
 
+use crate::native_tui_question::{
+    ParkedQuestion, answer_to_question_spec, recognize_from_bytes, recognized_to_contract,
+    target_focus_index,
+};
 use crate::session_watchers::{SessionFileEvent, SessionFileWatcher};
+
+/// Shared [`Session`] handle (matching the [`ah_running_agent::SessionRegistry`]
+/// storage shape) the native-TUI question pipe parks/releases through.
+type SharedSession = Arc<TokioMutex<Session>>;
 
 /// Trait alias for the writer half of a PTY master (or any byte sink the
 /// caller wants to drive). Boxed and pinned so we can hold a `dyn`
@@ -95,6 +106,21 @@ pub struct PtyRunningAgent {
     /// Handle to the owned child process, when this instance spawned it. Held so
     /// the lifecycle (kill on `stop`, reap for exit) is owned by the adapter.
     child: TokioMutex<Option<SpawnedChild>>,
+    /// The agent identity used to pick the right native-TUI question recognizer
+    /// (Agent-Question-Automation M12). When `None`, the question pipe is inert
+    /// (no recognizer is run and `respond_to_permission` cannot drive keystrokes).
+    /// Threaded in via [`PtyRunningAgent::with_question_agent`].
+    question_agent: Option<QuestionAgent>,
+    /// The question the session is currently parked on (recognized from the
+    /// native-TUI screen), if any. Set by [`PtyRunningAgent::park_question`] and
+    /// cleared once an answer is delivered + confirmed.
+    parked_question: TokioMutex<Option<ParkedQuestion>>,
+    /// Optional M4 [`Session`] the question pipe parks/releases through
+    /// (`await_question` on park, `resume` on a confirmed answer) so a native-TUI
+    /// question becomes a first-class blocking-question timeline event identical
+    /// to the ACP path. When absent, the pipe still emits the
+    /// [`SessionEvent::AgentQuestion`] on the event channel and holds park state.
+    session: TokioMutex<Option<SharedSession>>,
 }
 
 /// The child + PTY reader-pump owned by a [`PtyRunningAgent::spawn`] instance.
@@ -107,6 +133,11 @@ struct SpawnedChild {
 
 /// Maximum bytes retained in [`PtyRunningAgent::output_buffer`].
 pub const OUTPUT_BUFFER_BYTES: usize = 64 * 1024;
+
+/// How long the native-TUI question pipe waits for the agent's redraw to confirm
+/// an injected answer landed before reporting it un-confirmed. The real agent
+/// repaints its screen asynchronously after receiving the keystrokes.
+const CONFIRM_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 
 impl PtyRunningAgent {
     /// Construct a PTY adapter around a writer that delivers bytes to the
@@ -131,6 +162,9 @@ impl PtyRunningAgent {
             command_redirect_capable: false,
             active_redirect: TokioMutex::new(CommandRedirect::Local),
             child: TokioMutex::new(None),
+            question_agent: None,
+            parked_question: TokioMutex::new(None),
+            session: TokioMutex::new(None),
         }
     }
 
@@ -264,6 +298,9 @@ impl PtyRunningAgent {
                 child,
                 reader_task: Some(reader_task),
             })),
+            question_agent: None,
+            parked_question: TokioMutex::new(None),
+            session: TokioMutex::new(None),
         })
     }
 
@@ -347,6 +384,222 @@ impl PtyRunningAgent {
         *self.exited.lock().await = true;
         self.exit_signal.notify_waiters();
     }
+
+    // --------------------------------------------------------------------
+    // Native-TUI question pipe (Agent-Question-Automation M12).
+    //
+    // Emulate the PTY screen -> recognize the on-screen question -> park via the
+    // M4 seam -> deliver the answer -> drive keystrokes into the PTY ->
+    // confirm_landed on the re-read screen -> resume.
+    // --------------------------------------------------------------------
+
+    /// Thread the [`QuestionAgent`] identity used to pick the native-TUI question
+    /// recognizer into this adapter (builder form). Without it the question pipe
+    /// is inert.
+    pub fn with_question_agent(mut self, agent: QuestionAgent) -> Self {
+        self.question_agent = Some(agent);
+        self
+    }
+
+    /// The [`QuestionAgent`] identity threaded into this adapter, if any.
+    pub fn question_agent(&self) -> Option<QuestionAgent> {
+        self.question_agent
+    }
+
+    /// Attach the M4 [`Session`] the question pipe parks/releases through. The
+    /// session's lifecycle sink is what turns a recognized native-TUI question
+    /// into the first-class `SessionAwaitingInput` + `AgentQuestion` timeline
+    /// events (via [`Session::await_question`]) and records the
+    /// `SessionResumed{deliverer}` continuation on a confirmed answer.
+    pub async fn set_session(&self, session: SharedSession) {
+        *self.session.lock().await = Some(session);
+    }
+
+    /// Emulate the rolling PTY output into a settled vt100 screen and run this
+    /// agent's native-TUI recognizer against it. Returns the recognized question,
+    /// or `None` when no question layout is on the settled screen (or no
+    /// [`QuestionAgent`] identity was threaded in).
+    ///
+    /// This is the agent-idle-boundary detection call: the caller invokes it once
+    /// the PTY output has settled (see the daemon's quiet/idle detection).
+    pub async fn detect_question(
+        &self,
+    ) -> Option<ah_scenario_format::agent_question::tui::RecognizedQuestion> {
+        let agent = self.question_agent?;
+        let buffer = self.current_buffer().await;
+        recognize_from_bytes(agent, &buffer)
+    }
+
+    /// The question the session is currently parked on, if any.
+    pub async fn parked_question(&self) -> Option<ParkedQuestion> {
+        self.parked_question.lock().await.clone()
+    }
+
+    /// Detect a native-TUI question on the settled screen and **park** the
+    /// session on it under `request` (Agent-Question-Automation M12).
+    ///
+    /// On a hit this:
+    /// 1. Records the parked state (so a delivered answer can be routed back).
+    /// 2. Emits [`SessionEvent::AgentQuestion`] on the event channel so PTY
+    ///    subscribers (the TUI/WebUI cards, analytics) see the blocking question.
+    /// 3. If an M4 [`Session`] is attached, parks through
+    ///    [`Session::await_question`] so the generic `SessionAwaitingInput` +
+    ///    first-class `AgentQuestion` timeline events are emitted identically to
+    ///    the ACP path.
+    ///
+    /// Returns the recognized question, or `None` when nothing is detected.
+    pub async fn park_question(
+        &self,
+        request: impl Into<String>,
+    ) -> Option<ah_scenario_format::agent_question::tui::RecognizedQuestion> {
+        let recognized = self.detect_question().await?;
+        let request = request.into();
+        let (kind, options) = recognized_to_contract(&recognized);
+
+        *self.parked_question.lock().await = Some(ParkedQuestion {
+            request: request.clone(),
+            recognized: recognized.clone(),
+        });
+
+        // Park through the M4 seam when a Session is attached (emits
+        // SessionAwaitingInput + the contract AgentQuestion via the lifecycle
+        // sink). This reuses the exact same park machinery as the ACP path.
+        if let Some(session) = self.session.lock().await.as_ref() {
+            session.lock().await.await_question(
+                request.clone(),
+                kind,
+                recognized.prompt.clone(),
+                &options,
+            );
+        }
+
+        // Also surface the question on this adapter's event channel so PTY-level
+        // subscribers observe the park even without a Session attached.
+        self.emit(SessionEvent::AgentQuestion {
+            request,
+            kind,
+            prompt: recognized.prompt.clone(),
+            options,
+            ts: Utc::now(),
+        });
+
+        Some(recognized)
+    }
+
+    /// Deliver `answer` to the parked native-TUI question: compute the answering
+    /// keystrokes with [`drive`] + [`keystrokes_to_bytes`], inject them into the
+    /// PTY, re-read the settled screen to [`QuestionDriver::confirm_landed`], and
+    /// on confirmation un-park + resume (Agent-Question-Automation M12).
+    ///
+    /// `deliverer` records who answered (human / Manager) so a Manager release
+    /// counts as a `manager_resume` prevented halt when a [`Session`] is attached.
+    ///
+    /// Returns `Ok(true)` when the answer was confirmed to have landed on the
+    /// re-read screen, `Ok(false)` when the keystrokes were injected but the
+    /// re-read screen did not confirm the selection (the park is left in place so
+    /// the caller can retry), and an error only when the injection write failed
+    /// or no question is parked.
+    pub async fn deliver_answer(
+        &self,
+        answer: &str,
+        deliverer: SessionDeliverer,
+    ) -> RunningAgentResult<bool> {
+        let parked = self.parked_question.lock().await.clone().ok_or_else(|| {
+            RunningAgentError::not_supported("no native-TUI question is parked to answer")
+        })?;
+
+        let spec = answer_to_question_spec(&parked.recognized, answer);
+        let confirmed = self.inject_and_confirm(&parked, &spec).await?;
+        if confirmed {
+            self.resume_parked(deliverer).await;
+        }
+        Ok(confirmed)
+    }
+
+    /// Compute the answering keystrokes for a parked question + delivered answer,
+    /// without injecting them. Exposed so callers/tests can assert the exact
+    /// bytes the pipe will write into the PTY.
+    pub async fn answer_keystroke_bytes(&self, answer: &str) -> Option<Vec<u8>> {
+        let parked = self.parked_question.lock().await.clone()?;
+        let spec = answer_to_question_spec(&parked.recognized, answer);
+        Some(keystrokes_to_bytes(&drive(&parked.recognized, &spec)))
+    }
+
+    /// Inject the answering keystrokes for `spec` and confirm the selection from
+    /// the re-read screen. Shared by [`Self::deliver_answer`] and
+    /// [`RunningAgent::respond_to_permission`].
+    async fn inject_and_confirm(
+        &self,
+        parked: &ParkedQuestion,
+        spec: &QuestionSpec,
+    ) -> RunningAgentResult<bool> {
+        let keystrokes = drive(&parked.recognized, spec);
+        let bytes = keystrokes_to_bytes(&keystrokes);
+        // Inject via the PTY input seam (not the Prompt path — these are raw
+        // terminal keystrokes, not a typed message).
+        self.send_input(AgentInput::Keystrokes(bytes)).await?;
+        // Poll the re-read screen until the selection is confirmed (the agent's
+        // redraw is asynchronous): the cursor lands on the target option or the
+        // question advances off screen. Bounded so a genuinely-unconfirmed answer
+        // returns instead of hanging.
+        let deadline = std::time::Instant::now() + CONFIRM_TIMEOUT;
+        loop {
+            if self.confirm_answer_landed(parked, spec).await {
+                return Ok(true);
+            }
+            if std::time::Instant::now() >= deadline {
+                return Ok(false);
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    }
+
+    /// Re-read the settled screen and confirm the delivered answer took effect:
+    /// for a choice list, [`QuestionDriver::confirm_landed`] verifies the cursor
+    /// landed on the target option; a question that is no longer on screen (the
+    /// agent accepted the answer and advanced) is likewise treated as confirmed.
+    async fn confirm_answer_landed(&self, parked: &ParkedQuestion, spec: &QuestionSpec) -> bool {
+        let Some(agent) = self.question_agent else {
+            return false;
+        };
+        let buffer = self.current_buffer().await;
+        let parser = crate::native_tui_question::screen_from_bytes(&buffer);
+        let driver = QuestionDriver::new(agent);
+        // The question advanced off-screen -> the answer was accepted.
+        if driver.detect(parser.screen()).is_none() {
+            return true;
+        }
+        // Still on screen: for a choice answer, confirm the cursor landed on the
+        // target option; otherwise (free-form/confirmation still pending) treat
+        // the un-advanced screen as not-yet-confirmed.
+        match target_focus_index(
+            &parked.recognized,
+            spec_answer_label(spec).as_deref().unwrap_or(""),
+        ) {
+            Some(idx) => driver.confirm_landed(parser.screen(), idx),
+            None => false,
+        }
+    }
+
+    /// Un-park and resume after a confirmed answer. Clears the parked state and,
+    /// when a [`Session`] is attached, emits `SessionResumed{deliverer}` through
+    /// the M4 resume transition so the continuation is counted by the
+    /// Prevented-Halts metric (a Manager release => one `manager_resume`).
+    async fn resume_parked(&self, deliverer: SessionDeliverer) {
+        *self.parked_question.lock().await = None;
+        if let Some(session) = self.session.lock().await.as_ref() {
+            session.lock().await.resume(deliverer);
+        }
+    }
+}
+
+/// The single target option label for a choice answer spec, used to confirm the
+/// cursor landed on the intended option.
+fn spec_answer_label(spec: &QuestionSpec) -> Option<String> {
+    spec.expected_answer
+        .option_labels
+        .as_ref()
+        .and_then(|l: &Vec<String>| l.first().cloned())
 }
 
 /// Background task body that pumps `SessionFileEvent`s through the
@@ -674,13 +927,40 @@ impl RunningAgent for PtyRunningAgent {
         ))
     }
 
-    async fn respond_to_permission(&self, _req_id: &str, _allow: bool) -> RunningAgentResult<()> {
-        // TODO(SC32 follow-up): detect permission prompts via the per-agent
-        // matcher and route allow/deny to the right keystroke (y/N, 1/2,
-        // etc.). For now PTY agents handle this in the TUI itself.
-        Err(RunningAgentError::not_supported(
-            "PtyRunningAgent: permission responses require keystroke macros (TODO)",
-        ))
+    async fn respond_to_permission(&self, req_id: &str, allow: bool) -> RunningAgentResult<()> {
+        // Native-TUI permission/confirmation handling (Agent-Question-Automation
+        // M12): recognize the on-screen prompt, drive the answering keystrokes,
+        // and confirm from the re-read screen. A permission prompt is the
+        // confirmation-kind case of the question pipe.
+        if self.question_agent.is_none() {
+            return Err(RunningAgentError::not_supported(
+                "PtyRunningAgent: respond_to_permission needs a QuestionAgent identity \
+                 (construct via PtyRunningAgent::with_question_agent)",
+            ));
+        }
+
+        // Park on the prompt if not already parked (idempotent: a prompt the pipe
+        // already recognized keeps its parked state).
+        if self.parked_question.lock().await.is_none() {
+            self.park_question(req_id).await.ok_or_else(|| {
+                RunningAgentError::not_supported(
+                    "PtyRunningAgent: no permission/question prompt recognized on the current screen",
+                )
+            })?;
+        }
+
+        // allow -> affirm; deny -> reject. The confirmation answer drives y/n (or
+        // an allow/reject option selection) through the same driver.
+        let answer = if allow { "yes" } else { "no" };
+        let confirmed = self.deliver_answer(answer, SessionDeliverer::Human).await?;
+        if confirmed {
+            Ok(())
+        } else {
+            Err(RunningAgentError::SendFailed(format!(
+                "respond_to_permission({req_id}): injected keystrokes but the re-read screen did \
+                 not confirm the response landed"
+            )))
+        }
     }
 
     async fn stop(&self) -> RunningAgentResult<()> {

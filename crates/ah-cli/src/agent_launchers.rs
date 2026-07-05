@@ -1082,6 +1082,16 @@ macro_rules! define_agent_launcher {
                         .unwrap_or(750),
                     task_prompt,
                     workspace_provider,
+                    // Native-TUI question pipe (Agent-Question-Automation M12):
+                    // unattended auto-answer is opt-in via env for background /
+                    // `--auto-answer` runs; otherwise the recorder still parks +
+                    // surfaces a rendered question for a human to answer.
+                    native_tui_auto_answer: std::env::var("AH_RECORD_NATIVE_TUI_AUTO_ANSWER")
+                        .ok()
+                        .map(|value| {
+                            matches!(value.trim(), "1" | "true" | "yes" | "on")
+                        })
+                        .unwrap_or(false),
                 };
 
                 if recording_backend == RecordingBackend::PassthroughApi {

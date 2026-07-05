@@ -45,6 +45,8 @@ rust-proxy-tests = []
 [dependencies]
 ah-domain-types = { workspace = true }
 ah-fs-snapshots-traits = { workspace = true }
+ah-rest-api-contract = { workspace = true }
+ah-scenario-format = { workspace = true }
 anyhow = { workspace = true }
 async-trait = "0.1"
 chrono = "0.4"
@@ -67,6 +69,7 @@ toml = { workspace = true }
 tracing = { workspace = true }
 ureq = "2.9"
 uuid = { workspace = true }
+vt100 = { workspace = true }
 which = "6.0"
 
 # Additional dependencies for agent management

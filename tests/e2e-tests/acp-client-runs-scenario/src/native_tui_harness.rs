@@ -417,6 +417,13 @@ pub struct NativeTuiHarness {
     /// chained MITM-style proxy in front of a scenario-driven backend) and
     /// needs the harness to point the agent at an externally-managed port.
     external_proxy: bool,
+
+    /// Enable the recorder's unattended native-TUI question pipe
+    /// (Agent-Question-Automation M12). Only meaningful with `use_recorder`: the
+    /// recorder is launched with `--native-tui-auto-answer` so a question the
+    /// real agent renders on its terminal is detected, parked, and answered by
+    /// the Manager injecting the selection keystrokes into the PTY.
+    native_tui_auto_answer: bool,
 }
 
 impl NativeTuiHarness {
@@ -473,7 +480,14 @@ impl NativeTuiHarness {
             task_manager_socket,
             recorder: Mutex::new(None),
             external_proxy,
+            native_tui_auto_answer: false,
         }
+    }
+
+    /// Enable/disable the recorder's unattended native-TUI question pipe. Set by
+    /// the builder; only takes effect with `use_recorder`.
+    pub fn set_native_tui_auto_answer(&mut self, enabled: bool) {
+        self.native_tui_auto_answer = enabled;
     }
 
     /// Check if terminal output capture is enabled.
@@ -779,13 +793,17 @@ impl NativeTuiHarness {
 
         info!("Recorder agent command: {}", agent_cmd);
 
-        // Configure recorder options
+        // Configure recorder options. Thread the agent identity so the recorder's
+        // native-TUI question pipe (Agent-Question-Automation M12) selects the
+        // right recognizer, and enable unattended auto-answer when requested.
         let options = RecorderOptions {
             out_file: self.ahr_output_file.clone(),
             task_manager_socket: self.task_manager_socket.clone(),
             headless: true, // Always headless for automated tests
             cols: Some(DEFAULT_COLS),
             rows: Some(DEFAULT_ROWS),
+            agent_software: Some(self.agent_type.binary_name().to_string()),
+            native_tui_auto_answer: self.native_tui_auto_answer,
             ..Default::default()
         };
 
@@ -2031,6 +2049,10 @@ pub struct NativeTuiHarnessBuilder {
     /// `proxy_port` and skips its own `start_proxy()` step. Configured via
     /// [`Self::with_external_proxy`].
     external_proxy: bool,
+
+    /// Enable the recorder's unattended native-TUI question pipe
+    /// (Agent-Question-Automation M12). Requires `use_recorder`.
+    native_tui_auto_answer: bool,
 }
 
 impl NativeTuiHarnessBuilder {
@@ -2048,6 +2070,7 @@ impl NativeTuiHarnessBuilder {
             ahr_output_file: None,
             task_manager_socket: None,
             external_proxy: false,
+            native_tui_auto_answer: false,
         }
     }
 
@@ -2129,6 +2152,19 @@ impl NativeTuiHarnessBuilder {
         self
     }
 
+    /// Enable the recorder's unattended native-TUI question pipe
+    /// (Agent-Question-Automation M12). Implies (and requires) `use_recorder`:
+    /// the agent runs under `ah agent record --native-tui-auto-answer`, so a
+    /// question the real agent renders on its terminal is detected, parked, and
+    /// answered by the Manager injecting the selection keystrokes into the PTY.
+    pub fn native_tui_auto_answer(mut self, enabled: bool) -> Self {
+        self.native_tui_auto_answer = enabled;
+        if enabled {
+            self.use_recorder = true;
+        }
+        self
+    }
+
     /// Set the path for .ahr output file when using recorder.
     ///
     /// This enables recording to the specified file. The .ahr file contains:
@@ -2205,7 +2241,7 @@ impl NativeTuiHarnessBuilder {
             _ => None,
         };
 
-        Ok(NativeTuiHarness::new(
+        let mut harness = NativeTuiHarness::new(
             self.agent_type,
             scenario,
             self.scenario_path,
@@ -2219,7 +2255,9 @@ impl NativeTuiHarnessBuilder {
             self.ahr_output_file,
             self.task_manager_socket,
             self.external_proxy,
-        ))
+        );
+        harness.set_native_tui_auto_answer(self.native_tui_auto_answer);
+        Ok(harness)
     }
 }
 
