@@ -682,8 +682,13 @@
       metric source, so no double count).
 
 *** Verification
+    - test_name: e2e_native_tui_question_real_agent_mock_llm_only
+      description: LOAD-BEARING. A real agent binary (Codex) runs in native TUI through the NativeTuiHarness (Scenario → LLM Proxy → real Agent in native TUI → Session Watcher); ONLY the LLM is mocked. The scripted LLM drives the real agent to render a genuine question on its terminal; PtyRunningAgent emulates the vt100 screen from the real PTY output, recognize() detects the question, the session parks (SessionAwaitingInput + SessionEvent::AgentQuestion), the answer is delivered (human path and Manager --auto-answer path) via Session::deliver → drive()/keystrokes_to_bytes() into the real PTY → confirm_landed() re-reads the real screen → the SAME real agent continues to the next scenario events. Contention-flaky under host load is distinguished by isolated re-run; a genuinely undrivable agent/binary is an honest tracked skip, not faked.
+      status: pending
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/matrix_native_tui.rs
+
     - test_name: test_native_tui_recognize_park_answer_confirm_pipe
-      description: An integration test drives a synthetic/scripted PTY screen (no real agent) through the full PtyRunningAgent pipe — vt100 screen emulation → recognize() detects the question → park via the M4 seam (SessionAwaitingInput + SessionEvent::AgentQuestion) → answer delivered through Session::deliver → drive()/keystrokes_to_bytes() written into the PTY → confirm_landed() re-reads the screen → session resumes — for free-form/single-choice/multi-choice/confirmation kinds.
+      description: COMPLEMENT (fast, deterministic — not the primary proof). Drives a synthetic PTY screen through the full PtyRunningAgent pipe — vt100 screen emulation → recognize() → park via the M4 seam (SessionAwaitingInput + SessionEvent::AgentQuestion) → answer via Session::deliver → drive()/keystrokes_to_bytes() into the PTY → confirm_landed() → resume — for free-form/single-choice/multi-choice/confirmation kinds, to pin the wiring without a real agent.
       status: pending
       file: crates/ah-agents/tests/native_tui_question_pipe.rs
 
