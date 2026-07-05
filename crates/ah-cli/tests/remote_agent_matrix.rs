@@ -2463,11 +2463,15 @@ async fn remote_agent_matrix_cursor_real_agent_over_ssh() {
             `args`, and the remote command-exec daemon exec()'d it as a single binary -> \
             deterministic 'Failed to spawn command in PTY'. `terminal_executor` now wraps an \
             argv-less ACP terminal command in `sh -c` (+ bounded daemon-init respawn and PTY-spawn \
-            retry), which greened goose. STILL IGNORED because it cannot be VERIFIED on this host: \
-            the `grok` binary is absent (not on PATH even inside the nix devshell), so \
-            `resolve_binary()` returns None and the cell would only which-skip here — not a real \
-            pass. Un-ignore once a host with `grok` present confirms it lands the marker + nonce \
-            (expected to pass via the goose-proven path)."]
+            retry), which greened goose. STILL IGNORED because it cannot be VERIFIED under this \
+            host's extreme load: the `grok` binary IS present (`which grok` -> grok-0.2.82 in the \
+            nix devshell via inputs.llm-agents; `resolve_binary()` finds it and the cell RUNS — it \
+            does NOT which-skip), but the real-agent SSH setup fails at `FileCopyFailed { message: \
+            \"Copy timed out after 60s\" }` copying `ah-remote-session-daemon` over loopback ssh \
+            under load ~80-160 (observed: 68s fail) — an infrastructure/load flake in test setup, \
+            hit BEFORE grok runs, NOT a grok or AH bug. Un-ignore once verified on an unloaded host \
+            (expected green via the goose-proven path; `grok` runs ACP over stdio exactly like \
+            goose)."]
 async fn remote_agent_matrix_grok_real_agent_over_ssh() {
     assert_real_agent_lands_marker_on_remote(AgentType::Grok).await;
 }
@@ -3953,8 +3957,10 @@ async fn assert_native_real_agent_lands_marker_on_remote(agent: AgentType) {
             AH-routing bug; re-run isolated on an idle host to confirm green (the qwen native \
             cell proves the native routing path end-to-end on the same harness). NOTE (M18): this \
             is the NATIVE passthrough path, NOT the ACP `terminal/create` path fixed for goose, so \
-            the M18 `sh -c` terminal-command fix does not apply here; and `grok` is absent on this \
-            host (not on PATH even in the devshell), so the cell cannot be verified here regardless."]
+            the M18 `sh -c` terminal-command fix does not apply here. `grok` IS present (`which \
+            grok` -> grok-0.2.82 in the devshell via inputs.llm-agents); the sole blocker is host \
+            load (240s slow-timeout above, plus the same `FileCopyFailed \"Copy timed out after \
+            60s\"` remote-session-setup flake seen on the ACP cell) — verify on an unloaded host."]
 async fn remote_agent_matrix_grok_native_tui_lands_on_real_remote_fs() {
     assert_native_real_agent_lands_marker_on_remote(AgentType::Grok).await;
 }
