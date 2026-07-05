@@ -1154,6 +1154,11 @@ impl SandboxRunArgs {
             let mut extra_rw: Vec<PathBuf> = Vec::new();
             if is_agentfs_interpose {
                 extra_rw.push(exec_dir.clone());
+                if let Ok(canonical_exec_dir) = exec_dir.canonicalize() {
+                    if canonical_exec_dir != exec_dir {
+                        extra_rw.push(canonical_exec_dir);
+                    }
+                }
                 let sandbox_tmp_dir = exec_dir.join(format!(".ah-tmp-{}", std::process::id()));
                 if let Err(err) = std::fs::create_dir_all(&sandbox_tmp_dir) {
                     tracing::warn!(

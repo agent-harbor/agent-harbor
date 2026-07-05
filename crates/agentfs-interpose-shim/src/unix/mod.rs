@@ -1703,6 +1703,25 @@ fn dup_fd_handle(oldfd: c_int, newfd: c_int) {
     }
 }
 
+fn untrack_fd_after_native_open(fd: c_int, context: &str) -> c_int {
+    if fd < 0 {
+        return fd;
+    }
+
+    with_dirfd_mapping(|mapping| {
+        mapping.remove_path(fd);
+    });
+
+    if let Some(handle_token) = FD_HANDLE_MAP.lock().unwrap().remove(&fd) {
+        log_message(&format!(
+            "{}: removed stale daemon handle {} for native fd {}",
+            context, handle_token, fd
+        ));
+    }
+
+    fd
+}
+
 static INIT_GUARD: OnceCell<()> = OnceCell::new();
 static STREAM: Mutex<Option<Arc<Mutex<UnixStream>>>> = Mutex::new(None);
 
@@ -2441,6 +2460,42 @@ mod tests {
             workspace.join("dir/file")
         );
 
+        remove_env_var("AGENTFS_INTERPOSE_BACKSTORE_ROOT");
+        remove_env_var("AGENTFS_INTERPOSE_WORKSPACE_ROOT");
+    }
+
+    #[test]
+    fn xdg_cache_home_under_backstore_is_native_passthrough() {
+        let _lock = ENV_GUARD.lock().unwrap();
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let backstore = tmp.path().join("backstore");
+        let workspace = tmp.path().join("workspace");
+        let cache = backstore.join(".bench-cache");
+        std::fs::create_dir_all(&cache).expect("create cache");
+        std::fs::create_dir_all(&workspace).expect("create workspace");
+
+        set_env_var(
+            "AGENTFS_INTERPOSE_BACKSTORE_ROOT",
+            &backstore.to_string_lossy(),
+        );
+        set_env_var(
+            "AGENTFS_INTERPOSE_WORKSPACE_ROOT",
+            &workspace.to_string_lossy(),
+        );
+        set_env_var("XDG_CACHE_HOME", &cache.to_string_lossy());
+
+        assert!(interpose::is_sandbox_tmp_passthrough_path(
+            &cache.join("nim/koch_d/generated.c")
+        ));
+        assert!(interpose::is_sandbox_tmp_passthrough_path(
+            cache.parent().expect("cache parent")
+        ));
+        assert!(!interpose::is_sandbox_tmp_passthrough_path(Path::new("/")));
+        assert!(!interpose::is_sandbox_tmp_passthrough_path(
+            &workspace.join(".bench-cache/nim/koch_d/generated.c")
+        ));
+
+        remove_env_var("XDG_CACHE_HOME");
         remove_env_var("AGENTFS_INTERPOSE_BACKSTORE_ROOT");
         remove_env_var("AGENTFS_INTERPOSE_WORKSPACE_ROOT");
     }
@@ -3213,8 +3268,10 @@ mod interpose {
             Ok(response) => match response {
                 Response::FdOpen(fd_response) => {
                     log_message(&format!(
-                        "received fd_open response (handle_token={}, received_fd={})",
-                        fd_response.fd, received_fd
+                        "received fd_open response (path={}, handle_token={}, received_fd={})",
+                        path.to_string_lossy(),
+                        fd_response.fd,
+                        received_fd
                     ));
                     // Use the fd received via SCM_RIGHTS, not the one in the message
                     if received_fd < 0 {
@@ -3223,7 +3280,14 @@ mod interpose {
                     // Store mapping: local fd → daemon handle token
                     // The token is used for fd-based operations (fstat, fchmod, fchown, ftruncate)
                     if fd_response.fd != 0 {
-                        FD_HANDLE_MAP.lock().unwrap().insert(received_fd, fd_response.fd);
+                        let previous =
+                            FD_HANDLE_MAP.lock().unwrap().insert(received_fd, fd_response.fd);
+                        if let Some(old_token) = previous {
+                            log_message(&format!(
+                                "fd_open replaced stale daemon handle {} for fd {}",
+                                old_token, received_fd
+                            ));
+                        }
                     }
                     Ok(received_fd)
                 }
@@ -3466,7 +3530,7 @@ mod interpose {
             || path_str.starts_with("/dev/fd/")
     }
 
-    fn is_sandbox_tmp_passthrough_path(path: &Path) -> bool {
+    pub(super) fn is_sandbox_tmp_passthrough_path(path: &Path) -> bool {
         let normalized_path = normalize_lexical_path(path);
         let workspace_tmp = std::env::var("AGENTFS_INTERPOSE_WORKSPACE_ROOT")
             .ok()
@@ -3478,7 +3542,7 @@ mod interpose {
             .ok()
             .map(|root| normalize_lexical_path(&Path::new(&root).join(".ah-tmp")));
 
-        ["TMPDIR", "TEMP", "TMP"]
+        ["TMPDIR", "TEMP", "TMP", "XDG_CACHE_HOME"]
             .into_iter()
             .filter_map(|key| std::env::var(key).ok())
             .map(|value| normalize_lexical_path(Path::new(&value)))
@@ -3490,8 +3554,12 @@ mod interpose {
                     || backstore_root.as_ref() == Some(&tmp)
                     || backstore_tmp.as_ref() == Some(&tmp)
                     || is_under_backstore;
+                let is_tmp_ancestor =
+                    normalized_path != Path::new("/") && tmp.starts_with(normalized_path.as_path());
                 is_launcher_tmp
-                    && (normalized_path == tmp || normalized_path.starts_with(tmp.as_path()))
+                    && (normalized_path == tmp
+                        || normalized_path.starts_with(tmp.as_path())
+                        || is_tmp_ancestor)
             })
     }
 
@@ -3593,6 +3661,12 @@ mod interpose {
             mode
         ));
 
+        let process_path = absolute_process_path(c_path);
+        if is_sandbox_tmp_passthrough_path(&process_path) {
+            log_message("open: sandbox temp path routed to native syscall");
+            return untrack_fd_after_native_open(socket_fallback(), "open passthrough");
+        }
+
         let (resolved_path, resolved_cpath) =
             match resolve_fd_open_path_with_flags(libc::AT_FDCWD, c_path, "open", flags) {
                 Ok(resolved) => resolved,
@@ -3622,7 +3696,7 @@ mod interpose {
                 "fast-path: passing through read-only system open of {} to libc",
                 path_str
             ));
-            return socket_fallback();
+            return untrack_fd_after_native_open(socket_fallback(), "open fast-path");
         }
 
         // FD-less remote mode (SSH-Remote-Sessions M2): obtain an opaque
@@ -3656,12 +3730,13 @@ mod interpose {
                     }
                 }
                 log_message(&format!("fd_open succeeded, returning fd {}", fd));
+                unsafe { clear_errno_after_interpose_success() };
                 fd as c_int
             }
             Err(err) => {
                 if !is_socket_configured() {
                     log_message("open: socket not configured, falling back to native syscall");
-                    socket_fallback()
+                    untrack_fd_after_native_open(socket_fallback(), "open socket fallback")
                 } else {
                     log_message(&format!(
                         "open failed: {} - propagating error (no fallback)",
@@ -4135,6 +4210,15 @@ mod interpose {
 
             log_message(&format!("interposing openat({}, {}, {:#x}, {:#o})", dirfd, c_path.to_string_lossy(), flags, mode));
 
+            let process_path = absolute_process_path(c_path);
+            if is_sandbox_tmp_passthrough_path(&process_path) {
+                log_message("openat: sandbox temp path routed to native syscall");
+                return untrack_fd_after_native_open(
+                    stackable_hooks::call_next!(dirfd, path, flags, mode as c_int),
+                    "openat passthrough",
+                );
+            }
+
             // Resolve the path using dirfd; honour O_NOFOLLOW so symlinks
             // at the leaf reach the daemon unchanged.
             let (resolved_path, resolved_cpath) =
@@ -4159,7 +4243,10 @@ mod interpose {
                     "fast-path: passing through read-only system openat of {} to libc",
                     path_str
                 ));
-                return stackable_hooks::call_next!(dirfd, path, flags, mode as c_int);
+                return untrack_fd_after_native_open(
+                    stackable_hooks::call_next!(dirfd, path, flags, mode as c_int),
+                    "openat fast-path",
+                );
             }
 
             // FD-less remote mode (SSH-Remote-Sessions M2).
@@ -4184,7 +4271,10 @@ mod interpose {
                     // Check if we were never connected (graceful degradation)
                     if !is_socket_configured() {
                         log_message("openat: socket not configured, falling back to native syscall");
-                        stackable_hooks::call_next!(dirfd, path, flags, mode as c_int)
+                        untrack_fd_after_native_open(
+                            stackable_hooks::call_next!(dirfd, path, flags, mode as c_int),
+                            "openat socket fallback",
+                        )
                     } else {
                         // openat is path-based - NEVER fall back to real syscall
                         log_message(&format!("openat failed: {} - propagating error (no fallback)", err));
@@ -4227,7 +4317,10 @@ mod interpose {
 
             let path_str = resolved_path.to_string_lossy();
             if should_fastpath_open(&path_str, flags) {
-                return stackable_hooks::call_next!(dirfd, path, flags, mode as c_int);
+                return untrack_fd_after_native_open(
+                    stackable_hooks::call_next!(dirfd, path, flags, mode as c_int),
+                    "openat64 fast-path",
+                );
             }
 
             // FD-less remote mode (SSH-Remote-Sessions M2).
@@ -4247,7 +4340,10 @@ mod interpose {
                 }
                 Err(err) => {
                     if !is_socket_configured() {
-                        stackable_hooks::call_next!(dirfd, path, flags, mode as c_int)
+                        untrack_fd_after_native_open(
+                            stackable_hooks::call_next!(dirfd, path, flags, mode as c_int),
+                            "openat64 socket fallback",
+                        )
                     } else {
                         unsafe { set_errno(daemon_error_to_errno(&err)) };
                         -1
@@ -4282,7 +4378,10 @@ mod interpose {
 
             let path_str = resolved_path.to_string_lossy();
             if should_fastpath_open(&path_str, flags) {
-                return stackable_hooks::call_next!(dirfd, path, flags);
+                return untrack_fd_after_native_open(
+                    stackable_hooks::call_next!(dirfd, path, flags),
+                    "__openat_2 fast-path",
+                );
             }
 
             // FD-less remote mode (SSH-Remote-Sessions M2).
@@ -4302,7 +4401,10 @@ mod interpose {
                 }
                 Err(err) => {
                     if !is_socket_configured() {
-                        stackable_hooks::call_next!(dirfd, path, flags)
+                        untrack_fd_after_native_open(
+                            stackable_hooks::call_next!(dirfd, path, flags),
+                            "__openat_2 socket fallback",
+                        )
                     } else {
                         unsafe { set_errno(daemon_error_to_errno(&err)) };
                         -1
@@ -4337,7 +4439,10 @@ mod interpose {
 
             let path_str = resolved_path.to_string_lossy();
             if should_fastpath_open(&path_str, flags) {
-                return stackable_hooks::call_next!(dirfd, path, flags);
+                return untrack_fd_after_native_open(
+                    stackable_hooks::call_next!(dirfd, path, flags),
+                    "__openat64_2 fast-path",
+                );
             }
 
             // FD-less remote mode (SSH-Remote-Sessions M2).
@@ -4357,7 +4462,10 @@ mod interpose {
                 }
                 Err(err) => {
                     if !is_socket_configured() {
-                        stackable_hooks::call_next!(dirfd, path, flags)
+                        untrack_fd_after_native_open(
+                            stackable_hooks::call_next!(dirfd, path, flags),
+                            "__openat64_2 socket fallback",
+                        )
                     } else {
                         unsafe { set_errno(daemon_error_to_errno(&err)) };
                         -1
@@ -4410,7 +4518,10 @@ mod interpose {
                     // Check if we were never connected (graceful degradation)
                     if !is_socket_configured() {
                         log_message("creat: socket not configured, falling back to native syscall");
-                        stackable_hooks::call_next!(path, mode as c_int)
+                        untrack_fd_after_native_open(
+                            stackable_hooks::call_next!(path, mode as c_int),
+                            "creat socket fallback",
+                        )
                     } else {
                         // creat is path-based - NEVER fall back to real syscall
                         log_message(&format!("creat failed: {} - propagating error (no fallback)", err));
@@ -4498,6 +4609,8 @@ mod interpose {
                 let saved = unsafe { get_errno() };
                 unsafe { libc::close(fd) };
                 unsafe { set_errno(saved) };
+            } else {
+                unsafe { clear_errno_after_interpose_success() };
             }
             fp
         }
@@ -5688,6 +5801,10 @@ mod interpose {
                 )));
             }
         };
+        log_message(&format!(
+            "fstat fd {} routed to daemon handle {}",
+            fd, handle_token
+        ));
         let request = Request::fstat(handle_token);
 
         match send_request(request, |response| match response {
@@ -6498,7 +6615,12 @@ mod interpose {
                     let libc_stat = stat_data_to_libc_stat(&stat_data, None);
 
                     unsafe { *buf = libc_stat };
-                    log_message("stat succeeded");
+                    log_message(&format!(
+                        "stat succeeded mode={:#o} size={} path={}",
+                        stat_data.st_mode,
+                        stat_data.st_size,
+                        c_path.to_string_lossy()
+                    ));
                     unsafe { clear_errno_after_interpose_success() };
                     0 // Success
                 }
@@ -6562,7 +6684,12 @@ mod interpose {
                     let libc_stat = stat_data_to_libc_stat(&stat_data, None);
 
                     unsafe { *buf = libc_stat };
-                    log_message("lstat succeeded");
+                    log_message(&format!(
+                        "lstat succeeded mode={:#o} size={} path={}",
+                        stat_data.st_mode,
+                        stat_data.st_size,
+                        c_path.to_string_lossy()
+                    ));
                     unsafe { clear_errno_after_interpose_success() };
                     0 // Success
                 }
@@ -6624,7 +6751,10 @@ mod interpose {
                     let libc_stat = stat_data_to_libc_stat(&stat_data, Some(real_size));
 
                     unsafe { *buf = libc_stat };
-                    log_message(&format!("fstat succeeded for fd {}", fd));
+                    log_message(&format!(
+                        "fstat succeeded for fd {} mode={:#o} size={} real_size={}",
+                        fd, stat_data.st_mode, stat_data.st_size, real_size
+                    ));
                     unsafe { clear_errno_after_interpose_success() };
                     0 // Success
                 }
@@ -9023,85 +9153,118 @@ mod interpose {
     /// Interposed close function (for fd tracking)
     stackable_hooks::hook! {
         unsafe fn close(fd: c_int) -> c_int => my_close_fd_tracking {
-            // FD-less remote mode (SSH-Remote-Sessions M2): if this fd is a
-            // placeholder for a remote daemon handle, forward `FsRequest::Close`
-            // and close the local memfd.  Done first so the daemon-side handle
-            // is always released even if later cleanup paths early-return.
-            if let Some(remote) = REMOTE_HANDLE_MAP.lock().unwrap().remove(&fd) {
-                let _ = send_fs_request(FsRequest::close(remote.handle));
-                let rc = stackable_hooks::call_real!(close, fd);
-                log_message(&format!(
-                    "remote close: fd {} (daemon handle {}) -> rc {}",
-                    fd, remote.handle, rc
-                ));
+            if let Some(rc) = unsafe { cleanup_before_close(fd) } {
                 return rc;
             }
-
-            // Check if this fd is a kqueue or being watched by kqueue and notify daemon to unregister
-            {
-                let is_kqueue = KQUEUE_FDS.lock().unwrap().contains(&fd);
-
-                if is_kqueue {
-                    // This is a kqueue being closed - clean up all its watches
-                                let pid = std::process::id();
-                    let request = Request::watch_unregister_kqueue(pid, fd as u32);
-
-                    if let Err(e) = send_request(request, |response| match response {
-                        Response::WatchUnregisterKqueue(_) | Response::Error(_) => Some(()),
-                        _ => None,
-                    }) {
-                        log_message(&format!("failed to send kqueue unregister for fd {}: {}", fd, e));
-                    } else {
-                        log_message(&format!("sent kqueue unregister for kqueue fd {}", fd));
-                    }
-
-                    // Remove from kqueue tracking
-                    KQUEUE_FDS.lock().unwrap().remove(&fd);
-
-                    // Remove doorbell ident for this kqueue
-                    DOORBELL_IDENTS.lock().unwrap().remove(&fd);
-
-                    // Clear watcher table entries for this kqueue
-                    WATCHER_TABLE.lock().unwrap().retain(|(kq_fd, _), _| *kq_fd != fd);
-                } else {
-                    // Check if this fd is being watched by kqueue
-                    let mut watcher_table = WATCHER_TABLE.lock().unwrap();
-                    // Find all kqueues watching this fd
-                    let watching_kqueues: Vec<_> = watcher_table.keys()
-                        .filter(|(_, watched_fd)| *watched_fd == fd as u32)
-                        .map(|(kq_fd, _)| *kq_fd)
-                        .collect();
-
-                    // Remove all watcher table entries for this fd
-                    watcher_table.retain(|(_, watched_fd), _| *watched_fd != fd as u32);
-
-                    for kq_fd in watching_kqueues {
-                        // Send unregister message to daemon
-                        let pid = std::process::id();
-                        let request = Request::watch_unregister_fd(pid, fd as u32);
-
-                        if let Err(e) = send_request(request, |response| match response {
-                            Response::WatchUnregisterFd(_) | Response::Error(_) => Some(()),
-                            _ => None,
-                        }) {
-                            log_message(&format!("failed to send watch unregister for fd {}: {}", fd, e));
-                        } else {
-                            log_message(&format!("sent watch unregister for fd {} on kqueue {}", fd, kq_fd));
-                        }
-                    }
-                }
-            }
-
-            // Remove fd mappings before closing
-            with_dirfd_mapping(|mapping| {
-                mapping.remove_path(fd);
-                log_message(&format!("removed fd {} from tracking", fd));
-            });
-            FD_HANDLE_MAP.lock().unwrap().remove(&fd);
 
             stackable_hooks::call_next!(fd)
         }
     }
+
+    unsafe fn cleanup_before_close(fd: c_int) -> Option<c_int> {
+        // FD-less remote mode (SSH-Remote-Sessions M2): if this fd is a
+        // placeholder for a remote daemon handle, forward `FsRequest::Close`
+        // and close the local memfd. Done first so the daemon-side handle
+        // is always released even if later cleanup paths early-return.
+        if let Some(remote) = REMOTE_HANDLE_MAP.lock().unwrap().remove(&fd) {
+            let _ = send_fs_request(FsRequest::close(remote.handle));
+            let rc = stackable_hooks::call_real!(close, fd);
+            log_message(&format!(
+                "remote close: fd {} (daemon handle {}) -> rc {}",
+                fd, remote.handle, rc
+            ));
+            return Some(rc);
+        }
+
+        // Check if this fd is a kqueue or being watched by kqueue and notify daemon to unregister.
+        {
+            let is_kqueue = KQUEUE_FDS.lock().unwrap().contains(&fd);
+
+            if is_kqueue {
+                // This is a kqueue being closed - clean up all its watches.
+                let pid = std::process::id();
+                let request = Request::watch_unregister_kqueue(pid, fd as u32);
+
+                if let Err(e) = send_request(request, |response| match response {
+                    Response::WatchUnregisterKqueue(_) | Response::Error(_) => Some(()),
+                    _ => None,
+                }) {
+                    log_message(&format!(
+                        "failed to send kqueue unregister for fd {}: {}",
+                        fd, e
+                    ));
+                } else {
+                    log_message(&format!("sent kqueue unregister for kqueue fd {}", fd));
+                }
+
+                KQUEUE_FDS.lock().unwrap().remove(&fd);
+                DOORBELL_IDENTS.lock().unwrap().remove(&fd);
+                WATCHER_TABLE.lock().unwrap().retain(|(kq_fd, _), _| *kq_fd != fd);
+            } else {
+                let mut watcher_table = WATCHER_TABLE.lock().unwrap();
+                let watching_kqueues: Vec<_> = watcher_table
+                    .keys()
+                    .filter(|(_, watched_fd)| *watched_fd == fd as u32)
+                    .map(|(kq_fd, _)| *kq_fd)
+                    .collect();
+
+                watcher_table.retain(|(_, watched_fd), _| *watched_fd != fd as u32);
+
+                for kq_fd in watching_kqueues {
+                    let pid = std::process::id();
+                    let request = Request::watch_unregister_fd(pid, fd as u32);
+
+                    if let Err(e) = send_request(request, |response| match response {
+                        Response::WatchUnregisterFd(_) | Response::Error(_) => Some(()),
+                        _ => None,
+                    }) {
+                        log_message(&format!(
+                            "failed to send watch unregister for fd {}: {}",
+                            fd, e
+                        ));
+                    } else {
+                        log_message(&format!(
+                            "sent watch unregister for fd {} on kqueue {}",
+                            fd, kq_fd
+                        ));
+                    }
+                }
+            }
+        }
+
+        with_dirfd_mapping(|mapping| {
+            mapping.remove_path(fd);
+            log_message(&format!("removed fd {} from tracking", fd));
+        });
+        FD_HANDLE_MAP.lock().unwrap().remove(&fd);
+        None
+    }
+
+    #[cfg(target_os = "macos")]
+    extern "C" {
+        #[link_name = "close$NOCANCEL"]
+        fn close_nocancel(fd: c_int) -> c_int;
+    }
+
+    #[cfg(target_os = "macos")]
+    #[no_mangle]
+    pub unsafe extern "C" fn agentfs_close_nocancel(fd: c_int) -> c_int {
+        log_message(&format!("interposing close$NOCANCEL({})", fd));
+        if let Some(rc) = unsafe { cleanup_before_close(fd) } {
+            return rc;
+        }
+        stackable_hooks::call_real!(close, fd)
+    }
+
+    #[cfg(target_os = "macos")]
+    #[allow(non_upper_case_globals)]
+    #[link_section = "__DATA,__interpose"]
+    #[used]
+    static AGENTFS_INTERPOSE_CLOSE_NOCANCEL: stackable_hooks::dyld_insert_libraries::Interpose =
+        stackable_hooks::dyld_insert_libraries::Interpose {
+            replacement: agentfs_close_nocancel as *const (),
+            replacee: close_nocancel as *const (),
+        };
 
     /// Interposed dup function (for fd tracking)
     stackable_hooks::hook! {

@@ -37,9 +37,30 @@ echo "Nim bootstrap benchmark in: $repo_root"
 # Keep compiler caches inside the measured workspace. The macOS sandbox permits
 # workspace writes but intentionally does not grant broad write access to the
 # user's home cache; Nim otherwise writes koch artifacts under ~/.cache/nim.
+# Under AgentFS interpose, macOS compiler processes may not see overlay-only
+# cache files, so place cache artifacts in the native prepared backstore.
 export HOME="$repo_root/.bench-home"
-export XDG_CACHE_HOME="$repo_root/.bench-cache"
-mkdir -p "$HOME" "$XDG_CACHE_HOME"
+cache_in_backstore=0
+if [ -n "${AGENTFS_INTERPOSE_BACKSTORE_ROOT:-}" ] && [ -d "$AGENTFS_INTERPOSE_BACKSTORE_ROOT" ]; then
+  export XDG_CACHE_HOME="$AGENTFS_INTERPOSE_BACKSTORE_ROOT/.bench-cache"
+  cache_in_backstore=1
+else
+  export XDG_CACHE_HOME="$repo_root/.bench-cache"
+fi
+mkdir -p "$HOME"
+if [ "$cache_in_backstore" = "1" ]; then
+  env AGENTFS_INTERPOSE_ENABLED=0 AGENTFS_INTERPOSE_SOCKET= DYLD_INSERT_LIBRARIES= \
+    bash -c 'cd "$1" && mkdir -p .bench-cache' bash "$AGENTFS_INTERPOSE_BACKSTORE_ROOT"
+else
+  mkdir -p "$XDG_CACHE_HOME"
+fi
+
+# The nix dev shell exports BASH_ENV to the repository's nix override shim.
+# Compiler wrappers may spawn bash while this benchmark runs inside an AgentFS
+# workspace rooted at the Nim checkout, where the Agent Harbor repo is outside
+# the daemon namespace. The benchmark does not need per-shell nix overrides
+# after launch, so keep child shells self-contained.
+unset BASH_ENV
 
 # --- Sanity checks ---------------------------------------------------------
 
@@ -105,7 +126,7 @@ MINGW* | MSYS* | CYGWIN* | Windows*)
   ;;
 *)
   is_windows=0
-  csources_build_cmd="CC=gcc sh build.sh"
+  csources_build_cmd="CC=cc bash build.sh"
   ;;
 esac
 
@@ -216,16 +237,28 @@ ah_phase_end
 
 ah_phase_begin csources-build
 (
-  cd "$csources_dir"
-  # Build the stage0 nim binary into ../bin (which is $repo_root/bin).
-  eval "$csources_build_cmd"
+  csources_build_dir="$csources_dir"
+  if [ -n "${AGENTFS_INTERPOSE_BACKSTORE_ROOT:-}" ] &&
+    [ -d "$AGENTFS_INTERPOSE_BACKSTORE_ROOT/$csources_dir" ]; then
+    csources_build_dir=$(cd "$AGENTFS_INTERPOSE_BACKSTORE_ROOT/$csources_dir" && pwd -P)
+    env AGENTFS_INTERPOSE_ENABLED=0 AGENTFS_INTERPOSE_SOCKET= DYLD_INSERT_LIBRARIES= \
+      bash -c 'cd "$1" && eval "$2"' bash "$csources_build_dir" "$csources_build_cmd"
+  else
+    cd "$csources_build_dir"
+    eval "$csources_build_cmd"
+  fi
 )
 # The build.sh entrypoint writes `../bin/nim` even under Git Bash/Windows.
 # MSYS2 also exposes a `bin/nim.exe` view for executable probing, but launching
 # that synthetic suffix can fail for freshly overlay-created files. Prefer the
 # concrete build.sh output path and let MSYS2/Win32 execute the PE image there.
 stage0_nim="bin/nim"
-if [ ! -x "$stage0_nim" ]; then
+if [ -n "${AGENTFS_INTERPOSE_BACKSTORE_ROOT:-}" ] &&
+  [ -d "$AGENTFS_INTERPOSE_BACKSTORE_ROOT/$csources_dir" ]; then
+  backstore_stage0_dir=$(cd "$AGENTFS_INTERPOSE_BACKSTORE_ROOT/$csources_dir/bin" && pwd -P)
+  stage0_nim="$backstore_stage0_dir/nim"
+fi
+if [ "${stage0_nim#/}" = "$stage0_nim" ] && [ ! -x "$stage0_nim" ]; then
   if [ "$is_windows" = "1" ] && [ -x "bin/nim.exe" ]; then
     stage0_nim="bin/nim.exe"
   else
@@ -234,7 +267,7 @@ if [ ! -x "$stage0_nim" ]; then
     exit 4
   fi
 fi
-if [ ! -x "$stage0_nim" ]; then
+if [ "${stage0_nim#/}" = "$stage0_nim" ] && [ ! -x "$stage0_nim" ]; then
   echo "FATAL: stage0 nim binary not executable after csources build: $stage0_nim" >&2
   ls -la bin >&2 || true
   exit 4
@@ -255,7 +288,13 @@ ah_phase_begin koch-compile
 # Mirrors `bin/nim c --noNimblePath --skipUserCfg --skipParentCfg --hints:off koch`
 # from build_all.sh. These flags isolate the build from per-user nimble/config
 # state so timing isn't polluted by ambient state.
-"./$stage0_nim" c --noNimblePath --skipUserCfg --skipParentCfg --hints:off koch
+if [ "${stage0_nim#/}" = "$stage0_nim" ]; then
+  stage0_cmd="./$stage0_nim"
+else
+  stage0_cmd="$stage0_nim"
+fi
+nim_cc_flags=(--cc:clang --clang.exe:cc --clang.linkerexe:cc --nimcache:"$XDG_CACHE_HOME/nimcache")
+"$stage0_cmd" c --noNimblePath --skipUserCfg --skipParentCfg --hints:off "${nim_cc_flags[@]}" koch
 ah_phase_end
 
 if [ "$is_windows" = "1" ]; then
@@ -271,13 +310,13 @@ fi
 # --- Phase 4: koch boot (real compiler) -----------------------------------
 
 ah_phase_begin koch-boot
-"$koch_bin" boot -d:release --skipUserCfg --skipParentCfg --hints:off
+"$koch_bin" boot -d:release --skipUserCfg --skipParentCfg --hints:off "${nim_cc_flags[@]}"
 ah_phase_end
 
 # --- Phase 5: koch tools --------------------------------------------------
 
 ah_phase_begin koch-tools
-"$koch_bin" tools --skipUserCfg --skipParentCfg --hints:off
+"$koch_bin" tools --skipUserCfg --skipParentCfg --hints:off "${nim_cc_flags[@]}"
 ah_phase_end
 
 # --- Sanity probe: does the freshly built compiler actually compile? ------

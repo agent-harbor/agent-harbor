@@ -1820,10 +1820,12 @@ fn test_stat_lower_only_file_uses_interpose_vfs_path() {
 
     writeln!(
         log,
-        "stat_size={} lstat_size={} expected={}",
+        "stat_size={} lstat_size={} expected={} stat_mode={:#o} lstat_mode={:#o}",
         stat.st_size,
         lstat.st_size,
-        payload.len()
+        payload.len(),
+        stat.st_mode,
+        lstat.st_mode
     )
     .unwrap();
     assert_eq!(
@@ -1836,6 +1838,18 @@ fn test_stat_lower_only_file_uses_interpose_vfs_path() {
         lstat.st_size,
         payload.len() as u64,
         "lstat should report lower file size; log={}",
+        log_path.display()
+    );
+    assert_eq!(
+        stat.st_mode & 0o777,
+        0o644,
+        "stat should preserve lower file permission bits; log={}",
+        log_path.display()
+    );
+    assert_eq!(
+        lstat.st_mode & 0o777,
+        0o644,
+        "lstat should preserve lower file permission bits; log={}",
         log_path.display()
     );
 }

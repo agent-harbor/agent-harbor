@@ -385,6 +385,146 @@ fn macos_sandbox_agentfs_interpose_compiles_c_without_leaking_outputs() {
     );
 }
 
+/// Regression for daemon-mediated lower-file opens. The shim may issue failed
+/// virtual lookups while resolving a path before ultimately returning a valid
+/// daemon fd; successful interposed opens must clear that internal errno state
+/// so libc callers such as Nim's `fopen` wrappers do not observe stale errors.
+#[test]
+fn macos_sandbox_agentfs_interpose_open_clears_errno_for_lower_file() {
+    let Some(socket_path) = resolve_agentfs_socket_path() else {
+        tracing::warn!("[skip] AgentFS daemon socket not available for open errno test");
+        return;
+    };
+    if Command::new("cc").arg("--version").output().is_err() {
+        tracing::warn!("[skip] cc is not available for open errno test");
+        return;
+    }
+
+    let ah = ah_binary_path();
+    let workspace = fresh_git_workspace();
+    let ws_path = workspace.path();
+    let lower_dir = ws_path.join("lib/std/private");
+    std::fs::create_dir_all(&lower_dir).expect("create lower-only nested directory");
+    std::fs::write(lower_dir.join("since.nim"), "discard\n").expect("write lower-only file");
+
+    let bash_cmd = r#"set -euo pipefail
+unset BASH_ENV
+probe_c="$TMPDIR/agentfs-open-errno-probe.c"
+probe_bin="$TMPDIR/agentfs-open-errno-probe"
+cat >"$probe_c" <<'C'
+#include <errno.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+int main(void) {
+  errno = ENOTDIR;
+  int fd = open("lib/std/private/since.nim", O_RDONLY);
+  if (fd < 0) {
+    perror("open");
+    return 2;
+  }
+  if (errno != 0) {
+    fprintf(stderr, "open left stale errno=%d/%s\n", errno, strerror(errno));
+    close(fd);
+    return 3;
+  }
+  close(fd);
+
+  FILE *daemon_fp = fopen("lib/std/private/since.nim", "rb");
+  if (daemon_fp == NULL) {
+    perror("fopen for fd reuse setup");
+    return 6;
+  }
+  int daemon_fd = fileno(daemon_fp);
+  if (daemon_fd < 0) {
+    perror("fileno");
+    fclose(daemon_fp);
+    return 7;
+  }
+  if (fclose(daemon_fp) != 0) {
+    perror("fclose");
+    return 8;
+  }
+
+  char native_path[4096];
+  const char *tmpdir = getenv("TMPDIR");
+  if (tmpdir == NULL || tmpdir[0] == '\0') {
+    fprintf(stderr, "TMPDIR is not set\n");
+    return 9;
+  }
+  snprintf(native_path, sizeof(native_path), "%s/agentfs-native-fstat.txt", tmpdir);
+  int write_fd = open(native_path, O_CREAT | O_TRUNC | O_WRONLY, 0600);
+  if (write_fd < 0) {
+    perror("create native temp");
+    return 10;
+  }
+  if (write(write_fd, "native\n", 7) != 7) {
+    perror("write native temp");
+    close(write_fd);
+    return 11;
+  }
+  close(write_fd);
+
+  int native_fd = open(native_path, O_RDONLY);
+  if (native_fd < 0) {
+    perror("open native temp");
+    return 12;
+  }
+  if (native_fd != daemon_fd) {
+    fprintf(stderr, "expected native open to reuse daemon fd %d, got %d\n", daemon_fd, native_fd);
+    close(native_fd);
+    return 13;
+  }
+  struct stat st;
+  if (fstat(native_fd, &st) != 0) {
+    perror("fstat native temp");
+    close(native_fd);
+    return 14;
+  }
+  if ((st.st_mode & S_IFMT) != S_IFREG || (st.st_mode & 0777) != 0600 || st.st_size != 7) {
+    fprintf(stderr, "native fstat used stale daemon metadata: mode=%o size=%lld\n",
+            (unsigned)(st.st_mode & 07777), (long long)st.st_size);
+    close(native_fd);
+    return 15;
+  }
+  close(native_fd);
+
+  errno = ENOTDIR;
+  FILE *fp = fopen("lib/std/private/since.nim", "rb");
+  if (fp == NULL) {
+    perror("fopen");
+    return 16;
+  }
+  if (errno != 0) {
+    fprintf(stderr, "fopen left stale errno=%d/%s\n", errno, strerror(errno));
+    fclose(fp);
+    return 17;
+  }
+  fclose(fp);
+  puts("OPEN_ERRNO_OK");
+  return 0;
+}
+C
+cc "$probe_c" -o "$probe_bin"
+"$probe_bin"
+"#;
+
+    let (rc, stdout, stderr) =
+        run_sandbox(&ah, ws_path, "agentfs-interpose", bash_cmd, &socket_path);
+    assert_eq!(
+        rc, 0,
+        "daemon-mediated open leaked stale errno ({rc}).\nstdout:\n{stdout}\nstderr:\n{stderr}",
+    );
+    assert!(
+        stdout.contains("OPEN_ERRNO_OK"),
+        "open errno probe did not complete.\nstdout:\n{stdout}\nstderr:\n{stderr}",
+    );
+}
+
 /// Regression for build/test workloads that create a binary inside the
 /// writable workspace and then execute it. Seatbelt `process-exec`
 /// checks the executable's path independently from `file-write*`, so a

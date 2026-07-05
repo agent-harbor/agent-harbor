@@ -2245,6 +2245,12 @@ impl FsCore {
         #[cfg(not(unix))]
         let (uid, gid) = (0, 0);
 
+        let mode_from_bits = |read: u32, write: u32, exec: u32| FileMode {
+            read: (mode_bits & read) != 0,
+            write: (mode_bits & write) != 0,
+            exec: (mode_bits & exec) != 0,
+        };
+
         Attributes {
             len: metadata.len(),
             times: FileTimes {
@@ -2263,21 +2269,9 @@ impl FsCore {
             is_symlink: file_type.is_symlink(),
             special_kind: None,
             nlink: 1,
-            mode_user: FileMode {
-                read: true,
-                write: file_type.is_dir() || !metadata.permissions().readonly(),
-                exec: true,
-            },
-            mode_group: FileMode {
-                read: true,
-                write: file_type.is_dir() || !metadata.permissions().readonly(),
-                exec: true,
-            },
-            mode_other: FileMode {
-                read: true,
-                write: false,
-                exec: file_type.is_dir(),
-            },
+            mode_user: mode_from_bits(0o400, 0o200, 0o100),
+            mode_group: mode_from_bits(0o040, 0o020, 0o010),
+            mode_other: mode_from_bits(0o004, 0o002, 0o001),
             mode_bits,
         }
     }

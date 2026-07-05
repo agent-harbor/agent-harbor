@@ -135,6 +135,12 @@ impl LowerFs for HostLowerFs {
         #[cfg(not(unix))]
         let mode_bits = 0o777;
 
+        let mode_from_bits = |read: u32, write: u32, exec: u32| crate::FileMode {
+            read: (mode_bits & read) != 0,
+            write: (mode_bits & write) != 0,
+            exec: (mode_bits & exec) != 0,
+        };
+
         #[cfg(unix)]
         let (uid, gid) = (metadata.uid(), metadata.gid());
         #[cfg(not(unix))]
@@ -149,21 +155,9 @@ impl LowerFs for HostLowerFs {
             is_symlink: file_type.is_symlink(),
             special_kind: None,
             nlink: 1,
-            mode_user: crate::FileMode {
-                read: true, // Assume readable for simplicity
-                write: file_type.is_dir() || !metadata.permissions().readonly(),
-                exec: true, // Assume executable
-            },
-            mode_group: crate::FileMode {
-                read: true,
-                write: file_type.is_dir() || !metadata.permissions().readonly(),
-                exec: true,
-            },
-            mode_other: crate::FileMode {
-                read: true,
-                write: false, // Conservative for other
-                exec: file_type.is_dir(),
-            },
+            mode_user: mode_from_bits(0o400, 0o200, 0o100),
+            mode_group: mode_from_bits(0o040, 0o020, 0o010),
+            mode_other: mode_from_bits(0o004, 0o002, 0o001),
             mode_bits,
         })
     }
