@@ -3507,12 +3507,29 @@ fn native_agent_provider_env(
             env.push(("HOME".into(), session_home.to_string_lossy().into_owned()));
         }
         AgentType::Amp => {
-            // amp uses its NATIVE provider protocol (AMP_URL against Amp Server),
-            // NOT the OpenAI/Anthropic wire the scripted proxy serves. Set env for
-            // hermeticity; the cell is `#[ignore]`d.
+            // amp (the REAL Sourcegraph amp-cli, now shipped by tools.nix as
+            // `pkgs.amp-cli`) speaks its OWN proprietary Amp-Server protocol, NOT
+            // the OpenAI/Anthropic wire the scripted proxy serves. Two provider
+            // endpoints must BOTH point at our server so no traffic escapes to
+            // ampcode.com:
+            //   * `AMP_URL`  — the HTTP handshake host (`/api/internal?getUserInfo`
+            //     & `?loadPlugins`, then `POST /api/thread-actors`).
+            //   * `RIVET_PUBLIC_ENDPOINT` — the Rivet thread-actor gateway host the
+            //     agent loop's WebSocket connects to (`GET /metadata`, then WS
+            //     `/gateway/threadActor/websocket/?rvt-...`). Without this the
+            //     client resolves the gateway from the real deployment and the WS
+            //     leaves the sandbox. (Empirically confirmed by driving the real
+            //     amp-cli against a local capture — see M16.)
+            // `AMP_EXECUTOR=1` unlocks headless `-x` executor mode without needing
+            // an `@ampcode.com` account. The cell remains `#[ignore]`d because the
+            // scripted proxy does not yet serve the Rivet thread-actor WebSocket
+            // JSON-RPC agent-turn stream (M16 BLOCKER 2); the env below is correct
+            // and hermetic for when that wire lands.
             let base = format!("http://localhost:{port}");
-            env.push(("AMP_URL".into(), base));
+            env.push(("AMP_URL".into(), base.clone()));
+            env.push(("RIVET_PUBLIC_ENDPOINT".into(), base));
             env.push(("AMP_API_KEY".into(), api_key));
+            env.push(("AMP_EXECUTOR".into(), "1".into()));
             env.push(("HOME".into(), session_home.to_string_lossy().into_owned()));
         }
         AgentType::Gemini => {
@@ -3979,29 +3996,53 @@ async fn remote_agent_matrix_qwen_native_tui_lands_on_real_remote_fs() {
 /// path): the REAL Sourcegraph amp agent's native TUI. STEP-1 viability PASSES —
 /// unlike gemini, the real `amp-cli` (Bun single-executable) does NOT relaunch its
 /// runtime and self-execs only benign remote-safe probes at startup, so it WOULD
-/// survive the native route-everything path (qwen-like). But two other blockers
-/// (see the `#[ignore]` reason) keep it gated: the devshell ships the WRONG `amp`
-/// (a modal text editor), and amp's provider wire is a proprietary Rivet
-/// thread-actor WebSocket protocol, not the OpenAI/Anthropic wire the proxy serves.
+/// survive the native route-everything path (qwen-like). BLOCKER 1 (packaging) is
+/// now FIXED: `nix/package-sets/tools.nix` ships `pkgs.amp-cli` (the Sourcegraph
+/// agent) instead of the `pkgs.amp` text editor, so `ah agent start --agent amp`
+/// resolves the real agent. The one remaining blocker (see the `#[ignore]` reason)
+/// is amp's provider wire: after the HTTP handshake it drives the agent turn over
+/// a proprietary Rivet thread-actor WebSocket, which the scripted proxy does not
+/// serve.
 ///
 /// @tag ah-cli ssh-remote-sessions m16 native-tui loopback layer3
 /// @spec specs/Public/SSH-Remote-Sessions.md
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "amp native cell blocked by TWO issues (NOT gemini's native-routing root cause — \
-            the real amp-cli IS route-everything-viable: it is a single Bun SEA that does NOT \
-            relaunch its runtime and self-execs only benign remote-safe probes (tmux/git/sqlite3/\
-            ps), traced via strace). (1) WRONG BINARY: nix/package-sets/tools.nix ships `pkgs.amp`, \
-            which is Jordan MacDonald's modal TEXT EDITOR (amp 0.7.1, scribe/termion — no AMP_URL/\
-            provider protocol at all), shadowing the real Sourcegraph agent `pkgs.amp-cli` \
-            (amp-cli 0.0.178…). `ah agent start --agent amp` → `which amp` resolves to the editor \
-            in the devshell; the earlier claim that 'amp 0.7.1 speaks its own AMP_URL provider \
-            protocol' was about this misidentified editor and is false. (2) PROPRIETARY WIRE: the \
-            real amp-cli's provider wire is `POST /api/internal?<method>` (envelope {ok,result}; \
-            getUserInfo/loadPlugins) THEN `POST /api/thread-actors` + a proprietary Rivet \
-            thread-actor WebSocket JSON-RPC streaming turn (transport:json-rpc, wsToken, \
-            client_resume) — not the OpenAI/Anthropic wire the scripted llm-api-proxy serves, and \
-            far larger than the M15 gemini generateContent handler. Un-gate once tools.nix ships \
-            amp-cli AND the proxy implements amp's Amp-Server wire (see M16)."]
+#[ignore = "amp native cell blocked by the proprietary Rivet thread-actor WebSocket provider wire \
+            (NOT gemini's native-routing root cause — the real amp-cli IS route-everything-viable: \
+            a single Bun SEA that does NOT relaunch its runtime and self-execs only benign \
+            remote-safe probes (tmux/git/sqlite3/ps), traced via strace). PACKAGING FIXED: \
+            tools.nix now ships `pkgs.amp-cli` (Sourcegraph agent, bin/amp, sourced from \
+            nixpkgs-agents via the rust-toolchain.nix overlay), replacing the `pkgs.amp` modal \
+            text editor that used to shadow it — `ah agent start --agent amp` now launches the \
+            real agent. REMAINING BLOCKER — the provider wire, empirically reverse-engineered by \
+            driving the real amp-cli against a local capture: (Layer 0, DONE-emulatable) HTTP \
+            handshake `POST /api/internal?getUserInfo` (result = user obj whose email ends \
+            @ampcode.com OR env AMP_EXECUTOR=1 to unlock headless -x) + `?loadPlugins` (array) + \
+            `POST /api/thread-actors` (result must carry threadId/wsToken/ownerUserId/numeric \
+            threadVersion). (Layer 1) the agent loop then opens a RivetKit gateway WebSocket at \
+            RIVET_PUBLIC_ENDPOINT: `GET /metadata?namespace=default` then WS \
+            `/gateway/threadActor/websocket/?rvt-namespace&rvt-method=get&rvt-key=<threadId>&\
+            rvt-skip-ready-wait=true`, Sec-WebSocket-Protocol `rivet, rivet_encoding.bare, \
+            rivet_conn_params.<url-encoded {wsToken,clientApplication,transport:json-rpc}>`. \
+            (Layer 2) over that WS the client sends JSON-RPC `executor_connect` and REQUIRES the \
+            server to (a) assign a connection role (client identity role stays null / never \
+            `ready` until the server sends its RivetKit connection-init frame) and (b) emit a \
+            server heartbeat every <10s (else the client drops with `ping_timeout`, code 4000). \
+            (Layer 3) a multi-step Amp executor bootstrap (executor_connect→executor_connected, \
+            then executor_environment_snapshot / guidance / skill / plugin-ui / \
+            executor_tools_register). (Layer 4, largest, NOT reconstructed) the brain must then \
+            stream a DTW-versioned assistant/tool_use turn that drives the local-client executor \
+            to run exactly one shell tool + ingest the executor result + advance threadVersion + \
+            emit completion so `-x` exits 0. Serving Layers 2-4 means implementing a new stateful \
+            bidirectional WebSocket actor subsystem in llm-api-proxy (whose scenario engine is \
+            today a stateless HTTP request/response translator) and reconstructing the RivetKit \
+            actor lifecycle (BARE-encoded control frames) + the full Amp thread-actor JSON-RPC \
+            agent-turn schema frame-by-frame from the minified bundle with NO reference capture of \
+            a real successful session (no Amp account) — far beyond the M15 gemini generateContent \
+            single request/response handler and beyond reasonable effort for M16. Per the review \
+            bar ('do NOT build proxy-wire support that can't green the cell') no partial Amp-wire \
+            handler was added. Un-gate once the proxy serves amp's Rivet thread-actor WebSocket \
+            agent-turn stream (see M16)."]
 async fn remote_agent_matrix_amp_native_tui_lands_on_real_remote_fs() {
     assert_native_real_agent_lands_marker_on_remote(AgentType::Amp).await;
 }

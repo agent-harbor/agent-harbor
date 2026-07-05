@@ -26,6 +26,14 @@
           #   codex-acp        0.12.0 -> 0.13.0
           #   opencode         1.14.31 -> 1.17.9
           #   goose-cli        1.28.0 -> 1.28.0 (unchanged upstream in nixpkgs)
+          #   amp-cli          (absent in pin) -> 0.0.1782120930 (Sourcegraph agent)
+          #
+          # `amp-cli` is the REAL Sourcegraph coding agent (`bin/amp`, a Bun
+          # single-executable). It is NOT present in the nixos-modules-pinned
+          # nixpkgs at all, so it must be sourced from the newer nixpkgs-agents.
+          # The pinned nixpkgs's `pkgs.amp` is a DIFFERENT package — Jordan
+          # MacDonald's modal text editor — which used to shadow the agent in the
+          # devshell; tools.nix now ships `pkgs.amp-cli` instead of `pkgs.amp`.
           (
             final: prev:
             let
@@ -40,6 +48,7 @@
                 claude-agent-acp
                 goose-cli
                 opencode
+                amp-cli
                 ;
             }
           )

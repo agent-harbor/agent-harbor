@@ -305,7 +305,12 @@
             pkgs.codex
             claude-with-playwright
             pkgs.github-copilot-cli
-            pkgs.amp
+            # The REAL Sourcegraph coding agent (`bin/amp`), NOT `pkgs.amp` — that
+            # is Jordan MacDonald's modal text editor, which shadowed the agent and
+            # broke `ah agent start --agent amp` (it resolved `which amp` to the
+            # editor). `amp-cli` is sourced from nixpkgs-agents via the overlay in
+            # nix/package-sets/rust-toolchain.nix (absent in the pinned nixpkgs).
+            pkgs.amp-cli
             claude-code-acp-package
             claude-code-acp-alias
             pkgs.codex-acp
