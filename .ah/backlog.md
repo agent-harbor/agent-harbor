@@ -1425,6 +1425,16 @@ STATUS: Preserve unrelated user or generated working-tree changes.
    - New issues uncovered: none. The remaining Codex TUI recorder failure remains tracked in Section 5.
    - Remaining failures: expected unresolved is 11 failed JUnit entries before a fresh `just test-rust`, plus the existing 2 leaky tests to audit after failed entries are drained.
 
+1.103 completed - Fresh post-`b7ff953c9` full Rust baseline refresh:
+   - Commit SHA(s): `8bec3c221`.
+   - Closed: the mandatory context-file prerequisite that required exactly one fresh `just test-rust` after the `b7ff953c9` rebase. Focused item 1 was not attempted because `.ah/issue-fixing-campaign-context.md` was authoritative and still marked the baseline as pending.
+   - Changed files: `.ah/backlog.md`; local ignored evidence/context files were also updated at `.ah/issue-fixing-campaign-context.md`, `.ah/test-results-2026-07-05-1535-post-b7ff953c9.txt`, `.ah/failed-tests-2026-07-05-1535-post-b7ff953c9.txt`, `.ah/test-results-failures-2026-07-05-1535-post-b7ff953c9.txt`, `.ah/rerun-filter-2026-07-05-1535-post-b7ff953c9.txt`, and `target/issue-fixing-campaign/baselines/junit-2026-07-05-1535-post-b7ff953c9.xml`.
+   - Before/after counts: previous campaign state expected 11 unresolved failed JUnit entries before a fresh full rerun. Fresh baseline from `just test-rust` reports 18383 parsed JUnit entries including setup scripts: 18367 passed, 16 failed, 0 errors, 0 skipped, 9908.42s summed test time. Nextest console reported 18381 tests run: 18365 passed, 16 failed, 94 nextest-skipped, 18 slow, and 2 leaky; `collect-skipped-tests` reported 142 skipped tests. Section 5 now has 8 open clusters.
+   - Tests run:
+     - `just test-rust` failed with 16 failed JUnit entries and 2 leaky tests; archived JUnit: `target/issue-fixing-campaign/baselines/junit-2026-07-05-1535-post-b7ff953c9.xml`.
+   - New issues uncovered: Section 5 was reset from the post-`b7ff953c9` baseline. New or reappeared clusters include Codex credential-registry corruption across six failures, `ah-core::workspace::tests::test_no_workspace_in_empty_dir`, `ah-local-db::models::tests::task_store_session_ids_by_task_groups_ids_for_tenant`, and `ah-rest-server::chat_matrix_addressed_only::chat_matrix_addressed_only_email`. The previous Gemini transparent request-capture, Complete REST M16 task details, and Vim9 single-task failures did not reproduce in this baseline. Leak markers changed to `ah-tui::task_info_tests::pressing_c_in_task_info_sets_status_message` and `ah-tui::rendered_soak_tests::soak_rendered_extreme_task_counts`.
+   - Remaining failures: expected unresolved is 16 failed JUnit entries before focused fixes, plus the 2 leaky tests to audit after failed entries are drained.
+
 # Active Passes
 
 - No active focused pass is claimed at launch. The next inner-agent pass should
