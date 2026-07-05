@@ -3932,23 +3932,33 @@ async fn remote_agent_matrix_qwen_native_tui_lands_on_real_remote_fs() {
     assert_native_real_agent_lands_marker_on_remote(AgentType::Qwen).await;
 }
 
-/// `remote_agent_matrix_amp_native_tui_lands_on_real_remote_fs` (M12 / native
-/// path): the REAL amp (Sourcegraph) agent's native TUI. amp uses its NATIVE
-/// provider protocol (AMP_URL against Amp Server), NOT the OpenAI/Anthropic wire
-/// the scripted proxy serves, so it cannot complete a turn against the local
-/// proxy and never self-execs its tool command.
+/// `remote_agent_matrix_amp_native_tui_lands_on_real_remote_fs` (M16 / native
+/// path): the REAL Sourcegraph amp agent's native TUI. STEP-1 viability PASSES —
+/// unlike gemini, the real `amp-cli` (Bun single-executable) does NOT relaunch its
+/// runtime and self-execs only benign remote-safe probes at startup, so it WOULD
+/// survive the native route-everything path (qwen-like). But two other blockers
+/// (see the `#[ignore]` reason) keep it gated: the devshell ships the WRONG `amp`
+/// (a modal text editor), and amp's provider wire is a proprietary Rivet
+/// thread-actor WebSocket protocol, not the OpenAI/Anthropic wire the proxy serves.
 ///
-/// @tag ah-cli ssh-remote-sessions m12 native-tui loopback layer3
+/// @tag ah-cli ssh-remote-sessions m16 native-tui loopback layer3
 /// @spec specs/Public/SSH-Remote-Sessions.md
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "amp 0.7.1's native TUI speaks its OWN provider protocol (AMP_URL / AMP_API_KEY \
-            against Amp Server), NOT the OpenAI/OpenAI-Responses/Anthropic wire the scripted \
-            llm-api-proxy serves (crates/llm-api-proxy/src/proxy.rs ApiFormat has no amp \
-            variant). So even driven natively (`ah agent start --agent amp`, provider env \
-            forwarded via --agent-flags) amp cannot complete a turn against the local proxy and \
-            never self-execs its marker command. Not an AH routing bug and not an amp bug — a \
-            proxy wire-format gap. Un-gate once the scripted proxy grows amp's provider wire \
-            format (or a real Amp Server is available to the test)."]
+#[ignore = "amp native cell blocked by TWO issues (NOT gemini's native-routing root cause — \
+            the real amp-cli IS route-everything-viable: it is a single Bun SEA that does NOT \
+            relaunch its runtime and self-execs only benign remote-safe probes (tmux/git/sqlite3/\
+            ps), traced via strace). (1) WRONG BINARY: nix/package-sets/tools.nix ships `pkgs.amp`, \
+            which is Jordan MacDonald's modal TEXT EDITOR (amp 0.7.1, scribe/termion — no AMP_URL/\
+            provider protocol at all), shadowing the real Sourcegraph agent `pkgs.amp-cli` \
+            (amp-cli 0.0.178…). `ah agent start --agent amp` → `which amp` resolves to the editor \
+            in the devshell; the earlier claim that 'amp 0.7.1 speaks its own AMP_URL provider \
+            protocol' was about this misidentified editor and is false. (2) PROPRIETARY WIRE: the \
+            real amp-cli's provider wire is `POST /api/internal?<method>` (envelope {ok,result}; \
+            getUserInfo/loadPlugins) THEN `POST /api/thread-actors` + a proprietary Rivet \
+            thread-actor WebSocket JSON-RPC streaming turn (transport:json-rpc, wsToken, \
+            client_resume) — not the OpenAI/Anthropic wire the scripted llm-api-proxy serves, and \
+            far larger than the M15 gemini generateContent handler. Un-gate once tools.nix ships \
+            amp-cli AND the proxy implements amp's Amp-Server wire (see M16)."]
 async fn remote_agent_matrix_amp_native_tui_lands_on_real_remote_fs() {
     assert_native_real_agent_lands_marker_on_remote(AgentType::Amp).await;
 }

@@ -880,15 +880,72 @@
    :status: planned
    :END:
 
-   amp's native TUI speaks its own Amp Server provider protocol (~AMP_URL~), not
-   the OpenAI/Anthropic wire the scripted proxy serves. Enable amp by teaching the
-   scripted proxy to serve amp's provider wire for the canonical scenario, pointed
-   at the agent via ~AMP_URL~, so amp's native-TUI self-exec'd command routes to
-   the remote FS via the shim.
+   STEP-1 VIABILITY (native route-everything path): PASSES — unlike gemini (M15),
+   the REAL Sourcegraph amp agent DOES survive the native route-everything path.
+   Empirically traced (~strace -f -e execve~ on the real ~amp-cli~ 0.0.178…): amp
+   does NOT relaunch its own language runtime — it is a single ~110MB Bun~
+   single-executable ELF whose brain (the Bun runtime making provider HTTP/WS
+   calls) stays as the top-level LOCAL process; the only subprocesses it self-execs
+   at startup are benign, remote-safe reads (~/bin/sh -c 'tmux show-options …'~,
+   ~git rev-parse --show-toplevel~, ~sqlite3 -version~, ~ps -ax~). This is the
+   qwen-like profile (~QWEN_CODE_NO_RELAUNCH~ + remote-safe probes), NOT gemini's
+   fatal profile (Node self-RELAUNCH shipped to a bare-env remote). So amp is NOT
+   blocked by the native-path no-runtime-allowlist root cause that blocks
+   gemini/cursor; route-everything would deliver amp's ONE tool command to the
+   remote cleanly.
+
+   BLOCKER 1 (packaging / binary misidentification — corrects a factual error in
+   the prior M16 + native-cell ~#[ignore]~ text): the devshell provisions the WRONG
+   ~amp~. ~nix/package-sets/tools.nix~ lists ~pkgs.amp~, which in nixpkgs is Jordan
+   MacDonald's modal TEXT EDITOR (~amp~ 0.7.1 — a ~scribe~/~termion~/~luthor~ Rust
+   TUI editor with NORMAL/INSERT modes, verified by binary strings and by driving
+   it: it loads a text buffer, has no ~AMP_URL~/~AMP_API_KEY~/~ampcode.com~/thread/
+   LLM markers at all). It shadows the REAL Sourcegraph agent, which is a SEPARATE
+   package ~pkgs.amp-cli~ (~amp-cli~ 0.0.178…, the Bun SEA above; present in the
+   user profile, available in the pinned nixpkgs). ~ah agent start --agent amp~ →
+   ~AmpAgent~ → ~which amp~ therefore resolves to the text editor in the devshell.
+   The prior claim "amp 0.7.1's native TUI speaks its OWN provider protocol
+   (AMP_URL / AMP_API_KEY against Amp Server)" was written about this misidentified
+   text-editor binary and is FALSE — amp 0.7.1 has no provider protocol. Greening
+   requires ~tools.nix~ to ship ~pkgs.amp-cli~ (not the ~pkgs.amp~ editor) and a
+   devshell rebuild, OR an ~AmpAgent~ binary-path override the test can point at
+   ~amp-cli~.
+
+   BLOCKER 2 (provider wire is proprietary + WebSocket-streamed, NOT a documented
+   provider API): the real ~amp-cli~ talks to ~AMP_URL~ over its own Amp-Server
+   protocol. The auth/plugins handshake is ~POST /api/internal?<method>~ with body
+   ~{"method":…,"params":…}~ and response envelope ~{"ok":true,"result":…}~ /
+   ~{"ok":false,"error":{"code","message"}}~ (cracked here: ~getUserInfo~ result =
+   a user object with ~features~/~team~; ~loadPlugins~ result = a JSON ARRAY). But
+   the actual inference/agent turn does NOT hit a standard provider endpoint —
+   after the handshake amp ~POST /api/thread-actors~ (~{"executorType":
+   "local-client","agentMode":"smart"}~) and then runs the agent loop over a
+   proprietary ~Rivet~ thread-actor **WebSocket JSON-RPC** transport
+   (~transport:"json-rpc"~, ~wsToken~, ~RIVET_PUBLIC_ENDPOINT~, ~client_resume~ /
+   ~client_set_thread_title~ …) which streams the server-side agent's
+   assistant/tool events. Serving this in the scripted proxy is a large,
+   self-contained reverse-engineering effort FAR beyond the M15 gemini
+   ~generateContent~ single request/response handler — it cannot be added as a
+   simple request/response handler (it needs an emulated Rivet actor WS handshake +
+   the proprietary streaming event/tool-call format). Per the review bar
+   ("do NOT build proxy-wire support that can't green the cell"), no partial/
+   speculative Amp-wire handler was added.
+
+   NET: M16 stays ~planned~. The remaining work is (1) ship ~amp-cli~ in the
+   devshell instead of the ~amp~ text editor, and (2) implement amp's proprietary
+   Amp-Server wire — the ~/api/internal~ handshake (envelope ~{ok,result}~) plus
+   the ~/api/thread-actors~ + Rivet thread-actor WebSocket JSON-RPC streaming
+   orchestration — in ~crates/llm-api-proxy~. Neither is the native-routing root
+   cause that blocks gemini; amp itself is route-everything-viable.
 
 *** Deliverables
-    - [ ] Scripted proxy serves amp's Amp-Server request/response shape for the
-      canonical scenario.
+    - [ ] Ship the real Sourcegraph agent in the devshell: ~nix/package-sets/tools.nix~
+      uses ~pkgs.amp-cli~ (not the ~pkgs.amp~ modal text editor, which shadows it),
+      so ~ah agent start --agent amp~ launches the agent, not the editor.
+    - [ ] Scripted proxy serves amp's Amp-Server wire for the canonical scenario:
+      the ~/api/internal?<method>~ handshake (envelope ~{ok,result}~;
+      ~getUserInfo~/~loadPlugins~) AND the ~/api/thread-actors~ + Rivet thread-actor
+      WebSocket JSON-RPC streaming turn that yields the edit + tool command.
     - [ ] Un-ignore ~remote_agent_matrix_amp_native_tui_lands_on_real_remote_fs~;
       it lands the marker + nonce on the real remote FS, no local leak.
 
