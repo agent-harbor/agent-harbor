@@ -236,6 +236,25 @@ target/debug/ah task create issue-fixing-dogfooding-loop \
   --yes
 ```
 
+When launching against an already-running campaign REST server instead of the
+default local server, set the base URL explicitly:
+
+```bash
+BASE=http://127.0.0.1:<port>
+
+target/debug/ah task create issue-fixing-dogfooding-loop \
+  --remote-server "$BASE" \
+  --prompt-file .ah/issue-fixing-campaign-prompt.md \
+  --agent codex \
+  --model gpt-5.5 \
+  --agent-ui-style ah \
+  --sandbox none \
+  --working-copy in-place \
+  --starting-point dirty \
+  --push-to-remote false \
+  --yes
+```
+
 Use a Codex model accepted by the local account. In this campaign,
 `gpt-5.5` is the known-good model; if another workstation uses different
 Codex account entitlements, replace the `--model` value rather than relying on
@@ -251,6 +270,19 @@ include it. If it is only exposed on `ah agent start`, do not invent the flag
 for `ah task create`; the Start-Up Agent prompt is the activation mechanism for
 this campaign and the missing CLI exposure is itself a candidate issue to test
 and fix.
+
+Operational details that matter in in-place dogfooding runs:
+
+- Always pass an explicit branch name to `ah task create`; non-interactive
+  launches should not rely on prompt-time branch selection.
+- Use `--starting-point dirty` when the shared working tree already contains
+  campaign state or another agent's edits that must be preserved.
+- Use `--push-to-remote false` unless the local remote configuration has been
+  checked and the campaign really should push task branches.
+- If the context file says a fresh post-rebase `just test-rust` baseline already
+  exists, the inner agent may use that baseline and move to focused iteration.
+  The outer agent should not duplicate the workspace-wide baseline unless the
+  baseline is stale.
 
 ## Outer Monitoring With REST And CLI
 
@@ -323,22 +355,28 @@ WEBUI=http://127.0.0.1:3001
 Use `ah browser` to validate the Task Details page:
 
 ```bash
+# Reuse a running profile when one exists; `--new --profile default` fails if
+# the default profile already has a live instance.
+target/debug/ah browser instance list --json
+BROWSER_INSTANCE=<instance-id>
+
 target/debug/ah browser screenshot \
-  --profile default \
-  --new \
+  --instance "$BROWSER_INSTANCE" \
   --url "$WEBUI/tasks/$TASK_ID" \
-  --wait-for "[data-testid='task-details']" \
+  --wait-for "text=Session Timeline" \
   --output "target/issue-fixing-campaign/task-details.png"
 
 target/debug/ah browser dom \
-  --profile default \
+  --instance "$BROWSER_INSTANCE" \
   --url "$WEBUI/tasks/$TASK_ID" \
+  --wait-for "text=Session Timeline" \
   --accessibility \
   --output "target/issue-fixing-campaign/task-details.a11y.txt"
 
 target/debug/ah browser eval \
-  --profile default \
+  --instance "$BROWSER_INSTANCE" \
   --url "$WEBUI/tasks/$TASK_ID" \
+  --wait-for "text=Session Timeline" \
   --json \
   --js '({
     title: document.title,
@@ -366,6 +404,8 @@ Judge usability while validating these requirements:
 - realistic agent messages remain readable and do not overflow or obscure other
   controls
 - live updates are understandable without manual refresh
+- one live session does not create surprising duplicate SSE subscriptions or
+  noisy repeated connection churn in browser console events
 - failed or stalled sessions are visible as actionable state, not hidden in logs
 - session navigation makes parent/child loop work clear
 - file, diff, snapshot, and feedback surfaces are discoverable from the task
