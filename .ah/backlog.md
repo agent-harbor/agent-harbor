@@ -1535,6 +1535,21 @@ STATUS: Preserve unrelated user or generated working-tree changes.
    - New issues uncovered: none added. `CARGO_TARGET_DIR=target/agent-1-111` exposed that the interpose harness loads the root `target/$PROFILE` shim, so interpose-focused gates were rerun against the default target.
    - Remaining failures: expected unresolved is 19 failed JUnit entries before focused fixes, plus the 1 passing leak marker.
 
+1.112 completed - Codex/Cursor snapshot recorder TUI evidence:
+   - Commit SHA(s): `d90923b2`.
+   - Closed: Section 5 item 1. `crates/ah-cli/src/agent/start.rs` now keeps recorder-provided `AH_HOME` available until agent launch paths are resolved, while still scrubbing AH control-plane vars before the third-party agent process. `crates/ah-tui/tests/snapshot_indicator_integration.rs` seeds Codex/Cursor/Claude/Goose homes under the same isolated `AH_HOME` passed to spawned `ah` processes. `crates/ah-tui/src/record.rs` keeps completed Codex TUI boundaries retryable until a deferred protocol `ToolResult` snapshot is available, so early-rendered Codex rows are not dropped.
+   - Before/after counts: expected unresolved drops from 19 to 16 failed JUnit entries before a fresh `just test-rust`; Section 5 open items drop from 8 to 7. Focused item-1 checks went from 3 failing baseline entries to 3 passing focused reruns. No fresh full baseline was run.
+   - Tests run:
+     - `env -u LD_PRELOAD -u DYLD_INSERT_LIBRARIES -u AH_CMDTRACE_SOCKET -u AH_CMDTRACE_LOG just test-rust-package ah-cli agent_start_removes_internal_env_vars` passed: 1 run, 1 passed, 2386 skipped.
+     - `env -u LD_PRELOAD -u DYLD_INSERT_LIBRARIES -u AH_CMDTRACE_SOCKET -u AH_CMDTRACE_LOG just test-rust-package ah-tui isolated_ah_runtime_aligns_seeded_home_with_spawned_env` passed: 1 run, 1 passed, 1876 skipped.
+     - `env -u LD_PRELOAD -u DYLD_INSERT_LIBRARIES -u AH_CMDTRACE_SOCKET -u AH_CMDTRACE_LOG just test-rust-package ah-tui codex_rendered_tool_block_detector_waits_for_following_segment_boundary` passed: 1 run, 1 passed, 1876 skipped.
+     - `env -u LD_PRELOAD -u DYLD_INSERT_LIBRARIES -u AH_CMDTRACE_SOCKET -u AH_CMDTRACE_LOG just test-rust-package ah-tui snapshot_indicator_codex_tui` first reproduced progress from `max_snapshot_count=0` to `max_snapshot_count=1`, then passed after the Codex boundary retry fix: 1 run, 1 passed, 1876 skipped.
+     - `env -u LD_PRELOAD -u DYLD_INSERT_LIBRARIES -u AH_CMDTRACE_SOCKET -u AH_CMDTRACE_LOG just test-rust-package ah-tui snapshot_indicator_cursor_tui` passed: 1 run, 1 passed, 1876 skipped.
+     - `env -u LD_PRELOAD -u DYLD_INSERT_LIBRARIES -u AH_CMDTRACE_SOCKET -u AH_CMDTRACE_LOG just test-rust-package ah-tui snapshot_indicator_codex_transparent_request_capture` passed: 1 run, 1 passed, 1876 skipped.
+     - `cargo fmt --package ah-cli --package ah-tui` passed.
+   - New issues uncovered: none added. The first Codex TUI rerun after AH-home alignment produced trace `/home/zahary/.agent-harbor/agents/codex/.aht-75827dbc/run-974184/.tmp9eiBHZ/ah-snapshot-trace-codex_tui-1030527-1783283164755364422.log`, showing the next layer was Codex TUI boundary/result ordering rather than missing AH-home seeding.
+   - Remaining failures: expected unresolved is 16 failed JUnit entries before focused fixes, plus the 1 passing leak marker.
+
 # Active Passes
 
 - No active focused pass is claimed at launch. The next inner-agent pass should
@@ -1560,7 +1575,7 @@ STATUS: Preserve unrelated user or generated working-tree changes.
   `collect-skipped-tests` reported 143 skipped tests.
 - Current failed tests: 23 failed JUnit entries from
   `.ah/failed-tests-2026-07-05-2207-post-0c217c502.txt`.
-- Expected unresolved tests after completed passes: 19 failed JUnit entries
+- Expected unresolved tests after completed passes: 16 failed JUnit entries
   before focused fixes, plus 1 passing leak marker to audit later.
 - Last accepted failure summary:
   `.ah/test-results-2026-07-05-2207-post-0c217c502.txt`.
@@ -1613,15 +1628,7 @@ STATUS: Preserve unrelated user or generated working-tree changes.
 
 # Open Items
 
-1. high - Codex/Cursor snapshot recorder paths still do not reach expected TUI evidence:
-   - Failed tests:
-     - `ah-tui::snapshot_indicator_integration::snapshot_indicator_codex_tui`
-     - `ah-tui::snapshot_indicator_integration::snapshot_indicator_cursor_tui`
-     - `ah-tui::snapshot_indicator_integration::snapshot_indicator_codex_transparent_request_capture`
-   - Evidence: `.ah/test-results-failures-2026-07-05-2207-post-0c217c502.txt` reports `Expected at least one snapshot` for `codex_tui` with `max_snapshot_count=0`, `has_gutter_indicator=false`, trace `/home/zahary/.agent-harbor/agents/codex/.aht-75827dbc/run-129954/.tmptG1aNu/ah-snapshot-trace-codex_tui-1336306-1783277352910661623.log`, and AHR `/home/zahary/.agent-harbor/agents/codex/.aht-75827dbc/run-129954/.tmptG1aNu/ah-recording-codex_tui-1336306-1783277352910714871.ahr`. The same file reports Cursor TUI did not find content within 180s and stayed on the workspace trust dialog despite seeding `/home/zahary/.agent-harbor/agents/codex/.aht-75827dbc/run-129954/ah-home/agents/cursor-cli/.cursor/projects/home-zahary-agent-harbor-agents-codex-aht-75827dbc-run-129954-tmpTkQt6b-workspace/.workspace-trusted`; Codex transparent request-capture timed out after 240s with trace `/home/zahary/.agent-harbor/agents/codex/.aht-75827dbc/run-129954/.tmpvtdxRo/ah-snapshot-trace-codex_transparent-1336184-1783277352626890678.log`.
-   - Next pass: rerun `just test-rust-package ah-tui snapshot_indicator_codex_tui`, then `just test-rust-package ah-tui snapshot_indicator_codex_transparent_request_capture`, then `just test-rust-package ah-tui snapshot_indicator_cursor_tui`; inspect recorder boundary handling for Codex TUI protocol `ToolResult` observation/AHR snapshot emission, transparent request-capture headless completion, and Cursor trust path derivation for the isolated workspace.
-
-2. high - Native session-file/AHR agreement and resume gaps:
+1. high - Native session-file/AHR agreement and resume gaps:
    - Failed tests:
      - `acp-client-runs-scenario::session_file_ahr_agreement::session_file_agreement_claude_code`
      - `acp-client-runs-scenario::session_file_ahr_agreement::session_file_agreement_codex`
@@ -1631,7 +1638,7 @@ STATUS: Preserve unrelated user or generated working-tree changes.
    - Evidence: `.ah/test-results-failures-2026-07-05-2207-post-0c217c502.txt` reports native session files missing for Claude Code, Codex, and Grok; `session_file_agreement_opencode` timed out; `session_resume_claude_code_from_ahr` timed out after starting an `ah-rest-server` on port 46553.
    - Next pass: rerun `just test-rust-package acp-client-runs-scenario session_file_agreement_claude_code`, then `just test-rust-package acp-client-runs-scenario session_resume_claude_code_from_ahr`; inspect agent-specific native session file creation, terminal status propagation, and AHR resume completion before broad matrix reruns.
 
-3. high - Codex/Grok launcher and sandbox matrix cells time out:
+2. high - Codex/Grok launcher and sandbox matrix cells time out:
    - Failed tests:
      - `launcher-commands-e2e::launcher_basic::launcher_grok_basic_scenario`
      - `launcher-commands-e2e::launcher_basic::test_codex_basic_launcher`
@@ -1639,7 +1646,7 @@ STATUS: Preserve unrelated user or generated working-tree changes.
    - Evidence: `.ah/test-results-failures-2026-07-05-2207-post-0c217c502.txt` reports `ah grok` and `ah codex` timed out after 120s in launcher-basic coverage, while the Grok sandbox-profile matrix cell timed out after 651.931s.
    - Next pass: rerun `just test-rust-package launcher-commands-e2e launcher_grok_basic_scenario` and `just test-rust-package launcher-commands-e2e test_codex_basic_launcher` first, then the Grok sandbox-profile filter; inspect launcher readiness, model/config startup, and sandboxed REST agent lifecycle.
 
-4. high - IDE/Vim stream and task-history convergence regressions:
+3. high - IDE/Vim stream and task-history convergence regressions:
    - Failed tests:
      - `ide-e2e-harness::scenarios_stream_switching::scenario_all_editors_stream_switching`
      - `ide-e2e-vim::vim9_fallback::scenario_vim9_branch_switch`
@@ -1648,24 +1655,24 @@ STATUS: Preserve unrelated user or generated working-tree changes.
    - Evidence: `.ah/test-results-failures-2026-07-05-2207-post-0c217c502.txt` reports Emacs implementer stream leaked reviewer card text in stream switching, Vim9 branch-switch and single-task timed out after 240s, and Neovim single-task timed out waiting for daemon task history while statuses included `completed`, `running`, `paused`, `provisioning`, and `queued`.
    - Next pass: rerun `just test-rust-package ide-e2e-harness scenario_all_editors_stream_switching` first, then `just test-rust-package ide-e2e-vim scenario_vim9_single_task`; inspect stream selection isolation and daemon task-history convergence before splitting editor-specific follow-ups.
 
-5. high - Unified E2E database startup and recording replay timeouts:
+4. high - Unified E2E database startup and recording replay timeouts:
    - Failed tests:
      - `unified-e2e::full_e2e::test_event_fan_out_via_rest_api`
      - `unified-e2e::recording_replay_e2e::test_extended_pipeline_recording`
    - Evidence: `.ah/test-results-failures-2026-07-05-2207-post-0c217c502.txt` reports `test_event_fan_out_via_rest_api` failed to start REST server dependencies because the SQLite pool timed out waiting for an open connection; `test_extended_pipeline_recording` timed out after the loop driver printed a successful development-complete summary.
    - Next pass: rerun `just test-rust-package unified-e2e test_event_fan_out_via_rest_api`, inspect REST server DB pool setup under concurrent E2E load, then rerun `just test-rust-package unified-e2e test_extended_pipeline_recording` to separate recording finalization from loop-driver success.
 
-6. medium - LLM API proxy raw TLS MITM returns 502 instead of live timing response:
+5. medium - LLM API proxy raw TLS MITM returns 502 instead of live timing response:
    - Failed test: `llm-api-proxy::raw_tls_mitm::raw_tls_mitm_emits_live_request_timing`.
    - Evidence: `.ah/test-results-failures-2026-07-05-2207-post-0c217c502.txt` reports `left: 502` versus `right: 201` at `crates/llm-api-proxy/tests/raw_tls_mitm.rs:239`.
    - Next pass: rerun `just test-rust-package llm-api-proxy raw_tls_mitm_emits_live_request_timing`, inspect raw TLS MITM upstream request handling and live request timing emission, and add lower-layer coverage if the 502 path lacks diagnostics.
 
-7. medium - Local DB task session ID ordering is nondeterministic:
+6. medium - Local DB task session ID ordering is nondeterministic:
    - Failed test: `ah-local-db::models::tests::task_store_session_ids_by_task_groups_ids_for_tenant`.
    - Evidence: `.ah/test-results-failures-2026-07-05-2207-post-0c217c502.txt` reports `left: Some(["session-a-2", "session-a-1"])` versus `right: Some(["session-a-1", "session-a-2"])` at `crates/ah-local-db/src/models.rs:3139`.
    - Next pass: rerun `just test-rust-package ah-local-db task_store_session_ids_by_task_groups_ids_for_tenant`, inspect session ID aggregation ordering, and add deterministic ordering coverage at the query/model layer.
 
-8. medium - Leak marker in otherwise passing test:
+7. medium - Leak marker in otherwise passing test:
    - Affected tests observed in the fresh run:
      - `ah-tui::task_info_tests::pressing_c_in_task_info_sets_status_message`
    - Evidence: the 2026-07-05T22:07 `just test-rust` console summary reported 1 leaky test while its assertions counted as passed.
