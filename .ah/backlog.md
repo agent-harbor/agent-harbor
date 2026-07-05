@@ -1317,6 +1317,20 @@ STATUS: Preserve unrelated user or generated working-tree changes.
    - New issues uncovered: none added to `# Open Items`. The staged pre-commit blockers are unrelated to `0aa3a1cd6459`; the in-place workspace `just lint-rust` passed before committing with hooks skipped.
    - Remaining failures: expected unresolved is 11 failed JUnit entries before a fresh `just test-rust`, plus the existing 2 leaky tests to audit after failed entries are drained.
 
+1.95 completed - Fresh post-rebase full Rust baseline refresh:
+   - Commit SHA(s): pending until this campaign-state update is committed.
+   - Closed: the mandatory context-file prerequisite that required one fresh `just test-rust` after the `9bc76d787` rebase. Focused item 1 was not attempted because `.ah/issue-fixing-campaign-context.md` was authoritative and still marked the baseline as pending.
+   - Before/after counts: previous campaign state expected 11 unresolved failed JUnit entries before a fresh full rerun. Fresh baseline from `just test-rust` reports 18379 parsed JUnit entries: 18362 passed, 17 failed, 0 errors, 0 skipped, 9453.12s. Nextest console reported 18377 tests run: 18360 passed, 17 failed, 94 nextest-skipped, 20 slow, and 3 leaky.
+   - Current artifacts:
+     - `.ah/test-results-2026-07-05-1139-post-9bc76d787.txt`
+     - `.ah/failed-tests-2026-07-05-1139-post-9bc76d787.txt`
+     - `.ah/test-results-failures-2026-07-05-1139-post-9bc76d787.txt`
+     - `.ah/rerun-filter-2026-07-05-1139-post-9bc76d787.txt`
+     - `target/issue-fixing-campaign/baselines/junit-2026-07-05-1139-post-9bc76d787.xml`
+   - Open-item reset: `# Open Items` now lists the current 17 failed JUnit entries grouped into 8 actionable clusters, plus one leaky-test audit item.
+   - New issues uncovered: Codex credential registry corruption across native-TUI/recording launches; REST task list `loop_state.sessionIds` contract failure; REST executor-resident session file metadata routing returning 404; daemon stale-restart address-in-use readiness failure; native session-file agreement failures for Claude Code, Grok, OpenCode, and Codex; Cursor TUI workspace trust gating; IDE stream/single-task history convergence regressions; an additional TUI interleaved-event leak marker.
+   - Remaining failures: expected unresolved is 17 failed JUnit entries before focused fixes, plus 3 leaky tests to audit after failed entries are drained.
+
 # Active Passes
 
 - No active focused pass is claimed at launch. The next inner-agent pass should
@@ -1325,23 +1339,23 @@ STATUS: Preserve unrelated user or generated working-tree changes.
 # Test Status
 
 - Baseline command: `just test-rust`
-- Baseline timestamp: 2026-07-05T04:15+03:00 after rebasing and rebuilding the
-  local debug binaries.
-- Current upstream sync note: local history contains
-  `agent-harbor-product/dev` at `9fe3e2e09`; upstream `dev`, `main`, and
-  `agents` all pointed there when fetched at 2026-07-05T06:42+03:00.
-- Parsed JUnit summary: 18366 total; 18346 passed; 20 failed; 0 errors; 0
-  skipped; 14065.67s.
-- Nextest console summary: 18364 tests run; 18344 passed; 16 failed; 4 timed
-  out; 94 nextest-skipped; 50 slow; 2 leaky.
-- Current failed tests: 20 JUnit failed entries as of 2026-07-05T04:15+03:00.
-- Expected unresolved tests after completed passes: 11 before a fresh full rerun.
-- Failure summary: `.ah/test-results-2026-07-05-0115-rebased-dbcb.txt`.
-- Failed test list: `.ah/failed-tests-2026-07-05-0115-rebased-dbcb.txt`.
-- Failure logs: `.ah/test-results-failures-2026-07-05-0115-rebased-dbcb.txt`.
-- Rerun filter: `.ah/rerun-filter-2026-07-05-0115-rebased-dbcb.txt`.
+- Baseline timestamp: 2026-07-05T11:39+03:00 after rebasing onto upstream
+  `9bc76d787` and running from the current dirty in-place working copy.
+- Current upstream sync note: `.ah/issue-fixing-campaign-context.md` records the
+  2026-07-05T10:58+03:00 rebase onto `9bc76d787`; at that fetch upstream
+  `dev`, `main`, `agents`, and `agent-dev` all pointed to `9bc76d787`.
+- Parsed JUnit summary: 18379 total; 18362 passed; 17 failed; 0 errors; 0
+  skipped; 9453.12s.
+- Nextest console summary: 18377 tests run; 18360 passed; 17 failed; 94
+  nextest-skipped; 20 slow; 3 leaky.
+- Current failed tests: 17 JUnit failed entries as of 2026-07-05T11:39+03:00.
+- Expected unresolved tests after completed passes: 17 before focused fixes.
+- Failure summary: `.ah/test-results-2026-07-05-1139-post-9bc76d787.txt`.
+- Failed test list: `.ah/failed-tests-2026-07-05-1139-post-9bc76d787.txt`.
+- Failure logs: `.ah/test-results-failures-2026-07-05-1139-post-9bc76d787.txt`.
+- Rerun filter: `.ah/rerun-filter-2026-07-05-1139-post-9bc76d787.txt`.
 - Baseline source JUnit:
-  `target/issue-fixing-campaign/baselines/junit-2026-07-05-0115-rebased-dbcb.xml`.
+  `target/issue-fixing-campaign/baselines/junit-2026-07-05-1139-post-9bc76d787.xml`.
 - Do not rely on auto-detected parser results after focused `just test-*` runs:
   those runs may overwrite `target/nextest/default/junit.xml` or the newest
   JUnit with a narrow passing subset.
@@ -1351,65 +1365,80 @@ STATUS: Preserve unrelated user or generated working-tree changes.
 - The campaign is intentionally running in the current dirty in-place working
   copy. Run `git status --short` before editing and preserve unrelated user or
   generated changes.
-- Current launch-time generated evidence files:
-  - `.ah/test-results-2026-07-05-0115-rebased-dbcb.txt`
-  - `.ah/failed-tests-2026-07-05-0115-rebased-dbcb.txt`
-  - `.ah/test-results-failures-2026-07-05-0115-rebased-dbcb.txt`
-  - `.ah/rerun-filter-2026-07-05-0115-rebased-dbcb.txt`
-  - `target/issue-fixing-campaign/baselines/junit-2026-07-05-0115-rebased-dbcb.xml`
+- Current generated evidence files:
+  - `.ah/test-results-2026-07-05-1139-post-9bc76d787.txt`
+  - `.ah/failed-tests-2026-07-05-1139-post-9bc76d787.txt`
+  - `.ah/test-results-failures-2026-07-05-1139-post-9bc76d787.txt`
+  - `.ah/rerun-filter-2026-07-05-1139-post-9bc76d787.txt`
+  - `target/issue-fixing-campaign/baselines/junit-2026-07-05-1139-post-9bc76d787.xml`
 
 # Open Items
 
 1. high - OpenAPI contract drift:
    - Failed test: `ah-rest-api-contract::public_contract_tests::test_generated_openapi_output_validates_current_contract_types`.
-   - Evidence: current default-profile JUnit reports `public-repo/api/openapi.json` does not match `ah_rest_api_contract::openapi_schema()`.
+   - Evidence: `.ah/test-results-failures-2026-07-05-1139-post-9bc76d787.txt` reports `public-repo/api/openapi.json` does not match `ah_rest_api_contract::openapi_schema()`.
    - Next pass: rerun the single contract test, inspect the schema diff, regenerate only if the generated schema is spec-correct, and keep the existing contract test green.
 
-2. high - REST matrix since-token persistence:
-   - Failed test: `ah-rest-server::matrix_m1::matrix_m1_since_token_persisted`.
-   - Evidence: after restart, the dispatcher did not see the post-restart message from the resumed `/sync` cursor.
-   - Next pass: rerun the single REST matrix test, inspect cursor persistence/resume semantics, and add lower-layer coverage for post-restart message delivery.
+2. high - Codex credential registry corruption blocks native-TUI and recording launches:
+   - Failed tests:
+     - `ah-cli::remote_agent_matrix::remote_agent_matrix_native_tui_command_lands_on_real_remote_fs`
+     - `ah-cli::remote_agent_matrix::remote_agent_matrix_native_tui_routing_is_decisive`
+     - `ah-tui::snapshot_indicator_integration::snapshot_indicator_codex`
+     - `ah-tui::snapshot_indicator_integration::snapshot_indicator_codex_tui`
+     - `ah-tui::snapshot_indicator_integration::snapshot_indicator_codex_agent_start_transparent_request_capture`
+     - `ah-tui::snapshot_indicator_integration::snapshot_indicator_codex_transparent_request_capture`
+   - Evidence: `.ah/test-results-failures-2026-07-05-1139-post-9bc76d787.txt` reports `Failed to read credentials from registry` and `File corruption detected: .../credentials/keys/work/codex.json`; the TUI recording cases then record zero snapshots.
+   - Next pass: rerun one remote native-TUI Codex cell and one `snapshot_indicator_codex` filter, inspect credential seeding/registry writes under isolated `HOME` and `AH_HOME`, and add lowest-layer coverage for corrupted or concurrently written credential files before fixing the shared launcher path.
 
-3. medium - Repo-init mock provider launch:
-   - Failed test: `ah-cli::repo_init_integration::repo_init_runs_agent_session_with_mock_provider`.
-   - Evidence: one repo-init integration failure in the current default-profile JUnit; logs report that repo init did not launch an agent window.
-   - Next pass: rerun the single test, inspect the command log under `target/test-logs/`, and decide whether the root cause is launcher env, mock-provider setup, or task/session plumbing.
+3. high - REST task list loop-state session IDs contract:
+   - Failed test: `ah-rest-server::task_list_api::list_tasks_is_tenant_scoped_and_reports_unpaginated_total`.
+   - Evidence: `.ah/test-results-failures-2026-07-05-1139-post-9bc76d787.txt` reports panic `loop_state.sessionIds array`; referenced log: `/home/zahary/.agent-harbor/agents/codex/.aht-75827dbc/run-2021755/ah-rest-task-list-tenant-scoped-pagination-74391cdc-dcba-492f-ace8-29591cded725.log`.
+   - Next pass: rerun the single REST task-list test, inspect task/session serialization around `loop_state.sessionIds`, and align Rust/TypeScript REST contract expectations without weakening the tenant-scope assertions.
 
-4. medium - IDE daemon startup and task-history evidence bundle:
-   - Failed test: `ide-e2e-harness::m1_verification::test_editor_e2e_evidence_bundle_contract`.
-   - Evidence: daemon exited before PID file appeared at `/run/user/1000/.../runtime/daemon.pid`.
-   - Next pass: rerun the single harness test, inspect the referenced log under `target/test-logs/ide-e2e-harness/`, and fix daemon startup diagnostics or readiness behavior with focused coverage.
+4. medium - REST executor-resident session file metadata routing:
+   - Failed test: `ah-rest-server::session_diff_executor_routing::session_file_metadata_routes_to_executor_when_executor_resident`.
+   - Evidence: `.ah/test-results-failures-2026-07-05-1139-post-9bc76d787.txt` reports `left: 404` / `right: 200` at `crates/ah-rest-server/tests/session_diff_executor_routing.rs:575`.
+   - Next pass: rerun the single session-diff routing test, inspect executor-resident session metadata lookup and fallback routing, and add lower-layer coverage for session-file metadata served by an executor.
 
-5. medium - TUI transparent request-capture persistence:
-   - Failed tests: `ah-tui::snapshot_indicator_integration::{snapshot_indicator_claude_agent_start_transparent_request_capture,snapshot_indicator_claude_print_transparent_request_capture}`.
-   - Evidence: one case found zero replayed Claude hook snapshots; the other validated hook snapshots but persisted no `LlmRequest` events after retry.
-   - Next pass: rerun the focused filters, separate load-sensitive hook misses from durable request/snapshot propagation, and add or update coverage without weakening the visible snapshot assertions.
+5. medium - Stale daemon restart address-in-use readiness:
+   - Failed test: `ah-cli::daemon_rest::session_list_restarts_unhealthy_local_daemon_before_listing`.
+   - Evidence: `.ah/test-results-failures-2026-07-05-1139-post-9bc76d787.txt` reports stale-daemon restart failed because the daemon REST server exited with `Address already in use (os error 98)` and the client timed out waiting for `/tmp/ahdicUB6J/d.sock`.
+   - Next pass: rerun the single daemon REST test, inspect stale daemon port/socket cleanup and control-socket readiness, and keep the restart-success assertion intact.
 
-6. medium - IDE stream, zellij, BranchFS, and Neovim task convergence:
+6. medium - Native session-file/AHR agreement gaps:
+   - Failed tests:
+     - `acp-client-runs-scenario::session_file_ahr_agreement::session_file_agreement_claude_code`
+     - `acp-client-runs-scenario::session_file_ahr_agreement::session_file_agreement_grok`
+     - `acp-client-runs-scenario::session_file_ahr_agreement::session_file_agreement_opencode`
+     - `acp-client-runs-scenario::session_file_ahr_agreement::session_file_agreement_codex`
+   - Evidence: `.ah/test-results-failures-2026-07-05-1139-post-9bc76d787.txt` reports native session files missing for Claude Code, Grok, and OpenCode; Codex timed out waiting 120s for terminal session status with 4 events collected.
+   - Next pass: rerun the narrowest failing agreement filter, inspect agent-specific native session file creation and terminal status propagation, and add coverage at the session-writer/status layer before broad matrix reruns.
+
+7. medium - Cursor TUI workspace trust seeding:
+   - Failed test: `ah-tui::snapshot_indicator_integration::snapshot_indicator_cursor_tui`.
+   - Evidence: `.ah/test-results-failures-2026-07-05-1139-post-9bc76d787.txt` reports Cursor TUI never reached expected content within 180s and rendered the `Workspace Trust Required` dialog despite seeded workspace trust.
+   - Next pass: rerun the single Cursor TUI snapshot filter, inspect Cursor trust path derivation for the isolated workspace, and add regression coverage for the trust-file location used by the launcher.
+
+8. medium - IDE stream and single-task history convergence:
    - Failed tests:
      - `ide-e2e-harness::scenarios_stream_switching::scenario_all_editors_stream_switching`
-     - `ide-e2e-vim::vim9_fallback::scenario_vim9_single_task`
-     - `ide-e2e-vim::multiplexer_dispatch::scenario_neovim_open_new_instance_zellij`
-     - `ide-e2e-vim::scenario_branchfs_vim_fallback::scenario_vim_branchfs_fallback_write_round_trip`
      - `ide-e2e-vim::scenario_single_task::scenario_neovim_renders_single_task`
-   - Evidence: stream-switching timed out fetching task sessions, Vim9/single-task timelines missed `Review approved`, zellij never created the Neovim ready gate, and BranchFS fallback timed out.
-   - Next pass: rerun the narrowest failing IDE filter first, inspect `target/ide-e2e-evidence`, and add coverage around the specific stream/readiness/history boundary that reproduces.
+   - Evidence: `.ah/test-results-failures-2026-07-05-1139-post-9bc76d787.txt` reports stream switching failed because implementer and reviewer histories should belong to distinct sessions; Neovim single-task still missed timeline snippet `Review approved`.
+   - Next pass: rerun `scenario_all_editors_stream_switching` first, inspect `target/ide-e2e-evidence`, and add coverage around task/session history ownership before checking the Neovim render path.
 
-7. medium - TUI leak markers in otherwise passing tests:
-   - Affected tests observed in the fresh run: `ah-cli::acp_models_merge::access_point_merges_models_with_prefixes` and `ah-tui::task_info_tests::pressing_c_in_task_info_sets_status_message`.
-   - Evidence: nextest reported 2 leaky tests while their assertions counted as passed.
-   - Next pass: after the failed entries are handled, rerun the affected filters and fix leaked process/thread/resource cleanup if the leak markers reproduce.
-
-8. medium - Retired pre-upstream items:
-   - The following iteration 1.89 items are not current failures in the post-upstream baseline: `ah-tui::snapshot_indicator_integration::snapshot_indicator_claude_code` and the older `milestone_complete::wiki_stub_writeback_targets_detail_page` path.
-   - Evidence: they do not appear in `.ah/failed-tests-2026-07-05-0115-rebased-dbcb.txt`.
-   - Next pass: do not chase these unless a focused rerun or a later baseline reintroduces them.
+9. medium - Leak markers in otherwise passing tests:
+   - Affected tests observed in the fresh run:
+     - `ah-cli::acp_models_merge::access_point_merges_models_with_prefixes`
+     - `ah-tui::task_info_tests::pressing_c_in_task_info_sets_status_message`
+     - `ah-tui::interleaved_event_fuzz_tests::fuzz_interleaved_high_frequency_events`
+   - Evidence: the 2026-07-05T11:39 `just test-rust` console summary reported 3 leaky tests while their assertions counted as passed.
+   - Next pass: after failed entries are handled, rerun the affected filters and fix leaked process/thread/resource cleanup if the leak markers reproduce.
 
 # Campaign Conventions
 
 - Start each pass from the failure artifacts listed in `# Test Status`.
 - Inspect the campaign baseline with
-  `python3 scripts/parse-test-results.py --junit-path target/issue-fixing-campaign/baselines/junit-2026-07-05-0115-rebased-dbcb.xml ...`
+  `python3 scripts/parse-test-results.py --junit-path target/issue-fixing-campaign/baselines/junit-2026-07-05-1139-post-9bc76d787.xml ...`
   unless intentionally creating a fresh full `just test-rust` baseline.
 - Use the narrowest documented `just test-*` target that reproduces the selected issue.
 - Do not disable, skip, ignore, delete, or weaken tests or assertions.
