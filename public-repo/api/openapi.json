@@ -9998,6 +9998,13 @@
           "started_at"
         ],
         "properties": {
+          "agent": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Agent software used for this task session, when known."
+          },
           "agentfsBranchId": {
             "type": [
               "string",
@@ -10102,6 +10109,13 @@
           "status": {
             "type": "string",
             "description": "Current status of the session"
+          },
+          "task_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Task ID that owns this session."
           }
         }
       },
