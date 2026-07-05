@@ -2715,10 +2715,19 @@ async fn setup_recorder_ipc_socket(
 )> {
     use ah_recorder::ipc::{IpcServer, IpcServerConfig};
     use std::env;
-    use tempfile::tempdir;
 
-    // Create temporary directory for IPC socket
-    let ipc_temp_dir = tempdir().context("Failed to create temp directory for IPC")?;
+    // Keep the recorder IPC socket under the same short socket root used by
+    // task-manager sockets. Agent launcher tests often run with a deeply nested
+    // TMPDIR, and Unix-domain-socket bind fails once the final path exceeds
+    // SUN_LEN.
+    let portable_socket_path = ah_core::task_manager_wire::portable_socket_path("recorder.sock");
+    let portable_socket_dir = portable_socket_path
+        .parent()
+        .context("portable recorder IPC socket path has no parent")?;
+    let ipc_temp_dir = tempfile::Builder::new()
+        .prefix("rec-")
+        .tempdir_in(portable_socket_dir)
+        .context("Failed to create temp directory for IPC")?;
     let socket_path = ipc_temp_dir.path().join("recorder.sock");
 
     let ipc_config = IpcServerConfig {
@@ -7153,6 +7162,110 @@ mod recorded_process_exit_tests {
     #[test]
     fn esc_requested_exit_preserves_user_abort_behavior() {
         validate_recorded_process_exit(true, true, None).expect("user-requested exit succeeds");
+    }
+}
+
+#[cfg(all(test, unix))]
+mod recorder_ipc_socket_tests {
+    use super::setup_recorder_ipc_socket;
+    use std::io::Write;
+    use std::os::unix::ffi::OsStrExt;
+    use std::sync::atomic::AtomicU64;
+    use std::sync::{Arc, Mutex};
+
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    struct EnvGuard {
+        key: &'static str,
+        old_value: Option<std::ffi::OsString>,
+    }
+
+    impl EnvGuard {
+        fn set_path(key: &'static str, value: &std::path::Path) -> Self {
+            let old_value = std::env::var_os(key);
+            std::env::set_var(key, value);
+            Self { key, old_value }
+        }
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            if let Some(value) = self.old_value.as_ref() {
+                std::env::set_var(self.key, value);
+            } else {
+                std::env::remove_var(self.key);
+            }
+        }
+    }
+
+    struct TestLog {
+        file: std::fs::File,
+        path: std::path::PathBuf,
+    }
+
+    impl TestLog {
+        fn new(test_name: &str) -> Self {
+            let dir = std::env::temp_dir().join("ah_tui_logs");
+            std::fs::create_dir_all(&dir).expect("create log directory");
+            let file_name = format!(
+                "{}_{}_{}.log",
+                test_name,
+                std::process::id(),
+                chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
+            );
+            let path = dir.join(file_name);
+            let file = std::fs::File::create(&path).expect("create test log");
+            Self { file, path }
+        }
+
+        fn write_line(&mut self, line: impl AsRef<str>) {
+            writeln!(self.file, "{}", line.as_ref()).expect("write test log");
+        }
+
+        fn failure_hint(&self) -> String {
+            format!("full test log: {}", self.path.display())
+        }
+    }
+
+    #[tokio::test]
+    async fn recorder_ipc_socket_setup_relocates_long_socket_dir() {
+        let _env_lock = ENV_LOCK.lock().expect("env lock");
+        let mut log = TestLog::new("recorder_ipc_socket_setup_relocates_long_socket_dir");
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let long_component = "deep-recorder-ipc-root-".repeat(8);
+        let socket_base = tmp.path().join(long_component).join("sockets");
+        std::fs::create_dir_all(&socket_base).expect("create long socket base");
+        log.write_line(format!("socket_base={}", socket_base.display()));
+
+        let _socket_dir = EnvGuard::set_path("AH_SOCKET_DIR", &socket_base);
+        let current_byte_offset = Arc::new(AtomicU64::new(0));
+        let (_ipc_temp_dir, socket_path, server, _ipc_rx) =
+            setup_recorder_ipc_socket(current_byte_offset)
+                .await
+                .expect("setup recorder IPC");
+        log.write_line(format!("socket_path={}", socket_path.display()));
+
+        let socket_env = std::env::var_os("AH_RECORDER_IPC_SOCKET")
+            .expect("AH_RECORDER_IPC_SOCKET should be set");
+        assert_eq!(
+            std::path::PathBuf::from(socket_env),
+            socket_path,
+            "{}",
+            log.failure_hint()
+        );
+        assert!(
+            !socket_path.starts_with(&socket_base),
+            "long socket dir should relocate to short fallback; {}",
+            log.failure_hint()
+        );
+        assert!(
+            socket_path.as_os_str().as_bytes().len() < 100,
+            "recorder IPC socket path should fit portable Unix socket budget: {}; {}",
+            socket_path.display(),
+            log.failure_hint()
+        );
+
+        server.shutdown().await;
     }
 }
 
