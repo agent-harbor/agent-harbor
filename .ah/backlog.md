@@ -1550,6 +1550,21 @@ STATUS: Preserve unrelated user or generated working-tree changes.
    - New issues uncovered: none added. The first Codex TUI rerun after AH-home alignment produced trace `/home/zahary/.agent-harbor/agents/codex/.aht-75827dbc/run-974184/.tmp9eiBHZ/ah-snapshot-trace-codex_tui-1030527-1783283164755364422.log`, showing the next layer was Codex TUI boundary/result ordering rather than missing AH-home seeding.
    - Remaining failures: expected unresolved is 16 failed JUnit entries before focused fixes, plus the 1 passing leak marker.
 
+1.113 completed - Native session-file recorder socket and preservation layer:
+   - Commit SHA(s): `7fa6a15cafbe64992d02c0778666761cb8b0e4d4`.
+   - Closed: the common native session-file launch/preservation layer of Section 5 item 1. `7fa6a15cafbe64992d02c0778666761cb8b0e4d4` covers `crates/ah-rest-server/src/executor.rs`, `crates/ah-cli/src/agent/start.rs`, and `tests/e2e-tests/acp-client-runs-scenario/tests/session_file_ahr_agreement.rs`.
+   - Before/after counts: expected unresolved drops from 16 to 13 failed JUnit entries before a fresh `just test-rust`; Section 5 open items increase from 7 to 8 because the item is narrowed but not fully closed and item 8 tracks the exposed next-layer fix shape. No fresh full baseline was run.
+   - Tests run:
+     - `env -u LD_PRELOAD -u DYLD_INSERT_LIBRARIES -u AH_CMDTRACE_SOCKET -u AH_CMDTRACE_LOG just test-rust-package acp-client-runs-scenario session_file_agreement_claude_code` first reproduced the `Failed to start passthrough recorder` / `path must be shorter than SUN_LEN` layer, then passed after `7fa6a15cafbe64992d02c0778666761cb8b0e4d4`: 1 run, 1 passed, 1035 skipped.
+     - `env -u LD_PRELOAD -u DYLD_INSERT_LIBRARIES -u AH_CMDTRACE_SOCKET -u AH_CMDTRACE_LOG just test-rust-package ah-cli preserve_native_session_files_env_suppresses_cleanup_targeting` passed: 1 run, 1 passed, 2387 skipped.
+     - `env -u LD_PRELOAD -u DYLD_INSERT_LIBRARIES -u AH_CMDTRACE_SOCKET -u AH_CMDTRACE_LOG just test-rust-package ah-rest-server rest_session_socket_path_relocates_long_socket_dir` first failed on the expected 20-character short-id filename assertion, then passed after the test assertion was corrected: 1 run, 1 passed, 1208 skipped.
+     - `env -u LD_PRELOAD -u DYLD_INSERT_LIBRARIES -u AH_CMDTRACE_SOCKET -u AH_CMDTRACE_LOG just test-rust-package acp-client-runs-scenario session_file_agreement_` reached all four agreement cells: Claude Code, Codex, and Grok passed; OpenCode failed with 8 observed native tool-use events versus 9 expected, missing the final `bash`.
+     - `env -u LD_PRELOAD -u DYLD_INSERT_LIBRARIES -u AH_CMDTRACE_SOCKET -u AH_CMDTRACE_LOG just test-rust-package acp-client-runs-scenario session_resume_claude_code_from_ahr` failed after 182.052s with `Should have at least 2 session entries (user msg + assistant/tool), got 1`.
+     - `cargo fmt --package ah-cli --package ah-rest-server --package acp-client-runs-scenario --check` passed.
+     - `git diff --check -- crates/ah-rest-server/src/executor.rs crates/ah-cli/src/agent/start.rs tests/e2e-tests/acp-client-runs-scenario/tests/session_file_ahr_agreement.rs` passed.
+   - New issues uncovered: Section 5 item 8 tracks the exposed post-launch agreement/resume layer. OpenCode now writes native session evidence but misses the final expected `bash`; Claude Code resume now reaches session inspection but only records one entry instead of the expected user plus assistant/tool entries.
+   - Remaining failures: expected unresolved is 13 failed JUnit entries before focused fixes, plus the 1 passing leak marker.
+
 # Active Passes
 
 - No active focused pass is claimed at launch. The next inner-agent pass should
@@ -1575,7 +1590,7 @@ STATUS: Preserve unrelated user or generated working-tree changes.
   `collect-skipped-tests` reported 143 skipped tests.
 - Current failed tests: 23 failed JUnit entries from
   `.ah/failed-tests-2026-07-05-2207-post-0c217c502.txt`.
-- Expected unresolved tests after completed passes: 16 failed JUnit entries
+- Expected unresolved tests after completed passes: 13 failed JUnit entries
   before focused fixes, plus 1 passing leak marker to audit later.
 - Last accepted failure summary:
   `.ah/test-results-2026-07-05-2207-post-0c217c502.txt`.
@@ -1629,14 +1644,12 @@ STATUS: Preserve unrelated user or generated working-tree changes.
 # Open Items
 
 1. high - Native session-file/AHR agreement and resume gaps:
-   - Failed tests:
-     - `acp-client-runs-scenario::session_file_ahr_agreement::session_file_agreement_claude_code`
-     - `acp-client-runs-scenario::session_file_ahr_agreement::session_file_agreement_codex`
-     - `acp-client-runs-scenario::session_file_ahr_agreement::session_file_agreement_grok`
+   - Status after 1.113: narrowed but not fully closed. `session_file_agreement_claude_code`, `session_file_agreement_codex`, and `session_file_agreement_grok` now pass after `7fa6a15cafbe64992d02c0778666761cb8b0e4d4`; the common launch blocker was a long REST passthrough recorder Unix socket path, and the agreement harness now preserves native files for AHR comparison.
+   - Remaining failed tests are split to item 8:
      - `acp-client-runs-scenario::session_file_ahr_agreement::session_file_agreement_opencode`
      - `acp-client-runs-scenario::session_resume_from_ahr::session_resume_claude_code_from_ahr`
-   - Evidence: `.ah/test-results-failures-2026-07-05-2207-post-0c217c502.txt` reports native session files missing for Claude Code, Codex, and Grok; `session_file_agreement_opencode` timed out; `session_resume_claude_code_from_ahr` timed out after starting an `ah-rest-server` on port 46553.
-   - Next pass: rerun `just test-rust-package acp-client-runs-scenario session_file_agreement_claude_code`, then `just test-rust-package acp-client-runs-scenario session_resume_claude_code_from_ahr`; inspect agent-specific native session file creation, terminal status propagation, and AHR resume completion before broad matrix reruns.
+   - Evidence: initial reproduction of `session_file_agreement_claude_code` failed with `Failed to start passthrough recorder` and `path must be shorter than SUN_LEN`; `just test-rust-package acp-client-runs-scenario session_file_agreement_` now reports 3 agreement passes and only the OpenCode next-layer assertion; `session_resume_claude_code_from_ahr` now fails with one session entry instead of the earlier opaque timeout.
+   - Next pass: start from item 8. After item 8 closes, rerun `just test-rust-package acp-client-runs-scenario session_file_agreement_` and `just test-rust-package acp-client-runs-scenario session_resume_claude_code_from_ahr` before removing this umbrella item.
 
 2. high - Codex/Grok launcher and sandbox matrix cells time out:
    - Failed tests:
@@ -1677,6 +1690,13 @@ STATUS: Preserve unrelated user or generated working-tree changes.
      - `ah-tui::task_info_tests::pressing_c_in_task_info_sets_status_message`
    - Evidence: the 2026-07-05T22:07 `just test-rust` console summary reported 1 leaky test while its assertions counted as passed.
    - Next pass: after failed entries are handled, rerun the affected filters and fix leaked process/thread/resource cleanup if the leak markers reproduce.
+
+8. high - OpenCode native tool evidence and Claude AHR resume post-launch gaps:
+   - Failed tests:
+     - `acp-client-runs-scenario::session_file_ahr_agreement::session_file_agreement_opencode`
+     - `acp-client-runs-scenario::session_resume_from_ahr::session_resume_claude_code_from_ahr`
+   - Evidence: after `7fa6a15cafbe64992d02c0778666761cb8b0e4d4`, OpenCode agreement no longer times out but fails at `tests/e2e-tests/acp-client-runs-scenario/tests/session_file_ahr_agreement.rs:1462` with 8 observed native tool-use events versus 9 expected, missing the final `bash`; Claude Code resume fails at `tests/e2e-tests/acp-client-runs-scenario/tests/session_resume_from_ahr.rs:555` after 182.052s with `Should have at least 2 session entries (user msg + assistant/tool), got 1`.
+   - Next pass: rerun `just test-rust-package acp-client-runs-scenario session_file_agreement_opencode`, inspect OpenCode native session parsing and final command persistence, then rerun `just test-rust-package acp-client-runs-scenario session_resume_claude_code_from_ahr` and inspect AHR resume prompt replay plus assistant/tool append completion.
 
 # Campaign Conventions
 
