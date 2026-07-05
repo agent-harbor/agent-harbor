@@ -1318,7 +1318,7 @@ STATUS: Preserve unrelated user or generated working-tree changes.
    - Remaining failures: expected unresolved is 11 failed JUnit entries before a fresh `just test-rust`, plus the existing 2 leaky tests to audit after failed entries are drained.
 
 1.95 completed - Fresh post-rebase full Rust baseline refresh:
-   - Commit SHA(s): pending until this campaign-state update is committed.
+   - Commit SHA(s): `f23e724bb`.
    - Closed: the mandatory context-file prerequisite that required one fresh `just test-rust` after the `9bc76d787` rebase. Focused item 1 was not attempted because `.ah/issue-fixing-campaign-context.md` was authoritative and still marked the baseline as pending.
    - Before/after counts: previous campaign state expected 11 unresolved failed JUnit entries before a fresh full rerun. Fresh baseline from `just test-rust` reports 18379 parsed JUnit entries: 18362 passed, 17 failed, 0 errors, 0 skipped, 9453.12s. Nextest console reported 18377 tests run: 18360 passed, 17 failed, 94 nextest-skipped, 20 slow, and 3 leaky.
    - Current artifacts:
