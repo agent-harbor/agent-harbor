@@ -3549,10 +3549,12 @@ fn native_agent_provider_env(
         }
         AgentType::CursorCli => {
             // cursor-agent speaks Cursor's Connect/protobuf wire
-            // (api2.cursor.sh `/aiserver.v1.AiService/StreamChat`) and its
-            // endpoint redirection (`CURSOR_API_ENDPOINT`) points at that
-            // protobuf protocol, NOT the OpenAI wire the scripted proxy serves.
-            // Set env for hermeticity; the cell is `#[ignore]`d.
+            // (api2.cursor.sh `/aiserver.v1.AiService/StreamChat`) over TLS to a
+            // hardcoded origin. `CURSOR_API_ENDPOINT`/`--endpoint` are IGNORED by
+            // cursor 2026.04.08 (verified: with the env set, cursor still dialed
+            // api2.cursor.sh:443 directly), so there is no env that points cursor
+            // at the local proxy — it needs TLS-MITM + connect-redirect (not
+            // wired here). Set env for hermeticity; the cell is `#[ignore]`d (M17).
             env.push(("CURSOR_API_KEY".into(), api_key));
             env.push(("HOME".into(), session_home.to_string_lossy().into_owned()));
         }
@@ -4088,27 +4090,43 @@ async fn remote_agent_matrix_gemini_native_tui_lands_on_real_remote_fs() {
 
 /// `remote_agent_matrix_cursor_native_tui_lands_on_real_remote_fs` (M12 / native
 /// path): the REAL cursor-cli (`cursor-agent`) agent's native TUI. cursor speaks
-/// Cursor's Connect/protobuf wire (api2.cursor.sh `StreamChat`); its endpoint
-/// redirection points at that protobuf protocol, not the OpenAI wire the scripted
-/// proxy serves, and its LLM traffic is TLS to a hardcoded origin, so re-pointing
-/// it at the local proxy requires TLS-MITM + connect-redirection.
+/// Cursor's Connect/protobuf wire (api2.cursor.sh `StreamChat`) over TLS to a
+/// hardcoded origin (CURSOR_API_ENDPOINT is ignored — verified empirically), so
+/// re-pointing it at the local proxy requires TLS-MITM + connect-redirection.
+/// Native-path viability IS met (M17: cursor does NOT re-exec its runtime, unlike
+/// gemini), and the Cursor protobuf wire IS servable (llm-api-proxy cursor_proto
+/// + the proven MITM transport), but the built wire only drives cursor's
+/// in-process `write_file` tool, so the marker cannot route to the remote FS via
+/// the command-trace shim. See the `#[ignore]` reason and M17 for the details.
 ///
 /// @tag ah-cli ssh-remote-sessions m12 native-tui loopback layer3
 /// @spec specs/Public/SSH-Remote-Sessions.md
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "cursor-cli (cursor-agent, unstable-2026-04-08)'s native TUI speaks Cursor's \
-            Connect/protobuf wire (origin api2.cursor.sh, path \
-            /aiserver.v1.AiService/StreamChat — see \
-            crates/ah-command-trace-e2e-tests/tests/transparent_capture_ahr.rs), NOT the OpenAI \
-            wire the scripted llm-api-proxy serves. Its endpoint redirection \
-            (CURSOR_API_ENDPOINT / --endpoint, crates/ah-agents/src/cursor.rs) points at that \
-            protobuf protocol, and its LLM traffic is TLS to a hardcoded origin with no \
-            OpenAI-compatible base-URL override — so re-pointing it at the local proxy would \
-            require the full TLS-MITM + connect-redirection transport (generate_ca / \
-            issue_server_certificate / connect-redirect), plus a proxy that speaks cursor's \
-            protobuf. Both are out of scope for this native-TUI matrix task (same capability gap \
-            as the ACP cell remote_agent_matrix_cursor_real_agent_over_ssh). Un-gate once a \
-            cursor-protobuf-speaking proxy + the TLS-MITM transport are wired into this harness."]
+#[ignore = "M17 (empirically verified, cursor-agent unstable-2026-04-08). Native-path viability \
+            PASSES: cursor-agent is a bash wrapper that `exec`s `node index.js` EXACTLY ONCE \
+            (strace -f -e execve) and does NOT re-exec its own runtime (unlike gemini-cli's fatal \
+            Node self-relaunch); its only startup self-execs are benign, remote-safe reads (git, \
+            rg). So cursor is route-everything-viable like qwen/amp, NOT blocked by gemini's \
+            no-runtime-allowlist root cause. The Cursor Connect/protobuf provider wire is also \
+            SERVABLE (unlike amp's un-built Rivet wire): llm-api-proxy already speaks it \
+            (crates/llm-api-proxy/src/cursor_proto.rs + add_cursor_routes: GetMe / GetUsableModels \
+            / RunSSE / BidiAppend) and the TLS-MITM + connect-redirect transport that drives REAL \
+            cursor-agent is proven (crates/ah-tui/tests/snapshot_indicator_integration.rs). \
+            REMAINING BLOCKER: the built cursor wire drives ONLY cursor's in-process `write_file` \
+            tool (drive_cursor_run_sse -> cursor_write_from_openai_tool_call, tool_name \
+            'write_file'); cursor performs that write via Node's own fs API in-process (acked via \
+            BidiAppend WriteResult) and NEVER self-execs a shell subprocess. The native \
+            remote-FS cell lands the marker ONLY when the agent self-execs a shell COMMAND that \
+            the libc command-trace shim rewrites to the remote command-exec daemon (which injects \
+            AH_REMOTE_EXEC_NONCE). An in-process Node write bypasses the shim entirely -> the \
+            marker would land LOCALLY, never on the real remote FS, never with the nonce. Also, \
+            cursor 2026.04.08 IGNORES CURSOR_API_ENDPOINT/--endpoint (verified: with the env set, \
+            cursor still dialed api2.cursor.sh:443 and the local listener received 0 bytes), so \
+            the provider MUST be redirected via TLS-MITM + connect-redirect, which is NOT wired \
+            into this native matrix cell. Un-gate once (1) cursor_proto is extended to drive \
+            cursor's SHELL/terminal tool (new protobuf RE beyond write_file) so cursor self-execs \
+            `sh -c '<marker>'`, AND (2) the MITM + connect-redirect transport is wired into this \
+            cell alongside the command-trace shim."]
 async fn remote_agent_matrix_cursor_native_tui_lands_on_real_remote_fs() {
     assert_native_real_agent_lands_marker_on_remote(AgentType::CursorCli).await;
 }

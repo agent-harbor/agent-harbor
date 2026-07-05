@@ -1002,15 +1002,82 @@
    scenario. Enable cursor by wiring that transport into the native-TUI cell so
    cursor's self-exec'd command routes to the remote FS via the shim.
 
+   STEP-1 VIABILITY (native route-everything path): PASSES — like amp/qwen and
+   UNLIKE gemini (M15). Empirically traced (~strace -f -e trace=execve~ on the real
+   ~cursor-agent~ ~unstable-2026-04-08~): ~cursor-agent~ is a Bash wrapper that
+   ~exec~s ~node index.js~ EXACTLY ONCE and the Node process does NOT relaunch its
+   own runtime (contrast gemini-cli's fatal ~node --max-old-space-size … gemini.js~
+   self-RELAUNCH shipped to a bare-env remote). Its only startup self-execs are
+   benign, remote-safe reads (~git rev-parse~, ~rg~). So cursor is
+   route-everything-viable and is NOT blocked by the native-path
+   no-runtime-allowlist root cause that blocks gemini.
+
+   PROVIDER WIRE (servable — unlike amp's un-built Rivet wire): the Cursor
+   Connect/protobuf wire is ALREADY served by the scripted proxy
+   (~crates/llm-api-proxy/src/cursor_proto.rs~ + ~add_cursor_routes~ in
+   ~main.rs~: ~DashboardService/GetMe~, ~AiService/GetUsableModels~ /
+   ~GetDefaultModelForCli~, ~agent.v1.AgentService/RunSSE~,
+   ~BidiService/BidiAppend~), and the TLS-MITM + ~connect(2)~-redirection transport
+   that drives the REAL ~cursor-agent~ through a turn is proven in
+   ~crates/ah-tui/tests/snapshot_indicator_integration.rs~ (generate_ca /
+   issue_server_certificate + a Node-level connect redirect, since cursor runs
+   ~node --use-system-ca~). Also verified: cursor 2026.04.08 IGNORES
+   ~CURSOR_API_ENDPOINT~/~--endpoint~ (with the env set, cursor still dialed
+   ~api2.cursor.sh:443~ directly and a local listener received 0 bytes), so the
+   provider MUST be redirected via TLS-MITM + connect-redirect — there is no
+   base-URL env shortcut (the ~--endpoint~/~--agent-endpoint~/~--repo-endpoint~
+   flags ~crates/ah-agents/src/cursor.rs~ passes are absent from this version's
+   ~--help~ and are silently ignored).
+
+   BLOCKER (why the native cell stays ~#[ignore]~d): the built cursor wire
+   (~drive_cursor_run_sse~ → ~cursor_write_from_openai_tool_call~) drives ONLY
+   cursor's IN-PROCESS ~write_file~ tool (~tool_name: "write_file"~). Cursor
+   performs that write via Node's own ~fs~ API in-process and acks it back over
+   ~BidiService/BidiAppend~ as a ~WriteResult~ — it NEVER self-execs a shell
+   subprocess. The native remote-FS cell only lands the marker when the agent
+   self-execs a shell COMMAND that the libc command-trace shim rewrites into
+   ~ah agent record --passthrough~ routed to the remote command-exec daemon (which
+   injects ~AH_REMOTE_EXEC_NONCE~). An in-process Node write bypasses the shim
+   entirely, so the marker would land LOCALLY, never on the real remote FS, and
+   never carry the daemon nonce. Contrast qwen (VERIFIED GREEN): its canonical
+   scenario makes it self-exec a shell tool command, which the shim routes.
+
+   NET: M17 stays ~planned~. Neither the native-path root cause (cursor is viable)
+   NOR a missing/proprietary-and-unbuilt provider wire (cursor's is already served)
+   is the blocker. The remaining work is: (1) extend ~cursor_proto~ to drive
+   cursor's SHELL/terminal tool (a new protobuf reverse-engineering step beyond the
+   existing ~write_file~ framing) so cursor self-execs ~sh -c '<marker>'~; AND
+   (2) wire the TLS-MITM + connect-redirect transport (already proven in the
+   snapshot-indicator test) into ~remote_agent_matrix_cursor_native_tui_lands_on_real_remote_fs~
+   alongside the command-trace shim, so cursor's ~api2.cursor.sh:443~ provider
+   traffic reaches the proxy while the shell tool command routes to the remote. No
+   test-only crutch (e.g. a pre-seeded allowlist or a mock write shimmed to look
+   remote) was added — that was rejected in review for gemini and would be a crutch
+   here too.
+
 *** Deliverables
-    - [ ] Scripted/MITM proxy serves the Cursor ~StreamChat~ protobuf shape for the
-      canonical scenario; the native-TUI cell wires TLS-MITM + connect-redirection.
+    - [X] Native-path viability confirmed: ~cursor-agent~ execs ~node~ once and does
+      NOT re-exec its runtime (strace); only benign remote-safe startup probes. Not
+      blocked by gemini's no-runtime-allowlist root cause.
+    - [X] Provider wire is servable and already built: ~crates/llm-api-proxy/src/cursor_proto.rs~
+      + ~add_cursor_routes~ serve the Cursor Connect/protobuf handshake + RunSSE /
+      BidiAppend turn; TLS-MITM + connect-redirect transport driving real
+      cursor-agent is proven in the snapshot-indicator test.
+    - [ ] Extend ~cursor_proto~ to drive cursor's SHELL/terminal tool (not just the
+      in-process ~write_file~ tool) so cursor self-execs the marker shell command
+      that the command-trace shim can route to the remote command-exec daemon.
+    - [ ] Wire the TLS-MITM + connect-redirect transport (per
+      ~snapshot_indicator_integration.rs~) into the native-TUI cell, keeping the
+      command-trace shim active, so provider traffic reaches the proxy while the
+      shell tool command routes remote.
     - [ ] Un-ignore ~remote_agent_matrix_cursor_native_tui_lands_on_real_remote_fs~;
       it lands the marker + nonce on the real remote FS, no local leak.
 
 *** Verification
     - test_name: remote_agent_matrix_cursor_native_tui_lands_on_real_remote_fs
       description: Real cursor-agent native TUI, its Cursor protobuf provider served via TLS-MITM + connect-redirection, self-execs its tool command which routes via the shim and lands the marker + daemon nonce on the real remote FS, no local leak
+      status: pending
+      file: crates/ah-cli/tests/remote_agent_matrix.rs
       status: pending
       file: crates/ah-cli/tests/remote_agent_matrix.rs
 
