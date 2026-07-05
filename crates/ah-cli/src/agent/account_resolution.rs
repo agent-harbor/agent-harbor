@@ -119,9 +119,11 @@ pub async fn resolve_account(
         );
 
         if let Some(account) = registry.find_account_by_name_and_agent(task_account, agent).await {
-            if !has_credential_file(credentials_config, &account, "task metadata").await {
+            if !has_launch_readable_credential_file(credentials_config, &account, "task metadata")
+                .await
+            {
                 warn!(
-                    "Task metadata referenced account '{}' for {:?}, but its credential file is missing; continuing resolution",
+                    "Task metadata referenced account '{}' for {:?}, but its credential file is not launch-readable; continuing resolution",
                     account.name, agent
                 );
             } else {
@@ -153,7 +155,9 @@ pub async fn resolve_account(
         if let Some(account) = registry.find_account_by_name_and_agent(default_account, agent).await
         {
             default_account_found = true;
-            if has_credential_file(credentials_config, &account, "config default").await {
+            if has_launch_readable_credential_file(credentials_config, &account, "config default")
+                .await
+            {
                 info!(
                     "Using default account '{}' for {:?} from config",
                     account.name, agent
@@ -162,7 +166,7 @@ pub async fn resolve_account(
             }
 
             warn!(
-                "Config default account '{}' for {:?} has no credential file, continuing resolution",
+                "Config default account '{}' for {:?} has no launch-readable credential file, continuing resolution",
                 account.name, agent
             );
         }
@@ -171,7 +175,13 @@ pub async fn resolve_account(
         if let Some(account) = registry.find_account(default_account).await {
             if &account.agent == agent {
                 default_account_found = true;
-                if has_credential_file(credentials_config, &account, "config default alias").await {
+                if has_launch_readable_credential_file(
+                    credentials_config,
+                    &account,
+                    "config default alias",
+                )
+                .await
+                {
                     info!(
                         "Using default account '{}' for {:?} from config (via alias)",
                         account.name, agent
@@ -180,7 +190,7 @@ pub async fn resolve_account(
                 }
 
                 warn!(
-                    "Config default account '{}' for {:?} resolved via alias but has no credential file, continuing resolution",
+                    "Config default account '{}' for {:?} resolved via alias but has no launch-readable credential file, continuing resolution",
                     account.name, agent
                 );
             }
@@ -198,11 +208,17 @@ pub async fn resolve_account(
     let accounts = registry.accounts_for_agent(agent).await;
     let mut active_accounts = Vec::new();
     for account in accounts.into_iter().filter(|a| a.status == AccountStatus::Active) {
-        if has_credential_file(credentials_config, &account, "implicit account selection").await {
+        if has_launch_readable_credential_file(
+            credentials_config,
+            &account,
+            "implicit account selection",
+        )
+        .await
+        {
             active_accounts.push(account);
         } else {
             warn!(
-                "Skipping implicit account '{}' for {:?} because its credential file is missing",
+                "Skipping implicit account '{}' for {:?} because its credential file is not launch-readable",
                 account.name, agent
             );
         }
@@ -251,14 +267,15 @@ pub async fn resolve_account(
     }
 }
 
-/// Return whether an implicit account candidate has credential material on disk.
+/// Return whether an implicit account candidate has launch-readable credentials.
 ///
 /// Account metadata can be left behind if a process saves `accounts.toml` but exits
-/// before writing `keys/<account>/<agent>.*`. Implicit resolution should not let
-/// that stale metadata block environment-token launches; explicit `--account`
+/// before writing `keys/<account>/<agent>.*`, or if a partial/corrupt key file
+/// remains after an interrupted write. Implicit resolution should not let that
+/// stale metadata block environment-token launches; explicit `--account`
 /// resolution still returns the account so the caller can report the precise
 /// account-specific failure.
-async fn has_credential_file(
+async fn has_launch_readable_credential_file(
     credentials_config: &CredentialsConfig,
     account: &Account,
     source: &str,
@@ -280,7 +297,32 @@ async fn has_credential_file(
     };
 
     match tokio::fs::metadata(&path).await {
-        Ok(metadata) if metadata.is_file() => true,
+        Ok(metadata) if metadata.is_file() => {
+            if account.encrypted {
+                return true;
+            }
+
+            match ah_credentials::storage::read_account_credentials(
+                credentials_config,
+                account,
+                None,
+            )
+            .await
+            {
+                Ok(_) => true,
+                Err(error) => {
+                    warn!(
+                        "Skipping {} account '{}' for {:?}: credential file is not readable for launch: {}: {}",
+                        source,
+                        account.name,
+                        account.agent,
+                        path.display(),
+                        error
+                    );
+                    false
+                }
+            }
+        }
         Ok(_) => {
             warn!(
                 "Skipping {} account '{}' for {:?}: credential path is not a regular file: {}",
@@ -537,6 +579,43 @@ mod tests {
         let registry = AccountRegistry::new(config.clone());
         registry.load().await.ok();
         let account = make_account("metadata-only", AgentSoftware::Codex, AccountStatus::Active);
+        registry.add_account(account).await.unwrap();
+        registry.save().await.unwrap();
+
+        let resolution_config = AccountResolutionConfig {
+            explicit_account: None,
+            agent: AgentSoftware::Codex,
+            allow_interactive: false,
+            task_account_hint: None,
+        };
+
+        let result = resolve_account(&config, &resolution_config).await.unwrap();
+        assert!(matches!(result, ResolvedCredentials::EnvironmentFallback));
+    }
+
+    /// Verifies corrupt stale registry credentials do not block env-token Codex launches.
+    #[tokio::test]
+    async fn test_single_active_account_with_corrupt_key_file_falls_back_to_env() {
+        let temp_dir = TempDir::new().unwrap();
+        let config = make_test_config(&temp_dir);
+
+        let registry = AccountRegistry::new(config.clone());
+        registry.load().await.ok();
+        let account = make_account(
+            "metadata-corrupt",
+            AgentSoftware::Codex,
+            AccountStatus::Active,
+        );
+        let credential_path = ah_credentials::storage::credential_file_path(
+            &config,
+            &account.name,
+            &account.agent,
+            account.encrypted,
+        )
+        .expect("credential file path");
+        std::fs::create_dir_all(credential_path.parent().expect("credential parent"))
+            .expect("create credential parent");
+        std::fs::write(&credential_path, b"{not valid json").expect("write corrupt credential");
         registry.add_account(account).await.unwrap();
         registry.save().await.unwrap();
 

@@ -1799,6 +1799,10 @@ fn codex_tui_config_submits_prompt_through_pty_input() {
     let config = codex_tui_config();
 
     assert!(!config.force_non_interactive);
+    assert!(
+        config.extra_env.contains(&("AH_CODEX_TUI_TOOL_BOUNDARY_SNAPSHOTS", "1")),
+        "Codex TUI is launched through `ah agent start`, so recorder auto-detection must be enabled explicitly"
+    );
     assert_eq!(
         config.initial_recorder_input,
         Some(InitialRecorderInput::ChildPty {
@@ -4623,6 +4627,7 @@ fn codex_tui_config() -> AgentTestConfig {
         api_key: "test-key-main_agent",
         extra_env: vec![
             ("CODEX_API_KEY", "test-key-main_agent"),
+            ("AH_CODEX_TUI_TOOL_BOUNDARY_SNAPSHOTS", "1"),
             ("AH_TOOL_RESULT_SNAPSHOT_DELAY_MS", "3500"),
         ],
         model: Some("gpt-4o"),
