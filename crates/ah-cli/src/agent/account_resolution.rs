@@ -16,6 +16,7 @@ use ah_credentials::{
     Account, AccountRegistry, AccountStatus, AgentSoftware, CredentialsConfig, SelectionStrategy,
 };
 use anyhow::{Context, Result};
+use std::io::ErrorKind;
 use std::io::Write;
 use tracing::{debug, info, warn};
 
@@ -118,18 +119,25 @@ pub async fn resolve_account(
         );
 
         if let Some(account) = registry.find_account_by_name_and_agent(task_account, agent).await {
-            info!(
-                "Using account '{}' from task metadata for {:?}",
-                account.name, agent
+            if !has_credential_file(credentials_config, &account, "task metadata").await {
+                warn!(
+                    "Task metadata referenced account '{}' for {:?}, but its credential file is missing; continuing resolution",
+                    account.name, agent
+                );
+            } else {
+                info!(
+                    "Using account '{}' from task metadata for {:?}",
+                    account.name, agent
+                );
+                return Ok(ResolvedCredentials::Account(Box::new(account)));
+            }
+        } else {
+            // Task hint not found - warn but continue
+            warn!(
+                "Task metadata referenced account '{}' which was not found, continuing resolution",
+                task_account
             );
-            return Ok(ResolvedCredentials::Account(Box::new(account)));
         }
-
-        // Task hint not found - warn but continue
-        warn!(
-            "Task metadata referenced account '{}' which was not found, continuing resolution",
-            task_account
-        );
     }
 
     // Priority 3: Config defaults
@@ -140,41 +148,70 @@ pub async fn resolve_account(
             default_account, agent
         );
 
+        let mut default_account_found = false;
+
         if let Some(account) = registry.find_account_by_name_and_agent(default_account, agent).await
         {
-            info!(
-                "Using default account '{}' for {:?} from config",
+            default_account_found = true;
+            if has_credential_file(credentials_config, &account, "config default").await {
+                info!(
+                    "Using default account '{}' for {:?} from config",
+                    account.name, agent
+                );
+                return Ok(ResolvedCredentials::Account(Box::new(account)));
+            }
+
+            warn!(
+                "Config default account '{}' for {:?} has no credential file, continuing resolution",
                 account.name, agent
             );
-            return Ok(ResolvedCredentials::Account(Box::new(account)));
         }
 
         // Also check by alias
         if let Some(account) = registry.find_account(default_account).await {
             if &account.agent == agent {
-                info!(
-                    "Using default account '{}' for {:?} from config (via alias)",
+                default_account_found = true;
+                if has_credential_file(credentials_config, &account, "config default alias").await {
+                    info!(
+                        "Using default account '{}' for {:?} from config (via alias)",
+                        account.name, agent
+                    );
+                    return Ok(ResolvedCredentials::Account(Box::new(account)));
+                }
+
+                warn!(
+                    "Config default account '{}' for {:?} resolved via alias but has no credential file, continuing resolution",
                     account.name, agent
                 );
-                return Ok(ResolvedCredentials::Account(Box::new(account)));
             }
         }
 
-        warn!(
-            "Config default account '{}' not found for {:?}, continuing resolution",
-            default_account, agent
-        );
+        if !default_account_found {
+            warn!(
+                "Config default account '{}' not found for {:?}, continuing resolution",
+                default_account, agent
+            );
+        }
     }
 
     // Priority 4: Most-recent active account for agent type
     let accounts = registry.accounts_for_agent(agent).await;
-    let active_accounts: Vec<_> =
-        accounts.into_iter().filter(|a| a.status == AccountStatus::Active).collect();
+    let mut active_accounts = Vec::new();
+    for account in accounts.into_iter().filter(|a| a.status == AccountStatus::Active) {
+        if has_credential_file(credentials_config, &account, "implicit account selection").await {
+            active_accounts.push(account);
+        } else {
+            warn!(
+                "Skipping implicit account '{}' for {:?} because its credential file is missing",
+                account.name, agent
+            );
+        }
+    }
 
     match active_accounts.len() {
         0 => {
             debug!(
-                "No active accounts for {:?}, falling back to env vars",
+                "No active accounts with readable credential files for {:?}, falling back to env vars",
                 agent
             );
             Ok(ResolvedCredentials::EnvironmentFallback)
@@ -210,6 +247,70 @@ pub async fn resolve_account(
                 selected.account.name, agent, selected.reason
             );
             Ok(ResolvedCredentials::Account(Box::new(selected.account)))
+        }
+    }
+}
+
+/// Return whether an implicit account candidate has credential material on disk.
+///
+/// Account metadata can be left behind if a process saves `accounts.toml` but exits
+/// before writing `keys/<account>/<agent>.*`. Implicit resolution should not let
+/// that stale metadata block environment-token launches; explicit `--account`
+/// resolution still returns the account so the caller can report the precise
+/// account-specific failure.
+async fn has_credential_file(
+    credentials_config: &CredentialsConfig,
+    account: &Account,
+    source: &str,
+) -> bool {
+    let path = match ah_credentials::storage::credential_file_path(
+        credentials_config,
+        &account.name,
+        &account.agent,
+        account.encrypted,
+    ) {
+        Ok(path) => path,
+        Err(error) => {
+            warn!(
+                "Skipping {} account '{}' for {:?}: failed to derive credential path: {}",
+                source, account.name, account.agent, error
+            );
+            return false;
+        }
+    };
+
+    match tokio::fs::metadata(&path).await {
+        Ok(metadata) if metadata.is_file() => true,
+        Ok(_) => {
+            warn!(
+                "Skipping {} account '{}' for {:?}: credential path is not a regular file: {}",
+                source,
+                account.name,
+                account.agent,
+                path.display()
+            );
+            false
+        }
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            debug!(
+                "Skipping {} account '{}' for {:?}: credential file is missing: {}",
+                source,
+                account.name,
+                account.agent,
+                path.display()
+            );
+            false
+        }
+        Err(error) => {
+            warn!(
+                "Skipping {} account '{}' for {:?}: failed to inspect credential file {}: {}",
+                source,
+                account.name,
+                account.agent,
+                path.display(),
+                error
+            );
+            false
         }
     }
 }
@@ -313,6 +414,18 @@ mod tests {
         account
     }
 
+    async fn write_test_credentials(config: &CredentialsConfig, account: &Account) {
+        ah_credentials::storage::write_account_credentials(
+            config,
+            account,
+            &serde_json::json!({ "api_key": format!("test-key-{}", account.name) }),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    }
+
     /// Verifies explicit account flag returns the specified account.
     #[tokio::test]
     async fn test_explicit_account_resolution() {
@@ -393,6 +506,7 @@ mod tests {
         let registry = AccountRegistry::new(config.clone());
         registry.load().await.ok();
         let account = make_account("only-one", AgentSoftware::Codex, AccountStatus::Active);
+        write_test_credentials(&config, &account).await;
         registry.add_account(account).await.unwrap();
         registry.save().await.unwrap();
 
@@ -414,6 +528,29 @@ mod tests {
         }
     }
 
+    /// Verifies stale registry metadata does not block env-token Codex launches.
+    #[tokio::test]
+    async fn test_single_active_account_without_key_file_falls_back_to_env() {
+        let temp_dir = TempDir::new().unwrap();
+        let config = make_test_config(&temp_dir);
+
+        let registry = AccountRegistry::new(config.clone());
+        registry.load().await.ok();
+        let account = make_account("metadata-only", AgentSoftware::Codex, AccountStatus::Active);
+        registry.add_account(account).await.unwrap();
+        registry.save().await.unwrap();
+
+        let resolution_config = AccountResolutionConfig {
+            explicit_account: None,
+            agent: AgentSoftware::Codex,
+            allow_interactive: false,
+            task_account_hint: None,
+        };
+
+        let result = resolve_account(&config, &resolution_config).await.unwrap();
+        assert!(matches!(result, ResolvedCredentials::EnvironmentFallback));
+    }
+
     /// Verifies most recently used account selected in non-interactive mode.
     #[tokio::test]
     async fn test_most_recent_selected_non_interactive() {
@@ -428,10 +565,12 @@ mod tests {
         let old_time = Utc::now() - chrono::Duration::days(7);
         old_account.created = old_time;
         old_account.last_used = old_time;
+        write_test_credentials(&config, &old_account).await;
         registry.add_account(old_account).await.unwrap();
 
         // Add newer account (uses current time for both created and last_used)
         let new_account = make_account("new", AgentSoftware::Claude, AccountStatus::Active);
+        write_test_credentials(&config, &new_account).await;
         registry.add_account(new_account).await.unwrap();
         registry.save().await.unwrap();
 
