@@ -9,11 +9,11 @@
 //! path this file exists to cover.
 
 use std::collections::HashMap;
-use std::process::Command;
 use std::sync::Arc;
 use std::time::Duration;
 
 use ah_devcontainer::bootstrap::BootstrapConfig;
+use ah_domain_types::AcpLaunchCommand;
 use ah_domain_types::starting_point::{
     StartingPointArchitecture, StartingPointArtifactKind, StartingPointExecutionEnvironment,
     StartingPointExecutionEnvironmentKind,
@@ -25,7 +25,7 @@ use ah_local_db::{
 };
 use ah_rest_api_contract::{
     CreateTaskRequest, CreateTaskResponse, OutputConfig, RepoConfig, RepoMode, RuntimeConfig,
-    RuntimeType, SessionEvent, SessionStatus, TaskLinks,
+    RuntimeType, Session, SessionEvent, SessionStatus, TaskExecutorRequest, TaskLinks,
 };
 use ah_rest_server::devcontainer_image_launcher::DevcontainerOciImageLauncher;
 use ah_rest_server::executor::{
@@ -34,24 +34,20 @@ use ah_rest_server::executor::{
 use ah_rest_server::models::{DatabaseSessionStore, SessionStore};
 use anyhow::{Context, Result};
 use async_trait::async_trait;
-use serde_json::Value;
 use tokio::sync::{Mutex, Notify};
 use tokio::time::{sleep, timeout};
 
 mod support;
 
 use support::devcontainer_live::{
-    ContainerCleanupGuard, TestLog, assert_host_health_reachable, build_live_contract_rest_image,
-    build_live_shim_image, container_exists, detect_runtime_binary, reserve_loopback_port,
-    wait_for_container_absent,
+    ContainerCleanupGuard, REAL_AH_TARGET_REST_API_KEY, TestLog, assert_host_health_reachable,
+    build_live_real_ah_image, build_live_shim_image, container_exists, detect_runtime_binary,
+    reserve_loopback_port, wait_for_container_absent,
 };
 
 const CLEANUP_COMPLETED_KIND: &str = "remote_rest_handoff_cleanup_completed";
-const CONTRACT_TARGET_CREATE_TASK_PATH: &str = "/tmp/ah-contract-target/last-create-task.json";
-const CONTRACT_TARGET_CREATE_TASK_RESPONSE_PATH: &str =
-    "/tmp/ah-contract-target/last-create-task-response.json";
-const CONTRACT_TARGET_STATUS_READ_COUNT_PATH: &str = "/tmp/ah-contract-target/status-read-count";
-const CONTRACT_TARGET_TERMINAL_MARKER_PATH: &str = "/tmp/ah-contract-target/complete";
+const TARGET_ACP_COMMAND: &str =
+    "mock-agent --scenario /usr/local/lib/agent-harbor/target-acp-complete.yaml";
 
 #[derive(Clone)]
 struct CapturedRemoteRestTaskDispatch {
@@ -407,30 +403,30 @@ async fn devcontainer_oci_image_task_launch_live_cleans_retained_container_after
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn devcontainer_oci_image_task_launch_live_uses_production_rest_client_contract_target()
+async fn devcontainer_oci_image_task_launch_live_uses_production_rest_client_real_ah_target()
 -> Result<()> {
     let mut log = TestLog::new(
         "devcontainer-image-task-launch-live",
-        "devcontainer_oci_image_task_launch_live_uses_production_rest_client_contract_target",
+        "devcontainer_oci_image_task_launch_live_uses_production_rest_client_real_ah_target",
     );
     let runtime = detect_runtime_binary().with_context(|| {
         format!(
-            "live production-client task launch requires working Docker or Podman; {}",
+            "live real-AH production-client task launch requires working Docker or Podman; {}",
             log.context()
         )
     })?;
     log.record(format!("runtime={runtime}"));
 
     let run_id = uuid::Uuid::new_v4().simple().to_string();
-    let image_tag = format!("agent-harbor-devcontainer-rest-contract-live:{run_id}");
-    let repo_url = format!("https://example.test/live-devcontainer-rest-contract-{run_id}.git");
-    let source_commit = format!("live-devcontainer-rest-contract-{run_id}");
+    let image_tag = format!("agent-harbor-devcontainer-real-ah-live:{run_id}");
+    let repo_url = format!("https://example.test/live-devcontainer-real-ah-{run_id}.git");
+    let source_commit = format!("live-devcontainer-real-ah-{run_id}");
     let access_point_port = reserve_loopback_port()?;
     log.record(format!(
         "run_id={run_id} image_tag={image_tag} repo_url={repo_url} source_commit={source_commit} access_point_port={access_point_port}"
     ));
 
-    let _image_guard = build_live_contract_rest_image(runtime, &image_tag, &mut log)?;
+    let _image_guard = build_live_real_ah_image(runtime, &image_tag, &mut log)?;
 
     let db = Arc::new(Database::open_in_memory().await?);
     let tenant = TenantContext::default();
@@ -458,8 +454,9 @@ async fn devcontainer_oci_image_task_launch_live_uses_production_rest_client_con
         },
     ));
     let registry = launcher.retained_launch_registry();
+    let target_auth = ah_rest_client::AuthConfig::with_api_key(REAL_AH_TARGET_REST_API_KEY);
     let dispatcher: Arc<dyn RemoteRestTaskDispatcher> =
-        Arc::new(RestClientRemoteRestTaskDispatcher::default());
+        Arc::new(RestClientRemoteRestTaskDispatcher::new(target_auth.clone()));
     let executor = TaskExecutor::new(Arc::clone(&db), Arc::clone(&session_store), None)
         .with_provider_native_image_launcher(launcher.clone())
         .with_remote_rest_task_dispatcher(dispatcher);
@@ -468,12 +465,13 @@ async fn devcontainer_oci_image_task_launch_live_uses_production_rest_client_con
         &source_commit,
         source_workspace.path(),
         Some("clean".to_string()),
-    );
+    )
+    .with_target_acp_agent()?;
     let session_ids = session_store.create_session(&request).await?;
     assert_eq!(
         session_ids.len(),
         1,
-        "live production-client task launch should create one source session. {}",
+        "live real-AH production-client task launch should create one source session. {}",
         log.context()
     );
     let session_id = session_ids[0].clone();
@@ -499,119 +497,80 @@ async fn devcontainer_oci_image_task_launch_live_uses_production_rest_client_con
 
     assert_host_health_reachable(&info.target_rest_url, &mut log).await?;
 
-    let request_json = wait_for_contract_target_json_file(
-        runtime,
-        &info.container_name,
-        CONTRACT_TARGET_CREATE_TASK_PATH,
-        &log,
-    )
-    .await?;
-    log.record(format!("contract_target_create_task={request_json}"));
-    assert_eq!(
-        request_json.get("workspace_path").and_then(Value::as_str),
-        Some("/workspace"),
-        "production client should delegate into the launched image workspace. {}",
-        log.context()
-    );
-    assert_eq!(
-        request_json.get("working_copy_mode").and_then(Value::as_str),
-        Some("in_place"),
-        "production client should force in-place execution inside the launched target. {}",
-        log.context()
-    );
-    assert!(
-        request_json.get("fromSnapshot").is_none(),
-        "production client delegated request must not recursively request the source starting point. request={request_json}; {}",
-        log.context()
-    );
-    assert_eq!(
-        request_json
-            .get("runtime")
-            .and_then(|runtime| runtime.get("type"))
-            .and_then(Value::as_str),
-        Some("devcontainer"),
-        "production client should preserve runtime type. {}",
-        log.context()
-    );
-    assert_eq!(
-        request_json
-            .get("repo")
-            .and_then(|repo| repo.get("commit"))
-            .and_then(Value::as_str),
-        Some(source_commit.as_str()),
-        "production client should preserve source commit. {}",
-        log.context()
-    );
-    assert_eq!(
-        request_json
-            .get("output")
-            .and_then(|output| output.get("nonInteractive"))
-            .and_then(Value::as_bool),
-        Some(true),
-        "delegated target task should run non-interactively. {}",
-        log.context()
-    );
-    assert_eq!(
-        request_json.get("agents").and_then(Value::as_array).map(Vec::len),
-        Some(1),
-        "delegated target task should contain one agent instance. {}",
-        log.context()
-    );
-
-    let response_json = wait_for_contract_target_json_file(
-        runtime,
-        &info.container_name,
-        CONTRACT_TARGET_CREATE_TASK_RESPONSE_PATH,
-        &log,
-    )
-    .await?;
-    log.record(format!(
-        "contract_target_create_task_response={response_json}"
-    ));
-    assert_eq!(
-        response_json.get("status").and_then(Value::as_str),
-        Some("running"),
-        "contract target should initially report a running remote task. {}",
-        log.context()
-    );
-    let remote_task_id = response_json
-        .get("task_id")
-        .and_then(Value::as_str)
-        .with_context(|| {
-            format!(
-                "contract target response missing task_id; {}",
-                log.context()
-            )
-        })?
-        .to_string();
-    let remote_session_id = response_json
-        .get("session_ids")
-        .and_then(Value::as_array)
-        .and_then(|ids| ids.first())
-        .and_then(Value::as_str)
-        .with_context(|| {
-            format!(
-                "contract target response missing first session_ids entry; {}",
-                log.context()
-            )
-        })?
-        .to_string();
+    let delegation =
+        wait_for_remote_rest_delegation(&session_store, &session_id, &info.target_rest_url, &log)
+            .await?;
+    let remote_task_id = delegation.remote_task_id;
+    let remote_session_id = delegation.remote_session_id;
     log.record(format!(
         "remote_task_id={remote_task_id} remote_session_id={remote_session_id}"
     ));
 
-    let running_status_reads =
-        wait_for_contract_target_status_reads(runtime, &info.container_name, 1, &log).await?;
-    log.record(format!("running_status_reads={running_status_reads}"));
+    let initial_target_session = wait_for_target_session_visible(
+        &info.target_rest_url,
+        &remote_session_id,
+        target_auth.clone(),
+        &log,
+    )
+    .await?;
+    log.record(format!("initial_target_session={initial_target_session:?}"));
+    assert!(
+        !is_terminal_session_status(&initial_target_session.status),
+        "real target AH session should be observable before terminal cleanup. status={:?}; {}",
+        initial_target_session.status,
+        log.context()
+    );
+    assert_eq!(
+        initial_target_session.workspace.mount_path,
+        "/workspace",
+        "real target AH session should run inside the launched image workspace. {}",
+        log.context()
+    );
+    assert_eq!(
+        initial_target_session.workspace.snapshot_provider,
+        "in_place",
+        "real target AH session should use in-place workspace mode. {}",
+        log.context()
+    );
+    assert_eq!(
+        initial_target_session.base_snapshot,
+        None,
+        "real target AH session should not recursively carry a source starting point snapshot. {}",
+        log.context()
+    );
+    assert_eq!(
+        initial_target_session.vcs.commit.as_deref(),
+        Some(source_commit.as_str()),
+        "real target AH session should preserve the source commit. {}",
+        log.context()
+    );
+    assert_eq!(
+        initial_target_session.runtime.runtime_type,
+        RuntimeType::Devcontainer,
+        "real target AH session should preserve runtime type. {}",
+        log.context()
+    );
+    assert_eq!(
+        initial_target_session.agent.count,
+        1,
+        "delegated target task should contain one agent instance. {}",
+        log.context()
+    );
+    assert!(
+        initial_target_session.agent.acp_stdio_launch_command.is_some(),
+        "real target AH session should use the deterministic ACP command from the delegated task. {}",
+        log.context()
+    );
+
     assert!(
         container_exists(runtime, &info.container_name)?,
-        "retained devcontainer should still exist while the production client observes the remote session as running. {}",
+        "retained devcontainer should still exist while the real target AH task is non-terminal. {}",
         log.context()
     );
     assert_eq!(
         registry.len().await,
         1,
-        "retained launch should remain registered while the contract target is running. {}",
+        "retained launch should remain registered while the real target AH task is non-terminal. {}",
         log.context()
     );
     let events_before_terminal = session_store.get_session_events(&session_id).await?;
@@ -622,11 +581,23 @@ async fn devcontainer_oci_image_task_launch_live_uses_production_rest_client_con
             &remote_task_id,
             &remote_session_id
         ),
-        "cleanup completion event must not be recorded while the contract target is still running. events={events_before_terminal:?}; {}",
+        "cleanup completion event must not be recorded before the real target AH session reaches a terminal status. events={events_before_terminal:?}; {}",
         log.context()
     );
 
-    mark_contract_target_terminal(runtime, &info.container_name, &log)?;
+    let terminal_target_session = wait_for_target_session_terminal(
+        &info.target_rest_url,
+        &remote_session_id,
+        target_auth.clone(),
+        &log,
+    )
+    .await?;
+    assert_eq!(
+        terminal_target_session.status,
+        SessionStatus::Completed,
+        "real target AH session should complete through normal target task/session machinery. {}",
+        log.context()
+    );
 
     let events = wait_for_cleanup_completed_event(
         &session_store,
@@ -651,10 +622,11 @@ async fn devcontainer_oci_image_task_launch_live_uses_production_rest_client_con
     container_guard.disarm();
 
     log.record(format!(
-        "cleanup_event_count={} target_rest_url={} container_name={}",
+        "cleanup_event_count={} target_rest_url={} container_name={} terminal_target_status={:?}",
         events.len(),
         info.target_rest_url,
-        info.container_name
+        info.container_name,
+        terminal_target_session.status
     ));
 
     Ok(())
@@ -755,6 +727,154 @@ fn create_live_task_request(
     }
 }
 
+trait LiveTaskRequestExt {
+    fn with_target_acp_agent(self) -> Result<Self>
+    where
+        Self: Sized;
+}
+
+impl LiveTaskRequestExt for CreateTaskRequest {
+    fn with_target_acp_agent(mut self) -> Result<Self> {
+        let acp_command = AcpLaunchCommand::from_command_string(TARGET_ACP_COMMAND)
+            .map_err(anyhow::Error::msg)
+            .with_context(|| format!("parse target ACP command `{TARGET_ACP_COMMAND}`"))?;
+        let Some(agent) = self.agents.first_mut() else {
+            anyhow::bail!("live devcontainer task request must contain an agent");
+        };
+        agent.agent.software = AgentSoftware::Acp;
+        agent.model = "mock-acp".to_string();
+        agent.count = 1;
+        agent.acp_stdio_launch_command = Some(acp_command);
+        self.task_executor = Some(TaskExecutorRequest::native());
+        Ok(self)
+    }
+}
+
+#[derive(Debug)]
+struct RemoteRestDelegation {
+    remote_task_id: String,
+    remote_session_id: String,
+}
+
+async fn wait_for_remote_rest_delegation(
+    session_store: &Arc<DatabaseSessionStore>,
+    session_id: &str,
+    target_rest_url: &str,
+    log: &TestLog,
+) -> Result<RemoteRestDelegation> {
+    timeout(Duration::from_secs(8), async {
+        loop {
+            let events = session_store.get_session_events(session_id).await?;
+            if let Some(delegation) = remote_rest_delegation_from_events(&events, target_rest_url) {
+                return Ok(delegation);
+            }
+            sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .with_context(|| {
+        format!(
+            "remote REST delegation event was not recorded for source session '{session_id}'; {}",
+            log.context()
+        )
+    })?
+}
+
+fn remote_rest_delegation_from_events(
+    events: &[SessionEvent],
+    target_rest_url: &str,
+) -> Option<RemoteRestDelegation> {
+    events.iter().find_map(|event| {
+        let SessionEvent::Delegation(delegation) = event else {
+            return None;
+        };
+        let payload = delegation
+            .payload
+            .as_deref()
+            .and_then(|bytes| std::str::from_utf8(bytes).ok())
+            .and_then(|json| serde_json::from_str::<serde_json::Value>(json).ok())?;
+        if payload.get("targetRestUrl").and_then(|value| value.as_str()) != Some(target_rest_url) {
+            return None;
+        }
+        let remote_task_id = payload.get("remoteTaskId")?.as_str()?.to_string();
+        let remote_session_id =
+            payload.get("remoteSessionIds")?.as_array()?.first()?.as_str()?.to_string();
+        Some(RemoteRestDelegation {
+            remote_task_id,
+            remote_session_id,
+        })
+    })
+}
+
+async fn wait_for_target_session_visible(
+    target_rest_url: &str,
+    remote_session_id: &str,
+    auth: ah_rest_client::AuthConfig,
+    log: &TestLog,
+) -> Result<Session> {
+    wait_for_target_session(target_rest_url, remote_session_id, auth, log, |_| true).await
+}
+
+async fn wait_for_target_session_terminal(
+    target_rest_url: &str,
+    remote_session_id: &str,
+    auth: ah_rest_client::AuthConfig,
+    log: &TestLog,
+) -> Result<Session> {
+    wait_for_target_session(target_rest_url, remote_session_id, auth, log, |session| {
+        is_terminal_session_status(&session.status)
+    })
+    .await
+}
+
+async fn wait_for_target_session(
+    target_rest_url: &str,
+    remote_session_id: &str,
+    auth: ah_rest_client::AuthConfig,
+    log: &TestLog,
+    predicate: impl Fn(&Session) -> bool,
+) -> Result<Session> {
+    let client =
+        ah_rest_client::RestClient::from_url(target_rest_url, auth).with_context(|| {
+            format!("create REST client for target access point '{target_rest_url}'")
+        })?;
+    let session_url = format!("{target_rest_url}/api/v1/sessions/{remote_session_id}");
+    timeout(Duration::from_secs(30), async {
+        loop {
+            match client.get_session(remote_session_id).await {
+                Ok(session) => {
+                    if predicate(&session) {
+                        return Ok(session);
+                    }
+                }
+                Err(ah_rest_client::RestClientError::ServerError { status, .. })
+                    if status == reqwest::StatusCode::NOT_FOUND => {}
+                Err(error) => {
+                    anyhow::bail!("GET {session_url} failed: {error}; {}", log.context());
+                }
+            }
+            sleep(Duration::from_millis(200)).await;
+        }
+    })
+    .await
+    .with_context(|| {
+        format!(
+            "target AH session '{remote_session_id}' did not reach the expected state via {session_url}; {}",
+            log.context()
+        )
+    })?
+}
+
+fn is_terminal_session_status(status: &SessionStatus) -> bool {
+    matches!(
+        status,
+        SessionStatus::Stopped
+            | SessionStatus::Completed
+            | SessionStatus::Failed
+            | SessionStatus::Cancelled
+    )
+}
+
 async fn wait_for_cleanup_completed_event(
     session_store: &Arc<DatabaseSessionStore>,
     session_id: &str,
@@ -814,118 +934,4 @@ fn cleanup_completed_event_seen(
                 .and_then(|value| value.as_array())
                 .is_some_and(|ids| ids.iter().any(|id| id.as_str() == Some(remote_session_id)))
     })
-}
-
-fn read_container_file_text(
-    runtime: &str,
-    container_name: &str,
-    path: &str,
-    log: &TestLog,
-) -> Result<String> {
-    container_exec_stdout(runtime, container_name, &["cat", path], log)
-}
-
-fn mark_contract_target_terminal(runtime: &str, container_name: &str, log: &TestLog) -> Result<()> {
-    container_exec_stdout(
-        runtime,
-        container_name,
-        &["touch", CONTRACT_TARGET_TERMINAL_MARKER_PATH],
-        log,
-    )?;
-    Ok(())
-}
-
-fn container_exec_stdout(
-    runtime: &str,
-    container_name: &str,
-    args: &[&str],
-    log: &TestLog,
-) -> Result<String> {
-    let output = Command::new(runtime)
-        .args(["exec", container_name])
-        .args(args)
-        .output()
-        .with_context(|| {
-            format!(
-                "failed to execute `{runtime} exec {container_name} {}`; {}",
-                args.join(" "),
-                log.context()
-            )
-        })?;
-    if !output.status.success() {
-        anyhow::bail!(
-            "`{runtime} exec {container_name} {}` failed with status {}; stdout:\n{}\nstderr:\n{}\n{}",
-            args.join(" "),
-            output.status,
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr),
-            log.context()
-        );
-    }
-    Ok(String::from_utf8_lossy(&output.stdout).to_string())
-}
-
-async fn wait_for_contract_target_json_file(
-    runtime: &str,
-    container_name: &str,
-    path: &str,
-    log: &TestLog,
-) -> Result<Value> {
-    timeout(Duration::from_secs(8), async {
-        loop {
-            if let Ok(text) = read_container_file_text(runtime, container_name, path, log) {
-                if !text.trim().is_empty() {
-                    let value = serde_json::from_str::<Value>(&text).with_context(|| {
-                        format!("parse JSON from contract target file `{path}`; {}", log.context())
-                    })?;
-                    return Ok(value);
-                }
-            }
-            sleep(Duration::from_millis(100)).await;
-        }
-    })
-    .await
-    .with_context(|| {
-        format!(
-            "contract target file `{path}` did not become readable in container `{container_name}`; {}",
-            log.context()
-        )
-    })?
-}
-
-async fn wait_for_contract_target_status_reads(
-    runtime: &str,
-    container_name: &str,
-    minimum_reads: u64,
-    log: &TestLog,
-) -> Result<u64> {
-    timeout(Duration::from_secs(8), async {
-        loop {
-            if let Ok(text) = read_container_file_text(
-                runtime,
-                container_name,
-                CONTRACT_TARGET_STATUS_READ_COUNT_PATH,
-                log,
-            ) {
-                let reads = text.trim().parse::<u64>().with_context(|| {
-                    format!(
-                        "parse contract target status read count from `{}`; {}",
-                        CONTRACT_TARGET_STATUS_READ_COUNT_PATH,
-                        log.context()
-                    )
-                })?;
-                if reads >= minimum_reads {
-                    return Ok(reads);
-                }
-            }
-            sleep(Duration::from_millis(100)).await;
-        }
-    })
-    .await
-    .with_context(|| {
-        format!(
-            "contract target did not observe {minimum_reads} production-client status read(s); {}",
-            log.context()
-        )
-    })?
 }

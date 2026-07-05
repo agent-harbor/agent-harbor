@@ -3,6 +3,7 @@
 
 //! Shared live Docker/Podman fixtures for devcontainer OCI launcher tests.
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::io::Write as _;
 use std::net::TcpListener;
@@ -34,6 +35,31 @@ COPY nohup /usr/local/bin/nohup
 COPY contract_rest_target.py /usr/local/lib/agent-harbor/contract_rest_target.py
 RUN chmod +x /usr/local/bin/ah /usr/local/bin/wget /usr/local/bin/nohup /usr/local/lib/agent-harbor/contract_rest_target.py
 ENV PATH="/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+WORKDIR /workspace
+"#;
+
+#[allow(dead_code)]
+pub const REAL_AH_TARGET_REST_API_KEY: &str = "devcontainer-real-ah-live-target-api-key";
+
+#[allow(dead_code)]
+const REAL_AH_DOCKERFILE: &str = r#"FROM busybox:1.36.1
+ADD nix-store-closure.tar /
+RUN mkdir -p /usr/local/bin /usr/local/lib/agent-harbor /workspace /tmp/ah-home /tmp/ah-sockets /tmp/ah-xdg-cache /tmp/ah-xdg-config /tmp/ah-xdg-data
+COPY ah /usr/local/bin/ah
+COPY mock-agent /usr/local/bin/mock-agent
+COPY target-acp-complete.yaml /usr/local/lib/agent-harbor/target-acp-complete.yaml
+COPY wget /usr/local/bin/wget
+COPY nohup /usr/local/bin/nohup
+RUN chmod +x /usr/local/bin/ah /usr/local/bin/mock-agent /usr/local/bin/wget /usr/local/bin/nohup
+ENV PATH="/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+ENV HOME="/tmp/ah-home"
+ENV AH_HOME="/tmp/ah-home"
+ENV AH_SOCKET_DIR="/tmp/ah-sockets"
+ENV XDG_CACHE_HOME="/tmp/ah-xdg-cache"
+ENV XDG_CONFIG_HOME="/tmp/ah-xdg-config"
+ENV XDG_DATA_HOME="/tmp/ah-xdg-data"
+ENV AH_API_KEY="devcontainer-real-ah-live-target-api-key"
+ENV RUST_BACKTRACE="1"
 WORKDIR /workspace
 "#;
 
@@ -357,6 +383,24 @@ if __name__ == "__main__":
     main()
 "#;
 
+#[allow(dead_code)]
+const REAL_AH_TARGET_ACP_SCENARIO: &str = r#"name: devcontainer_real_ah_target_complete
+tags: [acp, devcontainer, real-ah-target]
+acp:
+  capabilities:
+    loadSession: true
+timeline:
+  - userInputs:
+      - relativeTime: 0
+        input: 'live devcontainer OCI task launch'
+  - sessionStart:
+      sessionId: 'real-ah-target-session'
+  - llmResponse:
+      - assistant:
+          - relativeTime: 6000
+            content: 'Real AH target task completed through mock ACP agent.'
+"#;
+
 const WGET_SHIM: &str = r#"#!/bin/sh
 set -eu
 
@@ -530,6 +574,27 @@ pub fn build_live_contract_rest_image(
     Ok(ImageCleanupGuard::new(runtime, image_tag))
 }
 
+#[allow(dead_code)]
+pub fn build_live_real_ah_image(
+    runtime: &str,
+    image_tag: &str,
+    log: &mut TestLog,
+) -> Result<ImageCleanupGuard> {
+    let build_context = tempfile::tempdir().context("create real AH image build context")?;
+    let ah_binary = local_test_binary_path("CARGO_BIN_EXE_ah", "ah")?;
+    let mock_agent_binary = local_test_binary_path("CARGO_BIN_EXE_mock-agent", "mock-agent")?;
+    log.record(format!("real_ah_binary={}", ah_binary.display()));
+    log.record(format!(
+        "real_ah_mock_agent_binary={}",
+        mock_agent_binary.display()
+    ));
+
+    write_real_ah_image_context(build_context.path(), &ah_binary, &mock_agent_binary, log)
+        .context("write live real AH image context")?;
+    build_image(runtime, image_tag, build_context.path(), log)?;
+    Ok(ImageCleanupGuard::new(runtime, image_tag))
+}
+
 pub fn container_exists(runtime: &str, container_name: &str) -> Result<bool> {
     let status = Command::new(runtime)
         .args(["container", "inspect", container_name])
@@ -599,6 +664,203 @@ fn write_contract_rest_image_context(context: &Path) -> Result<()> {
         CONTRACT_REST_TARGET,
     )?;
     Ok(())
+}
+
+#[allow(dead_code)]
+fn write_real_ah_image_context(
+    context: &Path,
+    ah_binary: &Path,
+    mock_agent_binary: &Path,
+    log: &mut TestLog,
+) -> Result<()> {
+    fs::write(context.join("Dockerfile"), REAL_AH_DOCKERFILE)?;
+    copy_executable(ah_binary, &context.join("ah"))?;
+    copy_executable(mock_agent_binary, &context.join("mock-agent"))?;
+    fs::write(
+        context.join("target-acp-complete.yaml"),
+        REAL_AH_TARGET_ACP_SCENARIO,
+    )?;
+    fs::write(context.join("wget"), WGET_SHIM)?;
+    fs::write(context.join("nohup"), NOHUP_SHIM)?;
+    write_nix_store_closure_tar(
+        &[ah_binary.to_path_buf(), mock_agent_binary.to_path_buf()],
+        &context.join("nix-store-closure.tar"),
+        log,
+    )?;
+    Ok(())
+}
+
+#[allow(dead_code)]
+fn local_test_binary_path(env_var: &str, binary_name: &str) -> Result<PathBuf> {
+    let candidate = std::env::var_os(env_var)
+        .map(PathBuf::from)
+        .unwrap_or_else(|| workspace_root().join("target").join("debug").join(binary_name));
+    if candidate.is_file() {
+        return Ok(candidate);
+    }
+    bail!(
+        "required test binary `{binary_name}` was not found at {}; run the \
+         project test target that builds Rust test binaries first",
+        candidate.display()
+    )
+}
+
+#[allow(dead_code)]
+fn workspace_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
+}
+
+#[allow(dead_code)]
+fn copy_executable(source: &Path, destination: &Path) -> Result<()> {
+    fs::copy(source, destination).with_context(|| {
+        format!(
+            "copy executable {} to {}",
+            source.display(),
+            destination.display()
+        )
+    })?;
+    let mut permissions = fs::metadata(destination)?.permissions();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        permissions.set_mode(0o755);
+    }
+    fs::set_permissions(destination, permissions)?;
+    Ok(())
+}
+
+#[allow(dead_code)]
+fn write_nix_store_closure_tar(
+    binaries: &[PathBuf],
+    closure_tar: &Path,
+    log: &mut TestLog,
+) -> Result<()> {
+    let direct_store_roots = direct_nix_store_roots_for_binaries(binaries, log)?;
+    let closure_roots = nix_store_runtime_closure(&direct_store_roots, log)?;
+    let files_from = closure_tar.with_extension("paths");
+    let mut file = fs::File::create(&files_from)
+        .with_context(|| format!("create tar file list {}", files_from.display()))?;
+    for path in &closure_roots {
+        let relative = path.strip_prefix('/').unwrap_or(path);
+        writeln!(file, "{relative}").context("write nix closure tar file list")?;
+    }
+    drop(file);
+
+    let output = Command::new("tar")
+        .args(["-C", "/", "-cf"])
+        .arg(closure_tar)
+        .arg("-T")
+        .arg(&files_from)
+        .output()
+        .context("execute tar for Nix store runtime closure")?;
+    log.record(format!("nix_closure_tar_status={}", output.status));
+    log.record(format!(
+        "nix_closure_tar_stderr:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    ));
+    if !output.status.success() {
+        bail!(
+            "`tar` failed while packaging Nix store runtime closure; stdout:\n{}\nstderr:\n{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+            log.context()
+        );
+    }
+    let tar_size = fs::metadata(closure_tar).map(|metadata| metadata.len()).unwrap_or(0);
+    log.record(format!("nix_closure_tar_size_bytes={tar_size}"));
+    Ok(())
+}
+
+#[allow(dead_code)]
+fn direct_nix_store_roots_for_binaries(
+    binaries: &[PathBuf],
+    log: &mut TestLog,
+) -> Result<Vec<String>> {
+    let mut roots = BTreeSet::new();
+    for binary in binaries {
+        let output = Command::new("ldd")
+            .arg(binary)
+            .output()
+            .with_context(|| format!("execute ldd for {}", binary.display()))?;
+        log.record(format!(
+            "ldd_status binary={} status={}",
+            binary.display(),
+            output.status
+        ));
+        if !output.status.success() {
+            bail!(
+                "`ldd {}` failed; the real AH devcontainer image currently requires \
+                 Linux ELF test binaries linked against Nix store paths. stdout:\n{}\nstderr:\n{}\n{}",
+                binary.display(),
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr),
+                log.context()
+            );
+        }
+        for line in String::from_utf8_lossy(&output.stdout).lines() {
+            if let Some(root) = nix_store_root_from_ldd_line(line) {
+                roots.insert(root);
+            }
+        }
+    }
+    if roots.is_empty() {
+        bail!(
+            "no /nix/store dependencies were discovered from ldd for real AH image binaries; {}",
+            log.context()
+        );
+    }
+    log.record(format!(
+        "direct_nix_store_roots_count={} roots={:?}",
+        roots.len(),
+        roots
+    ));
+    Ok(roots.into_iter().collect())
+}
+
+#[allow(dead_code)]
+fn nix_store_root_from_ldd_line(line: &str) -> Option<String> {
+    line.split_whitespace()
+        .find(|token| token.starts_with("/nix/store/"))
+        .and_then(nix_store_root)
+}
+
+#[allow(dead_code)]
+fn nix_store_root(path: &str) -> Option<String> {
+    let mut parts = path.split('/');
+    if parts.next() != Some("") || parts.next() != Some("nix") || parts.next() != Some("store") {
+        return None;
+    }
+    let store_name = parts.next()?;
+    Some(format!("/nix/store/{store_name}"))
+}
+
+#[allow(dead_code)]
+fn nix_store_runtime_closure(roots: &[String], log: &mut TestLog) -> Result<Vec<String>> {
+    let output = Command::new("nix-store")
+        .arg("-qR")
+        .args(roots)
+        .output()
+        .context("execute nix-store -qR for real AH runtime closure")?;
+    log.record(format!("nix_store_closure_status={}", output.status));
+    if !output.status.success() {
+        bail!(
+            "`nix-store -qR` failed for real AH runtime closure; stdout:\n{}\nstderr:\n{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+            log.context()
+        );
+    }
+    let mut closure_roots = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|line| {
+            let trimmed = line.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        })
+        .collect::<Vec<_>>();
+    closure_roots.sort();
+    closure_roots.dedup();
+    log.record(format!("nix_store_closure_count={}", closure_roots.len()));
+    Ok(closure_roots)
 }
 
 fn build_image(runtime: &str, image_tag: &str, context: &Path, log: &mut TestLog) -> Result<()> {
