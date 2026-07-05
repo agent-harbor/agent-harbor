@@ -131,6 +131,8 @@ edition = "2021"
 regex = "1.10"
 unicode-segmentation = "1.10"
 thiserror = "1.0"
+
+[workspace]
 "#,
     )?;
     std::fs::write(
@@ -1326,6 +1328,98 @@ fn parse_opencode_sqlite_session_db(db_path: &Path) -> Result<Vec<SessionFileEve
     Ok(events)
 }
 
+fn parse_latest_opencode_session_events(
+    native_home_dir: &Path,
+    config_name: &str,
+) -> Result<Option<Vec<SessionFileEvent>>> {
+    // OpenCode 1.1.x: $AH_HOME/agents/opencode/.local/share/opencode/storage/session/**/*.json
+    // OpenCode 1.2.x: $AH_HOME/agents/opencode/.local/share/opencode/*.db
+    let opencode_data = native_home_dir.join(".local/share/opencode");
+    let opencode_storage = native_home_dir.join(".local/share/opencode/storage");
+    let session_dir = opencode_storage.join("session");
+    let session_files = find_files_with_extensions(&session_dir, &["json"]);
+    let db_files = find_files_with_suffix(&opencode_data, ".db");
+    tracing::info!(
+        "[{}] Found {} OpenCode JSON session file(s) under {} and {} SQLite DB(s) under {}",
+        config_name,
+        session_files.len(),
+        session_dir.display(),
+        db_files.len(),
+        opencode_data.display()
+    );
+
+    if let Some(latest) = session_files.into_iter().max_by_key(|p| {
+        std::fs::metadata(p)
+            .and_then(|m| m.modified())
+            .unwrap_or(std::time::SystemTime::UNIX_EPOCH)
+    }) {
+        tracing::info!(
+            "[{}] Parsing OpenCode session file: {}",
+            config_name,
+            latest.display()
+        );
+        let oc_session_id =
+            latest.file_stem().and_then(|s| s.to_str()).unwrap_or_default().to_string();
+        return parse_opencode_session_files(&opencode_storage, &oc_session_id).map(Some);
+    }
+
+    if let Some(latest_db) = db_files.into_iter().max_by_key(|p| {
+        std::fs::metadata(p)
+            .and_then(|m| m.modified())
+            .unwrap_or(std::time::SystemTime::UNIX_EPOCH)
+    }) {
+        tracing::info!(
+            "[{}] Parsing OpenCode SQLite session DB: {}",
+            config_name,
+            latest_db.display()
+        );
+        return parse_opencode_sqlite_session_db(&latest_db).map(Some);
+    }
+
+    tracing::warn!(
+        "[{}] No OpenCode session files found under {} or {}",
+        config_name,
+        session_dir.display(),
+        opencode_data.display()
+    );
+    Ok(None)
+}
+
+async fn wait_for_opencode_native_tool_evidence(
+    native_home_dir: &Path,
+    config_name: &str,
+    scenario_name: &str,
+    expected: &[String],
+    timeout: Duration,
+) -> Result<Vec<SessionFileEvent>> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    let mut last_events = Vec::new();
+    let mut last_tools = Vec::new();
+
+    loop {
+        if let Some(events) = parse_latest_opencode_session_events(native_home_dir, config_name)? {
+            last_tools = extract_session_file_tool_names(&events);
+            last_events = events;
+            if tool_evidence_satisfied(config_name, scenario_name, expected, &last_tools) {
+                return Ok(last_events);
+            }
+        }
+
+        if tokio::time::Instant::now() >= deadline {
+            tracing::warn!(
+                "[{}] Timed out waiting for native OpenCode tool evidence for {}: expected={:?}, observed={:?}",
+                config_name,
+                scenario_name,
+                expected,
+                last_tools
+            );
+            return Ok(last_events);
+        }
+
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+}
+
 // ---------------------------------------------------------------------------
 // AHR event extraction helpers
 // ---------------------------------------------------------------------------
@@ -1494,6 +1588,67 @@ fn assert_expected_tool_evidence(
             expected,
             observed,
         );
+    }
+}
+
+fn tool_evidence_satisfied(
+    agent_name: &str,
+    scenario_name: &str,
+    expected: &[String],
+    observed: &[String],
+) -> bool {
+    if observed.len() < expected.len() {
+        return false;
+    }
+    if agent_name == "opencode" && scenario_name == "opencode_all_events.yaml" {
+        is_tool_sequence_exact(expected, observed)
+    } else {
+        is_tool_sequence_covered(expected, observed)
+    }
+}
+
+fn read_ahr_events(events_ahr: &Path, agent_name: &str) -> Result<Vec<ApiSessionEvent>> {
+    ah_rest_server::ahr_events::reconstruct_session_events(events_ahr).with_context(|| {
+        format!(
+            "[{}] Failed to reconstruct AHR events from {}",
+            agent_name,
+            events_ahr.display()
+        )
+    })
+}
+
+async fn wait_for_ahr_tool_evidence(
+    events_ahr: &Path,
+    agent_name: &str,
+    scenario_name: &str,
+    expected: &[String],
+    timeout: Duration,
+) -> Result<Vec<ApiSessionEvent>> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    let mut last_events = Vec::new();
+    let mut last_tools = Vec::new();
+
+    loop {
+        if events_ahr.exists() {
+            last_events = read_ahr_events(events_ahr, agent_name)?;
+            last_tools = extract_ahr_tool_use_names(&last_events);
+            if tool_evidence_satisfied(agent_name, scenario_name, expected, &last_tools) {
+                return Ok(last_events);
+            }
+        }
+
+        if tokio::time::Instant::now() >= deadline {
+            tracing::warn!(
+                "[{}] Timed out waiting for AHR tool evidence for {}: expected={:?}, observed={:?}",
+                agent_name,
+                scenario_name,
+                expected,
+                last_tools
+            );
+            return Ok(last_events);
+        }
+
+        tokio::time::sleep(Duration::from_millis(250)).await;
     }
 }
 
@@ -1808,14 +1963,7 @@ async fn run_session_file_ahr_agreement(config: AgreementTestConfig) -> Result<(
         );
     }
 
-    let ahr_events = ah_rest_server::ahr_events::reconstruct_session_events(&events_ahr)
-        .with_context(|| {
-            format!(
-                "[{}] Failed to reconstruct AHR events from {}",
-                config.name,
-                events_ahr.display()
-            )
-        })?;
+    let mut ahr_events = read_ahr_events(&events_ahr, config.name)?;
 
     tracing::info!(
         "[{}] Reconstructed {} AHR events",
@@ -1823,7 +1971,26 @@ async fn run_session_file_ahr_agreement(config: AgreementTestConfig) -> Result<(
         ahr_events.len()
     );
 
-    let ahr_tool_names = extract_ahr_tool_use_names(&ahr_events);
+    let mut ahr_tool_names = extract_ahr_tool_use_names(&ahr_events);
+    if config.software == AgentSoftware::Opencode
+        && !expected_native_tool_names.is_empty()
+        && !tool_evidence_satisfied(
+            config.name,
+            config.scenario,
+            &expected_native_tool_names,
+            &ahr_tool_names,
+        )
+    {
+        ahr_events = wait_for_ahr_tool_evidence(
+            &events_ahr,
+            config.name,
+            config.scenario,
+            &expected_native_tool_names,
+            Duration::from_secs(10),
+        )
+        .await?;
+        ahr_tool_names = extract_ahr_tool_use_names(&ahr_events);
+    }
     tracing::info!("[{}] AHR tool-use names: {:?}", config.name, ahr_tool_names);
 
     // --- Phase 6: Find and parse native session file ---
@@ -1888,56 +2055,28 @@ async fn run_session_file_ahr_agreement(config: AgreementTestConfig) -> Result<(
             }
         }
         AgentSoftware::Opencode => {
-            // OpenCode 1.1.x: $AH_HOME/agents/opencode/.local/share/opencode/storage/session/**/*.json
-            // OpenCode 1.2.x: $AH_HOME/agents/opencode/.local/share/opencode/*.db
-            let opencode_data = native_home_dir.join(".local/share/opencode");
-            let opencode_storage = native_home_dir.join(".local/share/opencode/storage");
-            let session_dir = opencode_storage.join("session");
-            let session_files = find_files_with_extensions(&session_dir, &["json"]);
-            let db_files = find_files_with_suffix(&opencode_data, ".db");
-            tracing::info!(
-                "[{}] Found {} OpenCode JSON session file(s) under {} and {} SQLite DB(s) under {}",
-                config.name,
-                session_files.len(),
-                session_dir.display(),
-                db_files.len(),
-                opencode_data.display()
-            );
-            if let Some(latest) = session_files.into_iter().max_by_key(|p| {
-                std::fs::metadata(p)
-                    .and_then(|m| m.modified())
-                    .unwrap_or(std::time::SystemTime::UNIX_EPOCH)
-            }) {
-                tracing::info!(
-                    "[{}] Parsing OpenCode session file: {}",
-                    config.name,
-                    latest.display()
-                );
-                // Extract session ID from filename (e.g. ses_abc123.json -> ses_abc123)
-                let oc_session_id =
-                    latest.file_stem().and_then(|s| s.to_str()).unwrap_or_default().to_string();
-                let parsed = parse_opencode_session_files(&opencode_storage, &oc_session_id)?;
-                (parsed, true)
-            } else if let Some(latest_db) = db_files.into_iter().max_by_key(|p| {
-                std::fs::metadata(p)
-                    .and_then(|m| m.modified())
-                    .unwrap_or(std::time::SystemTime::UNIX_EPOCH)
-            }) {
-                tracing::info!(
-                    "[{}] Parsing OpenCode SQLite session DB: {}",
-                    config.name,
-                    latest_db.display()
-                );
-                let parsed = parse_opencode_sqlite_session_db(&latest_db)?;
-                (parsed, true)
-            } else {
-                tracing::warn!(
-                    "[{}] No OpenCode session files found under {} or {}",
-                    config.name,
-                    session_dir.display(),
-                    opencode_data.display()
-                );
-                (Vec::new(), false)
+            match parse_latest_opencode_session_events(&native_home_dir, config.name)? {
+                Some(parsed)
+                    if !expected_native_tool_names.is_empty()
+                        && !tool_evidence_satisfied(
+                            config.name,
+                            config.scenario,
+                            &expected_native_tool_names,
+                            &extract_session_file_tool_names(&parsed),
+                        ) =>
+                {
+                    let parsed = wait_for_opencode_native_tool_evidence(
+                        &native_home_dir,
+                        config.name,
+                        config.scenario,
+                        &expected_native_tool_names,
+                        Duration::from_secs(10),
+                    )
+                    .await?;
+                    (parsed, true)
+                }
+                Some(parsed) => (parsed, true),
+                None => (Vec::new(), false),
             }
         }
         AgentSoftware::Grok => {
@@ -2543,6 +2682,57 @@ fn codex_agreement_workspace_matches_all_events_scenario() {
         "seeded Codex agreement workspace must be rustfmt-resolvable; stdout:\n{}\nstderr:\n{}",
         String::from_utf8_lossy(&fmt_output.stdout),
         String::from_utf8_lossy(&fmt_output.stderr)
+    );
+}
+
+#[test]
+fn text_processor_agreement_workspace_is_cargo_standalone_when_nested() {
+    let nested_root =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target").join("test-workspaces");
+    std::fs::create_dir_all(&nested_root).expect("create nested workspace root");
+    let temp_dir = tempfile::TempDir::new_in(&nested_root).expect("create nested temp dir");
+    let workspace = temp_dir.path().join("workspace");
+    std::fs::create_dir_all(&workspace).expect("create workspace");
+    init_git_repo(&workspace, AgentSoftware::Opencode).expect("seed text processor workspace");
+
+    let cargo_toml =
+        std::fs::read_to_string(workspace.join("Cargo.toml")).expect("read seeded Cargo.toml");
+    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    let metadata_output = Command::new(cargo)
+        .args(["metadata", "--no-deps", "--format-version", "1"])
+        .current_dir(&workspace)
+        .output()
+        .expect("run cargo metadata");
+
+    write_test_log(
+        "text_processor_agreement_workspace_is_cargo_standalone_when_nested",
+        &format!("Cargo.toml=\n{cargo_toml}\n\ncargo metadata={metadata_output:?}"),
+    );
+
+    assert!(
+        cargo_toml.contains("\n[workspace]\n"),
+        "text-processor seed must declare its own workspace boundary so nested \
+         scenario runs do not resolve the parent Agent Harbor workspace"
+    );
+    assert!(
+        metadata_output.status.success(),
+        "nested text-processor seed must be cargo-resolvable; stdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&metadata_output.stdout),
+        String::from_utf8_lossy(&metadata_output.stderr)
+    );
+    let metadata: serde_json::Value =
+        serde_json::from_slice(&metadata_output.stdout).expect("parse cargo metadata");
+    let package_names = metadata
+        .get("packages")
+        .and_then(|packages| packages.as_array())
+        .expect("metadata packages")
+        .iter()
+        .filter_map(|package| package.get("name").and_then(|name| name.as_str()))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        package_names,
+        vec!["text-processor"],
+        "cargo metadata should resolve only the seeded scenario crate"
     );
 }
 
