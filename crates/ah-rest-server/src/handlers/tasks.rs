@@ -457,6 +457,7 @@ pub async fn create_task(
         })?;
         request.sandbox = Some(sandbox);
     }
+    let no_sandbox_requested = request.sandbox.is_none();
 
     // Determine the execution mode before any task side effects. Foreground
     // agent executors use `workspace_path` as their working directory; falling
@@ -719,7 +720,8 @@ pub async fn create_task(
                 .task_prompt(request.prompt.clone())
                 .agent(loop_agent)
                 .task_id(task_id.clone())
-                .non_interactive(true);
+                .non_interactive(true)
+                .no_sandbox(no_sandbox_requested);
 
             if let Some(model) = loop_driver_model_for_choices(&request.agents) {
                 executor_config = executor_config.model(model);
@@ -1317,24 +1319,24 @@ pub async fn list_tasks(
         .map_err(|e| ServerError::Internal(format!("Failed to list tasks: {e}")))?;
 
     // Build the per-task responses without an N+1 query and without blocking the
-    // async runtime. Session counts come from one grouped query instead of a
+    // async runtime. Session ids come from one grouped query instead of a
     // `get_sessions` call per task, and the per-task loop-state file reads (sync
     // fs I/O) run on a blocking thread. Together this keeps `GET /api/v1/tasks`
-    // fast even when the AgentHarbor loop driver has registered hundreds of task
-    // rows for a single user task; the previous per-row DB+fs work pushed the
-    // endpoint past the editor clients' request timeout, leaving the sidebar
-    // task list empty.
-    let session_counts = task_store
-        .session_counts()
+    // fast while still exposing complete loop-state session topology to the
+    // dashboard and editor clients.
+    let session_ids_by_task = task_store
+        .session_ids_by_task()
         .await
-        .map_err(|e| ServerError::Internal(format!("Failed to count task sessions: {e}")))?;
+        .map_err(|e| ServerError::Internal(format!("Failed to list task sessions: {e}")))?;
 
     let tasks = tokio::task::spawn_blocking(move || {
         records
             .into_iter()
             .map(|task| {
-                let session_count = session_counts.get(task.id.0.as_str()).copied().unwrap_or(0);
-                task_response_from_parts(task, session_count, Vec::new())
+                let session_ids =
+                    session_ids_by_task.get(task.id.0.as_str()).cloned().unwrap_or_default();
+                let session_count = session_ids.len() as i64;
+                task_response_from_parts(task, session_count, session_ids)
             })
             .collect::<Vec<_>>()
     })
@@ -1457,11 +1459,10 @@ async fn task_response_from_record(
             session_statuses_by_id.insert(session_id, internal.session.status);
         }
     }
-    let active_session_id = active_task_session_id(&session_statuses_by_id).map(ToOwned::to_owned);
-    let session_statuses = session_statuses_by_id.into_values().collect::<Vec<_>>();
+    let session_statuses = session_statuses_by_id.values().cloned().collect::<Vec<_>>();
     response.status =
         reconcile_task_status_with_session_statuses(response.status, &session_statuses);
-    reconcile_task_loop_state_with_active_session(&mut response, active_session_id.as_deref());
+    reconcile_task_loop_state_with_session_statuses(&mut response, &session_statuses_by_id);
     response
 }
 
@@ -1477,9 +1478,12 @@ fn task_response_from_parts(
 ) -> LongHorizonTaskResponse {
     let task_id = task.id.0.clone();
     let workspace_path = task.workspace_path.clone();
-    let loop_metadata = workspace_path.as_deref().map(read_loop_state_metadata).unwrap_or_default();
+    let loop_metadata = workspace_path
+        .as_deref()
+        .map(|workspace_path| read_loop_state_metadata(workspace_path, &task_id, &session_ids))
+        .unwrap_or_default();
     let mut loop_state = loop_metadata.state_json;
-    let session_ids = task_response_session_ids(workspace_path.as_deref(), session_ids);
+    let session_ids = task_response_session_ids(workspace_path.as_deref(), &task_id, session_ids);
     let session_count = session_count.max(session_ids.len() as i64);
     merge_task_session_ids_into_loop_state(&mut loop_state, &session_ids);
     let elapsed_ms = chrono::DateTime::parse_from_rfc3339(&task.created_at).ok().map(|created| {
@@ -1487,6 +1491,9 @@ fn task_response_from_parts(
         elapsed.num_milliseconds().max(0) as u64
     });
     let status = task_status_from_record(&task.status);
+    let status = reconcile_task_status_with_loop_phase(status, loop_metadata.phase.as_deref());
+
+    let updated_at = projected_task_updated_at(&task.updated_at, loop_metadata.modified_at);
 
     LongHorizonTaskResponse {
         id: task_id.clone(),
@@ -1498,7 +1505,7 @@ fn task_response_from_parts(
         workspace_path,
         session_count,
         created_at: task.created_at,
-        updated_at: task.updated_at,
+        updated_at,
         links: ah_rest_api_contract::TaskResourceLinks {
             self_link: format!("/api/v1/tasks/{}", task_id),
             sessions: format!("/api/v1/tasks/{}/sessions", task_id),
@@ -1510,16 +1517,34 @@ fn task_response_from_parts(
     }
 }
 
+fn projected_task_updated_at(
+    task_updated_at: &str,
+    loop_state_modified_at: Option<chrono::DateTime<chrono::Utc>>,
+) -> String {
+    let Some(loop_state_modified_at) = loop_state_modified_at else {
+        return task_updated_at.to_string();
+    };
+    let Ok(task_updated_at_parsed) = chrono::DateTime::parse_from_rfc3339(task_updated_at) else {
+        return task_updated_at.to_string();
+    };
+    if loop_state_modified_at > task_updated_at_parsed.with_timezone(&chrono::Utc) {
+        loop_state_modified_at.to_rfc3339()
+    } else {
+        task_updated_at.to_string()
+    }
+}
+
 fn task_response_session_ids(
     workspace_path: Option<&str>,
+    task_id: &str,
     session_ids: Vec<String>,
 ) -> Vec<String> {
+    let loop_state_session_ids = workspace_path
+        .map(|workspace_path| loop_state_session_ids(workspace_path, task_id, &session_ids))
+        .unwrap_or_default();
     let mut seen = BTreeSet::new();
     let mut merged = Vec::new();
-    for session_id in session_ids
-        .into_iter()
-        .chain(workspace_path.into_iter().flat_map(loop_state_session_ids))
-    {
+    for session_id in session_ids.into_iter().chain(loop_state_session_ids) {
         if seen.insert(session_id.clone()) {
             merged.push(session_id);
         }
@@ -1533,6 +1558,9 @@ fn merge_task_session_ids_into_loop_state(
 ) {
     if session_ids.is_empty() {
         return;
+    }
+    if !loop_state.is_object() {
+        *loop_state = serde_json::Value::Object(serde_json::Map::new());
     }
     let Some(object) = loop_state.as_object_mut() else {
         return;
@@ -1606,8 +1634,39 @@ fn reconcile_task_status_with_session_statuses(
         .any(|session_status| matches!(session_status, SessionStatus::Paused))
     {
         ah_rest_api_contract::TaskStatus::Paused
+    } else if matches!(status, ah_rest_api_contract::TaskStatus::Running)
+        && !session_statuses.is_empty()
+        && session_statuses.iter().all(is_terminal_session_status)
+    {
+        if session_statuses.iter().any(|session_status| {
+            matches!(
+                session_status,
+                SessionStatus::Failed | SessionStatus::Stopped
+            )
+        }) {
+            ah_rest_api_contract::TaskStatus::Failed
+        } else if session_statuses
+            .iter()
+            .any(|session_status| matches!(session_status, SessionStatus::Cancelled))
+        {
+            ah_rest_api_contract::TaskStatus::Cancelled
+        } else {
+            status
+        }
     } else {
         status
+    }
+}
+
+fn reconcile_task_status_with_loop_phase(
+    status: ah_rest_api_contract::TaskStatus,
+    loop_phase: Option<&str>,
+) -> ah_rest_api_contract::TaskStatus {
+    match loop_phase {
+        Some("completed") => ah_rest_api_contract::TaskStatus::Completed,
+        Some("failed") => ah_rest_api_contract::TaskStatus::Failed,
+        Some("cancelled") => ah_rest_api_contract::TaskStatus::Cancelled,
+        _ => status,
     }
 }
 
@@ -1631,11 +1690,13 @@ fn active_task_session_id(
     })
 }
 
-fn reconcile_task_loop_state_with_active_session(
+fn reconcile_task_loop_state_with_session_statuses(
     response: &mut LongHorizonTaskResponse,
-    active_session_id: Option<&str>,
+    session_statuses_by_id: &BTreeMap<String, SessionStatus>,
 ) {
+    let active_session_id = active_task_session_id(session_statuses_by_id);
     let Some(active_session_id) = active_session_id else {
+        clear_terminal_active_session(response, session_statuses_by_id);
         return;
     };
 
@@ -1667,6 +1728,28 @@ fn reconcile_task_loop_state_with_active_session(
     }
 }
 
+fn clear_terminal_active_session(
+    response: &mut LongHorizonTaskResponse,
+    session_statuses_by_id: &BTreeMap<String, SessionStatus>,
+) {
+    let Some(object) = response.loop_state.as_object_mut() else {
+        return;
+    };
+    let Some(active_session_id) = object
+        .get("activeSessionId")
+        .and_then(serde_json::Value::as_str)
+        .filter(|session_id| !session_id.trim().is_empty())
+    else {
+        return;
+    };
+    let Some(status) = session_statuses_by_id.get(active_session_id) else {
+        return;
+    };
+    if is_terminal_session_status(status) {
+        object.insert("activeSessionId".to_string(), serde_json::Value::Null);
+    }
+}
+
 fn loop_phase_is_terminal(phase: Option<&str>) -> bool {
     matches!(
         phase,
@@ -1681,6 +1764,7 @@ struct LoopStateMetadata {
     iteration: i32,
     phase: Option<String>,
     executive_summary: Option<String>,
+    modified_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 impl Default for LoopStateMetadata {
@@ -1691,6 +1775,7 @@ impl Default for LoopStateMetadata {
             iteration: 0,
             phase: None,
             executive_summary: None,
+            modified_at: None,
         }
     }
 }
@@ -1699,34 +1784,78 @@ impl Default for LoopStateMetadata {
 ///
 /// Attempts to find and parse `.ah/loop-state/loop-state.json` in the
 /// workspace directory. If the loop driver wrote a dump subdirectory, the
-/// newest `loop-state.json` is used.
-fn read_loop_state_metadata(workspace_path: &str) -> LoopStateMetadata {
+/// newest task-matching `loop-state.json` is used.
+fn read_loop_state_metadata(
+    workspace_path: &str,
+    task_id: &str,
+    session_ids: &[String],
+) -> LoopStateMetadata {
     // Try the standard location first
     let loop_state_path = FilePath::new(workspace_path)
         .join(".ah")
         .join("loop-state")
         .join("loop-state.json");
 
-    let content = match std::fs::read_to_string(&loop_state_path) {
-        Ok(c) => c,
+    let (content, modified_at) = match read_file_with_modified_at(&loop_state_path) {
+        Ok(result) => result,
         Err(_) => {
-            if let Some(c) = read_newest_dump_file(workspace_path, "loop-state.json") {
-                return parse_loop_state_metadata(&c);
+            if let Some((c, modified_at)) = read_newest_task_dump_file_with_modified_at(
+                workspace_path,
+                task_id,
+                session_ids,
+                "loop-state.json",
+            ) {
+                let mut metadata = parse_loop_state_metadata(&c);
+                metadata.modified_at = modified_at;
+                return metadata;
             }
             return LoopStateMetadata::default();
         }
     };
 
-    parse_loop_state_metadata(&content)
+    let mut metadata = parse_loop_state_metadata(&content);
+    metadata.modified_at = modified_at;
+    metadata
 }
 
-fn read_newest_dump_file(workspace_path: &str, file_name: &str) -> Option<String> {
+fn read_file_with_modified_at(
+    path: &FilePath,
+) -> Result<(String, Option<chrono::DateTime<chrono::Utc>>), std::io::Error> {
+    let content = std::fs::read_to_string(path)?;
+    let modified_at = path
+        .metadata()
+        .ok()
+        .and_then(|metadata| metadata.modified().ok())
+        .map(chrono::DateTime::<chrono::Utc>::from);
+    Ok((content, modified_at))
+}
+
+fn read_newest_task_dump_file(
+    workspace_path: &str,
+    task_id: &str,
+    session_ids: &[String],
+    file_name: &str,
+) -> Option<String> {
+    read_newest_task_dump_file_with_modified_at(workspace_path, task_id, session_ids, file_name)
+        .map(|(content, _)| content)
+}
+
+fn read_newest_task_dump_file_with_modified_at(
+    workspace_path: &str,
+    task_id: &str,
+    session_ids: &[String],
+    file_name: &str,
+) -> Option<(String, Option<chrono::DateTime<chrono::Utc>>)> {
     let dump_base = FilePath::new(workspace_path).join(".ah").join("loop-state");
     let entries = std::fs::read_dir(&dump_base).ok()?;
     let newest = entries
         .flatten()
         .filter_map(|entry| {
-            let candidate = entry.path().join(file_name);
+            let dump_dir = entry.path();
+            if !dump_task_config_matches(&dump_dir, task_id, session_ids) {
+                return None;
+            }
+            let candidate = dump_dir.join(file_name);
             let metadata = candidate.metadata().ok()?;
             let modified = metadata.modified().ok()?;
             metadata.is_file().then_some((modified, candidate))
@@ -1734,7 +1863,42 @@ fn read_newest_dump_file(workspace_path: &str, file_name: &str) -> Option<String
         .max_by_key(|(modified, _)| *modified)?
         .1;
 
-    std::fs::read_to_string(newest).ok()
+    read_file_with_modified_at(&newest).ok()
+}
+
+fn dump_task_config_matches(dump_dir: &FilePath, task_id: &str, session_ids: &[String]) -> bool {
+    let content = match std::fs::read_to_string(dump_dir.join("task-config.json")) {
+        Ok(content) => content,
+        Err(_) => return false,
+    };
+    let parsed: serde_json::Value = match serde_json::from_str(&content) {
+        Ok(parsed) => parsed,
+        Err(_) => return false,
+    };
+
+    if ["taskId", "task_id"]
+        .into_iter()
+        .filter_map(|key| parsed.get(key).and_then(serde_json::Value::as_str))
+        .map(str::trim)
+        .any(|candidate| !candidate.is_empty() && candidate == task_id)
+    {
+        return true;
+    }
+
+    let session_ids = session_ids
+        .iter()
+        .map(|session_id| session_id.trim())
+        .filter(|session_id| !session_id.is_empty())
+        .collect::<BTreeSet<_>>();
+    if session_ids.is_empty() {
+        return false;
+    }
+
+    ["parentSessionId", "parent_session_id"]
+        .into_iter()
+        .filter_map(|key| parsed.get(key).and_then(serde_json::Value::as_str))
+        .map(str::trim)
+        .any(|candidate| session_ids.contains(candidate))
 }
 
 /// Parse public task-response metadata from loop-state.json content.
@@ -1772,6 +1936,7 @@ fn parse_loop_state_metadata(content: &str) -> LoopStateMetadata {
         iteration,
         phase,
         executive_summary,
+        modified_at: None,
     }
 }
 
@@ -1931,7 +2096,8 @@ async fn append_startup_decision_to_sessions(
     session_ids: &[String],
     executor_label: &str,
 ) {
-    let Some(message) = read_startup_decision_log_message(workspace_path) else {
+    let Some(message) = read_startup_decision_log_message(workspace_path, task_id, session_ids)
+    else {
         tracing::debug!(
             task_id = %task_id,
             executor = executor_label,
@@ -1956,14 +2122,23 @@ async fn append_startup_decision_to_sessions(
     }
 }
 
-fn read_startup_decision_log_message(workspace_path: &str) -> Option<String> {
+fn read_startup_decision_log_message(
+    workspace_path: &str,
+    task_id: &str,
+    session_ids: &[String],
+) -> Option<String> {
     let standard_path = FilePath::new(workspace_path)
         .join(".ah")
         .join("loop-state")
         .join("startup-decision.json");
-    let content = std::fs::read_to_string(standard_path)
-        .ok()
-        .or_else(|| read_newest_dump_file(workspace_path, "startup-decision.json"))?;
+    let content = std::fs::read_to_string(standard_path).ok().or_else(|| {
+        read_newest_task_dump_file(
+            workspace_path,
+            task_id,
+            session_ids,
+            "startup-decision.json",
+        )
+    })?;
     startup_decision_log_message(&content)
 }
 
@@ -2264,17 +2439,24 @@ pub async fn get_task_sessions(
     append_loop_state_sessions_to_task_sessions(
         &state,
         &tenant_ctx,
+        &task_id,
         task.workspace_path.as_deref(),
         &mut sessions,
     )
     .await?;
 
+    let startup_session_id = task.workspace_path.as_deref().and_then(|workspace_path| {
+        let known_session_ids =
+            sessions.iter().map(|session| session.id.clone()).collect::<Vec<_>>();
+        read_loop_state_parent_session_id(workspace_path, &task_id, &known_session_ids)
+    });
     let total = sessions.len() as i64;
 
     let session_infos: Vec<TaskSessionInfo> = sessions
         .into_iter()
         .map(|s| {
-            let role = s.task.labels.get("sdk.role").or_else(|| s.task.labels.get("role")).cloned();
+            let role =
+                task_session_response_role(&s.task.labels, &s.id, startup_session_id.as_deref());
             let iteration = s
                 .task
                 .labels
@@ -2309,9 +2491,28 @@ pub async fn get_task_sessions(
     }))
 }
 
+fn task_session_response_role(
+    labels: &HashMap<String, String>,
+    session_id: &str,
+    startup_session_id: Option<&str>,
+) -> Option<String> {
+    labels
+        .get("sdk.role")
+        .or_else(|| labels.get("role"))
+        .map(|role| role.trim())
+        .filter(|role| !role.is_empty())
+        .map(ToOwned::to_owned)
+        .or_else(|| {
+            startup_session_id
+                .filter(|startup_session_id| *startup_session_id == session_id)
+                .map(|_| "startup".to_string())
+        })
+}
+
 async fn append_loop_state_sessions_to_task_sessions(
     state: &AppState,
     tenant_ctx: &TenantContext,
+    task_id: &str,
     workspace_path: Option<&str>,
     sessions: &mut Vec<Session>,
 ) -> ServerResult<()> {
@@ -2319,7 +2520,8 @@ async fn append_loop_state_sessions_to_task_sessions(
         return Ok(());
     };
     let mut seen = sessions.iter().map(|session| session.id.clone()).collect::<BTreeSet<_>>();
-    for session_id in loop_state_session_ids(workspace_path) {
+    let known_session_ids = seen.iter().cloned().collect::<Vec<_>>();
+    for session_id in loop_state_session_ids(workspace_path, task_id, &known_session_ids) {
         if !seen.insert(session_id.clone()) {
             continue;
         }
@@ -2349,12 +2551,18 @@ async fn reconcile_task_sessions(
     Ok(())
 }
 
-fn loop_state_session_ids(workspace_path: &str) -> Vec<String> {
-    let metadata = read_loop_state_metadata(workspace_path);
+fn loop_state_session_ids(
+    workspace_path: &str,
+    task_id: &str,
+    known_session_ids: &[String],
+) -> Vec<String> {
+    let metadata = read_loop_state_metadata(workspace_path, task_id, known_session_ids);
     let mut seen = BTreeSet::new();
     let mut session_ids = Vec::new();
 
-    if let Some(parent_session_id) = read_loop_state_parent_session_id(workspace_path) {
+    if let Some(parent_session_id) =
+        read_loop_state_parent_session_id(workspace_path, task_id, known_session_ids)
+    {
         if seen.insert(parent_session_id.clone()) {
             session_ids.push(parent_session_id);
         }
@@ -2378,14 +2586,18 @@ fn loop_state_session_ids(workspace_path: &str) -> Vec<String> {
     session_ids
 }
 
-fn read_loop_state_parent_session_id(workspace_path: &str) -> Option<String> {
+fn read_loop_state_parent_session_id(
+    workspace_path: &str,
+    task_id: &str,
+    session_ids: &[String],
+) -> Option<String> {
     let standard_task_config_path = FilePath::new(workspace_path)
         .join(".ah")
         .join("loop-state")
         .join("task-config.json");
-    let content = std::fs::read_to_string(&standard_task_config_path)
-        .ok()
-        .or_else(|| read_newest_dump_file(workspace_path, "task-config.json"))?;
+    let content = std::fs::read_to_string(&standard_task_config_path).ok().or_else(|| {
+        read_newest_task_dump_file(workspace_path, task_id, session_ids, "task-config.json")
+    })?;
     let parsed: serde_json::Value = serde_json::from_str(&content).ok()?;
     ["parentSessionId", "parent_session_id"]
         .into_iter()
@@ -2940,6 +3152,36 @@ fn merge_context_files(
 mod tests {
     use super::*;
     use ah_domain_types::AgentSoftwareBuild;
+    use std::io::Write;
+
+    struct TestLog {
+        path: std::path::PathBuf,
+        file: std::fs::File,
+    }
+
+    impl TestLog {
+        fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir().join("ah-rest-task-handler-test-logs");
+            std::fs::create_dir_all(&dir).expect("create test log dir");
+            let path = dir.join(format!("{name}-{}.log", uuid::Uuid::new_v4()));
+            let file = std::fs::File::create(&path).expect("create test log file");
+            Self { path, file }
+        }
+    }
+
+    impl Drop for TestLog {
+        fn drop(&mut self) {
+            if std::thread::panicking() {
+                let size = self.file.metadata().map(|meta| meta.len()).unwrap_or(0);
+                let _ = writeln!(
+                    std::io::stderr().lock(),
+                    "test log: {} ({} bytes)",
+                    self.path.display(),
+                    size
+                );
+            }
+        }
+    }
 
     fn test_agent_choice(software: AgentSoftware) -> AgentChoice {
         AgentChoice {
@@ -2953,6 +3195,21 @@ mod tests {
             display_name: None,
             acp_stdio_launch_command: None,
         }
+    }
+
+    fn write_matching_task_config(
+        run_dir: &std::path::Path,
+        task_id: &str,
+        parent_session_id: Option<&str>,
+    ) {
+        let mut config = serde_json::json!({
+            "taskId": task_id,
+        });
+        if let Some(parent_session_id) = parent_session_id {
+            config["parentSessionId"] = serde_json::json!(parent_session_id);
+        }
+        std::fs::write(run_dir.join("task-config.json"), config.to_string())
+            .expect("task config file");
     }
 
     #[test]
@@ -3019,6 +3276,7 @@ mod tests {
             .join("loop-state")
             .join("2026-07-02T22-14-58Z_issue-fixing");
         std::fs::create_dir_all(&run_dir).expect("loop-state dump dir");
+        write_matching_task_config(&run_dir, "task-test", None);
         std::fs::write(
             run_dir.join("loop-state.json"),
             serde_json::json!({
@@ -3040,6 +3298,7 @@ mod tests {
             status: "running".to_string(),
             created_at: chrono::Utc::now().to_rfc3339(),
             updated_at: chrono::Utc::now().to_rfc3339(),
+            created_by_user_id: None,
         };
 
         let response = task_response_from_parts(task, 1, Vec::new());
@@ -3056,6 +3315,51 @@ mod tests {
     }
 
     #[test]
+    fn task_response_ignores_unmatched_loop_driver_dump_directory() {
+        let temp = tempfile::tempdir().expect("temp workspace");
+        let run_dir = temp
+            .path()
+            .join(".ah")
+            .join("loop-state")
+            .join("2026-07-04T02-16-54Z_issue-fixing");
+        std::fs::create_dir_all(&run_dir).expect("loop-state dump dir");
+        write_matching_task_config(&run_dir, "other-task", Some("other-startup-session"));
+        std::fs::write(
+            run_dir.join("loop-state.json"),
+            serde_json::json!({
+                "loopId": "stale-loop",
+                "strategy": "CUSTOM",
+                "iteration": 4,
+                "phase": "completed",
+                "sessionIds": ["stale-session"]
+            })
+            .to_string(),
+        )
+        .expect("loop-state file");
+
+        let task = ah_local_db::TaskRecord {
+            id: TaskId("task-test".to_string()),
+            prompt: "run issue-fixing campaign".to_string(),
+            workspace_path: Some(temp.path().to_string_lossy().to_string()),
+            status: "running".to_string(),
+            created_at: chrono::Utc::now().to_rfc3339(),
+            updated_at: chrono::Utc::now().to_rfc3339(),
+            created_by_user_id: None,
+        };
+
+        let response = task_response_from_parts(task, 0, Vec::new());
+
+        assert_eq!(response.loop_type, ah_rest_api_contract::LoopType::OneOff);
+        assert_eq!(response.iteration, 0);
+        assert_eq!(response.phase, None);
+        assert_eq!(response.loop_state, serde_json::Value::Null);
+        assert_eq!(
+            response.session_count, 0,
+            "GET /tasks/:id must not count stale sessions from another task's loop dump"
+        );
+    }
+
+    #[test]
     fn task_response_merges_store_session_ids_when_loop_driver_state_is_stale() {
         let temp = tempfile::tempdir().expect("temp workspace");
         let run_dir = temp
@@ -3064,6 +3368,7 @@ mod tests {
             .join("loop-state")
             .join("2026-07-03T10-22-25Z_issue-fixing");
         std::fs::create_dir_all(&run_dir).expect("loop-state dump dir");
+        write_matching_task_config(&run_dir, "task-test", None);
         std::fs::write(
             run_dir.join("loop-state.json"),
             serde_json::json!({
@@ -3085,6 +3390,7 @@ mod tests {
             status: "running".to_string(),
             created_at: chrono::Utc::now().to_rfc3339(),
             updated_at: chrono::Utc::now().to_rfc3339(),
+            created_by_user_id: None,
         };
 
         let response = task_response_from_parts(
@@ -3099,6 +3405,34 @@ mod tests {
             response.loop_state["sessionIds"],
             serde_json::json!(["session-1", "session-2"]),
             "GET /tasks/:id should not hide sessions just because loop-state.json lagged"
+        );
+    }
+
+    #[test]
+    fn task_response_projects_store_session_ids_without_loop_state_file() {
+        let _log = TestLog::new("task-response-store-session-ids-without-loop-state");
+        let temp = tempfile::tempdir().expect("temp workspace");
+        let task = ah_local_db::TaskRecord {
+            id: TaskId("task-test".to_string()),
+            prompt: "run issue-fixing campaign".to_string(),
+            workspace_path: Some(temp.path().to_string_lossy().to_string()),
+            status: "running".to_string(),
+            created_at: chrono::Utc::now().to_rfc3339(),
+            updated_at: chrono::Utc::now().to_rfc3339(),
+            created_by_user_id: None,
+        };
+
+        let response = task_response_from_parts(
+            task,
+            2,
+            vec!["session-a".to_string(), "session-b".to_string()],
+        );
+
+        assert_eq!(response.session_count, 2);
+        assert_eq!(
+            response.loop_state["sessionIds"],
+            serde_json::json!(["session-a", "session-b"]),
+            "GET /api/v1/tasks must expose DB-linked session IDs even before the loop driver writes loop-state.json"
         );
     }
 
@@ -3123,14 +3457,7 @@ mod tests {
             .to_string(),
         )
         .expect("loop-state file");
-        std::fs::write(
-            run_dir.join("task-config.json"),
-            serde_json::json!({
-                "parentSessionId": "startup-session"
-            })
-            .to_string(),
-        )
-        .expect("task config file");
+        write_matching_task_config(&run_dir, "task-test", Some("startup-session"));
 
         let task = ah_local_db::TaskRecord {
             id: TaskId("task-test".to_string()),
@@ -3139,6 +3466,7 @@ mod tests {
             status: "completed".to_string(),
             created_at: chrono::Utc::now().to_rfc3339(),
             updated_at: chrono::Utc::now().to_rfc3339(),
+            created_by_user_id: None,
         };
 
         let response = task_response_from_parts(task, 0, Vec::new());
@@ -3181,6 +3509,7 @@ mod tests {
             .join("loop-state")
             .join("2026-07-04T02-16-54Z_issue-fixing");
         std::fs::create_dir_all(&run_dir).expect("loop-state dump dir");
+        write_matching_task_config(&run_dir, "task-test", None);
         std::fs::write(
             run_dir.join("loop-state.json"),
             serde_json::json!({
@@ -3203,18 +3532,210 @@ mod tests {
             status: "completed".to_string(),
             created_at: chrono::Utc::now().to_rfc3339(),
             updated_at: chrono::Utc::now().to_rfc3339(),
+            created_by_user_id: None,
         };
 
         let mut response = task_response_from_parts(task, 0, Vec::new());
         response.status =
             reconcile_task_status_with_session_statuses(response.status, &[SessionStatus::Running]);
-        reconcile_task_loop_state_with_active_session(&mut response, Some("startup-session"));
+        let session_statuses_by_id =
+            BTreeMap::from([("startup-session".to_string(), SessionStatus::Running)]);
+        reconcile_task_loop_state_with_session_statuses(&mut response, &session_statuses_by_id);
 
         assert_eq!(response.status, ah_rest_api_contract::TaskStatus::Running);
         assert_eq!(response.phase.as_deref(), Some("implementation"));
         assert_eq!(response.loop_state["phase"], "implementation");
         assert_eq!(response.loop_state["activeSessionId"], "startup-session");
         assert_eq!(response.loop_state["endedAt"], serde_json::Value::Null);
+    }
+
+    #[test]
+    fn task_loop_state_clears_terminal_active_session_after_restart() {
+        let temp = tempfile::tempdir().expect("temp workspace");
+        let run_dir = temp
+            .path()
+            .join(".ah")
+            .join("loop-state")
+            .join("2026-07-05T01-55-14Z_issue-fixing");
+        std::fs::create_dir_all(&run_dir).expect("loop-state dump dir");
+        write_matching_task_config(&run_dir, "task-test", None);
+        std::fs::write(
+            run_dir.join("loop-state.json"),
+            serde_json::json!({
+                "loopId": "loop-test",
+                "strategy": "CUSTOM",
+                "iteration": 1,
+                "phase": "implementation",
+                "activeSessionId": "session-orphaned",
+                "sessionIds": ["session-completed", "session-orphaned"]
+            })
+            .to_string(),
+        )
+        .expect("loop-state file");
+
+        let task = ah_local_db::TaskRecord {
+            id: TaskId("task-test".to_string()),
+            prompt: "run issue-fixing campaign".to_string(),
+            workspace_path: Some(temp.path().to_string_lossy().to_string()),
+            status: "running".to_string(),
+            created_at: chrono::Utc::now().to_rfc3339(),
+            updated_at: chrono::Utc::now().to_rfc3339(),
+            created_by_user_id: None,
+        };
+
+        let mut response = task_response_from_parts(task, 2, Vec::new());
+        let session_statuses_by_id = BTreeMap::from([
+            ("session-completed".to_string(), SessionStatus::Completed),
+            ("session-orphaned".to_string(), SessionStatus::Stopped),
+        ]);
+        reconcile_task_loop_state_with_session_statuses(&mut response, &session_statuses_by_id);
+
+        assert_eq!(
+            response.loop_state["activeSessionId"],
+            serde_json::Value::Null,
+            "GET /tasks/:id must not keep advertising a stopped child session as the loop's active session after server restart"
+        );
+    }
+
+    #[test]
+    fn task_status_projects_failed_when_running_loop_loses_all_sessions() {
+        let temp = tempfile::tempdir().expect("temp workspace");
+        let run_dir = temp
+            .path()
+            .join(".ah")
+            .join("loop-state")
+            .join("2026-07-05T05-25-55Z_issue-fixing");
+        std::fs::create_dir_all(&run_dir).expect("loop-state dump dir");
+        write_matching_task_config(&run_dir, "task-test", None);
+        std::fs::write(
+            run_dir.join("loop-state.json"),
+            serde_json::json!({
+                "loopId": "loop-test",
+                "strategy": "CUSTOM",
+                "iteration": 0,
+                "phase": "implementation",
+                "activeSessionId": null,
+                "endedAt": null,
+                "sessionIds": ["session-startup", "session-implementation"]
+            })
+            .to_string(),
+        )
+        .expect("loop-state file");
+
+        let task = ah_local_db::TaskRecord {
+            id: TaskId("task-test".to_string()),
+            prompt: "run issue-fixing campaign".to_string(),
+            workspace_path: Some(temp.path().to_string_lossy().to_string()),
+            status: "running".to_string(),
+            created_at: chrono::Utc::now().to_rfc3339(),
+            updated_at: chrono::Utc::now().to_rfc3339(),
+            created_by_user_id: None,
+        };
+
+        let mut response = task_response_from_parts(task, 2, Vec::new());
+        let session_statuses_by_id = BTreeMap::from([
+            ("session-startup".to_string(), SessionStatus::Stopped),
+            ("session-implementation".to_string(), SessionStatus::Stopped),
+        ]);
+        let session_statuses = session_statuses_by_id.values().cloned().collect::<Vec<_>>();
+        response.status =
+            reconcile_task_status_with_session_statuses(response.status, &session_statuses);
+        reconcile_task_loop_state_with_session_statuses(&mut response, &session_statuses_by_id);
+
+        assert_eq!(response.status, ah_rest_api_contract::TaskStatus::Failed);
+        assert_eq!(response.phase.as_deref(), Some("implementation"));
+        assert_eq!(
+            response.loop_state["activeSessionId"],
+            serde_json::Value::Null
+        );
+    }
+
+    #[test]
+    fn task_response_uses_loop_state_mtime_for_updated_at_projection() {
+        let temp = tempfile::tempdir().expect("temp workspace");
+        let run_dir = temp
+            .path()
+            .join(".ah")
+            .join("loop-state")
+            .join("2026-07-05T01-55-14Z_issue-fixing");
+        std::fs::create_dir_all(&run_dir).expect("loop-state dump dir");
+        write_matching_task_config(&run_dir, "task-test", None);
+        std::fs::write(
+            run_dir.join("loop-state.json"),
+            serde_json::json!({
+                "loopId": "loop-test",
+                "strategy": "CUSTOM",
+                "iteration": 1,
+                "phase": "implementation",
+                "sessionIds": ["session-1"]
+            })
+            .to_string(),
+        )
+        .expect("loop-state file");
+
+        let old_updated_at = "1970-01-01T00:00:00Z";
+        let task = ah_local_db::TaskRecord {
+            id: TaskId("task-test".to_string()),
+            prompt: "run issue-fixing campaign".to_string(),
+            workspace_path: Some(temp.path().to_string_lossy().to_string()),
+            status: "running".to_string(),
+            created_at: old_updated_at.to_string(),
+            updated_at: old_updated_at.to_string(),
+            created_by_user_id: None,
+        };
+
+        let response = task_response_from_parts(task, 0, Vec::new());
+        let projected = chrono::DateTime::parse_from_rfc3339(&response.updated_at)
+            .expect("projected updated_at is RFC3339");
+        let old = chrono::DateTime::parse_from_rfc3339(old_updated_at).expect("old timestamp");
+
+        assert!(
+            projected > old,
+            "GET /tasks/:id updated_at should advance when loop-state.json changed after the task row; got {}",
+            response.updated_at
+        );
+    }
+
+    #[test]
+    fn task_response_projects_failed_status_from_terminal_loop_phase() {
+        let temp = tempfile::tempdir().expect("temp workspace");
+        let run_dir = temp
+            .path()
+            .join(".ah")
+            .join("loop-state")
+            .join("2026-07-05T03-19-30Z_issue-fixing");
+        std::fs::create_dir_all(&run_dir).expect("loop-state dump dir");
+        write_matching_task_config(&run_dir, "task-test", None);
+        std::fs::write(
+            run_dir.join("loop-state.json"),
+            serde_json::json!({
+                "loopId": "loop-test",
+                "strategy": "CUSTOM",
+                "iteration": 1,
+                "phase": "failed",
+                "activeSessionId": null,
+                "endedAt": "2026-07-05T03:19:30.230Z",
+                "sessionIds": ["session-completed", "session-stopped"]
+            })
+            .to_string(),
+        )
+        .expect("loop-state file");
+
+        let task = ah_local_db::TaskRecord {
+            id: TaskId("task-test".to_string()),
+            prompt: "run issue-fixing campaign".to_string(),
+            workspace_path: Some(temp.path().to_string_lossy().to_string()),
+            status: "running".to_string(),
+            created_at: "2026-07-05T01:55:13.826Z".to_string(),
+            updated_at: "2026-07-05T01:55:13.827Z".to_string(),
+            created_by_user_id: None,
+        };
+
+        let response = task_response_from_parts(task, 2, Vec::new());
+
+        assert_eq!(response.status, ah_rest_api_contract::TaskStatus::Failed);
+        assert_eq!(response.phase.as_deref(), Some("failed"));
+        assert_eq!(response.loop_state["endedAt"], "2026-07-05T03:19:30.230Z");
     }
 
     #[test]
@@ -3235,23 +3756,40 @@ mod tests {
             .to_string(),
         )
         .expect("loop-state file");
-        std::fs::write(
-            run_dir.join("task-config.json"),
-            serde_json::json!({
-                "parentSessionId": "session-parent"
-            })
-            .to_string(),
-        )
-        .expect("task config file");
+        write_matching_task_config(&run_dir, "task-test", Some("session-parent"));
 
         assert_eq!(
-            loop_state_session_ids(&temp.path().to_string_lossy()),
+            loop_state_session_ids(&temp.path().to_string_lossy(), "task-test", &[]),
             vec![
                 "session-parent".to_string(),
                 "session-direct".to_string(),
                 "session-child".to_string()
             ],
             "/tasks/:id/sessions must share the same loop-state session source as task rows"
+        );
+    }
+
+    #[test]
+    fn task_session_response_role_uses_loop_state_parent_for_legacy_startup_anchor() {
+        let labels = std::collections::HashMap::new();
+
+        assert_eq!(
+            task_session_response_role(&labels, "startup-session", Some("startup-session")),
+            Some("startup".to_string()),
+            "legacy startup anchor rows may predate sdk.role labels, but task-config parentSessionId still identifies them"
+        );
+        assert_eq!(
+            task_session_response_role(&labels, "implementation-session", Some("startup-session")),
+            None,
+            "non-parent sessions without explicit labels should remain unclassified"
+        );
+
+        let mut labels = std::collections::HashMap::new();
+        labels.insert("sdk.role".to_string(), "implementation".to_string());
+        assert_eq!(
+            task_session_response_role(&labels, "startup-session", Some("startup-session")),
+            Some("implementation".to_string()),
+            "explicit session labels must take precedence over loop-state fallback"
         );
     }
 
@@ -3285,6 +3823,7 @@ mod tests {
             .join("loop-state")
             .join("2026-07-03T20-05-22Z_editor-m2-manager-kickoff");
         std::fs::create_dir_all(&run_dir).expect("loop-state dump dir");
+        write_matching_task_config(&run_dir, "task-test", None);
         std::fs::write(
             run_dir.join("startup-decision.json"),
             serde_json::json!({
@@ -3295,14 +3834,42 @@ mod tests {
         )
         .expect("startup decision file");
 
-        let message = read_startup_decision_log_message(&temp.path().to_string_lossy())
-            .expect("startup decision message from dump");
+        let message =
+            read_startup_decision_log_message(&temp.path().to_string_lossy(), "task-test", &[])
+                .expect("startup decision message from dump");
 
         assert!(
             message.contains("implementation-review pipeline"),
             "startup decision dumps should feed startup session history projection: {message}"
         );
         assert!(message.contains("deterministic startup decision"));
+    }
+
+    #[test]
+    fn startup_decision_log_message_ignores_unmatched_dump_directory() {
+        let temp = tempfile::tempdir().expect("temp workspace");
+        let run_dir = temp
+            .path()
+            .join(".ah")
+            .join("loop-state")
+            .join("2026-07-04T02-16-54Z_editor-m2-manager-kickoff");
+        std::fs::create_dir_all(&run_dir).expect("loop-state dump dir");
+        write_matching_task_config(&run_dir, "other-task", Some("other-startup-session"));
+        std::fs::write(
+            run_dir.join("startup-decision.json"),
+            serde_json::json!({
+                "strategy": "CUSTOM",
+                "reasoning": "stale decision from another task"
+            })
+            .to_string(),
+        )
+        .expect("startup decision file");
+
+        assert!(
+            read_startup_decision_log_message(&temp.path().to_string_lossy(), "task-test", &[])
+                .is_none(),
+            "startup session history must not project stale startup decisions from another task"
+        );
     }
 
     #[test]

@@ -321,7 +321,7 @@ impl<'a> TaskStore<'a> {
     /// `GET /api/v1/tasks` scale linearly in DB round-trips with the number of
     /// tasks (the AgentHarbor loop driver registers a task per phase/iteration,
     /// so a single user task can accumulate hundreds of rows).
-    pub async fn session_counts(&self) -> crate::Result<std::collections::HashMap<String, i64>> {
+    pub async fn session_counts(&self) -> crate::Result<HashMap<String, i64>> {
         let rows = sqlx::query(
             r#"
             SELECT task_id, COUNT(*) AS session_count
@@ -341,6 +341,33 @@ impl<'a> TaskStore<'a> {
             counts.insert(task_id, count);
         }
         Ok(counts)
+    }
+
+    /// List session ids grouped by task for the current tenant in a single query.
+    ///
+    /// This supports task-list projections that need to expose complete
+    /// loop-state session topology without issuing one `list_by_task` query per
+    /// task row.
+    pub async fn session_ids_by_task(&self) -> crate::Result<HashMap<String, Vec<String>>> {
+        let rows = sqlx::query(
+            r#"
+            SELECT task_id, id
+            FROM sessions
+            WHERE tenant_id = ? AND task_id IS NOT NULL
+            ORDER BY task_id ASC, started_at ASC, id ASC
+            "#,
+        )
+        .bind(self.tenant.tenant_id().as_str())
+        .fetch_all(self.pool)
+        .await?;
+
+        let mut ids_by_task: HashMap<String, Vec<String>> = HashMap::new();
+        for row in rows {
+            let task_id: String = row.try_get(0)?;
+            let session_id: String = row.try_get(1)?;
+            ids_by_task.entry(task_id).or_default().push(session_id);
+        }
+        Ok(ids_by_task)
     }
 
     /// Helper function to map a database row to a TaskRecord.
@@ -3053,6 +3080,77 @@ mod tests {
             Some("tenant a prompt")
         );
         assert!(!found.contains_key("session-b"));
+    }
+
+    #[tokio::test]
+    async fn task_store_session_ids_by_task_groups_ids_for_tenant() {
+        let mut log = TestLog::new("task-store-session-ids-by-task");
+        let db = setup_test_db().await;
+        let tenant_a = TenantContext::default();
+        let tenant_b =
+            TenantContext::new(TenantId::new("bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb").unwrap());
+        let store_a = TaskStore::new(db.pool(), &tenant_a);
+        let store_b = TaskStore::new(db.pool(), &tenant_b);
+
+        for (store, task_id) in [
+            (&store_a, "task-a"),
+            (&store_a, "task-a-secondary"),
+            (&store_b, "task-b"),
+        ] {
+            store
+                .create(&CreateTaskParams {
+                    id: Some(TaskId(task_id.to_string())),
+                    prompt: format!("prompt for {task_id}"),
+                    workspace_path: Some("/test/workspace".to_string()),
+                    created_by_user_id: None,
+                })
+                .await
+                .expect("create task");
+        }
+
+        for (session_id, tenant_id, task_id) in [
+            ("session-a-2", tenant_a.tenant_id().as_str(), Some("task-a")),
+            ("session-a-1", tenant_a.tenant_id().as_str(), Some("task-a")),
+            (
+                "session-a-secondary",
+                tenant_a.tenant_id().as_str(),
+                Some("task-a-secondary"),
+            ),
+            ("session-a-unlinked", tenant_a.tenant_id().as_str(), None),
+            ("session-b-1", tenant_b.tenant_id().as_str(), Some("task-b")),
+        ] {
+            test_insert_minimal_session_row(db.pool(), session_id, tenant_id)
+                .await
+                .expect("insert session row");
+            if let Some(task_id) = task_id {
+                sqlx::query("UPDATE sessions SET task_id = ? WHERE id = ?")
+                    .bind(task_id)
+                    .bind(session_id)
+                    .execute(db.pool())
+                    .await
+                    .expect("attach session to task");
+            }
+        }
+        log.record("inserted task-linked sessions across tenants");
+
+        let tenant_a_ids = store_a.session_ids_by_task().await.expect("tenant a grouped ids");
+        let tenant_b_ids = store_b.session_ids_by_task().await.expect("tenant b grouped ids");
+
+        assert_eq!(
+            tenant_a_ids.get("task-a").map(Vec::as_slice),
+            Some(&["session-a-1".to_string(), "session-a-2".to_string()][..])
+        );
+        assert_eq!(
+            tenant_a_ids.get("task-a-secondary").map(Vec::as_slice),
+            Some(&["session-a-secondary".to_string()][..])
+        );
+        assert!(!tenant_a_ids.contains_key("task-b"));
+        assert!(!tenant_a_ids.values().flatten().any(|id| id == "session-a-unlinked"));
+        assert_eq!(
+            tenant_b_ids.get("task-b").map(Vec::as_slice),
+            Some(&["session-b-1".to_string()][..])
+        );
+        assert!(!tenant_b_ids.contains_key("task-a"));
     }
 
     #[tokio::test]
