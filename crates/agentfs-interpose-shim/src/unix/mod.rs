@@ -2525,6 +2525,10 @@ mod tests {
         assert!(interpose::is_sandbox_tmp_passthrough_path(
             cache.parent().expect("cache parent")
         ));
+        assert!(interpose::should_passthrough_native_rename_paths(
+            &cache.join("nimcache/object.o.tmp"),
+            &cache.join("nimcache/object.o")
+        ));
         assert!(!interpose::is_sandbox_tmp_passthrough_path(Path::new("/")));
         assert!(!interpose::is_sandbox_tmp_passthrough_path(
             &workspace.join(".bench-cache/nim/koch_d/generated.c")
@@ -3775,6 +3779,10 @@ mod interpose {
 
     fn is_agentfs_native_mutation_path(path: &Path) -> bool {
         is_sandbox_tmp_passthrough_path(path)
+    }
+
+    pub(super) fn should_passthrough_native_rename_paths(old_path: &Path, new_path: &Path) -> bool {
+        is_sandbox_tmp_passthrough_path(old_path) && is_sandbox_tmp_passthrough_path(new_path)
     }
 
     fn is_agentfs_daemon_workspace_path(path: &Path) -> bool {
@@ -8384,9 +8392,7 @@ mod interpose {
             }
             let absolute_old = PathBuf::from(absolutize_path_for_daemon(c_old_path));
             let absolute_new = PathBuf::from(absolutize_path_for_daemon(c_new_path));
-            if is_sandbox_tmp_passthrough_path(&absolute_old)
-                && is_sandbox_tmp_passthrough_path(&absolute_new)
-            {
+            if should_passthrough_native_rename_paths(&absolute_old, &absolute_new) {
                 log_message("rename: sandbox temp paths routed to native syscall");
                 return stackable_hooks::call_next!(old_path, new_path);
             }
@@ -8435,9 +8441,7 @@ mod interpose {
             }
             let resolved_old = resolve_at_path(old_dirfd, c_old_path);
             let resolved_new = resolve_at_path(new_dirfd, c_new_path);
-            if is_sandbox_tmp_passthrough_path(&resolved_old)
-                && is_sandbox_tmp_passthrough_path(&resolved_new)
-            {
+            if should_passthrough_native_rename_paths(&resolved_old, &resolved_new) {
                 log_message("renameat: sandbox temp paths routed to native syscall");
                 return stackable_hooks::call_next!(old_dirfd, old_path, new_dirfd, new_path);
             }
@@ -8476,6 +8480,25 @@ mod interpose {
             let c_old_path = unsafe { CStr::from_ptr(old_path) };
             let c_new_path = unsafe { CStr::from_ptr(new_path) };
             log_message(&format!("interposing renameatx_np({}, {}, {}, {}, {:#x})", old_dirfd, c_old_path.to_string_lossy(), new_dirfd, c_new_path.to_string_lossy(), flags));
+            if raw_path_leaf_is_dot_component(c_old_path)
+                || raw_path_leaf_is_dot_component(c_new_path)
+            {
+                log_message("renameatx_np: raw dot leaf component rejected before daemon forwarding");
+                unsafe { set_errno(libc::EINVAL) };
+                return -1;
+            }
+            let resolved_old = resolve_at_path(old_dirfd, c_old_path);
+            let resolved_new = resolve_at_path(new_dirfd, c_new_path);
+            if should_passthrough_native_rename_paths(&resolved_old, &resolved_new) {
+                log_message("renameatx_np: sandbox temp paths routed to native syscall");
+                return stackable_hooks::call_next!(
+                    old_dirfd,
+                    old_path,
+                    new_dirfd,
+                    new_path,
+                    flags
+                );
+            }
 
             match send_renameatx_np_request(old_dirfd, c_old_path, new_dirfd, c_new_path, flags as c_int) {
                 Ok(()) => {
