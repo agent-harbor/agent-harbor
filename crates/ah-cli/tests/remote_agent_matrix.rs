@@ -1056,12 +1056,38 @@ async fn remote_agent_matrix_command_io_is_remote_local() {
 // agent that is genuinely installed runs end-to-end; absent agents are reported
 // (not silently ignored).
 
-/// Resolve the workspace `llm-api-proxy` binary (built by `just build-rust`),
-/// honoring an explicit override for packaged installs.
+/// Resolve the workspace `llm-api-proxy` binary (built by
+/// `just build-rust-test-binaries`), honoring an explicit override for packaged
+/// installs.
+///
+/// The freshly-built workspace `target/{debug,release}/llm-api-proxy` is
+/// preferred over any system copy on `PATH`, so the cells exercise the proxy
+/// source under test (e.g. the M15 Gemini wire) rather than a stale packaged
+/// binary. `LLM_API_PROXY_BIN` overrides everything; `which` is the last resort
+/// for packaged installs with no workspace target dir.
 fn require_llm_api_proxy() -> Option<PathBuf> {
+    #[cfg(windows)]
+    const BIN: &str = "llm-api-proxy.exe";
+    #[cfg(not(windows))]
+    const BIN: &str = "llm-api-proxy";
+
     if let Some(p) = std::env::var_os("LLM_API_PROXY_BIN").map(PathBuf::from) {
         if p.exists() {
             return Some(p);
+        }
+    }
+    if let Some(target_dir) =
+        std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).or_else(|| {
+            std::env::current_exe()
+                .ok()
+                .and_then(|p| p.ancestors().nth(3).map(|a| a.to_path_buf()))
+        })
+    {
+        for profile in ["debug", "release"] {
+            let candidate = target_dir.join(profile).join(BIN);
+            if candidate.exists() {
+                return Some(candidate);
+            }
         }
     }
     which::which("llm-api-proxy").ok()
@@ -3447,10 +3473,14 @@ fn native_agent_provider_env(
             env.push(("HOME".into(), session_home.to_string_lossy().into_owned()));
         }
         AgentType::Gemini => {
-            // gemini-cli's native TUI talks the NATIVE Gemini API (v1beta
-            // generateContent) via `GOOGLE_GEMINI_BASE_URL`; the scripted proxy
-            // serves only OpenAI/Anthropic wire formats. Set env for hermeticity;
-            // the cell is `#[ignore]`d.
+            // gemini-cli's native TUI talks the NATIVE Gemini API
+            // (`v1beta/models/*:generateContent`) via `GOOGLE_GEMINI_BASE_URL`,
+            // which the scripted proxy now serves (M15:
+            // `handle_gemini_generate_content`). `GEMINI_API_KEY` selects the
+            // gemini-api-key auth flow (no OAuth / Code Assist handshake). This
+            // env is correct and hermetic; the native cell is nonetheless
+            // `#[ignore]`d — its blocker is the native command-routing path (no
+            // runtime allowlist), NOT the proxy wire. See the cell's `#[ignore]`.
             let base = format!("http://localhost:{port}");
             env.push(("GOOGLE_GEMINI_BASE_URL".into(), base));
             env.push(("GEMINI_API_KEY".into(), api_key));
@@ -3510,6 +3540,14 @@ fn native_llm_api(agent: AgentType, port: u16, session_id: &str) -> Option<(Stri
 /// is forwarded via `--agent-flags` (production `agent_executor` mechanism); the
 /// command-trace `AH_CMDTRACE_*` env is set on the inner launcher's PROCESS env
 /// via `--env` (so its command-trace block fires and the shim is injected).
+///
+/// NOTE: this route-everything native path works for agents whose only
+/// post-launch execs are their (benign, remote-safe) tool/probe commands — e.g.
+/// qwen, which sets `QWEN_CODE_NO_RELAUNCH=true` and self-execs read-only probes.
+/// It does NOT work for an agent that re-execs its own language runtime or forks
+/// helpers that must stay local (e.g. gemini-cli — see that cell's `#[ignore]`);
+/// such agents need a runtime-populated command allowlist, which only the ACP
+/// client provides today.
 #[allow(clippy::too_many_arguments)]
 fn run_native_real_agent_recorded(
     agent: AgentType,
@@ -3915,26 +3953,41 @@ async fn remote_agent_matrix_amp_native_tui_lands_on_real_remote_fs() {
     assert_native_real_agent_lands_marker_on_remote(AgentType::Amp).await;
 }
 
-/// `remote_agent_matrix_gemini_native_tui_lands_on_real_remote_fs` (M12 / native
-/// path): the REAL gemini-cli agent's native TUI. gemini's native TUI talks the
-/// NATIVE Gemini API (v1beta generateContent) via `GOOGLE_GEMINI_BASE_URL`; the
-/// scripted proxy serves only OpenAI/Anthropic wire formats, so gemini cannot
-/// complete a turn against the local proxy.
+/// `remote_agent_matrix_gemini_native_tui_lands_on_real_remote_fs` (M15 / native
+/// path): the REAL gemini-cli agent's native TUI. The scripted llm-api-proxy now
+/// DOES serve the native Gemini wire (`v1beta/models/*:generateContent` /
+/// `:streamGenerateContent` via `handle_gemini_generate_content`, incl. the
+/// gemini-cli ModelRouterService structured-output classifier probe) — that part
+/// is genuine and kept. The remaining blocker is the NATIVE routing path (see
+/// the `#[ignore]` reason): gemini-cli re-execs its own Node runtime and forks
+/// many local-only helper probes, so the route-everything native passthrough
+/// path cannot deliver ONLY its declared tool command to the remote without a
+/// runtime-populated command allowlist, which the native (non-ACP) path lacks.
 ///
-/// @tag ah-cli ssh-remote-sessions m12 native-tui loopback layer3
+/// @tag ah-cli ssh-remote-sessions m15 native-tui loopback layer3
 /// @spec specs/Public/SSH-Remote-Sessions.md
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "gemini-cli 0.40.1's native TUI talks the NATIVE Gemini API protocol (v1beta \
-            generateContent), pointed via GOOGLE_GEMINI_BASE_URL, and exposes no \
-            OpenAI-compatible base-URL override (verified `gemini --help`: no --openai-base-url / \
-            OPENAI_BASE_URL). The scripted llm-api-proxy serves only \
-            OpenAI/OpenAI-Responses/Anthropic wire formats (crates/llm-api-proxy/src/proxy.rs \
-            ApiFormat has no Gemini variant), so gemini cannot complete a turn against it and \
-            never self-execs its marker command. Not an AH routing bug and not a gemini bug — a \
-            proxy wire-format gap (same root cause as the ACP cell \
-            remote_agent_matrix_gemini_real_agent_over_ssh). Un-gate once the proxy grows a \
-            native Gemini wire format (ApiFormat::Gemini + request-path detection for \
-            /v1beta/models/*:generateContent)."]
+#[ignore = "gemini-cli 0.40.1 native TUI cannot run over the native (non-ACP) SSH-Remote-Sessions \
+            routing path. The proxy Gemini wire gap is FIXED (llm-api-proxy now serves \
+            v1beta generateContent/streamGenerateContent), but routing is the blocker: on the \
+            native path `ah agent start` execs the agent with AH_CMDTRACE_PASSTHROUGH armed and \
+            does NOT (and cannot) pre-seed a per-command allowlist, so the shim routes EVERY \
+            self-exec'd command to the remote command-exec service. Empirically (traced), gemini \
+            self-execs a CHAIN — bin/gemini → node gemini.js → a Node self-RELAUNCH \
+            (`node --max-old-space-size=… gemini.js`, its real runtime) — plus ~10 local-only \
+            helper probes (git rev-parse, lspci, dmidecode, nvidia-smi, clinfo, xdpyinfo, xrandr, \
+            grep, awk) BEFORE it self-execs its one declared tool command. Route-everything sends \
+            the Node relaunch (gemini's brain) to the remote under a bare login env (no \
+            GOOGLE_GEMINI_BASE_URL/GEMINI_API_KEY, no localhost proxy) → it never initializes and \
+            hangs. A launch-only skip-guard (AH_CMDTRACE_SKIP_REWRITE) does NOT help: the very \
+            next exec (node gemini.js / the relaunch) would still route. gemini therefore needs a \
+            per-command allowlist populated at RUNTIME with its declared tool command — exactly \
+            what the ACP client does from `session/update` (agent_uses_command_allowlist), and \
+            what the native path has no protocol to do (its TUI never declares commands before \
+            exec'ing them). Unlike qwen (QWEN_CODE_NO_RELAUNCH=true + benign remote-safe probes, \
+            VERIFIED GREEN under route-everything), gemini both relaunches its runtime and forks \
+            local-only helpers. Un-gate when the native path grows a session-watcher that \
+            populates AH_CMDTRACE_ALLOWLIST_FILE at runtime (or run gemini over ACP)."]
 async fn remote_agent_matrix_gemini_native_tui_lands_on_real_remote_fs() {
     assert_native_real_agent_lands_marker_on_remote(AgentType::Gemini).await;
 }

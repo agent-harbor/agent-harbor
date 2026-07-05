@@ -817,18 +817,55 @@
    :END:
 
    gemini-cli's native TUI talks the native Gemini API (~v1beta …:generateContent~
-   / Code Assist ~loadCodeAssist~) with no OpenAI-compatible base-URL override, so
-   the scripted proxy — which serves OpenAI/OpenAI-Responses/Anthropic — cannot
-   drive it. Enable gemini by teaching the scripted LLM API Proxy
-   (~crates/llm-api-proxy~ scenario engine) to serve the Gemini ~generateContent~
-   wire for the canonical edit+command scenario (the transparent-capture matrix
-   already recognizes the Gemini shape), pointed at the agent via
-   ~GOOGLE_GEMINI_BASE_URL~, so gemini's native-TUI self-exec'd command routes to
-   the remote FS via the command-trace shim.
+   / ~:streamGenerateContent~) with no OpenAI-compatible base-URL override, so the
+   scripted proxy — which serves OpenAI/OpenAI-Responses/Anthropic — could not
+   drive it. The PROXY half is now done: the scripted LLM API Proxy
+   (~crates/llm-api-proxy~ ~handle_gemini_generate_content~) serves the Gemini
+   ~generateContent~ wire for the canonical edit+command scenario, pointed at the
+   agent via ~GOOGLE_GEMINI_BASE_URL~ (with ~GEMINI_API_KEY~ selecting the
+   gemini-api-key auth flow — no Code Assist / OAuth handshake). This includes a
+   general improvement: gemini-cli 0.40.1 fires an internal ~ModelRouterService~
+   *structured-output* classifier (~generateContent~ with
+   ~responseMimeType: application/json~ + ~responseJsonSchema~) before the main
+   turn; the proxy now detects any Gemini structured-output probe and answers it
+   with a synthesized schema-conforming JSON *without advancing scenario playback*
+   (mirrors the OpenAI session-title short-circuit), so the probe cannot derail the
+   canonical timeline.
+
+   BLOCKER (why the native cell stays ~#[ignore]~d and this milestone is not yet
+   complete): the NATIVE (non-ACP) SSH-Remote-Sessions routing path cannot deliver
+   ONLY gemini's declared tool command to the remote. On the native path
+   ~ah agent start~ execs the agent with ~AH_CMDTRACE_PASSTHROUGH~ armed and does
+   not (and has no protocol to) pre-seed a per-command allowlist, so the shim
+   routes EVERY self-exec'd command to the remote command-exec service. Traced
+   empirically, gemini self-execs a CHAIN before its tool command —
+   ~bin/gemini~ → ~node gemini.js~ → a Node self-RELAUNCH
+   (~node --max-old-space-size=… gemini.js~, its real runtime) — plus ~10
+   local-only helper probes (~git rev-parse~, ~lspci~, ~dmidecode~, ~nvidia-smi~,
+   ~clinfo~, ~xdpyinfo~, ~xrandr~, ~grep~, ~awk~). Route-everything sends the Node
+   relaunch (gemini's brain) to the remote under a bare login env (no
+   ~GOOGLE_GEMINI_BASE_URL~/~GEMINI_API_KEY~, no ~localhost~ proxy) → it never
+   initializes and hangs. A launch-only skip-guard (~AH_CMDTRACE_SKIP_REWRITE~,
+   as armed for the ACP wrapper) does NOT help: the very next exec (the Node
+   relaunch) still routes. gemini needs a per-command allowlist populated at
+   RUNTIME with its declared tool command — exactly what the ACP client does from
+   ~session/update~ (~agent_uses_command_allowlist~), and what the native TUI path
+   has no mechanism to do (it never declares commands before exec'ing them).
+   Contrast qwen (VERIFIED GREEN on the native path): it sets
+   ~QWEN_CODE_NO_RELAUNCH=true~ (no runtime relaunch) and its probes are benign,
+   remote-safe reads, so route-everything works. A test-only pre-seeded allowlist
+   was rejected in review as a crutch (production ~ah ssh --agent gemini~ cannot
+   know the command ahead of time), so the native gemini cell remains ~#[ignore]~d
+   with this precise blocker.
 
 *** Deliverables
-    - [ ] Scripted proxy serves the Gemini ~generateContent~ (and any Code Assist
-      handshake) request/response shape for the canonical scenario.
+    - [X] Scripted proxy serves the Gemini ~generateContent~ /
+      ~:streamGenerateContent~ (+ its structured-output router/classifier probes)
+      request/response shape for the canonical scenario. (Done + kept.)
+    - [ ] A native-path mechanism to populate ~AH_CMDTRACE_ALLOWLIST_FILE~ at
+      runtime with the agent's declared tool command (e.g. a session-watcher on the
+      command-trace socket), so ONLY that command routes remote while gemini's Node
+      relaunch + helper probes stay local. Blocked: no such mechanism today.
     - [ ] Un-ignore ~remote_agent_matrix_gemini_native_tui_lands_on_real_remote_fs~;
       it lands the marker + nonce on the real remote FS, no local leak.
 
