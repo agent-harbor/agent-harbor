@@ -1043,13 +1043,22 @@ impl FsSnapshotProvider for AgentFsProvider {
                             daemon_socket = %daemon_socket.display(),
                             "Querying ah-fs-snapshots-daemon for interpose status"
                         );
-                        // Query the daemon for the interpose status to get the agentfs socket
+                        // Query the daemon for the interpose status to get the agentfs socket.
+                        // Only reuse a running session when the supervised daemon is already
+                        // mounted on this repo. Otherwise ask the supervisor to mount `repo`
+                        // below; connecting to a socket for a different lower dir makes the
+                        // sandbox see the previous consumer's workspace.
                         {
                             let client = ah_fs_snapshots_daemon::client::DaemonClient::with_socket_path(&daemon_socket);
                             if let Ok(status) = client.status_agentfs_interpose() {
-                                let socket_path = String::from_utf8_lossy(&status.socket_path);
-                                let socket = PathBuf::from(socket_path.as_ref());
-                                if socket.exists() {
+                                let status_repo =
+                                    PathBuf::from(String::from_utf8_lossy(&status.repo_root).into_owned());
+                                let same_repo = status_repo.canonicalize().ok()
+                                    == repo.canonicalize().ok();
+                                if same_repo {
+                                    let socket_path = String::from_utf8_lossy(&status.socket_path);
+                                    let socket = PathBuf::from(socket_path.as_ref());
+                                    if socket.exists() {
                                     tracing::info!(
                                         socket = %socket.display(),
                                         "Connecting to existing AgentFS daemon via daemon interpose status"
@@ -1067,10 +1076,17 @@ impl FsSnapshotProvider for AgentFsProvider {
                                             );
                                         }
                                     }
-                                } else {
+                                    } else {
                                     tracing::debug!(
                                         socket = %socket.display(),
                                         "Interpose socket from daemon status does not exist"
+                                    );
+                                    }
+                                } else if !status.repo_root.is_empty() {
+                                    tracing::info!(
+                                        daemon_repo = %status_repo.display(),
+                                        requested_repo = %repo.display(),
+                                        "Supervised AgentFS interpose daemon is mounted for a different repo; requesting replacement"
                                     );
                                 }
                             } else {

@@ -6475,11 +6475,14 @@ impl FsCore {
                                 };
 
                                 match copy_result {
-                                    Ok(()) => {
+                                    Ok(()) | Err(FsError::AlreadyExists) => {
                                         // Register the copied-up file in the VFS node tree so
                                         // subsequent resolve_path() calls find it in the upper
                                         // layer rather than re-copying from lower (which would
                                         // overwrite any writes made through the returned fd).
+                                        // `AlreadyExists` is also success here: concurrent readers
+                                        // can race to copy up the same lower file, and the loser
+                                        // should open the upper file the winner materialized.
                                         if let Err(e) = self.register_fd_copyup_node(
                                             &pid_struct,
                                             path,

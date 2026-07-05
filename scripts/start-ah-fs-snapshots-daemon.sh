@@ -108,17 +108,15 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
 # ── FUSE availability gate (macOS) ──────────────────────────────────────────
-# On macOS the daemon dev-workflow requires the FUSE host (built with
+# On macOS the mounted FUSE dev-workflow requires the FUSE host (built with
 # --features fuse and mounted via macFUSE). Without macFUSE installed, the
 # `cargo build … agentfs-fuse-host --features fuse` step fails to link (no
-# fuse.pc) and any mount would fail at runtime. Skip gracefully so
-# `just clean-restart-ah-fs-snapshots-daemon` (and friends) become a clean
-# no-op instead of a hard failure. AH_TEST_FUSE_UNAVAILABLE is normally cached
-# by the dev shell; source the detector so the script also works when invoked
-# from a non-dev-shell context. Linux is left untouched: the daemon still
-# serves ZFS/Btrfs providers there even when the FUSE mount preflight fails.
+# fuse.pc) and any mount would fail at runtime. Skip gracefully for mount
+# mode so `just clean-restart-ah-fs-snapshots-daemon` (and friends) become a
+# clean no-op instead of a hard failure. `--skip-mount` still starts the
+# daemon for non-FUSE transports such as AgentFS interpose.
 source "$SCRIPT_DIR/lib/detect-fuse.sh"
-if [ "$OS_NAME" = "Darwin" ] && [ -n "${AH_TEST_FUSE_UNAVAILABLE:-}" ]; then
+if [ "$OS_NAME" = "Darwin" ] && [ "$DO_MOUNT" = "1" ] && [ -n "${AH_TEST_FUSE_UNAVAILABLE:-}" ]; then
   echo "Skipping AgentFS snapshots daemon start: ${AH_TEST_FUSE_UNAVAILABLE}"
   echo "(macOS FUSE dev workflow requires macFUSE; nothing to do.)"
   exit 0
@@ -153,8 +151,13 @@ HOST_BIN="${AGENTFS_FUSE_HOST_BIN:-$REPO_ROOT/target/$BUILD_MODE/agentfs-fuse-ho
 INTERPOSE_DAEMON_BIN="${AGENTFS_INTERPOSE_DAEMON_BIN:-$REPO_ROOT/target/$BUILD_MODE/agentfs-daemon}"
 RUNTIME_INTERPOSE_DIR="${AGENTFS_INTERPOSE_RUNTIME_DIR:-$RUNTIME_BASE/agentfs-interpose}"
 
+NEED_SUDO=1
+if [ "$OS_NAME" = "Darwin" ] && [ "$DO_MOUNT" = "0" ]; then
+  NEED_SUDO=0
+fi
+
 # ── Sudo ─────────────────────────────────────────────────────────────────────
-if ! sudo -n true >/dev/null 2>&1; then
+if [ "$NEED_SUDO" = "1" ] && ! sudo -n true >/dev/null 2>&1; then
   echo "sudo authentication required to start the AgentFS snapshots daemon..."
   if ! sudo -v; then
     echo "sudo auth failed; cannot start daemon"
@@ -191,7 +194,9 @@ if [ "$DO_BUILD" = "1" ]; then
   fi
   "${CARGO_PREFIX[@]}" cargo build "${CARGO_FLAGS[@]}" --package ah-fs-snapshots-daemon --bins
   "${CARGO_PREFIX[@]}" cargo build "${CARGO_FLAGS[@]}" --package agentfs-daemon
-  "${CARGO_PREFIX[@]}" cargo build "${CARGO_FLAGS[@]}" --package agentfs-fuse-host --features fuse
+  if [ "$DO_MOUNT" = "1" ]; then
+    "${CARGO_PREFIX[@]}" cargo build "${CARGO_FLAGS[@]}" --package agentfs-fuse-host --features fuse
+  fi
 fi
 
 if [ ! -x "$DAEMON_BIN" ]; then
@@ -226,8 +231,13 @@ mkdir -p "$LOG_DIR"
 
 # Clear previous daemon/interpose logs (they may be root-owned).
 echo "Clearing previous AgentFS daemon logs in $LOG_DIR ..."
-sudo rm -f "$LOG_DIR"/*.log 2>/dev/null || true
-sudo rm -f "$FUSE_RUNTIME_DIR/agentfs-fuse-host.log" 2>/dev/null || true
+if [ "$NEED_SUDO" = "1" ]; then
+  sudo rm -f "$LOG_DIR"/*.log 2>/dev/null || true
+  sudo rm -f "$FUSE_RUNTIME_DIR/agentfs-fuse-host.log" 2>/dev/null || true
+else
+  rm -f "$LOG_DIR"/*.log 2>/dev/null || true
+  rm -f "$FUSE_RUNTIME_DIR/agentfs-fuse-host.log" 2>/dev/null || true
+fi
 
 # Ensure socket directory exists and is private
 SOCKET_DIR="$(dirname "$SOCKET_PATH")"
@@ -246,11 +256,19 @@ fi
 # Clean up stale socket if it exists
 if [ -e "$SOCKET_PATH" ]; then
   echo "Warning: found stale socket, removing..."
-  sudo rm -f "$SOCKET_PATH"
+  if [ "$NEED_SUDO" = "1" ]; then
+    sudo rm -f "$SOCKET_PATH"
+  else
+    rm -f "$SOCKET_PATH"
+  fi
 fi
 
 # ── Start daemon ─────────────────────────────────────────────────────────────
-echo "Launching AH filesystem snapshots daemon ($BUILD_MODE) with sudo..."
+if [ "$NEED_SUDO" = "1" ]; then
+  echo "Launching AH filesystem snapshots daemon ($BUILD_MODE) with sudo..."
+else
+  echo "Launching AH filesystem snapshots daemon ($BUILD_MODE) without sudo (--skip-mount on macOS)..."
+fi
 echo "Socket: $SOCKET_PATH"
 echo "FUSE runtime: $FUSE_RUNTIME_DIR"
 echo "Log dir: $LOG_DIR"
@@ -325,19 +343,34 @@ else
   # Fallback for systems without systemd-run.
   if [ "$OS_NAME" = "Darwin" ]; then
     # macOS does not provide prlimit/choom or systemd; launch the daemon directly.
-    sudo -b \
+    if [ "$NEED_SUDO" = "1" ]; then
+      sudo -b \
+        env \
+        PATH="$DAEMON_PATH" \
+        RUST_LOG="${AH_DAEMON_RUST_LOG:-info}" \
+        AGENTFS_FUSE_HOST_BIN="$HOST_BIN" \
+        AGENTFS_INTERPOSE_DAEMON_BIN="$INTERPOSE_DAEMON_BIN" \
+        AGENTFS_INTERPOSE_RUNTIME_DIR="$RUNTIME_INTERPOSE_DIR" \
+        AGENTFS_FUSE_RUNTIME_DIR="$FUSE_RUNTIME_DIR" \
+        AGENTFS_FUSE_PROFILE_OPS_FILE="${AGENTFS_FUSE_PROFILE_OPS_FILE:-}" \
+        "$DAEMON_BIN" --socket-path "$SOCKET_PATH" --log-level "${AH_DAEMON_LOG_LEVEL:-info}" --log-dir "$LOG_DIR" \
+        "${ALLOWED_ZFS_ARGS[@]}" \
+        --allowed-btrfs-path "$CACHE_DIR/btrfs_mount" \
+        >/dev/null 2>&1
+    else
       env \
-      PATH="$DAEMON_PATH" \
-      RUST_LOG="${AH_DAEMON_RUST_LOG:-info}" \
-      AGENTFS_FUSE_HOST_BIN="$HOST_BIN" \
-      AGENTFS_INTERPOSE_DAEMON_BIN="$INTERPOSE_DAEMON_BIN" \
-      AGENTFS_INTERPOSE_RUNTIME_DIR="$RUNTIME_INTERPOSE_DIR" \
-      AGENTFS_FUSE_RUNTIME_DIR="$FUSE_RUNTIME_DIR" \
-      AGENTFS_FUSE_PROFILE_OPS_FILE="${AGENTFS_FUSE_PROFILE_OPS_FILE:-}" \
-      "$DAEMON_BIN" --socket-path "$SOCKET_PATH" --log-level "${AH_DAEMON_LOG_LEVEL:-info}" --log-dir "$LOG_DIR" \
-      "${ALLOWED_ZFS_ARGS[@]}" \
-      --allowed-btrfs-path "$CACHE_DIR/btrfs_mount" \
-      >/dev/null 2>&1
+        PATH="$DAEMON_PATH" \
+        RUST_LOG="${AH_DAEMON_RUST_LOG:-info}" \
+        AGENTFS_FUSE_HOST_BIN="$HOST_BIN" \
+        AGENTFS_INTERPOSE_DAEMON_BIN="$INTERPOSE_DAEMON_BIN" \
+        AGENTFS_INTERPOSE_RUNTIME_DIR="$RUNTIME_INTERPOSE_DIR" \
+        AGENTFS_FUSE_RUNTIME_DIR="$FUSE_RUNTIME_DIR" \
+        AGENTFS_FUSE_PROFILE_OPS_FILE="${AGENTFS_FUSE_PROFILE_OPS_FILE:-}" \
+        "$DAEMON_BIN" --socket-path "$SOCKET_PATH" --log-level "${AH_DAEMON_LOG_LEVEL:-info}" --log-dir "$LOG_DIR" \
+        "${ALLOWED_ZFS_ARGS[@]}" \
+        --allowed-btrfs-path "$CACHE_DIR/btrfs_mount" \
+        >/dev/null 2>&1 &
+    fi
   else
     # Linux: apply prlimit + choom when available, then run detached under sudo.
     sudo -b \

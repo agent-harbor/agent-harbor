@@ -1289,6 +1289,69 @@ fn test_fd_open_write_copyup_from_lower() {
     );
 }
 
+/// Regression for concurrent AgentFS interpose readers. One reader can
+/// materialize the upper file while another is still in fd_open's lower-file
+/// copy-up branch; the second open must treat the existing upper as success.
+#[test]
+fn test_fd_open_readonly_tolerates_existing_upper_copyup() {
+    let temp_dir = tempfile::TempDir::new().unwrap();
+    let lower_dir = temp_dir.path().join("lower");
+    let backstore_dir = temp_dir.path().join("backstore");
+    std::fs::create_dir_all(&lower_dir).unwrap();
+    std::fs::create_dir_all(&backstore_dir).unwrap();
+
+    let lower_file = lower_dir.join("source.c");
+    let upper_file = backstore_dir.join("source.c");
+    std::fs::write(&lower_file, b"int main(void) { return 0; }\n").unwrap();
+    std::fs::write(&upper_file, b"int main(void) { return 0; }\n").unwrap();
+
+    let config = FsConfig {
+        case_sensitivity: CaseSensitivity::Sensitive,
+        memory: MemoryPolicy {
+            max_bytes_in_memory: Some(1024 * 1024),
+            spill_directory: None,
+        },
+        limits: FsLimits {
+            max_open_handles: 1000,
+            max_branches: 100,
+            max_snapshots: 1000,
+        },
+        cache: CachePolicy::default(),
+        enable_xattrs: true,
+        enable_ads: false,
+        track_events: false,
+        security: crate::config::SecurityPolicy::default(),
+        backstore: BackstoreMode::HostFs {
+            root: backstore_dir,
+            prefer_native_snapshots: false,
+        },
+        overlay: OverlayConfig {
+            enabled: true,
+            lower_root: Some(lower_dir.clone()),
+            copyup_mode: crate::config::CopyUpMode::Lazy,
+            visible_subdir: None,
+            ..Default::default()
+        },
+        interpose: InterposeConfig {
+            enabled: true,
+            max_copy_bytes: 64 * 1024 * 1024,
+            require_reflink: false,
+            allow_windows_reparse: false,
+            safety_net_subst: true,
+        },
+    };
+
+    let core = FsCore::new(config).unwrap();
+    let fd = core
+        .fd_open(4242, &lower_file, libc::O_RDONLY as u32, 0)
+        .expect("fd_open must open an upper file created by a concurrent copy-up");
+    let mut buf = [0u8; 32];
+    let n = unsafe { libc::read(fd as libc::c_int, buf.as_mut_ptr().cast(), buf.len()) };
+    unsafe { libc::close(fd as libc::c_int) };
+    assert!(n > 0, "fd_open returned an unreadable fd");
+    assert_eq!(&buf[..n as usize], b"int main(void) { return 0; }\n");
+}
+
 /// Test fd_open follows relative symlink targets with parent traversal using normalized paths.
 #[test]
 fn test_fd_open_relative_symlink_parent_traversal_uses_passthrough_when_outside_workspace() {

@@ -1102,6 +1102,22 @@ impl SandboxRunArgs {
             use ah_macos_launcher::launch_in_sandbox;
 
             let exec_dir = prepared_workspace.exec_path.clone();
+            let is_agentfs_interpose = provider_kind == SnapshotProviderKind::AgentFs
+                && matches!(
+                    fs_snapshots,
+                    FsSnapshotsType::AgentfsInterpose | FsSnapshotsType::Agentfs
+                );
+            let process_workdir = if is_agentfs_interpose {
+                workspace_path.clone()
+            } else {
+                exec_dir.clone()
+            };
+            env_vars.retain(|(k, _)| k != "PWD");
+            env_vars.push((
+                "PWD".to_string(),
+                process_workdir.to_string_lossy().into_owned(),
+            ));
+            std::env::set_var("PWD", &process_workdir);
             let mut launcher_mounts = mount_rw.to_vec();
             let tools_dir = discover_sandbox_tools_dir();
             let original_path = std::env::var("PATH").unwrap_or_default();
@@ -1123,11 +1139,12 @@ impl SandboxRunArgs {
                 tracing::info!("Using macOS sandbox Approach 2 (Seatbelt without chroot)");
             }
 
-            // Prefer running commands from the prepared workspace. The
-            // AgentFS daemon treats that prepared path as the writable
-            // workspace root, so local approach-2 launches must build the
-            // Seatbelt profile around the same path used as the child cwd.
-            let mut chroot_workdir: Option<PathBuf> = Some(exec_dir.clone());
+            // Prefer running commands from the prepared workspace. AgentFS
+            // interpose is the exception: `exec_dir` is the HostFs upper-layer
+            // backstore, while lower files are visible through the shim at the
+            // original workspace path. Tools that call getcwd(3), such as make,
+            // must therefore start in the logical workspace path.
+            let mut chroot_workdir: Option<PathBuf> = Some(process_workdir.clone());
             // The daemon (running as root) can chroot even when the CLI is
             // unprivileged. Track a daemon chroot separately from the local
             // launcher so fallback execution can still succeed without chroot.
@@ -1135,6 +1152,27 @@ impl SandboxRunArgs {
             let mut daemon_chroot_root: Option<PathBuf> = None;
             let mut launcher_chroot_root: Option<PathBuf> = None;
             let mut extra_rw: Vec<PathBuf> = Vec::new();
+            if is_agentfs_interpose {
+                extra_rw.push(exec_dir.clone());
+                let sandbox_tmp_physical = exec_dir.join(".ah-tmp");
+                let sandbox_tmp_logical = process_workdir.join(".ah-tmp");
+                if let Err(err) = std::fs::create_dir_all(&sandbox_tmp_physical) {
+                    tracing::warn!(
+                        path = %sandbox_tmp_physical.display(),
+                        error = %err,
+                        "failed to create AgentFS interpose sandbox temp directory"
+                    );
+                } else {
+                    let sandbox_tmp_value = sandbox_tmp_logical.to_string_lossy().into_owned();
+                    for key in ["TMPDIR", "TEMP", "TMP"] {
+                        env_vars.retain(|(k, _)| k != key);
+                        env_vars.push((key.to_string(), sandbox_tmp_value.clone()));
+                        std::env::set_var(key, &sandbox_tmp_value);
+                    }
+                    extra_rw.push(sandbox_tmp_physical);
+                    extra_rw.push(sandbox_tmp_logical);
+                }
+            }
             let mut unix_socket_allow: Vec<PathBuf> = Vec::new();
             let socket_parent = std::env::var("AGENTFS_INTERPOSE_SOCKET")
                 .ok()
@@ -1167,7 +1205,7 @@ impl SandboxRunArgs {
                         // LaunchDaemon; their TMPDIR values differ on macOS.
                         .unwrap_or_else(|_| default_macos_chroot_staging_dir());
 
-                    let mut candidate_root = exec_dir.clone();
+                    let mut candidate_root = process_workdir.clone();
                     if let Some(parent) = socket_parent.as_ref() {
                         candidate_root = common_prefix_path(&candidate_root, parent);
                     }
@@ -1199,10 +1237,10 @@ impl SandboxRunArgs {
                             let _ = symlink("../bin", &branch_usr_bin);
                         }
 
-                        // 2) mirror the absolute path of exec_dir inside the chroot so absolute host paths resolve.
-                        if let Ok(abs_exec) = exec_dir.canonicalize() {
-                            if let Err(err) = mirror_absolute_path(&staging_root, &abs_exec) {
-                                tracing::warn!(error = %err, "Failed to mirror absolute exec path inside chroot");
+                        // 2) mirror the absolute working path inside the chroot so absolute host paths resolve.
+                        if let Ok(abs_workdir) = process_workdir.canonicalize() {
+                            if let Err(err) = mirror_absolute_path(&staging_root, &abs_workdir) {
+                                tracing::warn!(error = %err, "Failed to mirror absolute workdir path inside chroot");
                             }
                         }
 
@@ -1251,8 +1289,8 @@ impl SandboxRunArgs {
                             let _ = symlink("private/var", &branch_var);
                         }
 
-                        // Use staging_root as chroot, with workdir pointing to exec_dir's mirrored location
-                        chroot_workdir = exec_dir
+                        // Use staging_root as chroot, with workdir pointing to the mirrored workdir location.
+                        chroot_workdir = process_workdir
                             .canonicalize()
                             .ok()
                             .map(|abs| Path::new("/").join(abs.strip_prefix("/").unwrap_or(&abs)));
@@ -1430,7 +1468,7 @@ impl SandboxRunArgs {
             );
 
             tracing::info!(
-                workspace_path = %exec_dir.display(),
+                workspace_path = %process_workdir.display(),
                 command = ?command,
                 allow_network = allow_network,
                 "Running command inside macOS sandbox workspace"
@@ -1460,9 +1498,9 @@ impl SandboxRunArgs {
             }
 
             let launcher_workdir = if use_approach_2 {
-                Some(exec_dir.as_path())
+                Some(process_workdir.as_path())
             } else {
-                chroot_workdir.as_deref().or(Some(exec_dir.as_path()))
+                chroot_workdir.as_deref().or(Some(process_workdir.as_path()))
             };
             let launcher_config = configure_macos_launcher(
                 command,
@@ -1535,7 +1573,8 @@ impl SandboxRunArgs {
             let mut fallback_launcher_config = launcher_config.clone();
             if launcher_chroot_root.is_none() {
                 fallback_launcher_config.root = None;
-                fallback_launcher_config.workdir = Some(exec_dir.to_string_lossy().into_owned());
+                fallback_launcher_config.workdir =
+                    Some(process_workdir.to_string_lossy().into_owned());
             }
 
             // Approach 2 (Seatbelt without chroot): Use local launcher directly.
@@ -3039,18 +3078,28 @@ pub fn configure_macos_launcher(
             wd_string,
             wd
         );
-        config = config.workdir(wd_string.clone()).allow_write(wd_string.clone());
+        config = config
+            .workdir(wd_string.clone())
+            .allow_write(wd_string.clone())
+            .allow_exec(wd_string.clone());
         // Also allow the original path in case the agent uses it directly
         let original_wd_string = wd.to_string_lossy().to_string();
         if original_wd_string != wd_string {
-            config = config.allow_write(original_wd_string);
+            config = config.allow_write(original_wd_string.clone()).allow_exec(original_wd_string);
         }
     }
 
     // Add explicit read/write allowances for runtime/socket paths needed by the shim
     for p in extra_allow_rw {
         if let Some(p_str) = p.to_str() {
-            config = config.allow_read(p_str).allow_write(p_str);
+            config = config.allow_read(p_str).allow_write(p_str).allow_exec(p_str);
+        }
+        if let Ok(canonical) = p.canonicalize() {
+            if canonical != *p {
+                if let Some(p_str) = canonical.to_str() {
+                    config = config.allow_read(p_str).allow_write(p_str).allow_exec(p_str);
+                }
+            }
         }
     }
 
@@ -3158,7 +3207,7 @@ pub fn configure_macos_launcher(
     // Add extra writable mounts
     for path in mount_rw {
         if let Some(path_str) = path.to_str() {
-            config = config.allow_write(path_str);
+            config = config.allow_write(path_str).allow_exec(path_str);
         }
     }
 

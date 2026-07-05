@@ -39,9 +39,9 @@ use agentfs_proto::messages::{
 
 #[cfg(target_os = "macos")]
 use agentfs_proto::messages::{
-    ChflagsRequest, ClonefileRequest, CopyfileRequest, FchflagsRequest, FclonefileatRequest,
-    FcopyfileRequest, FsEventBroadcastRequest, GetattrlistRequest, GetattrlistbulkRequest,
-    LchflagsRequest, SetattrlistRequest, SynthesizedKevent, WatchRegisterFSEventsRequest,
+    ChflagsRequest, FchflagsRequest, FsEventBroadcastRequest, GetattrlistRequest,
+    GetattrlistbulkRequest, LchflagsRequest, SetattrlistRequest, SynthesizedKevent,
+    WatchRegisterFSEventsRequest,
 };
 
 use agentfs_proto::messages::{FsRequest, FsResponse};
@@ -693,8 +693,18 @@ struct DirfdMapping {
 
 impl DirfdMapping {
     fn new() -> Self {
+        // Do not call `std::env::current_dir()` here. On macOS it can call
+        // back into `lstat` while the dirfd mapping mutex is held, re-entering
+        // this shim and deadlocking during ordinary cleanup paths such as
+        // `close(2)` at process exit. The launcher sets PWD to the sandbox
+        // working directory; fall back to "/" if a caller supplied a relative
+        // or missing value.
+        let cwd = std::env::var_os("PWD")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .unwrap_or_else(|| PathBuf::from("/"));
         Self {
-            cwd: std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/")),
+            cwd,
             fd_paths: HashMap::new(),
         }
     }
@@ -3388,13 +3398,23 @@ mod interpose {
         match send_fd_open_request(&resolved_cpath, flags, mode) {
             Ok(fd) => {
                 if (flags & libc::O_DIRECTORY) != 0 {
-                    with_dirfd_mapping(|mapping| {
-                        mapping.set_path(fd, resolved_path.clone());
+                    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+                    let is_dir = unsafe { libc::fstat(fd, &mut st) } == 0
+                        && (st.st_mode & libc::S_IFMT) == libc::S_IFDIR;
+                    if is_dir {
+                        with_dirfd_mapping(|mapping| {
+                            mapping.set_path(fd, resolved_path.clone());
+                            log_message(&format!(
+                                "tracked directory fd {} -> {:?}",
+                                fd, resolved_path
+                            ));
+                        });
+                    } else {
                         log_message(&format!(
-                            "tracked directory fd {} -> {:?}",
-                            fd, resolved_path
+                            "not tracking fd {} as a directory: returned fd is not a directory",
+                            fd
                         ));
-                    });
+                    }
                 }
                 log_message(&format!("fd_open succeeded, returning fd {}", fd));
                 fd as c_int
@@ -3561,6 +3581,243 @@ mod interpose {
                     stackable_hooks::call_next!(path, flags, mode as c_int)
                 })
             }
+        }
+    }
+
+    fn backstore_exec_path(path: &CStr) -> Option<CString> {
+        let raw = path.to_string_lossy();
+        let requested = Path::new(raw.as_ref());
+        let absolute = if requested.is_absolute() {
+            PathBuf::from(requested)
+        } else {
+            with_dirfd_mapping(|mapping| mapping.cwd.clone()).join(requested)
+        };
+
+        let workspace_root = PathBuf::from(std::env::var("AGENTFS_INTERPOSE_WORKSPACE_ROOT").ok()?);
+        let backstore_root = PathBuf::from(std::env::var("AGENTFS_INTERPOSE_BACKSTORE_ROOT").ok()?);
+        let rel = absolute.strip_prefix(&workspace_root).ok()?;
+        let candidate = backstore_root.join(rel);
+        CString::new(candidate.to_string_lossy().as_bytes()).ok()
+    }
+
+    fn stage_backstore_exec(candidate: &CStr) -> Option<CString> {
+        let candidate_path = Path::new(candidate.to_str().ok()?);
+        let file_name = candidate_path.file_name()?.to_string_lossy();
+        let staged_path = candidate_path.with_file_name(format!(
+            ".ah-exec-{}-{}",
+            unsafe { libc::getpid() },
+            file_name
+        ));
+        let staged = CString::new(staged_path.to_string_lossy().as_bytes()).ok()?;
+
+        let src_fd = stackable_hooks::call_real!(open, candidate.as_ptr(), libc::O_RDONLY, 0);
+        if src_fd < 0 {
+            return None;
+        }
+
+        let dst_fd = stackable_hooks::call_real!(
+            open,
+            staged.as_ptr(),
+            libc::O_CREAT | libc::O_TRUNC | libc::O_WRONLY,
+            0o700
+        );
+        if dst_fd < 0 {
+            let _ = stackable_hooks::call_real!(close, src_fd);
+            return None;
+        }
+
+        let mut buf = [0u8; 64 * 1024];
+        loop {
+            let n = stackable_hooks::call_real!(read, src_fd, buf.as_mut_ptr().cast(), buf.len());
+            if n < 0 {
+                let _ = stackable_hooks::call_real!(close, src_fd);
+                let _ = stackable_hooks::call_real!(close, dst_fd);
+                return None;
+            }
+            if n == 0 {
+                break;
+            }
+
+            let mut written = 0isize;
+            while written < n {
+                let rc = stackable_hooks::call_real!(
+                    write,
+                    dst_fd,
+                    buf[written as usize..].as_ptr().cast(),
+                    (n - written) as usize
+                );
+                if rc <= 0 {
+                    let _ = stackable_hooks::call_real!(close, src_fd);
+                    let _ = stackable_hooks::call_real!(close, dst_fd);
+                    return None;
+                }
+                written += rc;
+            }
+        }
+
+        let _ = stackable_hooks::call_real!(close, src_fd);
+        if stackable_hooks::call_real!(close, dst_fd) != 0 {
+            return None;
+        }
+
+        Some(staged)
+    }
+
+    stackable_hooks::hook! {
+        unsafe fn execve(path: *const c_char, argv: *const *mut c_char, envp: *const *mut c_char) -> c_int => my_execve {
+            if path.is_null() {
+                unsafe { set_errno(libc::EINVAL) };
+                return -1;
+            }
+
+            let c_path = unsafe { CStr::from_ptr(path) };
+            if let Some(candidate) = backstore_exec_path(c_path) {
+                log_message(&format!(
+                    "interposing execve({}) via backstore {}",
+                    c_path.to_string_lossy(),
+                    candidate.to_string_lossy()
+                ));
+                let exec_path = stage_backstore_exec(&candidate).unwrap_or(candidate);
+                let rc = stackable_hooks::call_next!(exec_path.as_ptr(), argv, envp);
+                if unsafe { get_errno() } != libc::ENOENT {
+                    return rc;
+                }
+            }
+
+            stackable_hooks::call_next!(path, argv, envp)
+        }
+    }
+
+    stackable_hooks::hook! {
+        unsafe fn execv(path: *const c_char, argv: *const *mut c_char) -> c_int => my_execv {
+            if path.is_null() {
+                unsafe { set_errno(libc::EINVAL) };
+                return -1;
+            }
+
+            let c_path = unsafe { CStr::from_ptr(path) };
+            if let Some(candidate) = backstore_exec_path(c_path) {
+                log_message(&format!(
+                    "interposing execv({}) via backstore {}",
+                    c_path.to_string_lossy(),
+                    candidate.to_string_lossy()
+                ));
+                let exec_path = stage_backstore_exec(&candidate).unwrap_or(candidate);
+                let rc = stackable_hooks::call_next!(exec_path.as_ptr(), argv);
+                if unsafe { get_errno() } != libc::ENOENT {
+                    return rc;
+                }
+            }
+
+            stackable_hooks::call_next!(path, argv)
+        }
+    }
+
+    stackable_hooks::hook! {
+        unsafe fn posix_spawn(pid: *mut libc::pid_t, path: *const c_char, file_actions: *const libc::posix_spawn_file_actions_t, attrp: *const libc::posix_spawnattr_t, argv: *const *mut c_char, envp: *const *mut c_char) -> c_int => my_posix_spawn {
+            if path.is_null() {
+                return libc::EINVAL;
+            }
+
+            let c_path = unsafe { CStr::from_ptr(path) };
+            if let Some(candidate) = backstore_exec_path(c_path) {
+                log_message(&format!(
+                    "interposing posix_spawn({}) via backstore {}",
+                    c_path.to_string_lossy(),
+                    candidate.to_string_lossy()
+                ));
+                let exec_path = stage_backstore_exec(&candidate).unwrap_or(candidate);
+                let rc = stackable_hooks::call_next!(pid, exec_path.as_ptr(), file_actions, attrp, argv, envp);
+                if rc != libc::ENOENT {
+                    return rc;
+                }
+            }
+
+            stackable_hooks::call_next!(pid, path, file_actions, attrp, argv, envp)
+        }
+    }
+
+    fn mkstemp_suffix(mut seed: u64) -> [u8; 6] {
+        const ALPHABET: &[u8; 62] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+        let mut suffix = [b'A'; 6];
+        for byte in &mut suffix {
+            *byte = ALPHABET[(seed % ALPHABET.len() as u64) as usize];
+            seed /= ALPHABET.len() as u64;
+        }
+        suffix
+    }
+
+    /// Interposed `mkstemp`.
+    ///
+    /// macOS archive tools create temporary output files with `mkstemp` and
+    /// then update those paths through intercepted calls such as `utimensat`.
+    /// If `mkstemp` falls through to libc, the daemon never sees the temp
+    /// path and later path-based operations fail with ENOENT.
+    stackable_hooks::hook! {
+        unsafe fn mkstemp(template: *mut c_char) -> c_int => my_mkstemp {
+            if template.is_null() {
+                unsafe { set_errno(libc::EINVAL) };
+                return -1;
+            }
+
+            if !is_socket_configured() {
+                return stackable_hooks::call_next!(template);
+            }
+
+            let c_template = unsafe { CStr::from_ptr(template as *const c_char) };
+            let template_bytes = c_template.to_bytes();
+            if template_bytes.len() < 6 || &template_bytes[template_bytes.len() - 6..] != b"XXXXXX" {
+                unsafe { set_errno(libc::EINVAL) };
+                return -1;
+            }
+
+            let suffix_start = template_bytes.len() - 6;
+            let template_len = template_bytes.len();
+            let seed_base = {
+                use std::time::{SystemTime, UNIX_EPOCH};
+                let nanos = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_nanos() as u64;
+                nanos ^ ((unsafe { libc::getpid() } as u64) << 32)
+            };
+
+            for attempt in 0..256u64 {
+                let suffix = mkstemp_suffix(seed_base.wrapping_add(attempt));
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        suffix.as_ptr() as *const c_char,
+                        template.add(suffix_start),
+                        suffix.len(),
+                    );
+                    *template.add(template_len) = 0;
+                }
+
+                log_message(&format!(
+                    "interposing mkstemp({})",
+                    unsafe { CStr::from_ptr(template as *const c_char) }.to_string_lossy()
+                ));
+
+                let fd = unsafe {
+                    do_open_via_daemon(
+                        template as *const c_char,
+                        libc::O_CREAT | libc::O_EXCL | libc::O_RDWR,
+                        0o600,
+                        || stackable_hooks::call_next!(template),
+                    )
+                };
+                if fd >= 0 {
+                    return fd;
+                }
+
+                if unsafe { get_errno() } != libc::EEXIST {
+                    return -1;
+                }
+            }
+
+            unsafe { set_errno(libc::EEXIST) };
+            -1
         }
     }
 
@@ -4470,26 +4727,6 @@ mod interpose {
                     match send_dir_open_request(&c_path) {
                         Ok(fscore_handle) => {
                             log_message(&format!("fdopendir({}) got FsCore directory handle {}", fd, fscore_handle));
-                            #[cfg(target_os = "macos")]
-                            {
-                                // Darwin's libc commonly dispatches directory iteration through
-                                // private `$INODE64` symbols. If we return our synthetic DIR*
-                                // here, those unhooked paths can dereference it as a native DIR
-                                // before our public readdir hook runs. The daemon already opened
-                                // the directory and transferred a real fd via SCM_RIGHTS, so hand
-                                // that fd to libc on macOS and forget shim ownership.
-                                let _ = send_dir_close_request(fscore_handle);
-                                with_dirfd_mapping(|mapping| {
-                                    mapping.remove_path(fd);
-                                    log_message(&format!(
-                                        "fdopendir({}) removing dirfd tracking before Darwin libc handoff",
-                                        fd
-                                    ));
-                                });
-                                FD_HANDLE_MAP.lock().unwrap().remove(&fd);
-                                return stackable_hooks::call_real!(fdopendir, fd);
-                            }
-                            #[cfg(not(target_os = "macos"))]
                             allocate_dir_handle(fscore_handle, Some(fd))
                         }
                         Err(err) => {
@@ -4752,6 +4989,17 @@ mod interpose {
                         "closedir({:?}) - not an AgentFS DIR handle, calling next hook",
                         dirp
                     ));
+                    let native_fd = stackable_hooks::call_real!(dirfd, dirp);
+                    if native_fd >= 0 {
+                        with_dirfd_mapping(|mapping| {
+                            mapping.remove_path(native_fd);
+                            log_message(&format!(
+                                "closedir({:?}) removed native dirfd {} tracking",
+                                dirp, native_fd
+                            ));
+                        });
+                        FD_HANDLE_MAP.lock().unwrap().remove(&native_fd);
+                    }
                     return stackable_hooks::call_next!(dirp);
                 }
             };
@@ -7667,7 +7915,16 @@ mod interpose {
                     // aligned with the daemon's VFS. See unlink() above
                     // for the full rationale (lockfile leftovers).
                     let saved_errno = unsafe { get_errno() };
-                    stackable_hooks::call_next!(dirfd, path, flags);
+                    let resolved_path = resolve_at_path(dirfd, c_path);
+                    if let Ok(resolved_cpath) =
+                        CString::new(resolved_path.as_os_str().as_encoded_bytes())
+                    {
+                        if (flags & libc::AT_REMOVEDIR) != 0 {
+                            stackable_hooks::call_real!(rmdir, resolved_cpath.as_ptr());
+                        } else {
+                            stackable_hooks::call_real!(unlink, resolved_cpath.as_ptr());
+                        }
+                    }
                     unsafe { set_errno(saved_errno) };
                     log_message("unlinkat succeeded");
                     0 // Success
@@ -8436,7 +8693,7 @@ mod interpose {
     /// Directory walkers such as GNU find duplicate directory fds through
     /// `fcntl(F_DUPFD*)` before issuing relative `fstatat` calls. Preserve the
     /// AgentFS dirfd mapping for those duplicates just like `dup(2)`.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     stackable_hooks::hook! {
         unsafe fn fcntl(fd: c_int, cmd: c_int, arg: libc::c_ulong) -> c_int => my_fcntl_fd_tracking {
             let result = stackable_hooks::call_next!(fd, cmd, arg);
@@ -9429,27 +9686,20 @@ mod interpose {
             log_message(&format!("interposing copyfile({}, {}, state={:p}, flags={:#x})",
                 c_from.to_string_lossy(), c_to.to_string_lossy(), state, flags));
 
-            // Serialize copyfile state (simplified - real implementation would need to handle copyfile_state_t)
-            let state_data = if !state.is_null() {
-                vec![1] // Placeholder for state data
-            } else {
-                Vec::new()
-            };
+            if !is_socket_configured() {
+                return stackable_hooks::call_next!(from, to, state, flags);
+            }
 
-            let request = CopyfileRequest {
-                src_path: c_from.to_bytes().to_vec(),
-                dst_path: c_to.to_bytes().to_vec(),
-                state: state_data,
-                flags,
-            };
-
-            match send_request(Request::Copyfile((b"1".to_vec(), request)), |response| match response {
-                Response::Copyfile(_) => Some(()),
-                _ => None,
-            }) {
-                Ok(_) => 0,
-                Err(_) => {
-                    return stackable_hooks::call_next!(from, to, state, flags);
+            match unsafe { copy_path_contents_via_daemon(c_from, c_to) } {
+                Ok(()) => {
+                    let saved_errno = unsafe { get_errno() };
+                    stackable_hooks::call_next!(from, to, state, flags);
+                    unsafe { set_errno(saved_errno) };
+                    0
+                }
+                Err(errno) => {
+                    unsafe { set_errno(errno) };
+                    -1
                 }
             }
         }
@@ -9462,27 +9712,20 @@ mod interpose {
             log_message(&format!("interposing fcopyfile({}, {}, state={:p}, flags={:#x})",
                 from_fd, to_fd, state, flags));
 
-            // Serialize copyfile state (simplified)
-            let state_data = if !state.is_null() {
-                vec![1] // Placeholder for state data
-            } else {
-                Vec::new()
-            };
+            if !is_socket_configured() {
+                return stackable_hooks::call_next!(from_fd, to_fd, state, flags);
+            }
 
-            let request = FcopyfileRequest {
-                src_fd: from_fd as u32,
-                dst_fd: to_fd as u32,
-                state: state_data,
-                flags,
-            };
-
-            match send_request(Request::Fcopyfile((b"1".to_vec(), request)), |response| match response {
-                Response::Fcopyfile(_) => Some(()),
-                _ => None,
-            }) {
-                Ok(_) => 0,
-                Err(_) => {
-                    return stackable_hooks::call_next!(from_fd, to_fd, state, flags);
+            match unsafe { copy_fd_contents_preserving_offsets(from_fd, to_fd) } {
+                Ok(()) => {
+                    let saved_errno = unsafe { get_errno() };
+                    stackable_hooks::call_next!(from_fd, to_fd, state, flags);
+                    unsafe { set_errno(saved_errno) };
+                    0
+                }
+                Err(errno) => {
+                    unsafe { set_errno(errno) };
+                    -1
                 }
             }
         }
@@ -9502,22 +9745,129 @@ mod interpose {
             log_message(&format!("interposing clonefile({}, {}, flags={})",
                 c_from.to_string_lossy(), c_to.to_string_lossy(), flags));
 
-            let request = ClonefileRequest {
-                src_path: c_from.to_bytes().to_vec(),
-                dst_path: c_to.to_bytes().to_vec(),
-                flags: flags as u32,
-            };
+            if !is_socket_configured() {
+                return stackable_hooks::call_next!(from, to, flags);
+            }
 
-            match send_request(Request::Clonefile((b"1".to_vec(), request)), |response| match response {
-                Response::Clonefile(_) => Some(()),
-                _ => None,
-            }) {
-                Ok(_) => 0,
-                Err(_) => {
-                    return stackable_hooks::call_next!(from, to, flags);
+            match unsafe { copy_path_contents_via_daemon(c_from, c_to) } {
+                Ok(()) => {
+                    let saved_errno = unsafe { get_errno() };
+                    stackable_hooks::call_next!(from, to, flags);
+                    unsafe { set_errno(saved_errno) };
+                    0
+                }
+                Err(errno) => {
+                    unsafe { set_errno(errno) };
+                    -1
                 }
             }
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    unsafe fn close_daemon_fd(fd: c_int) {
+        with_dirfd_mapping(|mapping| {
+            mapping.remove_path(fd);
+        });
+        FD_HANDLE_MAP.lock().unwrap().remove(&fd);
+        unsafe { libc::close(fd) };
+    }
+
+    #[cfg(target_os = "macos")]
+    unsafe fn copy_fd_contents_preserving_offsets(
+        src_fd: c_int,
+        dst_fd: c_int,
+    ) -> Result<(), c_int> {
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstat(src_fd, &mut st) } != 0 {
+            return Err(unsafe { get_errno() });
+        }
+        if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
+            return Err(libc::EINVAL);
+        }
+
+        let mut offset: libc::off_t = 0;
+        let mut buffer = [0_u8; 64 * 1024];
+        loop {
+            let nread = unsafe {
+                libc::pread(
+                    src_fd,
+                    buffer.as_mut_ptr().cast::<c_void>(),
+                    buffer.len(),
+                    offset,
+                )
+            };
+            if nread < 0 {
+                let errno = unsafe { get_errno() };
+                if errno == libc::EINTR {
+                    continue;
+                }
+                return Err(errno);
+            }
+            if nread == 0 {
+                break;
+            }
+
+            let mut written = 0;
+            while written < nread {
+                let nwritten = unsafe {
+                    libc::pwrite(
+                        dst_fd,
+                        buffer[written as usize..nread as usize].as_ptr().cast::<c_void>(),
+                        (nread - written) as usize,
+                        offset + written as libc::off_t,
+                    )
+                };
+                if nwritten < 0 {
+                    let errno = unsafe { get_errno() };
+                    if errno == libc::EINTR {
+                        continue;
+                    }
+                    return Err(errno);
+                }
+                written += nwritten;
+            }
+            offset += nread as libc::off_t;
+        }
+
+        if unsafe { libc::ftruncate(dst_fd, st.st_size) } != 0 {
+            return Err(unsafe { get_errno() });
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    unsafe fn copy_path_contents_via_daemon(src: &CStr, dst: &CStr) -> Result<(), c_int> {
+        let src_abs = absolutize_path_for_daemon(src);
+        let dst_abs = absolutize_path_for_daemon(dst);
+        let src_cstring = CString::new(src_abs.as_bytes()).map_err(|_| libc::EINVAL)?;
+        let dst_cstring = CString::new(dst_abs.as_bytes()).map_err(|_| libc::EINVAL)?;
+
+        let src_fd = unsafe { do_open_via_daemon(src_cstring.as_ptr(), libc::O_RDONLY, 0, || -1) };
+        if src_fd < 0 {
+            return Err(unsafe { get_errno() });
+        }
+
+        let dst_fd = unsafe {
+            do_open_via_daemon(
+                dst_cstring.as_ptr(),
+                libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL,
+                0o666,
+                || -1,
+            )
+        };
+        if dst_fd < 0 {
+            let errno = unsafe { get_errno() };
+            unsafe { close_daemon_fd(src_fd) };
+            return Err(errno);
+        }
+
+        let result = unsafe { copy_fd_contents_preserving_offsets(src_fd, dst_fd) };
+        unsafe {
+            close_daemon_fd(dst_fd);
+            close_daemon_fd(src_fd);
+        }
+        result
     }
 
     /// Interposed fclonefileat function
@@ -9533,21 +9883,42 @@ mod interpose {
             log_message(&format!("interposing fclonefileat({}, {}, {}, flags={})",
                 from_fd, to_fd, c_to.to_string_lossy(), flags));
 
-            let request = FclonefileatRequest {
-                src_dirfd: from_fd as u32,
-                src_path: Vec::new(), // Empty path for fd-based operation
-                dst_dirfd: to_fd as u32,
-                dst_path: c_to.to_bytes().to_vec(),
-                flags: flags as u32,
-            };
+            if !is_socket_configured() {
+                return stackable_hooks::call_next!(from_fd, to_fd, to, flags);
+            }
 
-            match send_request(Request::Fclonefileat((b"1".to_vec(), request)), |response| match response {
-                Response::Fclonefileat(_) => Some(()),
-                _ => None,
-            }) {
-                Ok(_) => 0,
-                Err(_) => {
-                    return stackable_hooks::call_next!(from_fd, to_fd, to, flags);
+            let dst_path = resolve_at_path(to_fd, c_to);
+            let Ok(dst_cstring) = CString::new(dst_path.as_os_str().as_encoded_bytes()) else {
+                unsafe { set_errno(libc::EINVAL) };
+                return -1;
+            };
+            let dst_fd = unsafe {
+                do_open_via_daemon(
+                    dst_cstring.as_ptr(),
+                    libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL,
+                    0o666,
+                    || -1,
+                )
+            };
+            if dst_fd < 0 {
+                return -1;
+            }
+
+            let copy_result = unsafe { copy_fd_contents_preserving_offsets(from_fd, dst_fd) };
+            let saved_errno = unsafe { get_errno() };
+            unsafe { close_daemon_fd(dst_fd) };
+            unsafe { set_errno(saved_errno) };
+
+            match copy_result {
+                Ok(()) => {
+                    let saved_errno = unsafe { get_errno() };
+                    stackable_hooks::call_next!(from_fd, to_fd, to, flags);
+                    unsafe { set_errno(saved_errno) };
+                    0
+                }
+                Err(errno) => {
+                    unsafe { set_errno(errno) };
+                    -1
                 }
             }
         }

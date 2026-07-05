@@ -185,3 +185,141 @@ fn assert_sandbox_does_not_leak(provider: &str) {
 fn macos_sandbox_agentfs_interpose_does_not_leak_writes() {
     assert_sandbox_does_not_leak("agentfs-interpose");
 }
+
+/// Regression for sequential AgentFS interpose consumers that use one
+/// supervised daemon for different repository roots. The provider must
+/// remount the daemon for the requested repo instead of blindly
+/// connecting to the currently-running interpose socket from daemon
+/// status.
+#[test]
+fn macos_sandbox_agentfs_interpose_switches_repo_roots() {
+    let Some(socket_path) = resolve_agentfs_socket_path() else {
+        tracing::warn!("[skip] AgentFS daemon socket not available for interpose repo-switch test");
+        return;
+    };
+
+    let ah = ah_binary_path();
+    let first = fresh_git_workspace();
+    let second = fresh_git_workspace();
+    std::fs::write(first.path().join("repo_identity.txt"), "first\n")
+        .expect("write first repo identity");
+    std::fs::write(second.path().join("repo_identity.txt"), "second\n")
+        .expect("write second repo identity");
+
+    let (first_rc, first_stdout, first_stderr) = run_sandbox(
+        &ah,
+        first.path(),
+        "agentfs-interpose",
+        "cat repo_identity.txt",
+        &socket_path,
+    );
+    assert_eq!(
+        first_rc, 0,
+        "first interpose sandbox failed ({first_rc}).\nstdout:\n{first_stdout}\nstderr:\n{first_stderr}",
+    );
+    assert_eq!(first_stdout.trim(), "first");
+
+    let (second_rc, second_stdout, second_stderr) = run_sandbox(
+        &ah,
+        second.path(),
+        "agentfs-interpose",
+        "cat repo_identity.txt",
+        &socket_path,
+    );
+    assert_eq!(
+        second_rc, 0,
+        "second interpose sandbox failed ({second_rc}).\nstdout:\n{second_stdout}\nstderr:\n{second_stderr}",
+    );
+    assert_eq!(
+        second_stdout.trim(),
+        "second",
+        "interpose sandbox reused a stale daemon lower root.\nstdout:\n{second_stdout}\nstderr:\n{second_stderr}",
+    );
+}
+
+/// Regression for macOS `cp -R`/`cp -pR`, which uses high-level
+/// copyfile/clonefile paths for data and metadata. The interpose shim
+/// must route those path-based copies through AgentFS using daemon-
+/// absolute paths while also keeping the kernel-visible workspace in
+/// sync so subsequent timestamp updates and removals observe the same
+/// tree.
+#[test]
+fn macos_sandbox_agentfs_interpose_recursive_copy_stays_consistent() {
+    let Some(socket_path) = resolve_agentfs_socket_path() else {
+        tracing::warn!("[skip] AgentFS daemon socket not available for recursive-copy test");
+        return;
+    };
+
+    let ah = ah_binary_path();
+    let workspace = fresh_git_workspace();
+    let ws_path = workspace.path();
+    std::fs::create_dir_all(ws_path.join("source/nested")).expect("create source tree");
+    std::fs::write(ws_path.join("source/root.txt"), "root\n").expect("write root file");
+    std::fs::write(ws_path.join("source/nested/leaf.txt"), "leaf\n").expect("write leaf file");
+
+    let (rc, stdout, stderr) = run_sandbox(
+        &ah,
+        ws_path,
+        "agentfs-interpose",
+        "cp -pR source copied && test -f copied/root.txt && test -f copied/nested/leaf.txt && rm -rf copied && test ! -e copied",
+        &socket_path,
+    );
+    assert_eq!(
+        rc, 0,
+        "recursive copy inside interpose sandbox failed ({rc}).\nstdout:\n{stdout}\nstderr:\n{stderr}",
+    );
+    assert!(
+        !ws_path.join("copied").exists(),
+        "recursive copy leaked into host workspace despite sandbox removal.\nstdout:\n{stdout}\nstderr:\n{stderr}",
+    );
+}
+
+/// Regression for build/test workloads that create a binary inside the
+/// writable workspace and then execute it. Seatbelt `process-exec`
+/// checks the executable's path independently from `file-write*`, so a
+/// sandbox that allows writing the workspace but only executing system
+/// paths breaks compiled project test suites on macOS.
+#[test]
+fn macos_sandbox_disable_can_execute_workspace_built_binary() {
+    let ah = ah_binary_path();
+    let workspace = fresh_git_workspace();
+    let ws_path = workspace.path();
+
+    let source = ws_path.join("workspace_exec_check.c");
+    std::fs::write(
+        &source,
+        r#"#include <stdio.h>
+int main(void) {
+    puts("WORKSPACE_EXEC_OK");
+    return 0;
+}
+"#,
+    )
+    .expect("write workspace exec source");
+
+    let output = Command::new(ah)
+        .args([
+            "agent",
+            "sandbox",
+            "--fs-snapshots",
+            "disable",
+            "--",
+            "bash",
+            "-lc",
+            "cc workspace_exec_check.c -o workspace_exec_check && ./workspace_exec_check",
+        ])
+        .current_dir(ws_path)
+        .output()
+        .expect("ah agent sandbox spawn");
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "sandboxed workspace binary execution failed.\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(
+        stdout.contains("WORKSPACE_EXEC_OK"),
+        "sandboxed workspace binary did not run.\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+}
