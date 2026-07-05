@@ -2261,33 +2261,55 @@ async fn remote_agent_matrix_qwen_real_agent_over_ssh() {
 /// `COPILOT_MODEL=gpt-4` is required or copilot aborts BYOK ACP init with "BYOK
 /// providers require an explicit model".
 ///
-/// github-copilot-cli 1.0.40's ACP server initializes cleanly (verified: it
-/// answers `initialize` with a valid ACP frame) but REJECTS `session/new` with
-/// `Authentication required`: its ACP init advertises only the `copilot-login`
-/// auth method and expects the client to complete an `authenticate` handshake
-/// (interactive `copilot login`) BEFORE opening a session — the BYOK
-/// `COPILOT_PROVIDER_*` env configures the LLM backend but does NOT satisfy
-/// copilot's ACP session-auth gate. AH's ACP client (crates/ah-agents/src/
-/// acp_session.rs) does not perform copilot's `authenticate` flow, so
-/// `session/new` fails before any tool command runs. This is a copilot ACP
-/// auth-handshake gap, not an AH routing or proxy bug.
+/// M14 investigation (github-copilot-cli 1.0.40): AH's ACP client now performs
+/// the ACP `authenticate` handshake whenever the agent's `initialize` response
+/// advertises a non-empty `authMethods` list (crates/ah-agents/src/
+/// acp_session.rs) — so it DOES complete copilot's advertised auth method. This
+/// still does NOT unblock copilot, for reasons verified directly against the
+/// real 1.0.40 binary in the devshell:
+///   1. copilot's `initialize` advertises exactly ONE auth method,
+///      `{"id":"copilot-login", "_meta":{"terminal-auth":{command:[copilot login]}}}`
+///      — an INTERACTIVE terminal-login stub, not a headless handshake.
+///   2. Calling ACP `authenticate` with `methodId:"copilot-login"` returns a
+///      no-op success `{"id":"auth","result":{}}` — it does NOT establish a
+///      session credential; the real login only happens via the interactive
+///      `copilot login` device-flow the method's `_meta.terminal-auth` points at.
+///   3. `session/new` STILL returns `{"error":{"code":-32000,
+///      "message":"Authentication required"}}` after that authenticate — and
+///      even a second/re-issued authenticate does not change this.
+///   4. The `session/new` gate validates a REAL GitHub-issued Copilot credential
+///      OVER THE NETWORK: with a GH_TOKEN/COPILOT_GITHUB_TOKEN set, strace shows
+///      copilot `connect()`ing to 140.82.121.5:443 (GitHub Inc.'s netblock,
+///      adjacent to api.github.com) before rejecting the (fake) token; with
+///      `COPILOT_OFFLINE=true` it skips the call but fails closed with the same
+///      "Authentication required". BYOK env (`COPILOT_PROVIDER_*`) — which the
+///      docs say makes "GitHub authentication not required" for the LLM — only
+///      configures the model backend; the ACP session-auth gate is INDEPENDENT
+///      and unconditionally requires a GitHub-validated Copilot entitlement.
+/// No headless/BYOK/offline path satisfies copilot's ACP `session/new` auth gate
+/// without a real interactive `copilot login` against live GitHub — which the
+/// hermetic loopback matrix cannot and must not perform. Agent-capability gap,
+/// NOT an AH routing/proxy/handshake bug (the handshake is implemented; copilot
+/// simply requires a real credential). Un-gate only if a future copilot build
+/// honors a headless BYOK/offline credential for its ACP session-auth gate.
 ///
-/// @tag ah-cli ssh-remote-sessions m12 test-a loopback layer3
+/// @tag ah-cli ssh-remote-sessions m12 m14 test-a loopback layer3
 /// @spec specs/Public/SSH-Remote-Sessions.md
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "github-copilot-cli 1.0.40's ACP server initializes (answers `initialize` with a \
-            valid frame once COPILOT_MODEL is set — BYOK ACP otherwise aborts with 'BYOK \
-            providers require an explicit model') but REJECTS session/new with 'Authentication \
-            required'. Observed end-to-end: the cell fails at `ah agent record/start` with \
-            'ACP session/new failed: Authentication required'. copilot's ACP init advertises only \
-            the copilot-login auth method and expects the client to complete an `authenticate` \
-            handshake (interactive `copilot login`) before opening a session; the BYOK \
-            COPILOT_PROVIDER_BASE_URL/TYPE/API_KEY env configures the LLM backend but does NOT \
-            satisfy copilot's ACP session-auth gate, and AH's ACP client \
-            (crates/ah-agents/src/acp_session.rs) does not perform copilot's authenticate flow. \
-            Agent-capability/auth-handshake gap, NOT an AH routing or proxy bug. Un-gate once \
-            AH's ACP client performs copilot's `authenticate` step (or copilot honors BYOK env \
-            for ACP session auth without an interactive login)."]
+#[ignore = "github-copilot-cli 1.0.40's ACP `session/new` requires a REAL GitHub-validated \
+            Copilot credential and cannot be satisfied headlessly. AH's ACP client now performs \
+            the ACP `authenticate` handshake for any advertised auth method (M14, \
+            crates/ah-agents/src/acp_session.rs), and copilot's sole method `copilot-login` \
+            answers authenticate with a no-op `{result:{}}`, but `session/new` STILL returns \
+            'Authentication required'. Verified against the real 1.0.40 binary: the session-auth \
+            gate validates a real Copilot token OVER THE NETWORK (strace shows a connect to \
+            140.82.121.5:443, GitHub Inc.'s netblock, when a GH_TOKEN is set; COPILOT_OFFLINE=true \
+            fails closed with the same error), and BYOK COPILOT_PROVIDER_* only configures the LLM \
+            backend, not the ACP auth gate. The only real credential path is the interactive \
+            `copilot login` device-flow against live GitHub, which the hermetic loopback matrix \
+            cannot perform. Agent-capability gap, NOT an AH routing/proxy/handshake bug. Un-gate \
+            only if a future copilot build honors a headless BYOK/offline credential for its ACP \
+            session-auth gate."]
 async fn remote_agent_matrix_copilot_real_agent_over_ssh() {
     assert_real_agent_lands_marker_on_remote(AgentType::Copilot).await;
 }

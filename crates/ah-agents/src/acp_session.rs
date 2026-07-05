@@ -868,29 +868,43 @@ impl AcpAgentSession {
             "Received initialize response"
         );
 
-        // Authenticate if the agent advertises API-key auth methods.
-        // Some agents (e.g. codex-acp) require an explicit `authenticate` call
-        // before `session/new` will succeed. We prefer codex-api-key over
-        // openai-api-key, falling back to generic API key methods.
+        // ACP `authenticate` handshake. Some agents advertise one or more auth
+        // methods in their `initialize` response (`result.authMethods`) and
+        // REJECT `session/new` with "Authentication required" until the client
+        // performs the ACP `authenticate` call selecting one of them. We perform
+        // that handshake here, between `initialize` and `session/new`, WHENEVER
+        // the agent advertises a non-empty `authMethods` list.
+        //
+        // Guard: this fires only when `authMethods` is present and non-empty, so
+        // no-auth agents (claude-agent-acp, goose, qwen, grok, opencode) — which
+        // omit `authMethods` entirely — are completely unaffected and their
+        // `session/new` runs exactly as before.
+        //
+        // Method selection: prefer an API-key method (codex-acp advertises
+        // `openai-api-key` / `codex-api-key`, satisfied by the OPENAI_API_KEY /
+        // CODEX_API_KEY env the executor sets); otherwise fall back to the FIRST
+        // advertised method id, so any auth-gated agent still gets a well-formed
+        // `authenticate` call (the agent decides whether that method is enough).
         if let Some(auth_methods) = init_result
             .init_response
             .pointer("/result/authMethods")
             .and_then(|v| v.as_array())
+            .filter(|methods| !methods.is_empty())
         {
             let method_ids: Vec<&str> = auth_methods
                 .iter()
                 .filter_map(|m| m.get("id").and_then(|id| id.as_str()))
                 .collect();
 
-            // Pick the best API-key auth method available.
-            // Prefer openai-api-key since the REST executor sets OPENAI_API_KEY
-            // for all agent types via the generic env var setup.
+            // Prefer a known API-key method; otherwise use the first advertised
+            // method id. `authMethods` is non-empty (filtered above), so this is
+            // `Some` whenever at least one method carries a string `id`.
             let auth_method_id = if method_ids.contains(&"openai-api-key") {
                 Some("openai-api-key")
             } else if method_ids.contains(&"codex-api-key") {
                 Some("codex-api-key")
             } else {
-                None
+                method_ids.first().copied()
             };
 
             if let Some(method_id) = auth_method_id {

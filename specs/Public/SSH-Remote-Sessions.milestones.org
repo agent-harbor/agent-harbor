@@ -770,16 +770,45 @@
    ~crates/ah-agents/src/acp_session.rs~ / ~acp.rs~), so copilot completes a turn
    against the scripted proxy and lands the marker on the remote FS.
 
+   BLOCKED (agent-capability gap, verified against real github-copilot-cli 1.0.40
+   in the devshell): deliverable 1 (the generic ACP ~authenticate~ handshake) is
+   IMPLEMENTED, but it does not — and cannot — unblock copilot, because copilot's
+   ~session/new~ auth gate requires a REAL, GitHub-validated Copilot credential
+   that no headless path satisfies:
+   - copilot's ~initialize~ advertises exactly ONE auth method, ~copilot-login~,
+     whose ~_meta.terminal-auth~ points at the INTERACTIVE ~copilot login~
+     device-flow — not a headless handshake.
+   - Calling ACP ~authenticate~ with ~methodId: "copilot-login"~ returns a no-op
+     success ~{"result":{}}~; it does NOT establish a session credential.
+   - ~session/new~ STILL returns ~{"error":{"code":-32000,"message":"Authentication
+     required"}}~ after that authenticate (and after a re-issued one).
+   - The gate validates the credential OVER THE NETWORK: with ~GH_TOKEN~/
+     ~COPILOT_GITHUB_TOKEN~ set, ~strace~ shows copilot ~connect()~ to
+     ~140.82.121.5:443~ (GitHub Inc.'s netblock, adjacent to ~api.github.com~)
+     before rejecting the fake token; ~COPILOT_OFFLINE=true~ skips the call but
+     fails closed with the same error. BYOK ~COPILOT_PROVIDER_*~ configures only
+     the LLM backend, NOT the ACP session-auth gate.
+   The only credential path is an interactive ~copilot login~ against live GitHub,
+   which the hermetic loopback matrix cannot and must not perform. The cell stays
+   ~#[ignore]~d with this precise reason. Un-gate only if a future copilot build
+   honors a headless BYOK/offline credential for its ACP session-auth gate.
+
 *** Deliverables
-    - [ ] AH ACP client performs the ACP ~authenticate~ handshake when the agent's
-      ~initialize~ response advertises an auth method, before ~session/new~.
+    - [X] AH ACP client performs the ACP ~authenticate~ handshake when the agent's
+      ~initialize~ response advertises an auth method, before ~session/new~
+      (implemented in ~crates/ah-agents/src/acp_session.rs~: fires for any
+      non-empty ~authMethods~, preferring a known API-key method else the first
+      advertised id; guarded so no-auth agents — claude/goose/qwen/grok/opencode,
+      which omit ~authMethods~ — are byte-for-byte unaffected).
     - [ ] Un-ignore ~remote_agent_matrix_copilot_real_agent_over_ssh~; it lands the
       marker + nonce on the real remote FS, no local leak, ~.ahr~ produced.
+      BLOCKED: copilot's ~session/new~ requires a real GitHub-validated Copilot
+      credential (see BLOCKED note above); no headless handshake satisfies it.
 
 *** Verification
     - test_name: remote_agent_matrix_copilot_real_agent_over_ssh
       description: Real github-copilot-cli over ACP (authenticate handshake performed) lands its edit+command marker with the daemon nonce on the real remote FS, no local leak
-      status: pending
+      status: blocked
       file: crates/ah-cli/tests/remote_agent_matrix.rs
 
 ** M15: Enable gemini (proxy serves native Gemini wire)
