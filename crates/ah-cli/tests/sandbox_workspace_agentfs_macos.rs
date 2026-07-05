@@ -274,6 +274,39 @@ fn macos_sandbox_agentfs_interpose_recursive_copy_stays_consistent() {
     );
 }
 
+/// Regression for parallel build tools such as GNU make. The macOS
+/// interpose launcher exports `TMPDIR=$workspace/.ah-tmp`; make uses
+/// that directory for its jobserver FIFO. The logical temp directory
+/// must therefore exist as a real host directory for kernel FIFO
+/// semantics, and the launcher must clean it after the command exits.
+#[test]
+fn macos_sandbox_agentfs_interpose_tmpdir_supports_fifos_without_residue() {
+    let Some(socket_path) = resolve_agentfs_socket_path() else {
+        tracing::warn!("[skip] AgentFS daemon socket not available for tmpdir FIFO test");
+        return;
+    };
+
+    let ah = ah_binary_path();
+    let workspace = fresh_git_workspace();
+    let ws_path = workspace.path();
+
+    let (rc, stdout, stderr) = run_sandbox(
+        &ah,
+        ws_path,
+        "agentfs-interpose",
+        "test -d \"$TMPDIR\" && mkfifo \"$TMPDIR/jobserver\" && test -p \"$TMPDIR/jobserver\" && rm \"$TMPDIR/jobserver\"",
+        &socket_path,
+    );
+    assert_eq!(
+        rc, 0,
+        "TMPDIR FIFO creation inside interpose sandbox failed ({rc}).\nstdout:\n{stdout}\nstderr:\n{stderr}",
+    );
+    assert!(
+        !ws_path.join(".ah-tmp").exists(),
+        "interpose sandbox left .ah-tmp residue in host workspace.\nstdout:\n{stdout}\nstderr:\n{stderr}",
+    );
+}
+
 /// Regression for build/test workloads that create a binary inside the
 /// writable workspace and then execute it. Seatbelt `process-exec`
 /// checks the executable's path independently from `file-write*`, so a

@@ -1446,6 +1446,10 @@ fn resolve_dirfd(dirfd: RawFd) -> Option<PathBuf> {
     })
 }
 
+fn is_untracked_positive_dirfd(dirfd: RawFd) -> bool {
+    dirfd >= 0 && resolve_dirfd(dirfd).is_none()
+}
+
 fn normalize_lexical_path(path: &Path) -> PathBuf {
     let mut normalized = PathBuf::new();
     for component in path.components() {
@@ -3325,6 +3329,8 @@ mod interpose {
     fn should_fastpath_device_open(path_str: &str) -> bool {
         path_str == "/dev/null"
             || path_str == "/dev/zero"
+            || path_str == "/dev/random"
+            || path_str == "/dev/urandom"
             || path_str == "/dev/tty"
             || path_str == "/dev/stdin"
             || path_str == "/dev/stdout"
@@ -3332,8 +3338,32 @@ mod interpose {
             || path_str.starts_with("/dev/fd/")
     }
 
+    fn is_sandbox_tmp_passthrough_path(path: &Path) -> bool {
+        let normalized_path = normalize_lexical_path(path);
+        let workspace_tmp = std::env::var("AGENTFS_INTERPOSE_WORKSPACE_ROOT")
+            .ok()
+            .map(|root| normalize_lexical_path(&Path::new(&root).join(".ah-tmp")));
+        let backstore_tmp = std::env::var("AGENTFS_INTERPOSE_BACKSTORE_ROOT")
+            .ok()
+            .map(|root| normalize_lexical_path(&Path::new(&root).join(".ah-tmp")));
+
+        ["TMPDIR", "TEMP", "TMP"]
+            .into_iter()
+            .filter_map(|key| std::env::var(key).ok())
+            .map(|value| normalize_lexical_path(Path::new(&value)))
+            .any(|tmp| {
+                let is_launcher_tmp =
+                    workspace_tmp.as_ref() == Some(&tmp) || backstore_tmp.as_ref() == Some(&tmp);
+                is_launcher_tmp
+                    && (normalized_path == tmp || normalized_path.starts_with(tmp.as_path()))
+            })
+    }
+
     fn should_fastpath_open(path_str: &str, flags: c_int) -> bool {
         if should_fastpath_device_open(path_str) {
+            return true;
+        }
+        if is_sandbox_tmp_passthrough_path(Path::new(path_str)) {
             return true;
         }
 
@@ -5993,7 +6023,19 @@ mod interpose {
     /// Send fstatfs request to get filesystem statistics by file descriptor
     /// Send fstatfs request with proper error classification for FD-based fallback
     fn send_fstatfs_request_typed(fd: c_int) -> Result<StatfsData, InterposeError> {
-        let request = Request::fstatfs(fd as u32);
+        // See send_fstat_request_typed for the rationale on rejecting
+        // untracked fds. The daemon's fstatfs request takes a handle
+        // token, not the process-local fd number.
+        let handle_token = match FD_HANDLE_MAP.lock().unwrap().get(&fd).copied() {
+            Some(token) => token,
+            None => {
+                return Err(InterposeError::InheritedFd(format!(
+                    "fd {} not tracked by daemon",
+                    fd
+                )));
+            }
+        };
+        let request = Request::fstatfs(handle_token);
 
         match send_request(request, |response| match response {
             Response::Fstatfs(fstatfs_response) => {
@@ -6139,6 +6181,15 @@ mod interpose {
                 mode
             ));
 
+            let absolute = PathBuf::from(absolutize_path_for_daemon(c_path));
+            let absolute_str = absolute.to_string_lossy();
+            if is_system_passthrough_path(&absolute_str)
+                || is_sandbox_tmp_passthrough_path(&absolute)
+            {
+                log_message("access: passthrough path routed to native syscall");
+                return stackable_hooks::call_next!(path, mode);
+            }
+
             let result = finish_access_check(
                 send_stat_request_typed(c_path),
                 mode,
@@ -6186,6 +6237,24 @@ mod interpose {
             ));
 
             let stat_flags = flags & libc::AT_SYMLINK_NOFOLLOW;
+            if is_untracked_positive_dirfd(dirfd) {
+                log_message("faccessat: inherited dirfd routed to native syscall");
+                return stackable_hooks::call_next!(dirfd, path, mode, flags);
+            }
+
+            let resolved_path = if (stat_flags & libc::AT_SYMLINK_NOFOLLOW) != 0 {
+                resolve_at_path_nofollow_leaf(dirfd, c_path)
+            } else {
+                resolve_at_path(dirfd, c_path)
+            };
+            let resolved_str = resolved_path.to_string_lossy();
+            if is_system_passthrough_path(&resolved_str)
+                || is_sandbox_tmp_passthrough_path(&resolved_path)
+            {
+                log_message("faccessat: passthrough path routed to native syscall");
+                return stackable_hooks::call_next!(dirfd, path, mode, flags);
+            }
+
             let stat_result = send_fstatat_request(dirfd, c_path, stat_flags)
                 .map_err(InterposeError::DaemonError);
             let result = finish_access_check(
@@ -6217,6 +6286,15 @@ mod interpose {
                 return -1;
             }
             log_message(&format!("interposing stat({})", c_path.to_string_lossy()));
+
+            let absolute = PathBuf::from(absolutize_path_for_daemon(c_path));
+            let absolute_str = absolute.to_string_lossy();
+            if is_system_passthrough_path(&absolute_str)
+                || is_sandbox_tmp_passthrough_path(&absolute)
+            {
+                log_message("stat: passthrough path routed to native syscall");
+                return stackable_hooks::call_next!(path, buf);
+            }
 
             match send_stat_request_typed(c_path) {
                 Ok(stat_data) => {
@@ -6272,6 +6350,15 @@ mod interpose {
                 return -1;
             }
             log_message(&format!("interposing lstat({})", c_path.to_string_lossy()));
+
+            let absolute = PathBuf::from(absolutize_path_for_daemon(c_path));
+            let absolute_str = absolute.to_string_lossy();
+            if is_system_passthrough_path(&absolute_str)
+                || is_sandbox_tmp_passthrough_path(&absolute)
+            {
+                log_message("lstat: passthrough path routed to native syscall");
+                return stackable_hooks::call_next!(path, buf);
+            }
 
             match send_lstat_request_typed(c_path) {
                 Ok(stat_data) => {
@@ -6390,6 +6477,20 @@ mod interpose {
                 }
             }
             log_message(&format!("interposing fstatat({}, {}, {:#x})", dirfd, c_path.to_string_lossy(), flags));
+
+            if is_untracked_positive_dirfd(dirfd) {
+                log_message("fstatat: inherited dirfd routed to native syscall");
+                return stackable_hooks::call_next!(dirfd, path, buf, flags);
+            }
+
+            let resolved_path = resolve_at_path(dirfd, c_path);
+            let resolved_str = resolved_path.to_string_lossy();
+            if is_system_passthrough_path(&resolved_str)
+                || is_sandbox_tmp_passthrough_path(&resolved_path)
+            {
+                log_message("fstatat: passthrough path routed to native syscall");
+                return stackable_hooks::call_next!(dirfd, path, buf, flags);
+            }
 
             match send_fstatat_request(dirfd, c_path, flags) {
                 Ok(stat_data) => {
@@ -7916,6 +8017,12 @@ mod interpose {
             let c_path = unsafe { CStr::from_ptr(path) };
             log_message(&format!("interposing unlink({})", c_path.to_string_lossy()));
 
+            let absolute = PathBuf::from(absolutize_path_for_daemon(c_path));
+            if is_sandbox_tmp_passthrough_path(&absolute) {
+                log_message("unlink: sandbox temp path routed to native syscall");
+                return stackable_hooks::call_next!(path);
+            }
+
             match send_unlink_request(c_path) {
                 Ok(()) => {
                     // Also remove from workspace lower_dir to keep the
@@ -7951,6 +8058,12 @@ mod interpose {
 
             let c_path = unsafe { CStr::from_ptr(path) };
             log_message(&format!("interposing unlinkat({}, {}, {:#x})", dirfd, c_path.to_string_lossy(), flags));
+
+            let resolved_path = resolve_at_path(dirfd, c_path);
+            if is_sandbox_tmp_passthrough_path(&resolved_path) {
+                log_message("unlinkat: sandbox temp path routed to native syscall");
+                return stackable_hooks::call_next!(dirfd, path, flags);
+            }
 
             match send_unlinkat_request(dirfd, c_path, flags) {
                 Ok(()) => {
@@ -8034,6 +8147,12 @@ mod interpose {
             let c_path = unsafe { CStr::from_ptr(path) };
             log_message(&format!("interposing mkdir({}, {:#o})", c_path.to_string_lossy(), mode));
 
+            let absolute = PathBuf::from(absolutize_path_for_daemon(c_path));
+            if is_sandbox_tmp_passthrough_path(&absolute) {
+                log_message("mkdir: sandbox temp path routed to native syscall");
+                return stackable_hooks::call_next!(path, mode);
+            }
+
             match send_mkdir_request(c_path, mode) {
                 Ok(()) => {
                     // Also create the directory on the real filesystem so that
@@ -8073,6 +8192,12 @@ mod interpose {
             let c_path = unsafe { CStr::from_ptr(path) };
             log_message(&format!("interposing rmdir({})", c_path.to_string_lossy()));
 
+            let absolute = PathBuf::from(absolutize_path_for_daemon(c_path));
+            if is_sandbox_tmp_passthrough_path(&absolute) {
+                log_message("rmdir: sandbox temp path routed to native syscall");
+                return stackable_hooks::call_next!(path);
+            }
+
             match send_rmdir_request(c_path) {
                 Ok(()) => {
                     // Also remove from real filesystem to stay in sync.
@@ -8107,6 +8232,12 @@ mod interpose {
 
             let c_path = unsafe { CStr::from_ptr(path) };
             log_message(&format!("interposing mkdirat({}, {}, {:#o})", dirfd, c_path.to_string_lossy(), mode));
+
+            let resolved_path = resolve_at_path(dirfd, c_path);
+            if is_sandbox_tmp_passthrough_path(&resolved_path) {
+                log_message("mkdirat: sandbox temp path routed to native syscall");
+                return stackable_hooks::call_next!(dirfd, path, mode);
+            }
 
             match send_mkdirat_request(dirfd, c_path, mode) {
                 Ok(()) => {
@@ -8143,6 +8274,12 @@ mod interpose {
             let c_path = unsafe { CStr::from_ptr(path) };
             log_message(&format!("interposing mkfifo({}, {:#o})", c_path.to_string_lossy(), mode));
 
+            let absolute = PathBuf::from(absolutize_path_for_daemon(c_path));
+            if is_sandbox_tmp_passthrough_path(&absolute) {
+                log_message("mkfifo: sandbox temp path routed to native syscall");
+                return stackable_hooks::call_next!(path, mode);
+            }
+
             match send_mkfifo_request(c_path, mode) {
                 Ok(()) => {
                     log_message("mkfifo succeeded");
@@ -8173,6 +8310,12 @@ mod interpose {
 
             let c_path = unsafe { CStr::from_ptr(path) };
             log_message(&format!("interposing mkfifoat({}, {}, {:#o})", dirfd, c_path.to_string_lossy(), mode));
+
+            let resolved_path = resolve_at_path(dirfd, c_path);
+            if is_sandbox_tmp_passthrough_path(&resolved_path) {
+                log_message("mkfifoat: sandbox temp path routed to native syscall");
+                return stackable_hooks::call_next!(dirfd, path, mode);
+            }
 
             match send_mkfifoat_request(dirfd, c_path, mode) {
                 Ok(()) => {
