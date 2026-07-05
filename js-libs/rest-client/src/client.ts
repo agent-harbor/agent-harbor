@@ -53,6 +53,7 @@ import type {
   AuthMessageResponse,
   BrowserSignInResponse,
   BillingPeriodSummary,
+  BranchMaintenanceStatusResponse,
   ChangeRoleRequest,
   ConversationExportDocument,
   ConversationExportDownloadFormat,
@@ -989,6 +990,18 @@ export class ApiClient {
   async getSession(id: string): Promise<Session> {
     const response = await this.request<unknown>(`/sessions/${id}`);
     return normalizeSession(response);
+  }
+
+  /**
+   * Gets tracked branch maintenance status for image-backed starting points.
+   *
+   * This exposes configured tracked refs plus any in-flight refresh and last
+   * completed build result metadata known to the REST server.
+   */
+  async getStartingPointBranchMaintenanceStatus(): Promise<BranchMaintenanceStatusResponse> {
+    return this.request<BranchMaintenanceStatusResponse>(
+      '/starting-points/branch-maintenance/status',
+    );
   }
 
   /**

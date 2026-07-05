@@ -11,6 +11,7 @@
 import type {
   Session,
   SessionEvent,
+  BranchMaintenanceStatusResponse,
   ThinkingEvent,
   ToolExecutionEvent,
   FileEditEvent,
@@ -57,6 +58,68 @@ export const mockSession: Session = {
     events: `/api/v1/sessions/${SESSION_ID}/events`,
     logs: `/api/v1/sessions/${SESSION_ID}/logs`,
   },
+};
+
+export const mockBranchMaintenanceStatus: BranchMaintenanceStatusResponse = {
+  configuredTrackedRefs: [
+    {
+      project: 'agent-harbor-core',
+      'repo-url': 'https://github.com/agent-harbor/core.git',
+      ref: 'refs/heads/feature/oauth2',
+      'execution-environments': [
+        {
+          kind: 'devcontainer',
+          name: 'default',
+          os: 'linux',
+          arch: 'x86_64',
+          'artifact-kind': 'oci-image',
+        },
+      ],
+      'refresh-cadence': '15m',
+      'stale-after': '1h',
+    },
+  ],
+  statuses: [
+    {
+      key: {
+        project: 'agent-harbor-core',
+        repo_url: 'https://github.com/agent-harbor/core.git',
+        ref_name: 'refs/heads/feature/oauth2',
+        environment: { kind: 'devcontainer', name: 'default' },
+        architecture: { os: 'linux', arch: 'x86_64', variant: null },
+        artifact_kind: 'oci-image',
+      },
+      in_flight: null,
+      last_result: {
+        outcome: 'built',
+        trigger: 'manual',
+        resolved_source_commit: 'oauth2-build-commit',
+        artifact: {
+          artifact_identity: 'sha256:oauth2-layer4-current',
+          resolved_source_commit: 'oauth2-build-commit',
+          source_ref: 'refs/heads/feature/oauth2',
+          created_at: '2026-01-26T10:20:00Z',
+        },
+        previous_valid_artifact: {
+          artifact_identity: 'sha256:oauth2-layer4-previous',
+          resolved_source_commit: 'oauth2-previous-commit',
+          source_ref: 'refs/heads/feature/oauth2',
+          created_at: '2026-01-25T09:20:00Z',
+        },
+        message: 'Layer-4 artifact built',
+        completed_at: '2026-01-26T10:21:00Z',
+      },
+      previous_valid_artifact: {
+        artifact_identity: 'sha256:oauth2-layer4-current',
+        resolved_source_commit: 'oauth2-build-commit',
+        source_ref: 'refs/heads/feature/oauth2',
+        created_at: '2026-01-26T10:20:00Z',
+      },
+      next_retry_at: null,
+      consecutive_failures: 0,
+    },
+  ],
+  count: 1,
 };
 
 // =============================================================================

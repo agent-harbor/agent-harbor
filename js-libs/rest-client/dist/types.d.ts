@@ -472,6 +472,76 @@ export interface StartingPointSelection {
     /** Human-readable fallback reason, when image-backed resolution fell back. */
     fallbackReason?: string;
 }
+export type StartingPointArtifactKind = 'filesystem-snapshot' | 'oci-image' | 'local-vm-image' | 'cloud-vm-image';
+export type StartingPointExecutionEnvironmentKind = 'local-host' | 'devcontainer' | 'local-vm' | 'cloud-vm' | 'remote-host' | 'custom';
+export type BranchMaintenanceOutcome = 'built' | 'already-current' | 'failed' | 'backing-off';
+export type BranchMaintenanceRefreshTrigger = 'scheduled' | 'manual' | 'webhook' | string;
+export interface TrackedExecutionEnvironmentConfig {
+    kind: string;
+    name: string;
+    os: string;
+    arch: string;
+    variant?: string | null;
+    'artifact-kind': string;
+}
+export interface TrackedRefConfig {
+    project: string;
+    'repo-url': string;
+    ref: string;
+    'execution-environments': TrackedExecutionEnvironmentConfig[];
+    'refresh-cadence'?: string | null;
+    'stale-after'?: string | null;
+    retention?: Record<string, unknown> | null;
+}
+export interface StartingPointExecutionEnvironment {
+    kind: StartingPointExecutionEnvironmentKind | string;
+    name: string;
+}
+export interface StartingPointArchitecture {
+    os: string;
+    arch: string;
+    variant?: string | null;
+}
+export interface BranchMaintenanceKey {
+    project: string;
+    repo_url: string;
+    ref_name: string;
+    environment: StartingPointExecutionEnvironment;
+    architecture: StartingPointArchitecture;
+    artifact_kind: StartingPointArtifactKind | string;
+}
+export interface Layer4ArtifactSummary {
+    artifact_identity: string;
+    resolved_source_commit: string;
+    source_ref?: string | null;
+    created_at: string;
+}
+export interface BranchMaintenanceInFlight {
+    trigger: BranchMaintenanceRefreshTrigger;
+    started_at: string;
+}
+export interface BranchMaintenanceResult {
+    outcome: BranchMaintenanceOutcome;
+    trigger: BranchMaintenanceRefreshTrigger;
+    resolved_source_commit?: string | null;
+    artifact?: Layer4ArtifactSummary | null;
+    previous_valid_artifact?: Layer4ArtifactSummary | null;
+    message: string;
+    completed_at: string;
+}
+export interface BranchMaintenanceStatus {
+    key: BranchMaintenanceKey;
+    in_flight?: BranchMaintenanceInFlight | null;
+    last_result?: BranchMaintenanceResult | null;
+    previous_valid_artifact?: Layer4ArtifactSummary | null;
+    next_retry_at?: string | null;
+    consecutive_failures: number;
+}
+export interface BranchMaintenanceStatusResponse {
+    configuredTrackedRefs: TrackedRefConfig[];
+    statuses: BranchMaintenanceStatus[];
+    count: number;
+}
 /**
  * Version control system configuration for a session.
  *

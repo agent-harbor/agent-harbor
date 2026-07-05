@@ -5,6 +5,7 @@
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ApiClient } from './client.js';
+import type { BranchMaintenanceStatusResponse } from './types.js';
 
 class TestEventSource {
   static readonly CONNECTING = 0;
@@ -168,6 +169,86 @@ describe('ApiClient', () => {
     expect(session.prompt).toBe('Inspect credentials storage');
     expect(session.createdAt).toBe('2026-06-19T15:01:42Z');
     expect(session.agent.type).toBe('claude-code');
+  });
+
+  it('fetches starting-point branch-maintenance status without normalizing nested wire fields', async () => {
+    const body = {
+      configuredTrackedRefs: [
+        {
+          project: 'agent-harbor',
+          'repo-url': 'https://github.com/agent-harbor/core.git',
+          ref: 'refs/heads/main',
+          'execution-environments': [
+            {
+              kind: 'devcontainer',
+              name: 'default',
+              os: 'linux',
+              arch: 'x86_64',
+              'artifact-kind': 'oci-image',
+            },
+          ],
+          'refresh-cadence': '15m',
+          'stale-after': '1h',
+        },
+      ],
+      statuses: [
+        {
+          key: {
+            project: 'agent-harbor',
+            repo_url: 'https://github.com/agent-harbor/core.git',
+            ref_name: 'refs/heads/main',
+            environment: { kind: 'devcontainer', name: 'default' },
+            architecture: { os: 'linux', arch: 'x86_64', variant: null },
+            artifact_kind: 'oci-image',
+          },
+          in_flight: null,
+          last_result: {
+            outcome: 'built',
+            trigger: 'manual',
+            resolved_source_commit: 'commit-1',
+            artifact: {
+              artifact_identity: 'artifact:agent-harbor',
+              resolved_source_commit: 'commit-1',
+              source_ref: 'refs/heads/main',
+              created_at: '2026-07-05T10:01:00Z',
+            },
+            previous_valid_artifact: null,
+            message: 'Layer-4 artifact built',
+            completed_at: '2026-07-05T10:02:00Z',
+          },
+          previous_valid_artifact: null,
+          next_retry_at: null,
+          consecutive_failures: 0,
+        },
+      ],
+      count: 1,
+    } satisfies BranchMaintenanceStatusResponse;
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      headers: new Headers({ 'content-type': 'application/json' }),
+      text: async () => JSON.stringify(body),
+    });
+    const client = new ApiClient({
+      baseUrl: 'http://example.test/api/v1',
+      fetch: fetchMock as unknown as typeof fetch,
+    });
+
+    const response = await client.getStartingPointBranchMaintenanceStatus();
+
+    const [url, init] = fetchMock.mock.calls[0] ?? [];
+    expect(url).toBe('http://example.test/api/v1/starting-points/branch-maintenance/status');
+    expect(init.method).toBeUndefined();
+    expect(response).toEqual(body);
+    expect(response.configuredTrackedRefs[0]?.['repo-url']).toBe(
+      'https://github.com/agent-harbor/core.git',
+    );
+    expect(
+      response.configuredTrackedRefs[0]?.['execution-environments'][0]?.['artifact-kind'],
+    ).toBe('oci-image');
+    expect(response.statuses[0]?.last_result?.artifact?.artifact_identity).toBe(
+      'artifact:agent-harbor',
+    );
   });
 
   it('logs retryable EventSource errors as warnings', () => {

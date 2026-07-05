@@ -40,10 +40,17 @@ describe('Task details live wiring', () => {
         `imports_standalone_dag=${source.includes('buildStandaloneSessionDagFromSessionList')}`,
         `imports_starting_point_summary=${source.includes('../../../components/task-details/StartingPointSummary')}`,
         `imports_starting_point_vm=${source.includes('../../../viewmodel/task-details-starting-point-summary-vm')}`,
+        `imports_starting_point_maintenance=${source.includes('../../../components/task-details/StartingPointMaintenanceStatus')}`,
+        `imports_starting_point_maintenance_vm=${source.includes('../../../viewmodel/task-details-starting-point-maintenance-vm')}`,
         `declares_taskSessionGraph=${source.includes('const taskSessionGraph = createMemo')}`,
         `declares_modifiedFilesResult=${source.includes('const modifiedFilesResult = useModifiedFiles')}`,
         `declares_startingPointSummary=${source.includes('const startingPointSummary = createMemo(() => buildTaskDetailsStartingPointSummary(task()))')}`,
+        `fetches_branchMaintenance=${source.includes('apiClient.getStartingPointBranchMaintenanceStatus()')}`,
+        `branchMaintenance_quiet_errors=${source.includes('catch {\n      return null;\n    }')}`,
+        `declares_startingPointMaintenanceStatus=${source.includes('const startingPointMaintenanceStatus = createMemo(() =>')}`,
+        `passes_focused_task_to_maintenance_vm=${source.includes('session: task(),')}`,
         `renders_startingPointSummary=${source.includes('<StartingPointSummary summary={startingPointSummary()} />')}`,
+        `renders_startingPointMaintenanceStatus=${source.includes('<StartingPointMaintenanceStatus status={startingPointMaintenanceStatus()} />')}`,
         `declares_sessionDetails=${source.includes('const sessionDetails = useSessionDetails')}`,
       ].join('\n'),
     );
@@ -56,6 +63,12 @@ describe('Task details live wiring', () => {
     expect(source, `log: ${logPath}`).toContain(
       '../../../viewmodel/task-details-starting-point-summary-vm',
     );
+    expect(source, `log: ${logPath}`).toContain(
+      '../../../components/task-details/StartingPointMaintenanceStatus',
+    );
+    expect(source, `log: ${logPath}`).toContain(
+      '../../../viewmodel/task-details-starting-point-maintenance-vm',
+    );
     expect(source, `log: ${logPath}`).toContain('const taskSessionGraph = createMemo');
     expect(source, `log: ${logPath}`).toContain('apiClient.listSessions({ perPage: 200 })');
     expect(source, `log: ${logPath}`).toContain('const modifiedFilesResult = useModifiedFiles');
@@ -63,7 +76,18 @@ describe('Task details live wiring', () => {
       'const startingPointSummary = createMemo(() => buildTaskDetailsStartingPointSummary(task()))',
     );
     expect(source, `log: ${logPath}`).toContain(
+      'apiClient.getStartingPointBranchMaintenanceStatus()',
+    );
+    expect(source, `log: ${logPath}`).toContain('catch {\n      return null;\n    }');
+    expect(source, `log: ${logPath}`).toContain(
+      'const startingPointMaintenanceStatus = createMemo(() =>',
+    );
+    expect(source, `log: ${logPath}`).toContain('session: task(),');
+    expect(source, `log: ${logPath}`).toContain(
       '<StartingPointSummary summary={startingPointSummary()} />',
+    );
+    expect(source, `log: ${logPath}`).toContain(
+      '<StartingPointMaintenanceStatus status={startingPointMaintenanceStatus()} />',
     );
     expect(source, `log: ${logPath}`).not.toContain('import { useSessionDetails }');
     expect(source, `log: ${logPath}`).not.toContain('const sessionDetails = useSessionDetails');

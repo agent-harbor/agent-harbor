@@ -4825,8 +4825,16 @@
          with image-backed fixture metadata. Automated WebUI VM, component, and
          live-route source-contract tests cover image-backed, fallback-only,
          and no-metadata cases.
-         Full live browser inspection, TUI inspection, GC-status visibility, and
-         richer build-progress visibility are still outstanding.
+       - Partial: the TypeScript REST client now exposes typed
+         `GET /starting-points/branch-maintenance/status`, and shared Task
+         Details derives/renders a compact focused-session branch-maintenance
+         badge from that response. The live route fetches the endpoint quietly
+         and the canonical Storybook Task Details fixture uses the same shared
+         VM/component to show in-flight/build outcome, resolved commit,
+         selected/previous artifact identity, messages, failures, and retry
+         metadata when available.
+         Full live browser inspection, TUI inspection, and GC-status visibility
+         are still outstanding.
 
 *** Verification
      - test_name: e2e_image_backed_starting_points_devcontainer
@@ -4995,9 +5003,11 @@
        both image-backed snapshot metadata and starting-point fallback reasons
        for parent and child sessions, and the shared/live/Storybook Task Details
        surfaces now render compact selected starting-point summaries from those
-       fields. The complete live browser WebUI/TUI inspection flow during a
-       running session, GC-status visibility, and richer build-progress
-       visibility remain outstanding.
+       fields. The REST client and shared/live/Storybook Task Details now also
+       surface focused-session branch-maintenance build progress and artifact
+       metadata from `/starting-points/branch-maintenance/status`. The complete
+       live browser WebUI/TUI inspection flow during a running session and
+       GC-status visibility remain outstanding.
      - Crash/fault coverage now includes deterministic image-GC route
        regressions for interrupted local and cloud image builds. These use
        fake provider surfaces plus SQLite stores, so they verify reconciliation
@@ -5029,8 +5039,9 @@
        unreconciled images/intents. Current coverage proves the deterministic
        GC reconciliation route with fakes/SQLite, not OS-process crashes during
        live provider mutation.
-     - Extend live WebUI/TUI validation to inspect artifact status, build
-       progress, selected artifact, and GC status while sessions are running.
+     - Extend live WebUI/TUI validation to inspect artifact status, selected
+       artifact, branch-maintenance build progress, and GC status while
+       sessions are running.
 
 ** M67: Remote Project-Session Starting-Point Boundaries
     :PROPERTIES:

@@ -670,6 +670,15 @@ export class ApiClient {
         return normalizeSession(response);
     }
     /**
+     * Gets tracked branch maintenance status for image-backed starting points.
+     *
+     * This exposes configured tracked refs plus any in-flight refresh and last
+     * completed build result metadata known to the REST server.
+     */
+    async getStartingPointBranchMaintenanceStatus() {
+        return this.request('/starting-points/branch-maintenance/status');
+    }
+    /**
      * Stops a running session gracefully.
      *
      * Allows the agent to complete its current operation before stopping.

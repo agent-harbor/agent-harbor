@@ -76,6 +76,7 @@ import {
   type PreventedHaltSourceEvent,
 } from '../../../viewmodel/task-health-chips-vm';
 import { StartingPointSummary } from '../../../components/task-details/StartingPointSummary';
+import { StartingPointMaintenanceStatus } from '../../../components/task-details/StartingPointMaintenanceStatus';
 import {
   TaskDetailsShell,
   TaskDetailsSidebarToggleButton,
@@ -119,6 +120,7 @@ import {
   resolveSelectedLeafSessionId,
 } from '../../../viewmodel/task-details-session-resolution-vm';
 import { buildTaskDetailsStartingPointSummary } from '../../../viewmodel/task-details-starting-point-summary-vm';
+import { buildTaskDetailsStartingPointMaintenanceStatus } from '../../../viewmodel/task-details-starting-point-maintenance-vm';
 import {
   isTaskDetailsRouteResolving,
   resolveTaskScopedRouteId,
@@ -744,6 +746,20 @@ export default function TaskDetailsPage() {
     getRepoName(task()?.vcs?.repo_url, task()?.workspace?.mountPath),
   );
   const startingPointSummary = createMemo(() => buildTaskDetailsStartingPointSummary(task()));
+  const [branchMaintenanceStatusData] = createResource(browserTaskId, async id => {
+    if (!id) return null;
+    try {
+      return await apiClient.getStartingPointBranchMaintenanceStatus();
+    } catch {
+      return null;
+    }
+  });
+  const startingPointMaintenanceStatus = createMemo(() =>
+    buildTaskDetailsStartingPointMaintenanceStatus({
+      session: task(),
+      status: branchMaintenanceStatusData(),
+    }),
+  );
 
   // Fetch semantic index status when workspace path is available
   createEffect(() => {
@@ -1545,6 +1561,7 @@ export default function TaskDetailsPage() {
             </Show>
 
             <StartingPointSummary summary={startingPointSummary()} />
+            <StartingPointMaintenanceStatus status={startingPointMaintenanceStatus()} />
 
             <Show when={sessionOptions().length > 1}>
               <select
