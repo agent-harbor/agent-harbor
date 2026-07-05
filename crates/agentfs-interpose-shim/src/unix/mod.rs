@@ -1446,6 +1446,27 @@ fn resolve_dirfd(dirfd: RawFd) -> Option<PathBuf> {
     })
 }
 
+fn normalize_lexical_path(path: &Path) -> PathBuf {
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::Prefix(prefix) => normalized.push(prefix.as_os_str()),
+            std::path::Component::RootDir => normalized.push(Path::new("/")),
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                let _ = normalized.pop();
+            }
+            std::path::Component::Normal(part) => normalized.push(part),
+        }
+    }
+
+    if normalized.as_os_str().is_empty() {
+        PathBuf::from("/")
+    } else {
+        normalized
+    }
+}
+
 /// Resolve a path by combining dirfd + relative path with symlink and .. handling
 fn resolve_path_with_dirfd(dirfd: RawFd, path: &CStr) -> Option<PathBuf> {
     let base_path = resolve_dirfd(dirfd)?;
@@ -1460,9 +1481,12 @@ fn resolve_path_with_dirfd(dirfd: RawFd, path: &CStr) -> Option<PathBuf> {
     match resolved_path.canonicalize() {
         Ok(canonical) => Some(canonical),
         Err(_) => {
-            // If canonicalization fails (e.g., path doesn't exist), return the non-canonicalized path
-            // This allows operations on non-existent files to work correctly
-            Some(resolved_path)
+            // If canonicalization fails (e.g., path doesn't exist), still
+            // collapse lexical `.` / `..` components. Native syscalls
+            // resolve these before checking later components; preserving
+            // them in host mirror calls can make paths like
+            // `missing/../existing` fail even though `existing` is real.
+            Some(normalize_lexical_path(&resolved_path))
         }
     }
 }
@@ -1487,9 +1511,9 @@ fn resolve_path_with_dirfd_nofollow_leaf(dirfd: RawFd, path: &CStr) -> Option<Pa
     match (resolved_path.parent(), resolved_path.file_name()) {
         (Some(parent), Some(leaf)) => match parent.canonicalize() {
             Ok(canonical_parent) => Some(canonical_parent.join(leaf)),
-            Err(_) => Some(resolved_path),
+            Err(_) => Some(normalize_lexical_path(&resolved_path)),
         },
-        _ => Some(resolved_path),
+        _ => Some(normalize_lexical_path(&resolved_path)),
     }
 }
 
@@ -1497,9 +1521,10 @@ fn resolve_path_with_dirfd_nofollow_leaf(dirfd: RawFd, path: &CStr) -> Option<Pa
 fn resolve_at_path(dirfd: RawFd, path: &CStr) -> PathBuf {
     resolve_path_with_dirfd(dirfd, path).unwrap_or_else(|| {
         // Fallback: construct path manually if resolution fails
-        resolve_dirfd(dirfd)
+        let fallback = resolve_dirfd(dirfd)
             .unwrap_or_else(|| PathBuf::from("."))
-            .join(path.to_str().unwrap_or(""))
+            .join(path.to_str().unwrap_or(""));
+        normalize_lexical_path(&fallback)
     })
 }
 
@@ -1509,9 +1534,10 @@ fn resolve_at_path(dirfd: RawFd, path: &CStr) -> PathBuf {
 /// to the symlink itself.
 fn resolve_at_path_nofollow_leaf(dirfd: RawFd, path: &CStr) -> PathBuf {
     resolve_path_with_dirfd_nofollow_leaf(dirfd, path).unwrap_or_else(|| {
-        resolve_dirfd(dirfd)
+        let fallback = resolve_dirfd(dirfd)
             .unwrap_or_else(|| PathBuf::from("."))
-            .join(path.to_str().unwrap_or(""))
+            .join(path.to_str().unwrap_or(""));
+        normalize_lexical_path(&fallback)
     })
 }
 
@@ -2282,6 +2308,24 @@ fn attempt_handshake(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn normalize_lexical_path_collapses_parent_components_without_fs_lookup() {
+        assert_eq!(
+            normalize_lexical_path(Path::new("/workspace/.bench-cp-test/test_import/../xml")),
+            PathBuf::from("/workspace/.bench-cp-test/xml"),
+            "`..` must be resolved lexically even when the popped component does not exist"
+        );
+    }
+
+    #[test]
+    fn normalize_lexical_path_preserves_root_when_parent_components_escape() {
+        assert_eq!(
+            normalize_lexical_path(Path::new("/../workspace/./project")),
+            PathBuf::from("/workspace/project"),
+            "normalization must not turn absolute paths into relative paths"
+        );
+    }
 
     /// Verifies that all executables are allowed when the allowlist environment variable is not set.
     #[test]
@@ -7957,6 +8001,10 @@ mod interpose {
 
             match send_remove_request(c_path) {
                 Ok(()) => {
+                    let saved_errno = unsafe { get_errno() };
+                    stackable_hooks::call_real!(unlink, path);
+                    stackable_hooks::call_real!(rmdir, path);
+                    unsafe { set_errno(saved_errno) };
                     log_message("remove succeeded");
                     0 // Success
                 }
@@ -9691,12 +9739,7 @@ mod interpose {
             }
 
             match unsafe { copy_path_contents_via_daemon(c_from, c_to) } {
-                Ok(()) => {
-                    let saved_errno = unsafe { get_errno() };
-                    stackable_hooks::call_next!(from, to, state, flags);
-                    unsafe { set_errno(saved_errno) };
-                    0
-                }
+                Ok(()) => 0,
                 Err(errno) => {
                     unsafe { set_errno(errno) };
                     -1
@@ -9717,12 +9760,7 @@ mod interpose {
             }
 
             match unsafe { copy_fd_contents_preserving_offsets(from_fd, to_fd) } {
-                Ok(()) => {
-                    let saved_errno = unsafe { get_errno() };
-                    stackable_hooks::call_next!(from_fd, to_fd, state, flags);
-                    unsafe { set_errno(saved_errno) };
-                    0
-                }
+                Ok(()) => 0,
                 Err(errno) => {
                     unsafe { set_errno(errno) };
                     -1
@@ -9750,12 +9788,7 @@ mod interpose {
             }
 
             match unsafe { copy_path_contents_via_daemon(c_from, c_to) } {
-                Ok(()) => {
-                    let saved_errno = unsafe { get_errno() };
-                    stackable_hooks::call_next!(from, to, flags);
-                    unsafe { set_errno(saved_errno) };
-                    0
-                }
+                Ok(()) => 0,
                 Err(errno) => {
                     unsafe { set_errno(errno) };
                     -1
@@ -9910,12 +9943,7 @@ mod interpose {
             unsafe { set_errno(saved_errno) };
 
             match copy_result {
-                Ok(()) => {
-                    let saved_errno = unsafe { get_errno() };
-                    stackable_hooks::call_next!(from_fd, to_fd, to, flags);
-                    unsafe { set_errno(saved_errno) };
-                    0
-                }
+                Ok(()) => 0,
                 Err(errno) => {
                     unsafe { set_errno(errno) };
                     -1
