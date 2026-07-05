@@ -73,6 +73,18 @@ fn rest_child_socket_dir(session_id: &str) -> PathBuf {
     std::env::temp_dir().join(format!("ah-rest-{}-{suffix}", std::process::id()))
 }
 
+fn rest_session_socket_path(session_id: &str) -> PathBuf {
+    let short = session_id.chars().take(20).collect::<String>();
+    #[cfg(unix)]
+    {
+        portable_socket_path(&format!("sess-{short}.sock"))
+    }
+    #[cfg(windows)]
+    {
+        std::path::PathBuf::from(format!(r"\\.\pipe\agent-harbor-session-{short}"))
+    }
+}
+
 /// Parse a working copy mode string to the WorkingCopyMode enum.
 ///
 /// Supports the following modes:
@@ -1085,11 +1097,7 @@ impl TaskExecutor {
         // Allocate a follower session socket path for this task. Keep the name short
         // to satisfy platform sockaddr length limits.
         let session_socket_path = {
-            let short = session_id.chars().take(20).collect::<String>();
-            #[cfg(unix)]
-            let path = socket_dir().join(format!("sess-{short}.sock"));
-            #[cfg(windows)]
-            let path = std::path::PathBuf::from(format!(r"\\.\pipe\agent-harbor-session-{short}"));
+            let path = rest_session_socket_path(session_id);
             #[cfg(unix)]
             let _ = std::fs::remove_file(&path);
             {
@@ -3891,6 +3899,41 @@ mod tests {
         );
 
         assert_eq!(session_event_kind(&event), "tool_use");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial(env)]
+    fn rest_session_socket_path_relocates_long_socket_dir() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let long_component = "deep-rest-socket-root-".repeat(8);
+        let socket_dir = temp.path().join(long_component).join("sockets");
+        std::fs::create_dir_all(&socket_dir).expect("create long socket dir");
+
+        let prior_socket_dir = std::env::var_os("AH_SOCKET_DIR");
+        std::env::set_var("AH_SOCKET_DIR", &socket_dir);
+        let path = rest_session_socket_path("e74e41ff-0ac6-4d70-ba30-2d446e4228ea");
+        match prior_socket_dir {
+            Some(value) => std::env::set_var("AH_SOCKET_DIR", value),
+            None => std::env::remove_var("AH_SOCKET_DIR"),
+        }
+
+        assert!(
+            !path.starts_with(&socket_dir),
+            "deep runner socket dirs must relocate before binding passthrough recorder sockets: {}",
+            path.display()
+        );
+        assert!(
+            path.as_os_str().as_bytes().len() < 100,
+            "relocated session socket path must fit portable Unix socket budget: {}",
+            path.display()
+        );
+        assert_eq!(
+            path.file_name().and_then(|name| name.to_str()),
+            Some("sess-e74e41ff-0ac6-4d70-b.sock")
+        );
     }
 
     #[test]

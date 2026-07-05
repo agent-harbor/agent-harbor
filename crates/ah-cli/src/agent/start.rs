@@ -53,6 +53,7 @@ const RAW_CONNECT_REDIRECT_SHIM_ENV: &str = "AH_CMDTRACE_CONNECT_REDIRECT_SHIM";
 const RAW_CONNECT_HIDE_PRELOAD_SKIP_COUNT_ENV: &str = "AH_CMDTRACE_HIDE_PRELOAD_SKIP_COUNT";
 const VM_SESSION_GUEST_CWD_ENV: &str = "AH_VM_SESSION_GUEST_CWD";
 const RECORD_TASK_PROMPT_ENV: &str = "AH_RECORD_TASK_PROMPT";
+const PRESERVE_NATIVE_SESSION_FILES_ENV: &str = "AH_PRESERVE_NATIVE_SESSION_FILES";
 const MAX_REMOTE_CREDENTIAL_FILE_BYTES: u64 = 1024 * 1024;
 const VM_SESSION_DAEMON_PUBLICATION_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
 const VM_SESSION_DAEMON_RESTART_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
@@ -996,6 +997,7 @@ const INTERNAL_ENV_VARS: &[&str] = &[
     "AH_DAEMON_DB_PATH",
     "AH_DAEMON_PID_FILE",
     "AH_HOME",
+    PRESERVE_NATIVE_SESSION_FILES_ENV,
     "AH_REST_HOST",
     "AH_REST_PORT",
     "AH_SERVER_PORT",
@@ -5346,6 +5348,14 @@ impl AgentStartArgs {
         if !self.home_isolation.enabled() {
             return None;
         }
+        if Self::preserve_native_session_files_requested() {
+            tracing::debug!(
+                agent = ?agent,
+                env = PRESERVE_NATIVE_SESSION_FILES_ENV,
+                "Skipping native session cleanup because preservation was requested"
+            );
+            return None;
+        }
 
         let expected_home = match self.build_home_dir(agent) {
             Ok(path) => path,
@@ -5370,6 +5380,18 @@ impl AgentStartArgs {
         }
 
         Some(home_dir.to_path_buf())
+    }
+
+    fn preserve_native_session_files_requested() -> bool {
+        std::env::var(PRESERVE_NATIVE_SESSION_FILES_ENV)
+            .ok()
+            .map(|value| {
+                matches!(
+                    value.trim().to_ascii_lowercase().as_str(),
+                    "1" | "true" | "yes" | "on"
+                )
+            })
+            .unwrap_or(false)
     }
 
     async fn prune_agent_home_session_artifacts_after_supervised_run(
@@ -10671,6 +10693,39 @@ trust_level = "trusted"
         );
     }
 
+    #[test]
+    #[serial_test::serial(env)]
+    fn preserve_native_session_files_env_suppresses_cleanup_targeting() {
+        let _log = create_test_log("agent-home-session-artifact-preserve-env");
+        let ah_home = tempfile::TempDir::new().expect("temp AH_HOME should be created");
+        let _ah_home = EnvVarGuard::set_path("AH_HOME", ah_home.path());
+        let _preserve = EnvVarGuard::set(PRESERVE_NATIVE_SESSION_FILES_ENV, "1");
+
+        #[derive(Parser)]
+        struct Wrapper {
+            #[command(flatten)]
+            args: AgentStartArgs,
+        }
+
+        let wrapper = Wrapper::parse_from([
+            "cmd",
+            "--agent",
+            "codex",
+            "--prompt",
+            "hello",
+            "--non-interactive",
+        ]);
+        let home_dir = ah_home.path().join("agents").join("codex");
+
+        assert!(
+            wrapper
+                .args
+                .agent_home_session_cleanup_target(AgentSoftware::Codex, &home_dir)
+                .is_none(),
+            "{PRESERVE_NATIVE_SESSION_FILES_ENV}=1 must leave native session files available for AHR agreement evidence"
+        );
+    }
+
     #[tokio::test]
     async fn prunes_multifile_opencode_session_artifacts_without_removing_auth() {
         let _log = create_test_log("opencode-session-artifact-prune");
@@ -11762,6 +11817,7 @@ trust_level = "trusted"
             "AH_DAEMON_DB_PATH",
             "AH_DAEMON_PID_FILE",
             "AH_HOME",
+            PRESERVE_NATIVE_SESSION_FILES_ENV,
             "AH_REST_PORT",
             "AH_SERVER_PORT",
             "AH_SOCKET_DIR",

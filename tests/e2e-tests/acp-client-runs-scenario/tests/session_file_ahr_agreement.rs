@@ -1624,6 +1624,10 @@ async fn run_session_file_ahr_agreement(config: AgreementTestConfig) -> Result<(
             "XDG_STATE_HOME".to_string(),
             xdg_state_home.to_string_lossy().to_string(),
         ),
+        (
+            "AH_PRESERVE_NATIVE_SESSION_FILES".to_string(),
+            "1".to_string(),
+        ),
     ];
 
     // --- Phase 1: Start LlmMockServer proxy ---
