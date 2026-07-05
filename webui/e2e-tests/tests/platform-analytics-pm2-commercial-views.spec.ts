@@ -23,7 +23,7 @@
  */
 
 import { expect, test, type Page } from '@playwright/test';
-import { MockServerClient, TestContext, getMockApiBaseUrl } from '../test-helpers/mock-server';
+import { MockServerClient } from '../test-helpers/mock-server';
 
 const GLOBAL_ROLLUP = {
   scope: 'global',
@@ -131,10 +131,8 @@ test.describe('Platform-Analytics PM2 — commercial Analytics views', () => {
   test('e2e_commercial_analytics_views', async ({ page }) => {
     const mockServer = new MockServerClient();
     const context = mockServer.createTestContext('pm2-commercial-views');
-    const defaultContext = new TestContext(getMockApiBaseUrl(), 'default');
 
     await context.setSessionsState([]);
-    await defaultContext.setSessionsState([]);
 
     await enableCommercialPlatform(page);
 
@@ -185,7 +183,6 @@ test.describe('Platform-Analytics PM2 — commercial Analytics views', () => {
       await expect(page.getByTestId('commercial-concurrency-row')).toHaveCount(2);
     } finally {
       await context.cleanup();
-      await defaultContext.cleanup();
     }
   });
 });

@@ -1052,6 +1052,7 @@ function createMockFrame(elementMap: Map<string, ElementHandle | null> = new Map
       const el = elementMap.get(sel);
       return el ? [el] : [];
     },
+    evaluate: async () => false,
     goto: async () => null,
     waitForLoadState: async () => {},
     waitForSelector: async () => null,

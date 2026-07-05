@@ -6,7 +6,11 @@
 import { test, expect } from '@playwright/test';
 import { MockServerClient } from './test-helpers/mock-server';
 
-test('e2e_webui_share_button', async ({ page, context }) => {
+test('e2e_webui_share_button', async ({ page, context, browserName }) => {
+  test.skip(
+    browserName === 'firefox',
+    'Firefox does not support Playwright clipboard-read permission grants used by this copy-path test',
+  );
   await context.grantPermissions(['clipboard-read', 'clipboard-write']);
 
   const mockServer = new MockServerClient();

@@ -26,6 +26,11 @@
 import { test, expect, Page } from '@playwright/test';
 import { MockServerClient, TestContext } from '../test-helpers/mock-server';
 
+test.skip(
+  ({ browserName }) => browserName !== 'chromium',
+  'Visual snapshots are Chromium baselines',
+);
+
 const FIXED_SESSION_STARTED_AT = '2026-01-15T12:00:00.000Z';
 
 /**

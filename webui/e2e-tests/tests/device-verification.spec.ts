@@ -191,8 +191,12 @@ async function addVirtualAuthenticator(context: BrowserContext, page: Page): Pro
  */
 async function performPasskeyCeremony(page: Page): Promise<void> {
   const assertionOk = await page.evaluate(async () => {
-    function toBuf(s: string): Uint8Array {
-      return new TextEncoder().encode(s);
+    function toBuf(s: string): ArrayBuffer {
+      const encoded = new TextEncoder().encode(s);
+      return encoded.buffer.slice(
+        encoded.byteOffset,
+        encoded.byteOffset + encoded.byteLength,
+      ) as ArrayBuffer;
     }
     if (!navigator.credentials || !navigator.credentials.create) {
       return false;

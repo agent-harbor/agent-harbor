@@ -665,14 +665,21 @@ export class ChatGptAdapter extends ChatServiceAdapter {
     // `.result-streaming` / `.result-thinking` cover token streaming and the
     // visible thinking indicator.
     const busy = await frame
-      .evaluate(
-        () =>
-          !!document.querySelector(
+      .evaluate(() => {
+        const indicators = Array.from(
+          document.querySelectorAll<HTMLElement>(
             '[data-message-author-role="assistant"] [aria-busy="true"], ' +
               '.result-streaming, .result-thinking, ' +
               'button[data-testid="stop-button"], button[aria-label*="Stop"]',
           ),
-      )
+        );
+        return indicators.some(
+          element =>
+            element.offsetWidth > 0 ||
+            element.offsetHeight > 0 ||
+            element.getClientRects().length > 0,
+        );
+      })
       .catch(() => false);
     if (busy) {
       return true;

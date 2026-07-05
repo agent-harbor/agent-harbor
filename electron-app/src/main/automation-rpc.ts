@@ -37,7 +37,7 @@ import {
   realpathSync,
   statSync,
 } from 'fs';
-import { isAbsolute, join, relative, resolve } from 'path';
+import { basename, dirname, isAbsolute, join, relative, resolve } from 'path';
 import vm from 'node:vm';
 import { chromium, type Browser, type Frame, type Page } from 'playwright';
 import { type AutomationShell } from './browser-automation/automation-shell';
@@ -3715,9 +3715,17 @@ function validateManagedPath(
     allowMissing?: boolean;
   },
 ): string {
-  assertPathWithin(managedRoot, resolve(candidatePath), options.label);
+  const realManagedRoot = existsSync(managedRoot)
+    ? realpathSync(managedRoot)
+    : resolve(managedRoot);
   if (!existsSync(candidatePath)) {
     if (options.allowMissing) {
+      const realParentDir = realpathSync(dirname(candidatePath));
+      assertPathWithin(
+        realManagedRoot,
+        join(realParentDir, basename(candidatePath)),
+        options.label,
+      );
       return candidatePath;
     }
     throw new RpcError(JsonRpcErrorCode.InvalidParams, `${options.label} does not exist`);
@@ -3743,7 +3751,8 @@ function validateManagedPath(
     );
   }
 
-  assertPathWithin(managedRoot, realpathSync(candidatePath), options.label);
+  const realCandidatePath = realpathSync(candidatePath);
+  assertPathWithin(realManagedRoot, realCandidatePath, options.label);
   return candidatePath;
 }
 
@@ -3921,6 +3930,12 @@ export class RpcError extends Error {
   constructor(code: JsonRpcErrorCode | number, message: string, data?: unknown) {
     super(message);
     this.name = 'RpcError';
+    Object.defineProperty(this, 'message', {
+      value: message,
+      enumerable: true,
+      configurable: true,
+      writable: true,
+    });
     this.code = code;
     this.data = data;
 

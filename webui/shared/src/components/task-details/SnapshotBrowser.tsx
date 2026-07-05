@@ -152,6 +152,18 @@ export const SnapshotBrowser = (props: SnapshotBrowserProps) => {
     tick();
     return reclaimStore()?.storageBar;
   };
+  const reclaimSelectedCount = () => {
+    tick();
+    return reclaimStore()?.selectedCount ?? 0;
+  };
+  const reclaimBytesToFree = () => {
+    tick();
+    return reclaimStore()?.bytesToFree ?? 0;
+  };
+  const canReclaim = () => {
+    tick();
+    return reclaimStore()?.canReclaim ?? false;
+  };
   const recordedRows = () => {
     tick();
     return reclaimStore()?.snapshots ?? [];
@@ -413,8 +425,7 @@ export const SnapshotBrowser = (props: SnapshotBrowserProps) => {
           {/* Footer: selection summary + Delete Selected */}
           <div class="flex flex-wrap items-center justify-between gap-3 border-t border-bdr-subtle p-3">
             <div class="text-xs text-muted" data-testid="reclamation-selection-summary">
-              {reclaimStore()!.selectedCount} selected ·{' '}
-              {formatSnapshotSize(reclaimStore()!.bytesToFree)} to free
+              {reclaimSelectedCount()} selected · {formatSnapshotSize(reclaimBytesToFree())} to free
             </div>
             <div class="flex items-center gap-2">
               <Show when={reclaimStore()!.lastRejected.length > 0}>
@@ -425,7 +436,7 @@ export const SnapshotBrowser = (props: SnapshotBrowserProps) => {
               <button
                 type="button"
                 class="rounded-lg bg-red-500/90 px-3 py-1.5 text-xs font-medium text-white transition-colors hover:bg-red-500 disabled:cursor-not-allowed disabled:opacity-40"
-                disabled={!reclaimStore()!.canReclaim}
+                disabled={!canReclaim()}
                 data-testid="reclamation-delete-selected"
                 onClick={() => setConfirmingReclaim(true)}
               >
