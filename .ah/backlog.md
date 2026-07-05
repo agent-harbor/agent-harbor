@@ -1565,6 +1565,21 @@ STATUS: Preserve unrelated user or generated working-tree changes.
    - New issues uncovered: Section 5 item 8 tracks the exposed post-launch agreement/resume layer. OpenCode now writes native session evidence but misses the final expected `bash`; Claude Code resume now reaches session inspection but only records one entry instead of the expected user plus assistant/tool entries.
    - Remaining failures: expected unresolved is 13 failed JUnit entries before focused fixes, plus the 1 passing leak marker.
 
+1.114 completed - Native session-file/AHR post-launch agreement and resume gaps:
+   - Commit SHA(s): `312592298720f763bc7ac695b3a8ffeb9e2d86ad`.
+   - Closed: Section 5 item 1 and item 8 from 1.113. `tests/e2e-tests/acp-client-runs-scenario/tests/session_file_ahr_agreement.rs` now waits for OpenCode AHR/native evidence before final comparison, preserves strict exact native tool ordering for `opencode_all_events.yaml`, and seeds the text-processor fixture as a standalone Cargo workspace so the scripted `cargo clippy`/`cargo test` commands can advance to the second `bash`.
+   - Root cause: OpenCode did not emit the final native `bash` because the first scripted shell command failed in the nested fixture with Cargo parent-workspace resolution (`current package believes it's in a workspace when it's not`); the proxy correctly refused to advance a `status: ok` scenario step after that failed tool result.
+   - Before/after counts: focused before-state from 1.113 was 2 failed entries (`session_file_agreement_opencode`, `session_resume_claude_code_from_ahr`). After this pass both focused targets pass; expected unresolved drops from 13 to 11 failed JUnit entries before a fresh `just test-rust`; Section 5 open items drop from 8 to 6. No fresh full baseline was run.
+   - Tests run:
+     - `env -u LD_PRELOAD -u DYLD_INSERT_LIBRARIES -u AH_CMDTRACE_SOCKET -u AH_CMDTRACE_LOG CARGO_TARGET_DIR=target/agent-1-114 just test-rust-package acp-client-runs-scenario session_file_agreement_opencode` failed before the test body with `/tmp` `No space left on device` compiling `zstd-sys`/`libsqlite3-sys`; `target/agent-1-114` was removed.
+     - `cargo fmt --package acp-client-runs-scenario --check` first reported a line-wrap diff, then passed after `cargo fmt --package acp-client-runs-scenario`.
+     - `env -u LD_PRELOAD -u DYLD_INSERT_LIBRARIES -u AH_CMDTRACE_SOCKET -u AH_CMDTRACE_LOG just test-rust-package acp-client-runs-scenario opencode_all_events_expected_tool_sequence_has_nine_native_tools` passed: 1 run, 1 passed, 1035 skipped.
+     - `env -u LD_PRELOAD -u DYLD_INSERT_LIBRARIES -u AH_CMDTRACE_SOCKET -u AH_CMDTRACE_LOG just test-rust-package acp-client-runs-scenario session_file_agreement_opencode` reproduced the 8-vs-9 native tool failure before the fixture fix, then passed after the standalone workspace fix: 1 run, 1 passed, 1036 skipped.
+     - `env -u LD_PRELOAD -u DYLD_INSERT_LIBRARIES -u AH_CMDTRACE_SOCKET -u AH_CMDTRACE_LOG just test-rust-package acp-client-runs-scenario text_processor_agreement_workspace_is_cargo_standalone_when_nested` first failed to compile due to `AgentSoftware::OpenCode` typo, then passed after correction: 1 run, 1 passed, 1036 skipped.
+     - `env -u LD_PRELOAD -u DYLD_INSERT_LIBRARIES -u AH_CMDTRACE_SOCKET -u AH_CMDTRACE_LOG just test-rust-package acp-client-runs-scenario session_resume_claude_code_from_ahr` passed: 1 run, 1 passed, 1036 skipped.
+   - New issues uncovered: none added to Section 5. The cold isolated target still exposes local `/tmp` space pressure during native `-sys` crate builds, but the default shared target focused gates reached the test bodies and passed.
+   - Remaining failures: expected unresolved is 11 failed JUnit entries before focused fixes, plus the 1 passing leak marker.
+
 # Active Passes
 
 - No active focused pass is claimed at launch. The next inner-agent pass should
@@ -1590,7 +1605,7 @@ STATUS: Preserve unrelated user or generated working-tree changes.
   `collect-skipped-tests` reported 143 skipped tests.
 - Current failed tests: 23 failed JUnit entries from
   `.ah/failed-tests-2026-07-05-2207-post-0c217c502.txt`.
-- Expected unresolved tests after completed passes: 13 failed JUnit entries
+- Expected unresolved tests after completed passes: 11 failed JUnit entries
   before focused fixes, plus 1 passing leak marker to audit later.
 - Last accepted failure summary:
   `.ah/test-results-2026-07-05-2207-post-0c217c502.txt`.
@@ -1643,15 +1658,7 @@ STATUS: Preserve unrelated user or generated working-tree changes.
 
 # Open Items
 
-1. high - Native session-file/AHR agreement and resume gaps:
-   - Status after 1.113: narrowed but not fully closed. `session_file_agreement_claude_code`, `session_file_agreement_codex`, and `session_file_agreement_grok` now pass after `7fa6a15cafbe64992d02c0778666761cb8b0e4d4`; the common launch blocker was a long REST passthrough recorder Unix socket path, and the agreement harness now preserves native files for AHR comparison.
-   - Remaining failed tests are split to item 8:
-     - `acp-client-runs-scenario::session_file_ahr_agreement::session_file_agreement_opencode`
-     - `acp-client-runs-scenario::session_resume_from_ahr::session_resume_claude_code_from_ahr`
-   - Evidence: initial reproduction of `session_file_agreement_claude_code` failed with `Failed to start passthrough recorder` and `path must be shorter than SUN_LEN`; `just test-rust-package acp-client-runs-scenario session_file_agreement_` now reports 3 agreement passes and only the OpenCode next-layer assertion; `session_resume_claude_code_from_ahr` now fails with one session entry instead of the earlier opaque timeout.
-   - Next pass: start from item 8. After item 8 closes, rerun `just test-rust-package acp-client-runs-scenario session_file_agreement_` and `just test-rust-package acp-client-runs-scenario session_resume_claude_code_from_ahr` before removing this umbrella item.
-
-2. high - Codex/Grok launcher and sandbox matrix cells time out:
+1. high - Codex/Grok launcher and sandbox matrix cells time out:
    - Failed tests:
      - `launcher-commands-e2e::launcher_basic::launcher_grok_basic_scenario`
      - `launcher-commands-e2e::launcher_basic::test_codex_basic_launcher`
@@ -1659,7 +1666,7 @@ STATUS: Preserve unrelated user or generated working-tree changes.
    - Evidence: `.ah/test-results-failures-2026-07-05-2207-post-0c217c502.txt` reports `ah grok` and `ah codex` timed out after 120s in launcher-basic coverage, while the Grok sandbox-profile matrix cell timed out after 651.931s.
    - Next pass: rerun `just test-rust-package launcher-commands-e2e launcher_grok_basic_scenario` and `just test-rust-package launcher-commands-e2e test_codex_basic_launcher` first, then the Grok sandbox-profile filter; inspect launcher readiness, model/config startup, and sandboxed REST agent lifecycle.
 
-3. high - IDE/Vim stream and task-history convergence regressions:
+2. high - IDE/Vim stream and task-history convergence regressions:
    - Failed tests:
      - `ide-e2e-harness::scenarios_stream_switching::scenario_all_editors_stream_switching`
      - `ide-e2e-vim::vim9_fallback::scenario_vim9_branch_switch`
@@ -1668,35 +1675,28 @@ STATUS: Preserve unrelated user or generated working-tree changes.
    - Evidence: `.ah/test-results-failures-2026-07-05-2207-post-0c217c502.txt` reports Emacs implementer stream leaked reviewer card text in stream switching, Vim9 branch-switch and single-task timed out after 240s, and Neovim single-task timed out waiting for daemon task history while statuses included `completed`, `running`, `paused`, `provisioning`, and `queued`.
    - Next pass: rerun `just test-rust-package ide-e2e-harness scenario_all_editors_stream_switching` first, then `just test-rust-package ide-e2e-vim scenario_vim9_single_task`; inspect stream selection isolation and daemon task-history convergence before splitting editor-specific follow-ups.
 
-4. high - Unified E2E database startup and recording replay timeouts:
+3. high - Unified E2E database startup and recording replay timeouts:
    - Failed tests:
      - `unified-e2e::full_e2e::test_event_fan_out_via_rest_api`
      - `unified-e2e::recording_replay_e2e::test_extended_pipeline_recording`
    - Evidence: `.ah/test-results-failures-2026-07-05-2207-post-0c217c502.txt` reports `test_event_fan_out_via_rest_api` failed to start REST server dependencies because the SQLite pool timed out waiting for an open connection; `test_extended_pipeline_recording` timed out after the loop driver printed a successful development-complete summary.
    - Next pass: rerun `just test-rust-package unified-e2e test_event_fan_out_via_rest_api`, inspect REST server DB pool setup under concurrent E2E load, then rerun `just test-rust-package unified-e2e test_extended_pipeline_recording` to separate recording finalization from loop-driver success.
 
-5. medium - LLM API proxy raw TLS MITM returns 502 instead of live timing response:
+4. medium - LLM API proxy raw TLS MITM returns 502 instead of live timing response:
    - Failed test: `llm-api-proxy::raw_tls_mitm::raw_tls_mitm_emits_live_request_timing`.
    - Evidence: `.ah/test-results-failures-2026-07-05-2207-post-0c217c502.txt` reports `left: 502` versus `right: 201` at `crates/llm-api-proxy/tests/raw_tls_mitm.rs:239`.
    - Next pass: rerun `just test-rust-package llm-api-proxy raw_tls_mitm_emits_live_request_timing`, inspect raw TLS MITM upstream request handling and live request timing emission, and add lower-layer coverage if the 502 path lacks diagnostics.
 
-6. medium - Local DB task session ID ordering is nondeterministic:
+5. medium - Local DB task session ID ordering is nondeterministic:
    - Failed test: `ah-local-db::models::tests::task_store_session_ids_by_task_groups_ids_for_tenant`.
    - Evidence: `.ah/test-results-failures-2026-07-05-2207-post-0c217c502.txt` reports `left: Some(["session-a-2", "session-a-1"])` versus `right: Some(["session-a-1", "session-a-2"])` at `crates/ah-local-db/src/models.rs:3139`.
    - Next pass: rerun `just test-rust-package ah-local-db task_store_session_ids_by_task_groups_ids_for_tenant`, inspect session ID aggregation ordering, and add deterministic ordering coverage at the query/model layer.
 
-7. medium - Leak marker in otherwise passing test:
+6. medium - Leak marker in otherwise passing test:
    - Affected tests observed in the fresh run:
      - `ah-tui::task_info_tests::pressing_c_in_task_info_sets_status_message`
    - Evidence: the 2026-07-05T22:07 `just test-rust` console summary reported 1 leaky test while its assertions counted as passed.
    - Next pass: after failed entries are handled, rerun the affected filters and fix leaked process/thread/resource cleanup if the leak markers reproduce.
-
-8. high - OpenCode native tool evidence and Claude AHR resume post-launch gaps:
-   - Failed tests:
-     - `acp-client-runs-scenario::session_file_ahr_agreement::session_file_agreement_opencode`
-     - `acp-client-runs-scenario::session_resume_from_ahr::session_resume_claude_code_from_ahr`
-   - Evidence: after `7fa6a15cafbe64992d02c0778666761cb8b0e4d4`, OpenCode agreement no longer times out but fails at `tests/e2e-tests/acp-client-runs-scenario/tests/session_file_ahr_agreement.rs:1462` with 8 observed native tool-use events versus 9 expected, missing the final `bash`; Claude Code resume fails at `tests/e2e-tests/acp-client-runs-scenario/tests/session_resume_from_ahr.rs:555` after 182.052s with `Should have at least 2 session entries (user msg + assistant/tool), got 1`.
-   - Next pass: rerun `just test-rust-package acp-client-runs-scenario session_file_agreement_opencode`, inspect OpenCode native session parsing and final command persistence, then rerun `just test-rust-package acp-client-runs-scenario session_resume_claude_code_from_ahr` and inspect AHR resume prompt replay plus assistant/tool append completion.
 
 # Campaign Conventions
 
