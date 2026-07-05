@@ -268,6 +268,9 @@
    - M48 partial: `crates/ah-cli/src/gc.rs` implements `ah gc starting-points` with
      tombstone, orphan, stale, corrupted, LRU, quota, and in-use tests, but production
      backing-snapshot verification is not yet unified with `FsSnapshotProvider`.
+     The local `ah gc zfs-snapshots` operator/debugging surface is also
+     hardened by default, but remains provider-name inventory cleanup rather
+     than DB/session metadata reconciliation.
    - M49 partial: `crates/ah-cli/src/health/starting_points.rs` reports DB/cache
      health and tombstones with tests, but provider availability and cache-dir
      writability checks are still shallow.
@@ -2833,6 +2836,69 @@
        mocks: none
        status: pending
 
+     - test_name: system_zfs_gc_runner_falls_back_to_sudo_for_list
+       description: Local ZFS GC lists resources with `zfs list -H -p -t <type> -o name,used,creation`, trying direct execution before noninteractive sudo
+       test_type: package regression (fake `zfs` and `sudo` binaries)
+       mocks: fake command binaries; no live ZFS cleanup exercised
+       status: passed
+       evidence: `just test-rust-single -p ah-cli zfs_gc` passed in verifier
+
+     - test_name: system_zfs_gc_runner_falls_back_to_sudo_for_destroy
+       description: Local ZFS GC destroy operations try direct execution before noninteractive sudo
+       test_type: package regression (fake `zfs` and `sudo` binaries)
+       mocks: fake command binaries; no live ZFS cleanup exercised
+       status: passed
+       evidence: `just test-rust-single -p ah-cli zfs_gc` passed in verifier
+
+     - test_name: zfs_gc_default_excludes_session_snapshots_and_branch_clones
+       description: Default ZFS GC candidates exclude `ah_session_*` snapshots and `-ah_branch_` branch clone datasets
+       test_type: package regression (fake ZFS command runner)
+       mocks: fake ZFS inventory; no live ZFS cleanup exercised
+       status: passed
+       evidence: `just test-rust-single -p ah-cli zfs_gc` passed in verifier
+
+     - test_name: zfs_gc_include_branch_clones_includes_branch_clone_datasets
+       description: `--include-branch-clones` explicitly opts branch clone datasets into local ZFS GC candidates
+       test_type: package regression (fake ZFS command runner)
+       mocks: fake ZFS inventory; no live ZFS cleanup exercised
+       status: passed
+       evidence: `just test-rust-single -p ah-cli zfs_gc` passed in verifier
+
+     - test_name: zfs_gc_dataset_prefix_filters_candidates
+       description: Dataset prefix filtering limits local ZFS GC candidates to matching provider names
+       test_type: package regression (fake ZFS command runner)
+       mocks: fake ZFS inventory; no live ZFS cleanup exercised
+       status: passed
+       evidence: `just test-rust-single -p ah-cli zfs_gc` passed in verifier
+
+     - test_name: zfs_gc_apply_destroys_clones_before_snapshots
+       description: Applied local ZFS GC destroys clone datasets before snapshots when fake inventory marks both as old enough
+       test_type: package regression (fake ZFS command runner)
+       mocks: fake ZFS inventory and destroy calls; no live ZFS cleanup exercised
+       status: passed
+       evidence: `just test-rust-single -p ah-cli zfs_gc` passed in verifier
+
+     - test_name: zfs_gc_apply_skips_too_recent_resources
+       description: Applied local ZFS GC protects resources newer than default `--min-age-hours 24`
+       test_type: package regression (fake ZFS command runner)
+       mocks: fake ZFS inventory and destroy calls; no live ZFS cleanup exercised
+       status: passed
+       evidence: `just test-rust-single -p ah-cli zfs_gc` passed in verifier
+
+     - test_name: zfs_gc_apply_protects_missing_or_unparseable_creation_times
+       description: Applied local ZFS GC protects resources with missing or unparseable creation times unless the operator explicitly sets `--min-age-hours 0`
+       test_type: package regression (fake ZFS command runner)
+       mocks: fake ZFS inventory; no live ZFS cleanup exercised
+       status: passed
+       evidence: `just test-rust-single -p ah-cli zfs_gc` passed in verifier
+
+     - test_name: zfs_gc_min_age_zero_allows_immediate_destruction
+       description: `--min-age-hours 0` is the explicit opt-in path for immediate local ZFS cleanup when creation times are missing or unparseable
+       test_type: package regression (fake ZFS command runner)
+       mocks: fake ZFS inventory and destroy calls; no live ZFS cleanup exercised
+       status: passed
+       evidence: `just test-rust-single -p ah-cli zfs_gc` passed in verifier
+
 *** Implementation Details
 
 *** Key Source Files
@@ -2843,6 +2909,14 @@
            that checks backing snapshots through FsSnapshotProvider.
      - [ ] Keep DB tombstone/purge behavior and filesystem snapshot cleanup
            in sync when records or backing snapshots disappear.
+       - Partial safety hardening: commit `8a6a56e30` made
+         `ah gc zfs-snapshots` safer for local operator/debugging cleanup by
+         excluding `ah_session_*` snapshots and `-ah_branch_` branch clones by
+         default, adding explicit `--include-branch-clones`, reading
+         `name,used,creation`, and protecting recent, missing-creation, or
+         unparseable-creation resources by default through
+         `--min-age-hours 24`. This does not complete the DB/session metadata
+         reconciler or the FsSnapshotProvider-backed tombstone/purge contract.
 
 ** M49: Extend ah health with --starting-points
     :PROPERTIES:
@@ -4234,6 +4308,11 @@
     Prevent local and cloud image leaks. Image-backed starting points must have
     the same crash-safety guarantees expected for cloud VM lifecycle: every
     created resource has a persisted owner, retention policy, and reconciler.
+
+    The local ZFS hardening from `ah gc zfs-snapshots` improves provider-name
+    inventory safety for filesystem snapshots/clones only. It does not reconcile
+    image-backed local or cloud provider resources and does not complete this
+    milestone.
 
 *** Deliverables
      - [ ] Persist image creation intent before local or cloud image mutations
