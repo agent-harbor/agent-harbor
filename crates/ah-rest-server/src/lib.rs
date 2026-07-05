@@ -21,6 +21,7 @@ pub mod auto_snapshot;
 pub mod blocking_question_bridge;
 pub mod bot_supervisor;
 pub mod branch_maintenance_catalog;
+pub mod branch_maintenance_command_builder;
 pub mod channel_inbound;
 pub mod chat_rbac;
 pub mod config;

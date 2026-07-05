@@ -55,6 +55,7 @@ const STARTING_POINT_DELTA_DIR: &str = "target/ah-vm-starting-point/workspace-de
 const STARTING_POINT_DELTA_DEST: &str = "/tmp/ah-vm-build/workspace-delta/dirty.json";
 const STARTING_POINT_BUNDLE_LOCK_TIMEOUT: Duration = Duration::from_secs(120);
 const STARTING_POINT_BUNDLE_LOCK_POLL: Duration = Duration::from_millis(100);
+const STARTING_POINT_DB_URL_ENV: &str = "AH_STARTING_POINT_DB_URL";
 
 // ---------------------------------------------------------------------------
 // Args
@@ -638,6 +639,15 @@ fn layer3_artifact_recording_enabled() -> bool {
     }
 }
 
+async fn open_starting_point_database() -> Result<Database> {
+    if let Ok(url) = std::env::var(STARTING_POINT_DB_URL_ENV) {
+        return Database::open(&url, &Default::default()).await.with_context(|| {
+            format!("open starting-point database from {STARTING_POINT_DB_URL_ENV}")
+        });
+    }
+    Database::open_default().await.context("open local state database")
+}
+
 fn record_layer3_project_image_artifact_blocking(
     params: RecordLayer3ProjectImageArtifactParams,
 ) -> Result<()> {
@@ -649,7 +659,7 @@ fn record_layer3_project_image_artifact_blocking(
                 .build()
                 .context("build Layer-3 artifact recorder runtime")?;
             runtime.block_on(async move {
-                let db = Database::open_default().await.context("open local state database")?;
+                let db = open_starting_point_database().await?;
                 let tenant = TenantContext::default();
                 let store = StartingPointStore::new(db.pool(), &tenant);
                 store
@@ -939,7 +949,7 @@ fn find_layer4_ancestor_parent_blocking(
                 .build()
                 .context("build Layer-4 parent selector runtime")?;
             runtime.block_on(async move {
-                let db = Database::open_default().await.context("open local state database")?;
+                let db = open_starting_point_database().await?;
                 let tenant = TenantContext::default();
                 let store = StartingPointStore::new(db.pool(), &tenant);
                 let records = store
@@ -998,7 +1008,7 @@ fn find_layer3_parent_blocking(
                 .build()
                 .context("build Layer-3 parent selector runtime")?;
             runtime.block_on(async move {
-                let db = Database::open_default().await.context("open local state database")?;
+                let db = open_starting_point_database().await?;
                 let tenant = TenantContext::default();
                 let store = StartingPointStore::new(db.pool(), &tenant);
                 let records = store
@@ -1044,7 +1054,7 @@ fn record_layer4_branch_starting_point_artifact_blocking(
                 .build()
                 .context("build Layer-4 artifact recorder runtime")?;
             runtime.block_on(async move {
-                let db = Database::open_default().await.context("open local state database")?;
+                let db = open_starting_point_database().await?;
                 let tenant = TenantContext::default();
                 let store = StartingPointStore::new(db.pool(), &tenant);
                 store
@@ -3390,6 +3400,32 @@ tags = ["latest"]
         std::fs::create_dir_all(&sub).unwrap();
         let found = discover_recipe(Some(&sub)).unwrap();
         assert_eq!(found, root.join(".ah").join("vm-recipe.toml"));
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn open_starting_point_database_uses_explicit_db_url() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ah_home = tempfile::tempdir().unwrap();
+        let explicit_db_path = tmp.path().join("rest-bridge.sqlite");
+        let explicit_db_url = format!("sqlite:{}", explicit_db_path.display());
+        let _ah_home = EnvVarGuard::set_path("AH_HOME", ah_home.path());
+        let _db_url = EnvVarGuard::set_str(STARTING_POINT_DB_URL_ENV, &explicit_db_url);
+
+        let db = open_starting_point_database()
+            .await
+            .expect("open explicit starting-point database");
+        drop(db);
+
+        assert!(
+            explicit_db_path.exists(),
+            "explicit starting-point DB should be opened at {}",
+            explicit_db_path.display()
+        );
+        assert!(
+            !ah_home.path().join("state.db").exists(),
+            "explicit DB URL must not fall back to AH_HOME/state.db"
+        );
     }
 
     #[test]

@@ -7,6 +7,7 @@ use crate::{
     agentfs_snapshots::AgentFsSnapshotManager,
     ahr_events::AhrEventWriterRegistry,
     branch_maintenance_catalog::DbLayer4ArtifactCatalog,
+    branch_maintenance_command_builder::CommandBackedLayer4ArtifactBuilder,
     config::ServerConfig,
     dependencies::{ConversationPdfRenderer, TaskController},
     fleet_assignment::DynamicHostRegistry,
@@ -2984,29 +2985,65 @@ pub fn default_branch_maintenance_service() -> Arc<BranchMaintenanceService> {
 
 /// Default production branch-maintenance service backed by the starting-point DB.
 ///
-/// The catalog can discover already-recorded Layer-4 artifacts, but the builder
-/// remains deliberately unsupported until substrate-specific image builders are
-/// wired.
+/// The catalog discovers already-recorded Layer-4 artifacts. On misses for
+/// supported local devcontainer/local-VM image targets, the command-backed
+/// builder invokes the current `ah` binary's recipe implementation and fails
+/// closed for unsupported targets.
 pub fn default_branch_maintenance_service_with_database(
     db: Arc<Database>,
 ) -> Arc<BranchMaintenanceService> {
     default_branch_maintenance_service_with_database_for_tenant(db, TenantContext::default())
 }
 
+pub fn default_branch_maintenance_service_with_database_path(
+    db: Arc<Database>,
+    database_path: &str,
+) -> Arc<BranchMaintenanceService> {
+    default_branch_maintenance_service_with_database_path_for_tenant(
+        db,
+        database_path,
+        TenantContext::default(),
+    )
+}
+
 pub fn default_branch_maintenance_service_with_database_for_tenant(
     db: Arc<Database>,
     tenant: TenantContext,
 ) -> Arc<BranchMaintenanceService> {
-    branch_maintenance_service_with_catalog(Arc::new(DbLayer4ArtifactCatalog::new(db, tenant)))
+    branch_maintenance_service_with_catalog_and_builder(
+        Arc::new(DbLayer4ArtifactCatalog::new(db, tenant)),
+        Arc::new(CommandBackedLayer4ArtifactBuilder::from_current_exe()),
+    )
+}
+
+pub fn default_branch_maintenance_service_with_database_path_for_tenant(
+    db: Arc<Database>,
+    database_path: &str,
+    tenant: TenantContext,
+) -> Arc<BranchMaintenanceService> {
+    branch_maintenance_service_with_catalog_and_builder(
+        Arc::new(DbLayer4ArtifactCatalog::new(db, tenant)),
+        Arc::new(CommandBackedLayer4ArtifactBuilder::from_current_exe_for_database(database_path)),
+    )
 }
 
 fn branch_maintenance_service_with_catalog(
     catalog: Arc<dyn Layer4ArtifactCatalog>,
 ) -> Arc<BranchMaintenanceService> {
+    branch_maintenance_service_with_catalog_and_builder(
+        catalog,
+        Arc::new(UnsupportedLayer4ArtifactBuilder),
+    )
+}
+
+fn branch_maintenance_service_with_catalog_and_builder(
+    catalog: Arc<dyn Layer4ArtifactCatalog>,
+    builder: Arc<dyn ah_starting_point::branch_maintenance::Layer4ArtifactBuilder>,
+) -> Arc<BranchMaintenanceService> {
     Arc::new(BranchMaintenanceService::new(
         Arc::new(GitBranchRefResolver),
         catalog,
-        Arc::new(UnsupportedLayer4ArtifactBuilder),
+        builder,
     ))
 }
 
