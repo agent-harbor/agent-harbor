@@ -1331,6 +1331,19 @@ STATUS: Preserve unrelated user or generated working-tree changes.
    - New issues uncovered: Codex credential registry corruption across native-TUI/recording launches; REST task list `loop_state.sessionIds` contract failure; REST executor-resident session file metadata routing returning 404; daemon stale-restart address-in-use readiness failure; native session-file agreement failures for Claude Code, Grok, OpenCode, and Codex; Cursor TUI workspace trust gating; IDE stream/single-task history convergence regressions; an additional TUI interleaved-event leak marker.
    - Remaining failures: expected unresolved is 17 failed JUnit entries before focused fixes, plus 3 leaky tests to audit after failed entries are drained.
 
+1.96 completed - Published OpenAPI contract sync:
+   - Commit SHA(s): `cace48d46`.
+   - Root cause: `ah_rest_api_contract::TaskSessionInfo` and the REST handlers already exposed optional `agent` and `task_id`, but `public-repo/api/openapi.json` was stale and still omitted those two generated schema properties.
+   - Closed: open item 1. `cace48d46` covers `public-repo/api/openapi.json`.
+   - Regression coverage: existing `crates/ah-rest-api-contract/tests/public_contract_tests.rs::test_generated_openapi_output_validates_current_contract_types` now passes against the regenerated public schema.
+   - Before/after counts: authoritative baseline went from 17 failed JUnit entries to 16 expected unresolved entries before a fresh `just test-rust`. Focused test went from 1 run / 0 passed / 1 failed to 1 run / 1 passed / 0 failed.
+   - Tests run:
+     - `env -u LD_PRELOAD -u DYLD_INSERT_LIBRARIES -u AH_CMDTRACE_SOCKET -u AH_CMDTRACE_LOG just test-rust-package ah-rest-api-contract test_generated_openapi_output_validates_current_contract_types` reproduced the contract drift before `cace48d46`: 1 run, 0 passed, 1 failed, 163 skipped.
+     - Same command after `cace48d46` passed: 1 run, 1 passed, 163 skipped.
+     - `prek run --files public-repo/api/openapi.json` passed.
+   - New issues uncovered: none added to `# Open Items`.
+   - Remaining failures: expected unresolved is 16 failed JUnit entries before a fresh `just test-rust`, plus the existing 3 leaky tests to audit after failed entries are drained.
+
 # Active Passes
 
 - No active focused pass is claimed at launch. The next inner-agent pass should
@@ -1349,7 +1362,8 @@ STATUS: Preserve unrelated user or generated working-tree changes.
 - Nextest console summary: 18377 tests run; 18360 passed; 17 failed; 94
   nextest-skipped; 20 slow; 3 leaky.
 - Current failed tests: 17 JUnit failed entries as of 2026-07-05T11:39+03:00.
-- Expected unresolved tests after completed passes: 17 before focused fixes.
+- Expected unresolved tests after completed passes: 16 before a fresh
+  `just test-rust`.
 - Failure summary: `.ah/test-results-2026-07-05-1139-post-9bc76d787.txt`.
 - Failed test list: `.ah/failed-tests-2026-07-05-1139-post-9bc76d787.txt`.
 - Failure logs: `.ah/test-results-failures-2026-07-05-1139-post-9bc76d787.txt`.
@@ -1374,12 +1388,7 @@ STATUS: Preserve unrelated user or generated working-tree changes.
 
 # Open Items
 
-1. high - OpenAPI contract drift:
-   - Failed test: `ah-rest-api-contract::public_contract_tests::test_generated_openapi_output_validates_current_contract_types`.
-   - Evidence: `.ah/test-results-failures-2026-07-05-1139-post-9bc76d787.txt` reports `public-repo/api/openapi.json` does not match `ah_rest_api_contract::openapi_schema()`.
-   - Next pass: rerun the single contract test, inspect the schema diff, regenerate only if the generated schema is spec-correct, and keep the existing contract test green.
-
-2. high - Codex credential registry corruption blocks native-TUI and recording launches:
+1. high - Codex credential registry corruption blocks native-TUI and recording launches:
    - Failed tests:
      - `ah-cli::remote_agent_matrix::remote_agent_matrix_native_tui_command_lands_on_real_remote_fs`
      - `ah-cli::remote_agent_matrix::remote_agent_matrix_native_tui_routing_is_decisive`
@@ -1390,22 +1399,22 @@ STATUS: Preserve unrelated user or generated working-tree changes.
    - Evidence: `.ah/test-results-failures-2026-07-05-1139-post-9bc76d787.txt` reports `Failed to read credentials from registry` and `File corruption detected: .../credentials/keys/work/codex.json`; the TUI recording cases then record zero snapshots.
    - Next pass: rerun one remote native-TUI Codex cell and one `snapshot_indicator_codex` filter, inspect credential seeding/registry writes under isolated `HOME` and `AH_HOME`, and add lowest-layer coverage for corrupted or concurrently written credential files before fixing the shared launcher path.
 
-3. high - REST task list loop-state session IDs contract:
+2. high - REST task list loop-state session IDs contract:
    - Failed test: `ah-rest-server::task_list_api::list_tasks_is_tenant_scoped_and_reports_unpaginated_total`.
    - Evidence: `.ah/test-results-failures-2026-07-05-1139-post-9bc76d787.txt` reports panic `loop_state.sessionIds array`; referenced log: `/home/zahary/.agent-harbor/agents/codex/.aht-75827dbc/run-2021755/ah-rest-task-list-tenant-scoped-pagination-74391cdc-dcba-492f-ace8-29591cded725.log`.
    - Next pass: rerun the single REST task-list test, inspect task/session serialization around `loop_state.sessionIds`, and align Rust/TypeScript REST contract expectations without weakening the tenant-scope assertions.
 
-4. medium - REST executor-resident session file metadata routing:
+3. medium - REST executor-resident session file metadata routing:
    - Failed test: `ah-rest-server::session_diff_executor_routing::session_file_metadata_routes_to_executor_when_executor_resident`.
    - Evidence: `.ah/test-results-failures-2026-07-05-1139-post-9bc76d787.txt` reports `left: 404` / `right: 200` at `crates/ah-rest-server/tests/session_diff_executor_routing.rs:575`.
    - Next pass: rerun the single session-diff routing test, inspect executor-resident session metadata lookup and fallback routing, and add lower-layer coverage for session-file metadata served by an executor.
 
-5. medium - Stale daemon restart address-in-use readiness:
+4. medium - Stale daemon restart address-in-use readiness:
    - Failed test: `ah-cli::daemon_rest::session_list_restarts_unhealthy_local_daemon_before_listing`.
    - Evidence: `.ah/test-results-failures-2026-07-05-1139-post-9bc76d787.txt` reports stale-daemon restart failed because the daemon REST server exited with `Address already in use (os error 98)` and the client timed out waiting for `/tmp/ahdicUB6J/d.sock`.
    - Next pass: rerun the single daemon REST test, inspect stale daemon port/socket cleanup and control-socket readiness, and keep the restart-success assertion intact.
 
-6. medium - Native session-file/AHR agreement gaps:
+5. medium - Native session-file/AHR agreement gaps:
    - Failed tests:
      - `acp-client-runs-scenario::session_file_ahr_agreement::session_file_agreement_claude_code`
      - `acp-client-runs-scenario::session_file_ahr_agreement::session_file_agreement_grok`
@@ -1414,19 +1423,19 @@ STATUS: Preserve unrelated user or generated working-tree changes.
    - Evidence: `.ah/test-results-failures-2026-07-05-1139-post-9bc76d787.txt` reports native session files missing for Claude Code, Grok, and OpenCode; Codex timed out waiting 120s for terminal session status with 4 events collected.
    - Next pass: rerun the narrowest failing agreement filter, inspect agent-specific native session file creation and terminal status propagation, and add coverage at the session-writer/status layer before broad matrix reruns.
 
-7. medium - Cursor TUI workspace trust seeding:
+6. medium - Cursor TUI workspace trust seeding:
    - Failed test: `ah-tui::snapshot_indicator_integration::snapshot_indicator_cursor_tui`.
    - Evidence: `.ah/test-results-failures-2026-07-05-1139-post-9bc76d787.txt` reports Cursor TUI never reached expected content within 180s and rendered the `Workspace Trust Required` dialog despite seeded workspace trust.
    - Next pass: rerun the single Cursor TUI snapshot filter, inspect Cursor trust path derivation for the isolated workspace, and add regression coverage for the trust-file location used by the launcher.
 
-8. medium - IDE stream and single-task history convergence:
+7. medium - IDE stream and single-task history convergence:
    - Failed tests:
      - `ide-e2e-harness::scenarios_stream_switching::scenario_all_editors_stream_switching`
      - `ide-e2e-vim::scenario_single_task::scenario_neovim_renders_single_task`
    - Evidence: `.ah/test-results-failures-2026-07-05-1139-post-9bc76d787.txt` reports stream switching failed because implementer and reviewer histories should belong to distinct sessions; Neovim single-task still missed timeline snippet `Review approved`.
    - Next pass: rerun `scenario_all_editors_stream_switching` first, inspect `target/ide-e2e-evidence`, and add coverage around task/session history ownership before checking the Neovim render path.
 
-9. medium - Leak markers in otherwise passing tests:
+8. medium - Leak markers in otherwise passing tests:
    - Affected tests observed in the fresh run:
      - `ah-cli::acp_models_merge::access_point_merges_models_with_prefixes`
      - `ah-tui::task_info_tests::pressing_c_in_task_info_sets_status_message`
