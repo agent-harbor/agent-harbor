@@ -978,6 +978,16 @@ mod integration_tests {
             artifact_kind: StartingPointArtifactKind::LocalVmImage,
             provider: "qemu".to_string(),
             provider_reference: "ah-linux-agent-harbor-startingpoint-1234567".to_string(),
+            provider_metadata: std::collections::BTreeMap::from([
+                (
+                    "targetRestUrl".to_string(),
+                    "http://127.0.0.1:49170".to_string(),
+                ),
+                (
+                    "targetWorkspaceIdentity".to_string(),
+                    "/workspace".to_string(),
+                ),
+            ]),
             execution_environment: StartingPointExecutionEnvironment {
                 kind: StartingPointExecutionEnvironmentKind::LocalVm,
                 name: "qemu".to_string(),
@@ -1043,6 +1053,14 @@ mod integration_tests {
             artifact_json["provider_native_artifact_ref"]["metadata"]["mode"],
             "clean"
         );
+        assert_eq!(
+            artifact_json["provider_native_artifact_ref"]["metadata"]["targetRestUrl"],
+            "http://127.0.0.1:49170"
+        );
+        assert_eq!(
+            artifact_json["provider_native_artifact_ref"]["metadata"]["targetWorkspaceIdentity"],
+            "/workspace"
+        );
 
         let repeated = store.record_layer4_branch_starting_point_artifact(&params).await.unwrap();
         assert_eq!(
@@ -1051,6 +1069,92 @@ mod integration_tests {
             "recording the same Layer-4 artifact twice must be idempotent; log={}",
             log_path.display()
         );
+    }
+
+    /// Test: Caller-supplied Layer-4 provider metadata can add access-point
+    /// metadata, but cannot override authoritative structural metadata.
+    #[tokio::test]
+    async fn test_layer4_provider_metadata_cannot_override_structural_keys() {
+        use ah_domain_types::starting_point::{
+            StartingPointArchitecture, StartingPointArtifactKind,
+            StartingPointExecutionEnvironment, StartingPointExecutionEnvironmentKind,
+        };
+
+        let temp = tempfile::tempdir().unwrap();
+        let log_path = temp
+            .path()
+            .join("test_layer4_provider_metadata_cannot_override_structural_keys.log");
+        let db = Database::open_in_memory().await.unwrap();
+        let tenant_ctx = TenantContext::default();
+        let store = StartingPointStore::new(db.pool(), &tenant_ctx);
+        let created_at = chrono::DateTime::parse_from_rfc3339("2026-06-30T13:10:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+
+        let params = RecordLayer4BranchStartingPointArtifactParams {
+            repo_url: "https://github.com/agent-harbor/agent-harbor.git".to_string(),
+            resolved_source_commit: "fedcba0987654321".to_string(),
+            source_ref: Some("refs/heads/provider-metadata".to_string()),
+            recipe_cache_key: "materialization-key-layer4-metadata".to_string(),
+            recipe_name: "agent-harbor".to_string(),
+            mode: "clean".to_string(),
+            parent_artifact_identity: "sp-artifact-sha256-layer3-parent".to_string(),
+            artifact_kind: StartingPointArtifactKind::LocalVmImage,
+            provider: "qemu".to_string(),
+            provider_reference: "ah-linux-agent-harbor-startingpoint-metadata".to_string(),
+            provider_metadata: std::collections::BTreeMap::from([
+                ("layer".to_string(), "caller-layer".to_string()),
+                ("recipe_name".to_string(), "caller-recipe".to_string()),
+                ("mode".to_string(), "caller-mode".to_string()),
+                (
+                    "parent_artifact_identity".to_string(),
+                    "caller-parent".to_string(),
+                ),
+                (
+                    "targetRestUrl".to_string(),
+                    "http://127.0.0.1:49170".to_string(),
+                ),
+            ]),
+            execution_environment: StartingPointExecutionEnvironment {
+                kind: StartingPointExecutionEnvironmentKind::LocalVm,
+                name: "qemu".to_string(),
+            },
+            architecture: StartingPointArchitecture {
+                os: "linux".to_string(),
+                arch: "x86_64".to_string(),
+                variant: None,
+            },
+            size_bytes: 30_000,
+            actual_size_bytes: Some(18_000),
+            logical_size_bytes: Some(30_000),
+            build_duration: std::time::Duration::from_millis(2500),
+            created_at,
+        };
+
+        let record = store.record_layer4_branch_starting_point_artifact(&params).await.unwrap();
+        let artifact_json: serde_json::Value =
+            serde_json::from_str(record.artifact_json.as_deref().unwrap()).unwrap();
+        let metadata = &artifact_json["provider_native_artifact_ref"]["metadata"];
+
+        assert_eq!(metadata["layer"], "4");
+        assert_eq!(metadata["recipe_name"], "agent-harbor");
+        assert_eq!(metadata["mode"], "clean");
+        assert_eq!(
+            metadata["parent_artifact_identity"],
+            "sp-artifact-sha256-layer3-parent"
+        );
+        assert_eq!(metadata["targetRestUrl"], "http://127.0.0.1:49170");
+
+        std::fs::write(
+            &log_path,
+            format!(
+                "record_id={}\nartifact_identity={}\nlog_path={}\n",
+                record.id,
+                record.artifact_identity.unwrap_or_default(),
+                log_path.display()
+            ),
+        )
+        .unwrap();
     }
 
     /// Test: Find starting points by repository URL and commit.

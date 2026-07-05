@@ -35,9 +35,10 @@ use ah_domain_types::starting_point::{
 };
 use ah_domain_types::{AcpLaunchCommand, AgentSoftware};
 use ah_local_db::starting_point_selection::{
-    StartingPointImageSelectionMode, StartingPointRuntimeSelector, StartingPointSourceSelector,
-    image_backed_layer4_record, record_created_sort_key, record_matches_runtime,
-    record_matches_source, select_image_backed_layer4_record,
+    ExactStartingPointImageSelectionError, StartingPointImageSelectionMode,
+    StartingPointRuntimeSelector, StartingPointSourceSelector, image_backed_layer4_record,
+    record_created_sort_key, record_matches_runtime, record_matches_source,
+    select_image_backed_layer4_record, validate_exact_image_backed_layer4_record,
 };
 use ah_local_db::{Database, StartingPointRecord, StartingPointStore, TenantContext, TenantId};
 use ah_repo::VcsRepo;
@@ -1118,7 +1119,7 @@ impl TaskExecutor {
 
         if let Some(selector) = normalized_selector {
             if !matches!(selector, "auto" | "clean" | "dirty") {
-                return resolve_specific_starting_point(&store, selector).await;
+                return resolve_specific_starting_point(&store, selector, session).await;
             }
         }
 
@@ -1173,14 +1174,14 @@ impl TaskExecutor {
         };
 
         if let Some(record) = selection {
-            return launch_from_record(record);
+            return launch_from_record(record, session);
         }
 
         let mut miss_reason = image_backed_miss_reason(mode);
         if matches!(mode, "clean" | "auto") {
             match self.build_layer4_on_launch_miss(&store, session, repo_url, mode).await? {
                 LaunchLayer4BuildOutcome::Selected(record) => {
-                    return launch_from_record(record.as_ref());
+                    return launch_from_record(record.as_ref(), session);
                 }
                 LaunchLayer4BuildOutcome::Unavailable(reason) => {
                     miss_reason = format!("{miss_reason}; {reason}");
@@ -5849,6 +5850,7 @@ async fn compute_source_only_workspace_delta(
 async fn resolve_specific_starting_point(
     store: &StartingPointStore<'_>,
     selector: &str,
+    session: &Session,
 ) -> Result<ResolvedStartingPointLaunch> {
     let Some(record) = store
         .get(selector)
@@ -5866,17 +5868,21 @@ async fn resolve_specific_starting_point(
         });
     };
 
-    launch_from_record(&record)
+    launch_from_record(&record, session)
 }
 
-fn launch_from_record(record: &StartingPointRecord) -> Result<ResolvedStartingPointLaunch> {
+fn launch_from_record(
+    record: &StartingPointRecord,
+    session: &Session,
+) -> Result<ResolvedStartingPointLaunch> {
     if let Some(artifact) = starting_point_record_artifact(record)? {
         if artifact.kind != StartingPointArtifactKind::FilesystemSnapshot {
+            let provider_ref = validate_exact_launch_image_record(record, session)?;
             return Ok(ResolvedStartingPointLaunch::ImageArtifact {
                 selected_starting_point_id: record.id.clone(),
                 selected_artifact_id: artifact.id.as_str().to_string(),
                 artifact_kind: artifact.kind,
-                provider_ref: artifact.provider_native_artifact_ref,
+                provider_ref,
                 fallback_reason: None,
             });
         }
@@ -5894,6 +5900,45 @@ fn launch_from_record(record: &StartingPointRecord) -> Result<ResolvedStartingPo
         selected_artifact_id: record.artifact_identity.clone(),
         fallback_reason: None,
     })
+}
+
+fn validate_exact_launch_image_record(
+    record: &StartingPointRecord,
+    session: &Session,
+) -> Result<ProviderNativeArtifactRef> {
+    let runtime_selectors = exact_launch_runtime_selectors(session);
+    let mut runtime_mismatch = None;
+
+    for runtime in &runtime_selectors {
+        match validate_exact_image_backed_layer4_record(Some(record), &record.id, runtime) {
+            Ok(provider_ref) => return Ok(provider_ref),
+            Err(error @ ExactStartingPointImageSelectionError::RuntimeMismatch { .. }) => {
+                runtime_mismatch = Some(error);
+            }
+            Err(error) => return Err(anyhow::Error::new(error)),
+        }
+    }
+
+    if let Some(error) = runtime_mismatch {
+        return Err(anyhow::Error::new(error));
+    }
+
+    anyhow::bail!(
+        "runtime {:?} does not support image-backed exact starting point '{}'",
+        session.runtime.runtime_type,
+        record.id
+    );
+}
+
+fn exact_launch_runtime_selectors(session: &Session) -> Vec<StartingPointRuntimeSelector> {
+    let mut selectors = session_runtime_selector(session).into_iter().collect::<Vec<_>>();
+    if session.runtime.runtime_type == RuntimeType::Local {
+        selectors.push(StartingPointRuntimeSelector::new(
+            StartingPointArtifactKind::LocalVmImage,
+            StartingPointExecutionEnvironmentKind::LocalVm,
+        ));
+    }
+    selectors
 }
 
 fn select_auto_launch_record<'a>(
@@ -6206,6 +6251,10 @@ fn starting_point_filesystem_snapshot_reference(
 mod tests {
     use super::*;
     use crate::branch_maintenance_catalog::{DbLayer4ArtifactCatalog, layer4_summary_from_record};
+    use crate::local_vm_image_launcher::{
+        LocalVmImageLaunchRegistry, LocalVmImageLauncher, TARGET_REST_URL_METADATA_KEY,
+        TARGET_WORKSPACE_IDENTITY_METADATA_KEY,
+    };
     use crate::models::{DatabaseSessionStore, InMemorySessionStore};
     use ah_core::task_manager_ipc::connect as ipc_connect;
     use ah_domain_types::starting_point::{
@@ -6222,9 +6271,10 @@ mod tests {
         BranchMaintenanceError, BranchMaintenanceService, BranchRefResolver, Layer4ArtifactBuilder,
         Layer4ArtifactCatalog, Layer4ArtifactSummary, Layer4BuildRequest,
     };
+    use ah_vm::{VmOrchestrator, mock::MockVmOrchestrator};
     use async_trait::async_trait;
     use clap::Parser;
-    use std::collections::{HashMap, HashSet, VecDeque};
+    use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
     use std::path::PathBuf;
     use std::process::Command;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -6232,7 +6282,7 @@ mod tests {
     use tempfile;
     use tokio::io::AsyncWriteExt;
     use tokio::sync::{Notify, oneshot};
-    use tokio::time::timeout;
+    use tokio::time::{sleep, timeout};
     use url::Url;
 
     fn test_llm_provider(model: Option<&str>) -> LlmProviderConfig {
@@ -9118,6 +9168,7 @@ mod tests {
             artifact_kind: StartingPointArtifactKind::OciImage,
             provider: "mock-image".to_string(),
             provider_reference: provider_reference.to_string(),
+            provider_metadata: BTreeMap::new(),
             execution_environment,
             architecture: StartingPointArchitecture::current(),
             size_bytes: 4096,
@@ -9983,6 +10034,7 @@ mod tests {
                     "mock/layer4:{}-call-{call_index}",
                     request.resolved_source_commit
                 ),
+                provider_metadata: BTreeMap::new(),
                 execution_environment: request.key.environment.clone(),
                 architecture: request.key.architecture.clone(),
                 size_bytes: 8192,
@@ -10525,6 +10577,237 @@ mod tests {
             format!(
                 "session_id={session_id}\ntarget_rest_url={target_rest_url}\ntarget_workspace_identity={target_workspace_identity}\nremote_task_id=remote-task-clean\nremote_session_id=remote-session-1\nevent_count={}\nlog_path={}\n",
                 events.len(),
+                log_path.display()
+            ),
+        )?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn local_vm_task_launch_delegates_remote_rest_and_cleans_retained_mock_vm()
+    -> anyhow::Result<()> {
+        let log_path =
+            m64_log_path("local_vm_task_launch_delegates_remote_rest_and_cleans_retained_mock_vm")?;
+        std::fs::write(
+            &log_path,
+            b"starting M66 local-VM task launch remote REST cleanup test\n",
+        )?;
+
+        let repo_url = "https://example.test/m66-local-vm-task-launch.git";
+        let commit = "abc123m66localvmtasklaunch";
+        let image_reference = "mock-local-vm-layer4.qcow2";
+        let target_rest_url = "http://127.0.0.1:65535/m66-local-vm".to_string();
+        let target_workspace_identity = "local-vm-workspace://m66-target".to_string();
+        let remote_session_id = "remote-session-local-vm-running";
+        let tenant = TenantContext::default();
+        let source_dir = tempfile::tempdir()?;
+        let db = Arc::new(Database::open_in_memory().await?);
+        let store = StartingPointStore::new(db.pool(), &tenant);
+
+        let mut params = layer4_params_created_at_for_environment(
+            repo_url,
+            commit,
+            Some("refs/heads/main"),
+            "clean",
+            image_reference,
+            StartingPointExecutionEnvironment {
+                kind: StartingPointExecutionEnvironmentKind::LocalVm,
+                name: "qemu".to_string(),
+            },
+            chrono::Utc::now(),
+        );
+        params.artifact_kind = StartingPointArtifactKind::LocalVmImage;
+        params.provider = "qemu".to_string();
+        params.provider_metadata = BTreeMap::from([
+            (
+                TARGET_REST_URL_METADATA_KEY.to_string(),
+                target_rest_url.clone(),
+            ),
+            (
+                TARGET_WORKSPACE_IDENTITY_METADATA_KEY.to_string(),
+                target_workspace_identity.clone(),
+            ),
+        ]);
+        let local_vm_image = store.record_layer4_branch_starting_point_artifact(&params).await?;
+        let artifact = starting_point_record_artifact(&local_vm_image)?
+            .expect("recorded local-VM image should carry artifact metadata");
+        assert_eq!(artifact.kind, StartingPointArtifactKind::LocalVmImage);
+        assert_eq!(artifact.provider_native_artifact_ref.provider, "qemu");
+        assert_eq!(
+            artifact.provider_native_artifact_ref.reference,
+            image_reference
+        );
+        assert_eq!(
+            artifact
+                .provider_native_artifact_ref
+                .metadata
+                .get(TARGET_REST_URL_METADATA_KEY)
+                .map(String::as_str),
+            Some(target_rest_url.as_str())
+        );
+        assert_eq!(
+            artifact
+                .provider_native_artifact_ref
+                .metadata
+                .get(TARGET_WORKSPACE_IDENTITY_METADATA_KEY)
+                .map(String::as_str),
+            Some(target_workspace_identity.as_str())
+        );
+
+        let orchestrator = Arc::new(MockVmOrchestrator::new().with_image(image_reference));
+        let orchestrator_trait: Arc<dyn VmOrchestrator> = orchestrator.clone();
+        let registry = Arc::new(LocalVmImageLaunchRegistry::new());
+        let launcher = Arc::new(LocalVmImageLauncher::with_registry(
+            orchestrator_trait,
+            Arc::clone(&registry),
+        ));
+        let launcher_trait: Arc<dyn ProviderNativeImageLauncher> = launcher.clone();
+        let dispatcher = M64FakeRemoteRestTaskDispatcher::success(
+            "remote-task-local-vm",
+            vec![remote_session_id],
+        );
+        dispatcher.set_session_status(remote_session_id, SessionStatus::Running).await;
+        let session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+        let executor = TaskExecutor::new(Arc::clone(&db), Arc::clone(&session_store), None)
+            .with_provider_native_image_launcher(launcher_trait)
+            .with_remote_rest_task_dispatcher(dispatcher.clone())
+            .with_remote_rest_handoff_cleanup_poll_interval(Duration::from_millis(25));
+        let mut request = m64_request_with_runtime(
+            repo_url,
+            "main",
+            commit,
+            Some(local_vm_image.id.clone()),
+            RuntimeType::Local,
+        );
+        request.project_id = Some("project-m66-local-vm".to_string());
+        request.labels.insert("purpose".to_string(), "local-vm-task-launch".to_string());
+        request.workspace_path = Some(source_dir.path().to_string_lossy().to_string());
+        let session_ids = session_store.create_session(&request).await?;
+        let session_id = &session_ids[0];
+
+        executor.start_task(session_id).await?;
+
+        let internal = session_store
+            .get_session(session_id)
+            .await?
+            .expect("source session should remain persisted after local-VM remote dispatch");
+        assert_eq!(internal.session.status, SessionStatus::Completed);
+        assert_eq!(
+            internal.session.base_snapshot.as_ref().map(|snapshot| &snapshot.id),
+            Some(&local_vm_image.id)
+        );
+        let selection = internal
+            .session
+            .starting_point_selection
+            .as_ref()
+            .expect("local-VM handoff should preserve selected starting-point metadata");
+        assert_eq!(selection.kind, StartingPointSelectionKind::ImageBacked);
+        assert_eq!(selection.starting_point_id, local_vm_image.id);
+        assert_eq!(
+            selection.selected_artifact_identity.as_deref(),
+            internal
+                .session
+                .base_snapshot
+                .as_ref()
+                .map(|snapshot| snapshot.content_id.as_str())
+        );
+        assert!(
+            !executor.running_tasks.read().await.contains_key(session_id),
+            "local-VM remote REST handoff must not create a host-local running task handle"
+        );
+
+        let dispatches = dispatcher.requests().await;
+        assert_eq!(dispatches.len(), 1);
+        assert_eq!(dispatches[0].target_rest_url, target_rest_url);
+        let delegated = &dispatches[0].request;
+        assert_eq!(
+            delegated.workspace_path.as_deref(),
+            Some(target_workspace_identity.as_str())
+        );
+        assert_eq!(delegated.working_copy_mode.as_deref(), Some("in_place"));
+        assert_eq!(delegated.from_snapshot, None);
+        assert_eq!(
+            delegated.project_id.as_deref(),
+            Some("project-m66-local-vm")
+        );
+        assert_eq!(delegated.runtime.runtime_type, RuntimeType::Local);
+        assert_eq!(
+            delegated.labels.get("purpose").map(String::as_str),
+            Some("local-vm-task-launch")
+        );
+
+        let create_calls = orchestrator.calls_for("create_vm");
+        assert_eq!(create_calls.len(), 1);
+        assert!(
+            create_calls[0]
+                .args
+                .iter()
+                .any(|arg| arg == &format!("image={image_reference}")),
+            "create_vm should use the selected Layer-4 local-VM image; calls={create_calls:?}"
+        );
+        let start_calls = orchestrator.calls_for("start_vm");
+        assert_eq!(start_calls.len(), 1);
+        let retained = registry.launch_infos().await;
+        assert_eq!(retained.len(), 1);
+        assert_eq!(retained[0].session_id.as_deref(), Some(session_id.as_str()));
+        assert_eq!(retained[0].provider, "qemu");
+        assert_eq!(retained[0].image_reference, image_reference);
+        assert_eq!(retained[0].target_rest_url, target_rest_url);
+        assert_eq!(
+            retained[0].target_workspace_identity,
+            target_workspace_identity
+        );
+        let retained_vm_id = retained[0].vm_id.clone();
+
+        dispatcher.wait_for_status_reads(remote_session_id, 1).await?;
+        assert_eq!(
+            registry.len().await,
+            1,
+            "running remote session must keep local-VM launch retained"
+        );
+        assert_eq!(
+            orchestrator.vm_count(),
+            1,
+            "running remote session must keep mock VM registered"
+        );
+        assert!(
+            orchestrator.calls_for("delete_vm").is_empty(),
+            "running remote session must not delete the retained VM"
+        );
+
+        dispatcher.set_session_status(remote_session_id, SessionStatus::Completed).await;
+        timeout(Duration::from_secs(2), async {
+            loop {
+                if registry.is_empty().await && orchestrator.vm_count() == 0 {
+                    return;
+                }
+                sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .context("local-VM retained launch was not cleaned after remote session completed")?;
+
+        assert!(registry.is_empty().await);
+        assert_eq!(orchestrator.vm_count(), 0);
+        let delete_calls = orchestrator.calls_for("delete_vm");
+        assert_eq!(delete_calls.len(), 1);
+        assert_eq!(
+            delete_calls[0].args,
+            vec![retained_vm_id.clone(), "force=true".to_string()]
+        );
+        let events = session_store.get_session_events(session_id).await?;
+        assert!(
+            remote_rest_handoff_cleanup_completed(&events),
+            "cleanup monitor should record completion after deleting retained local VM: {events:?}"
+        );
+
+        std::fs::write(
+            &log_path,
+            format!(
+                "session_id={session_id}\nselected_starting_point_id={}\nselected_artifact_id={}\ntarget_rest_url={target_rest_url}\ntarget_workspace_identity={target_workspace_identity}\nremote_session_id={remote_session_id}\nstatus_reads={}\nretained_vm_id={retained_vm_id}\ndelete_calls={delete_calls:?}\nlog_path={}\n",
+                local_vm_image.id,
+                artifact.id,
+                dispatcher.status_read_count(remote_session_id).await,
                 log_path.display()
             ),
         )?;
@@ -11981,6 +12264,105 @@ mod tests {
                 "selected_starting_point_id={}\nselected_artifact_id={}\nlog_path={}\n",
                 base_snapshot.id,
                 base_snapshot.content_id,
+                log_path.display()
+            ),
+        )?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_launch_specific_image_backed_starting_point_rejects_runtime_mismatch()
+    -> anyhow::Result<()> {
+        let log_path = m64_log_path(
+            "test_launch_specific_image_backed_starting_point_rejects_runtime_mismatch",
+        )?;
+        std::fs::write(
+            &log_path,
+            b"starting M66 exact image runtime mismatch regression test\n",
+        )?;
+
+        let repo_url = "https://example.test/m66-specific-runtime-mismatch.git";
+        let commit = "def456m66specificruntimemismatch";
+        let tenant = TenantContext::default();
+        let source_dir = tempfile::tempdir()?;
+        let launched_dir = tempfile::tempdir()?;
+        let db = Arc::new(Database::open_in_memory().await?);
+        let store = StartingPointStore::new(db.pool(), &tenant);
+        let devcontainer_image = store
+            .record_layer4_branch_starting_point_artifact(
+                &layer4_params_created_at_for_environment(
+                    repo_url,
+                    commit,
+                    Some("refs/heads/main"),
+                    "clean",
+                    "mock/layer4:specific-devcontainer",
+                    StartingPointExecutionEnvironment {
+                        kind: StartingPointExecutionEnvironmentKind::Devcontainer,
+                        name: "devcontainer".to_string(),
+                    },
+                    chrono::Utc::now(),
+                ),
+            )
+            .await?;
+
+        let session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+        let launcher = M64FakeImageLauncher::new(launched_dir.path().to_path_buf());
+        let executor = TaskExecutor::new(Arc::clone(&db), Arc::clone(&session_store), None)
+            .with_provider_native_image_launcher(launcher.clone());
+        let mut request = m64_request_with_runtime(
+            repo_url,
+            "main",
+            commit,
+            Some(devcontainer_image.id.clone()),
+            RuntimeType::Local,
+        );
+        request.workspace_path = Some(source_dir.path().to_string_lossy().to_string());
+        let session_ids = session_store.create_session(&request).await?;
+        let mut internal =
+            session_store.get_session(&session_ids[0]).await?.expect("session exists");
+
+        let err = executor
+            .provision_workspace(&mut internal.session)
+            .await
+            .expect_err("runtime-incompatible exact image ID must fail closed");
+        assert!(
+            err.to_string().contains("is not compatible with the target runtime"),
+            "unexpected error: {err:#}"
+        );
+        assert!(
+            !matches!(
+                internal.session.base_snapshot.as_ref().map(|snapshot| snapshot.kind.as_str()),
+                Some("starting-point-image")
+            ),
+            "runtime-incompatible exact image must not be exposed as a selected base snapshot"
+        );
+        assert!(
+            !matches!(
+                internal
+                    .session
+                    .starting_point_selection
+                    .as_ref()
+                    .map(|selection| &selection.kind),
+                Some(StartingPointSelectionKind::ImageBacked)
+            ),
+            "runtime-incompatible exact image must not be exposed as a selected starting point"
+        );
+        assert!(
+            launcher.requests().await.is_empty(),
+            "runtime-incompatible exact image must be rejected before provider launch"
+        );
+        let unused = store
+            .get(&devcontainer_image.id)
+            .await?
+            .expect("devcontainer starting point exists");
+        assert_eq!(unused.use_count, 0);
+        assert_eq!(unused.artifact_use_count, Some(0));
+
+        std::fs::write(
+            &log_path,
+            format!(
+                "rejected_starting_point_id={}\nerror={err}\nlog_path={}\n",
+                devcontainer_image.id,
                 log_path.display()
             ),
         )?;

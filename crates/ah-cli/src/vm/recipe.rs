@@ -2415,6 +2415,7 @@ pub fn run_vm_starting_point<O: VmOrchestrator + ?Sized>(
             artifact_kind,
             provider: provider.clone(),
             provider_reference: sp_image.clone(),
+            provider_metadata: Default::default(),
             execution_environment: execution_environment.clone(),
             architecture: architecture.clone(),
             size_bytes,
@@ -4602,6 +4603,7 @@ tags = ["latest"]
                     artifact_kind: StartingPointArtifactKind::LocalVmImage,
                     provider: "mock".to_string(),
                     provider_reference: "ah-parent-layer4-image".to_string(),
+                    provider_metadata: Default::default(),
                     execution_environment: StartingPointExecutionEnvironment {
                         kind: StartingPointExecutionEnvironmentKind::LocalVm,
                         name: "mock".to_string(),
@@ -4750,6 +4752,7 @@ tags = ["latest"]
                     artifact_kind: StartingPointArtifactKind::LocalVmImage,
                     provider: "mock".to_string(),
                     provider_reference: "ah-ignored-layer4-image".to_string(),
+                    provider_metadata: Default::default(),
                     execution_environment: StartingPointExecutionEnvironment {
                         kind: StartingPointExecutionEnvironmentKind::LocalVm,
                         name: "mock".to_string(),

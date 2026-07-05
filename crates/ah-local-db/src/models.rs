@@ -6053,6 +6053,10 @@ pub struct RecordLayer4BranchStartingPointArtifactParams {
     pub provider: String,
     /// Provider-native image reference.
     pub provider_reference: String,
+    /// Additional immutable provider-native metadata needed to resolve or
+    /// access this artifact. Reserved Layer-4 structural keys are ignored so
+    /// callers cannot change the authoritative artifact lineage metadata.
+    pub provider_metadata: BTreeMap<String, String>,
     /// Execution environment selector.
     pub execution_environment: ah_domain_types::starting_point::StartingPointExecutionEnvironment,
     /// Architecture selector.
@@ -6250,6 +6254,13 @@ impl<'a> StartingPointStore<'a> {
         provider_metadata.insert(
             "parent_artifact_identity".to_string(),
             params.parent_artifact_identity.clone(),
+        );
+        provider_metadata.extend(
+            params
+                .provider_metadata
+                .iter()
+                .filter(|(key, _)| !layer4_provider_metadata_reserved_key(key.as_str()))
+                .map(|(key, value)| (key.clone(), value.clone())),
         );
         let provider_native_artifact_ref = ProviderNativeArtifactRef {
             provider: params.provider.clone(),
@@ -6879,6 +6890,13 @@ impl<'a> StartingPointStore<'a> {
 
         Ok(())
     }
+}
+
+fn layer4_provider_metadata_reserved_key(key: &str) -> bool {
+    matches!(
+        key,
+        "layer" | "recipe_name" | "mode" | "parent_artifact_identity"
+    )
 }
 
 // =============================================================================

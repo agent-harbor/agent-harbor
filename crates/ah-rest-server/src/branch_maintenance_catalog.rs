@@ -673,6 +673,7 @@ mod tests {
             artifact_kind,
             provider: "mock-image".to_string(),
             provider_reference: provider_reference.to_string(),
+            provider_metadata: Default::default(),
             execution_environment,
             architecture,
             size_bytes: 4096,

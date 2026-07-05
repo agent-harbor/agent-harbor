@@ -683,6 +683,7 @@ async fn record_live_layer4_starting_point(
                 artifact_kind: StartingPointArtifactKind::OciImage,
                 provider: runtime.to_string(),
                 provider_reference: image_tag.to_string(),
+                provider_metadata: Default::default(),
                 execution_environment: StartingPointExecutionEnvironment {
                     kind: StartingPointExecutionEnvironmentKind::Devcontainer,
                     name: "devcontainer".to_string(),

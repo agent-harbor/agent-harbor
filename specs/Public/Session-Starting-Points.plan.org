@@ -4786,10 +4786,16 @@
          route backed by `ah_vm::VmOrchestrator` and `MockVmOrchestrator`
          tests for metadata-backed remote REST handoff, retained VM mapping,
          cleanup, unsupported-provider fail-closed behavior, and default
-         production dependency routing. The default route is explicitly
-         unavailable after metadata validation until a concrete QEMU/KVM
-         launcher is configured. Live QEMU/KVM launch and real REST
-         access-point/tunnel support remain unproven.
+         production dependency routing. Task-executor coverage now records a
+         metadata-backed Layer-4 `LocalVm`/`local-vm-image` artifact, exact-ID
+         selects it, launches it through the real `LocalVmImageLauncher` seam with
+         `ah_vm::mock::MockVmOrchestrator`, delegates to a fake remote REST
+         target, retains the mock VM while the remote session is running, and
+         verifies monitor-driven provider-native cleanup after the remote
+         session becomes terminal. The default route is explicitly unavailable
+         after metadata validation until a concrete QEMU/KVM launcher is
+         configured. Automatic compatible local-VM selection, live QEMU/KVM
+         launch, and real REST access-point/tunnel support remain unproven.
      - [-] E2E test: cloud mock adapter Layer-4 image build, task launch, and cleanup
        - Partial: the package test covers cloud-image GC/reconcile behavior
          against mock cloud APIs. Live cloud task launch from a Layer-4 image
@@ -4854,6 +4860,13 @@
        test_type: package-scoped deterministic unit/integration
        mocks: ah-vm MockVmOrchestrator; no live QEMU/KVM runtime
        command: just test-rust-package ah-rest-server local_vm
+       status: passed
+
+     - test_name: local_vm_task_launch_delegates_remote_rest_and_cleans_retained_mock_vm
+       description: REST TaskExecutor records a metadata-backed Layer-4 local-VM image artifact, exact-ID selects it from a RuntimeType::Local source task through the real LocalVmImageLauncher seam, creates and starts exactly one MockVmOrchestrator VM, dispatches to explicit remote REST metadata, retains the mock VM while the fake remote session is running, then cleans the retained VM after the fake remote session becomes terminal
+       test_type: package-scoped deterministic executor integration
+       mocks: ah-vm MockVmOrchestrator and fake remote REST task dispatcher/status reads; no live QEMU/KVM runtime
+       command: just test-rust-package ah-rest-server local_vm_task_launch
        status: passed
 
      - test_name: e2e_image_backed_starting_points_cloud_mock
