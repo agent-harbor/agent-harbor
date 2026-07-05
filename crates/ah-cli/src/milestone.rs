@@ -523,16 +523,6 @@ pub fn set_milestone_status_on_disk(
     let updated = set_status_in_content(&content, milestone_id, new_status);
     std::fs::write(&detail_page, updated)?;
 
-    // For wiki layouts the index stub still holds its own :status: copy.  Sync
-    // it so that re-reading via the index doesn't see a stale/mismatched status.
-    let canonical_path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-    if canonical_path != detail_page {
-        if let Ok(index_content) = std::fs::read_to_string(&canonical_path) {
-            let updated_index = set_status_in_content(&index_content, milestone_id, new_status);
-            std::fs::write(&canonical_path, updated_index)?;
-        }
-    }
-
     Ok(())
 }
 

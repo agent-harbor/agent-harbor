@@ -487,6 +487,7 @@ package(ah-mux) & (
   | test(/acp_session::tests::terminal_/)
   | binary(sandbox_integration_tests) & test(/^(test_backward_compatibility_no_sandbox|test_sandboxed_terminal_network_isolation|test_terminal_executor_sandbox_enforcement|test_sandboxed_terminal_with_network_enabled)$/)
 )
+| package(ah-remote-session)
 | package(mock-agent) & binary(acp_integration)
 | package(acp-client-runs-scenario) & (
   binary(/native_tui/)
@@ -704,7 +705,10 @@ test-group = 'windows-sandbox-e2e'
 # PTY and terminal-session tests allocate scarce host PTY devices and often
 # spawn terminal multiplexer/GUI control processes. The in-crate serial
 # annotations only coordinate individual test binaries; this group coordinates
-# all known PTY-heavy tests under workspace-wide nextest scheduling.
+# all known PTY-heavy tests under workspace-wide nextest scheduling. The
+# ah-remote-session package reaches PTY-backed command-exec through the deployed
+# remote daemon, so it is grouped here even though the direct openpty call lives
+# in ah-remote-session-daemon.
 filter = '''
 package(ah-mux) & (
   test(/^(iterm2|kitty|screen|tmux|wezterm|zellij)::tests::/)
@@ -733,6 +737,7 @@ package(ah-mux) & (
   | test(/acp_session::tests::terminal_/)
   | binary(sandbox_integration_tests) & test(/^(test_backward_compatibility_no_sandbox|test_sandboxed_terminal_network_isolation|test_terminal_executor_sandbox_enforcement|test_sandboxed_terminal_with_network_enabled)$/)
 )
+| package(ah-remote-session)
 | package(mock-agent) & binary(acp_integration)
 | package(acp-client-runs-scenario) & (
   binary(/native_tui/)

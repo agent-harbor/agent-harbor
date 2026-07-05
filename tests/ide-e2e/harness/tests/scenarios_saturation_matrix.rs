@@ -523,8 +523,16 @@ async fn assert_stream_checks(
     let emacs_states = if let Some(expected_file) = case.expected_file {
         run_emacs_stream_states(harness, task_id, expected_file, &session_ids).await?
     } else {
-        run_emacs_stream_states_after_status(harness, task_id, case.expected_status, &session_ids)
-            .await?
+        let session_texts =
+            case.stream_checks.iter().map(|check| check.session_text).collect::<Vec<_>>();
+        run_emacs_stream_states_after_status(
+            harness,
+            task_id,
+            case.expected_status,
+            &session_ids,
+            &session_texts,
+        )
+        .await?
     };
     assert_stream_state_array("emacs", case, &emacs_states, &session_ids)?;
 
