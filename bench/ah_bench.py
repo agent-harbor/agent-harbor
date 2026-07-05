@@ -2745,7 +2745,7 @@ def _find_daemon_socket(ah_binary: Path) -> str | None:
         try:
             result = subprocess.run(
                 [str(daemonctl), "print-socket-path"],
-                capture_output=True, text=True, timeout=5,
+                capture_output=True, text=True, timeout=5, cwd=str(REPO_ROOT),
             )
             if result.returncode == 0:
                 path = result.stdout.strip()
