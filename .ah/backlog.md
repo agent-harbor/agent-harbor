@@ -1235,6 +1235,36 @@ STATUS: Preserve unrelated user or generated working-tree changes.
    - Open-item reset: `# Open Items` now lists the 8 current entries only: OpenAPI contract drift, wiki stub writeback status, Linux AgentFS interpose behavior, repo-init mock provider launch, Claude snapshot indicator timeout, IDE stream switching isolation, Neovim task-history convergence, and TUI leak markers.
    - New issues uncovered: `just test-rust` itself succeeded in producing the baseline without VM isolation; no crash or host-instability guidance is needed for this campaign. The outer dogfood loop from the prior launch still exposed separate product issues around empty loop iteration results, stale task timestamps, and `loop_state.error: null`; those remain monitoring-layer defects for the outer supervisor, not inner-agent test-fixing items.
 
+1.90 completed - Fresh post-upstream full Rust baseline refresh:
+   - Commit SHA(s): none; this pass refreshed campaign state after fetching upstream and rebasing onto `dbcb4572f` (`dev`, `main`, and `agents` all point there) plus local loop-driver no-progress guard commit `bbe5eff4c`.
+   - Closed: stale failure selection from iteration 1.89. The other agent's upstream commit changed the live failure set, so the 8-entry open-item list was no longer authoritative.
+   - Before/after counts: previous fresh baseline tracked 8 failed JUnit entries. Fresh baseline from `AH_DEV_MODE=1 just test-rust` reports 18366 total, 18346 passed, 20 failed, 0 errors, 0 skipped in parsed JUnit; nextest reports 18364 tests run, 18344 passed, 16 failed, 4 timed out, 94 skipped, 50 slow, and 2 leaky.
+   - Current artifacts:
+     - `.ah/test-results-2026-07-05-0115-rebased-dbcb.txt`
+     - `.ah/failed-tests-2026-07-05-0115-rebased-dbcb.txt`
+     - `.ah/test-results-failures-2026-07-05-0115-rebased-dbcb.txt`
+     - `.ah/rerun-filter-2026-07-05-0115-rebased-dbcb.txt`
+     - `target/issue-fixing-campaign/baselines/junit-2026-07-05-0115-rebased-dbcb.xml`
+   - Open-item reset: `# Open Items` now lists the current 20 failed JUnit entries grouped into 11 actionable clusters.
+   - New issues uncovered: default-profile ACP/proxy timeouts, REST since-token persistence, IDE daemon startup/history convergence, TUI transparent-capture persistence, and several Neovim/zellij/BranchFS readiness failures returned in the post-upstream Linux baseline.
+   - Remaining failures: expected unresolved is 20 failed JUnit entries before focused reruns, plus 2 leaky tests to audit after the failures are drained.
+
+1.91 completed - ACP/OpenCode isolation and default-profile timeout coverage:
+   - Commit SHA(s): `6f5d0082`.
+   - Closed: open item 1. `.config/nextest.toml`, `crates/cargo-test-catalog/tests/nextest_resource_config_tests.rs`, and `tests/e2e-tests/acp-client-runs-scenario/src/agent_launcher.rs`.
+   - Root cause: OpenCode ACP launches in the shared scenario launcher isolated `HOME`/`USERPROFILE` but not XDG config/data/state dirs, so first-run OpenCode state could collide under real-agent matrix load. The codetracer contract tests are healthy but exceed the generic 60s default-profile budget even alone, and the ACP harness/live API style binaries were missing from the `acp-spawn-heavy` fork-load cap.
+   - Before/after counts: item-1 default-profile subset went from 5 failed/timed-out entries in the 1.90 baseline to 0 failed entries. Expected unresolved drops from 20 to 15 failed JUnit entries before the next full `just test-rust`.
+   - Tests run:
+     - `just test-rust-package acp-client-runs-scenario test_opencode_process_dirs_are_isolated_under_working_dir` passed: 1 run, 1 passed, 1034 skipped.
+     - `AHR_E2E_PROXY_REQUEST_LOG_DIR=target/agent-1-91-proxy-logs just test-rust-package acp-client-runs-scenario e2e_agent_tool_approval_gate_per_agent` passed: 1 run, 1 passed, 1034 skipped.
+     - `AHR_E2E_PROXY_REQUEST_LOG_DIR=target/agent-1-91-proxy-logs just test-rust-package acp-client-runs-scenario e2e_live_api_style_tool_translation` passed: 1 run, 1 passed, 1034 skipped.
+     - `AHR_E2E_PROXY_REQUEST_LOG_DIR=target/agent-1-91-proxy-logs just test-rust-package acp-client-runs-scenario e2e_codetracer_contract_worktree_changed_files_diff_and_ct_command` passed: 1 run, 1 passed, 1034 skipped; body printed the over-60s warning and finished in 61.63s.
+     - `AHR_E2E_PROXY_REQUEST_LOG_DIR=target/agent-1-91-proxy-logs just test-rust-package acp-client-runs-scenario e2e_codetracer_contract_worktree_file_edges_reconnect_and_client_methods` passed: 1 run, 1 passed, 1034 skipped; body printed the over-60s warning and finished in 116.35s.
+     - `just test-rust-package cargo-test-catalog acp_spawn_heavy_group_caps_concurrency_and_has_required_selectors` passed: 1 run, 1 passed, 767 skipped.
+     - `AHR_E2E_PROXY_REQUEST_LOG_DIR=target/agent-1-91-proxy-logs just test-rust -p acp-client-runs-scenario -E '"package(acp-client-runs-scenario) & (test(test_acp_harness_tool_call) | test(e2e_agent_tool_approval_gate_per_agent) | test(e2e_codetracer_contract_worktree_changed_files_diff_and_ct_command) | test(e2e_codetracer_contract_worktree_file_edges_reconnect_and_client_methods) | test(e2e_live_api_style_tool_translation))"'` passed under nextest `default`: 5 run, 5 passed, 1030 skipped.
+     - `python3 scripts/parse-test-results.py failed` after the default-profile subset reported no failed tests for the current default JUnit.
+   - New issues uncovered: the default-profile subset initially hit stale `TaskCreateArgs::run` call sites in dirty `crates/ah-cli/src/task.rs` after the new `json` parameter; the working tree now has `json=false` at those voice-prompt test call sites, but that fix belongs to the pre-existing task/JSON dirty change set and is not part of `6f5d0082`. The broader workspace remains dirty with unrelated loop-state/REST/WebUI changes from outside this item.
+
 # Active Passes
 
 - No active focused pass is claimed at launch. The next inner-agent pass should
@@ -1243,21 +1273,21 @@ STATUS: Preserve unrelated user or generated working-tree changes.
 # Test Status
 
 - Baseline command: `just test-rust`
-- Baseline timestamp: 2026-07-05T03:30+03:00 after rebasing onto
-  upstream `4a8522a83`.
-- Parsed JUnit summary: 18365 total; 18357 passed; 8 failed; 0 errors; 0
-  skipped; 9637.08s.
-- Nextest console summary: 18363 tests run; 18355 passed; 7 failed; 1 timed
-  out; 94 nextest-skipped; 2 leaky.
-- Current failed tests: 8 JUnit failed entries as of 2026-07-05T03:30+03:00.
-- Expected unresolved tests after completed passes: 8 before focused reruns.
-- Failure summary: `.ah/test-results-2026-07-05-0030-rebased-latest.txt`.
-- Failed test list: `.ah/failed-tests-2026-07-05-0030-rebased-latest.txt`.
-- Failure logs: `.ah/test-results-failures-2026-07-05-0030-rebased-latest.txt`.
-- Rerun filter: `.ah/rerun-filter-2026-07-05-0030-rebased-latest.txt`.
+- Baseline timestamp: 2026-07-05T04:15+03:00 after rebasing onto
+  upstream `dbcb4572f` and rebuilding the local debug binaries.
+- Parsed JUnit summary: 18366 total; 18346 passed; 20 failed; 0 errors; 0
+  skipped; 14065.67s.
+- Nextest console summary: 18364 tests run; 18344 passed; 16 failed; 4 timed
+  out; 94 nextest-skipped; 50 slow; 2 leaky.
+- Current failed tests: 20 JUnit failed entries as of 2026-07-05T04:15+03:00.
+- Expected unresolved tests after completed passes: 15 before a fresh full rerun.
+- Failure summary: `.ah/test-results-2026-07-05-0115-rebased-dbcb.txt`.
+- Failed test list: `.ah/failed-tests-2026-07-05-0115-rebased-dbcb.txt`.
+- Failure logs: `.ah/test-results-failures-2026-07-05-0115-rebased-dbcb.txt`.
+- Rerun filter: `.ah/rerun-filter-2026-07-05-0115-rebased-dbcb.txt`.
 - Source JUnit: `target/nextest/default/junit.xml`.
 - Archived source JUnit:
-  `target/issue-fixing-campaign/baselines/junit-2026-07-05-0030-rebased-latest.xml`.
+  `target/issue-fixing-campaign/baselines/junit-2026-07-05-0115-rebased-dbcb.xml`.
 
 # Working Tree Notes
 
@@ -1265,53 +1295,73 @@ STATUS: Preserve unrelated user or generated working-tree changes.
   copy. Run `git status --short` before editing and preserve unrelated user or
   generated changes.
 - Current launch-time generated evidence files:
-  - `.ah/test-results-2026-07-05-0030-rebased-latest.txt`
-  - `.ah/failed-tests-2026-07-05-0030-rebased-latest.txt`
-  - `.ah/test-results-failures-2026-07-05-0030-rebased-latest.txt`
-  - `.ah/rerun-filter-2026-07-05-0030-rebased-latest.txt`
-  - `target/issue-fixing-campaign/baselines/junit-2026-07-05-0030-rebased-latest.xml`
+  - `.ah/test-results-2026-07-05-0115-rebased-dbcb.txt`
+  - `.ah/failed-tests-2026-07-05-0115-rebased-dbcb.txt`
+  - `.ah/test-results-failures-2026-07-05-0115-rebased-dbcb.txt`
+  - `.ah/rerun-filter-2026-07-05-0115-rebased-dbcb.txt`
+  - `target/issue-fixing-campaign/baselines/junit-2026-07-05-0115-rebased-dbcb.xml`
 
 # Open Items
 
-1. high - OpenAPI contract drift:
+1. high - ACP terminal exit-code round-trip:
+   - Failed test: `ah-agents::acp_session::tests::terminal_create_output_wait_release_round_trips_without_hanging`.
+   - Evidence: current default-profile JUnit reports `exit 3` returned `{"exitCode": null, "signal": null}`.
+   - Next pass: rerun the single test, inspect ACP terminal wait/release result handling, preserve non-hanging behavior, and add or update regression coverage around exit-code propagation.
+
+2. high - Milestone wiki stub writeback status regression:
+   - Failed test: `ah-cli::milestone::tests::set_milestone_status_on_disk_wiki_stub_layout`.
+   - Evidence: `crates/ah-cli/src/milestone.rs:2125` reports root status `planned` while detail page status is `completed`.
+   - Next pass: rerun the single test, read the milestone/wiki writeback code and spec, and fix status synchronization without weakening the detail-page/root-stub assertions.
+
+3. high - Linux AgentFS interpose sandbox path behavior:
+   - Failed tests: `ah-cli::sandbox_workspace_agentfs_linux::{linux_sandbox_agentfs_interpose_find_stats_lower_only_entries_after_fcntl_dupfd,linux_sandbox_agentfs_interpose_realpath_sees_lower_only_file}`.
+   - Evidence: two Linux interpose failures in the current default-profile JUnit; log paths are under `target/test-logs/ah-cli/`.
+   - Next pass: rerun the exact filters, inspect shim/interpose behavior for lower-only entries, and add regression coverage in the sandbox or AgentFS layer before fixing.
+
+4. high - OpenAPI contract drift:
    - Failed test: `ah-rest-api-contract::public_contract_tests::test_generated_openapi_output_validates_current_contract_types`.
    - Evidence: current default-profile JUnit reports `public-repo/api/openapi.json` does not match `ah_rest_api_contract::openapi_schema()`.
    - Next pass: rerun the single contract test, inspect the schema diff, regenerate only if the generated schema is spec-correct, and keep the existing contract test green.
 
-2. high - Milestone wiki stub writeback status regression:
-   - Failed test: `ah-cli::milestone_complete::wiki_stub_writeback_targets_detail_page`.
-   - Evidence: `crates/ah-cli/tests/milestone_complete.rs:460` reports the wiki root stub status changed from `planned` to `completed`; the root stub must keep its own status unchanged.
-   - Next pass: rerun the single test, read the milestone/wiki writeback spec and code, add the narrow regression at the writeback layer if needed, and fix the product behavior without weakening the assertion.
+5. high - REST matrix since-token persistence:
+   - Failed test: `ah-rest-server::matrix_m1::matrix_m1_since_token_persisted`.
+   - Evidence: after restart, the dispatcher did not see the post-restart message from the resumed `/sync` cursor.
+   - Next pass: rerun the single REST matrix test, inspect cursor persistence/resume semantics, and add lower-layer coverage for post-restart message delivery.
 
-3. high - Linux AgentFS interpose sandbox path behavior:
-   - Failed tests: `ah-cli::sandbox_workspace_agentfs_linux::{linux_sandbox_agentfs_interpose_find_stats_lower_only_entries_after_fcntl_dupfd,linux_sandbox_agentfs_interpose_realpath_sees_lower_only_file}`.
-   - Evidence: two Linux interpose failures in the current default-profile JUnit.
-   - Next pass: rerun the exact filters, inspect shim/interpose behavior for lower-only entries, and add regression coverage in the sandbox or AgentFS layer before fixing.
-
-4. medium - Repo-init mock provider launch:
+6. medium - Repo-init mock provider launch:
    - Failed test: `ah-cli::repo_init_integration::repo_init_runs_agent_session_with_mock_provider`.
    - Evidence: one repo-init integration failure in the current default-profile JUnit; logs report that repo init did not launch an agent window.
    - Next pass: rerun the single test, inspect the command log under `target/test-logs/`, and decide whether the root cause is launcher env, mock-provider setup, or task/session plumbing.
 
-5. medium - TUI Claude snapshot indicator timeout:
-   - Failed test: `ah-tui::snapshot_indicator_integration::snapshot_indicator_claude_code`.
-   - Evidence: nextest timed the test out after 240s; logs show no visible snapshot counter or gutter indicator before the retry path.
-   - Next pass: rerun the focused filter, separate load-sensitive hook misses from product snapshot evidence propagation, and add or update coverage without weakening the visible snapshot assertion.
+7. medium - IDE daemon startup and task-history evidence bundle:
+   - Failed test: `ide-e2e-harness::m1_verification::test_editor_e2e_evidence_bundle_contract`.
+   - Evidence: daemon exited before PID file appeared at `/run/user/1000/.../runtime/daemon.pid`.
+   - Next pass: rerun the single harness test, inspect the referenced log under `target/test-logs/ide-e2e-harness/`, and fix daemon startup diagnostics or readiness behavior with focused coverage.
 
-6. medium - IDE stream switching leaks reviewer text into implementer stream:
-   - Failed test: `ide-e2e-harness::scenarios_stream_switching::scenario_all_editors_stream_switching`.
-   - Evidence: the scenario failed with `emacs implementer stream leaked reviewer card text`.
-   - Next pass: rerun the scenario with evidence preserved, inspect stream/session selection boundaries, and add IDE harness coverage around per-stream card isolation.
+8. medium - TUI transparent request-capture persistence:
+   - Failed tests: `ah-tui::snapshot_indicator_integration::{snapshot_indicator_claude_agent_start_transparent_request_capture,snapshot_indicator_claude_print_transparent_request_capture}`.
+   - Evidence: one case found zero replayed Claude hook snapshots; the other validated hook snapshots but persisted no `LlmRequest` events after retry.
+   - Next pass: rerun the focused filters, separate load-sensitive hook misses from durable request/snapshot propagation, and add or update coverage without weakening the visible snapshot assertions.
 
-7. medium - IDE Neovim task-history convergence:
-   - Failed test: `ide-e2e-vim::scenario_single_task::scenario_neovim_renders_single_task`.
-   - Evidence: the task completed, but the Neovim timeline did not render the expected `Review approved` entry.
-   - Next pass: rerun the scenario with evidence preserved under `target/ide-e2e-evidence`, inspect task/session timeline propagation, and add or extend IDE harness coverage around completed task history.
+9. medium - IDE stream, zellij, BranchFS, and Neovim task convergence:
+   - Failed tests:
+     - `ide-e2e-harness::scenarios_stream_switching::scenario_all_editors_stream_switching`
+     - `ide-e2e-vim::vim9_fallback::scenario_vim9_single_task`
+     - `ide-e2e-vim::multiplexer_dispatch::scenario_neovim_open_new_instance_zellij`
+     - `ide-e2e-vim::scenario_branchfs_vim_fallback::scenario_vim_branchfs_fallback_write_round_trip`
+     - `ide-e2e-vim::scenario_single_task::scenario_neovim_renders_single_task`
+   - Evidence: stream-switching timed out fetching task sessions, Vim9/single-task timelines missed `Review approved`, zellij never created the Neovim ready gate, and BranchFS fallback timed out.
+   - Next pass: rerun the narrowest failing IDE filter first, inspect `target/ide-e2e-evidence`, and add coverage around the specific stream/readiness/history boundary that reproduces.
 
-8. medium - TUI leak markers in otherwise passing tests:
-   - Affected tests: `ah-tui::task_info_tests::pressing_c_in_task_info_sets_status_message`, `ah-tui::interleaved_event_fuzz_tests::fuzz_interleaved_task_events_and_keys`.
-   - Evidence: nextest reported 2 leaky tests in the fresh baseline while still counting their assertions as passed.
-   - Next pass: after the failing entries are handled, rerun the affected filters and fix leaked process/thread/resource cleanup if the leak markers reproduce.
+10. medium - TUI leak markers in otherwise passing tests:
+   - Affected tests observed in the fresh run: `ah-cli::acp_models_merge::access_point_merges_models_with_prefixes` and `ah-tui::task_info_tests::pressing_c_in_task_info_sets_status_message`.
+   - Evidence: nextest reported 2 leaky tests while their assertions counted as passed.
+   - Next pass: after the failed entries are handled, rerun the affected filters and fix leaked process/thread/resource cleanup if the leak markers reproduce.
+
+11. medium - Retired pre-upstream items:
+   - The following iteration 1.89 items are not current failures in the post-upstream baseline: `ah-tui::snapshot_indicator_integration::snapshot_indicator_claude_code` and the older `milestone_complete::wiki_stub_writeback_targets_detail_page` path.
+   - Evidence: they do not appear in `.ah/failed-tests-2026-07-05-0115-rebased-dbcb.txt`.
+   - Next pass: do not chase these unless a focused rerun or a later baseline reintroduces them.
 
 # Campaign Conventions
 
