@@ -620,6 +620,12 @@ eviction-threshold = "90GB"
 per-repo-quota = "20GB"
 # How long to keep tombstoned records (backing snapshot deleted) before purging.
 tombstone-retention = "30d"
+
+# Provider-native local VM image launch. Disabled by default so server startup
+# does not probe QEMU/KVM or create the default ~/.ah-vm/qemu state directory.
+[starting-point.local-vm-image-launcher]
+enabled = false
+qemu-base-dir = "/var/lib/agent-harbor/qemu"
 ```
 
 ### Environment Variables
@@ -628,6 +634,8 @@ tombstone-retention = "30d"
 AH_STARTING_POINT_MODE=clean|dirty|auto
 AH_STARTING_POINT_BUILD_COMMAND="just build"
 AH_STARTING_POINT_CACHE_MAX_SIZE=100GB
+AH_STARTING_POINT_LOCAL_VM_IMAGE_LAUNCHER_ENABLED=false
+AH_STARTING_POINT_LOCAL_VM_IMAGE_LAUNCHER_QEMU_BASE_DIR=/var/lib/agent-harbor/qemu
 ```
 
 ## Integration with Existing Systems

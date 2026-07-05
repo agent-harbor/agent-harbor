@@ -4796,6 +4796,17 @@
          after metadata validation until a concrete QEMU/KVM launcher is
          configured. Automatic compatible local-VM selection, live QEMU/KVM
          launch, and real REST access-point/tunnel support remain unproven.
+       - Partial: REST dependency wiring now exposes an explicit
+         `starting-point.local-vm-image-launcher` config block. Defaults remain
+         side-effect-free and do not probe QEMU/KVM or create `~/.ah-vm/qemu`;
+         `enabled=true` builds a real `QemuKvmOrchestrator`, optionally rooted
+         at a configured service-owned `qemu-base-dir`, and wires it through
+         the same `LocalVmImageLauncher` provider cleanup path. Deterministic
+         tests prove disabled config does not call the orchestrator factory and
+         enabled config launches and cleans a retained mock-QEMU VM through the
+         configured path. Live QEMU/KVM task launch, real target REST
+         access-point discovery/tunneling, and provider cleanup after a real
+         VM task completes remain unproven.
      - [-] E2E test: cloud mock adapter Layer-4 image build, task launch, and cleanup
        - Partial: the package test covers cloud-image GC/reconcile behavior
          against mock cloud APIs. Live cloud task launch from a Layer-4 image
@@ -4897,6 +4908,27 @@
        test_type: package-scoped deterministic executor integration
        mocks: ah-vm MockVmOrchestrator and fake remote REST task dispatcher/status reads; no live QEMU/KVM runtime
        command: just test-rust-package ah-rest-server local_vm_task_launch
+       status: passed
+
+     - test_name: local_vm_image_launcher_config_disabled_does_not_probe_qemu / local_vm_image_launcher_config_enabled_launches_and_cleans_mock_qemu
+       description: Starting-point local VM launcher config keeps default REST dependency wiring side-effect-free with no QEMU probe when absent/disabled, and the enabled path passes the configured QEMU base dir into the orchestrator factory, launches via the LocalVmImageLauncher seam, and cleans the retained VM through provider cleanup
+       test_type: package-scoped deterministic dependency wiring/unit integration
+       mocks: injected ah-vm MockVmOrchestrator; no live QEMU/KVM runtime
+       command: just test-rust-package ah-rest-server local_vm_image_launcher_config
+       status: passed
+
+     - test_name: test_load_toml_starting_point_local_vm_image_launcher_config / test_load_toml_starting_point_local_vm_image_launcher_merges_partial_config
+       description: REST ServerConfig loads the nested starting-point local-vm-image-launcher enabled/qemu-base-dir TOML block used by production dependency wiring, and partial TOML overlays preserve existing starting-point settings while overriding only present launcher fields
+       test_type: package-scoped config unit
+       mocks: none
+       command: just test-rust-package ah-rest-server test_load_toml_starting_point_local_vm_image_launcher_config; just test-rust-package ah-rest-server test_load_toml_starting_point_local_vm_image_launcher_merges_partial_config
+       status: passed
+
+     - test_name: test_config_starting_point_layering / test_starting_point_config_serialization
+       description: StartingPointConfig parses, serializes, defaults, and merges the nested local-vm-image-launcher enabled/qemu-base-dir settings while preserving all-None defaults
+       test_type: package-scoped config unit
+       mocks: none
+       command: just test-rust-package ah-config-types test_config_starting_point_layering; just test-rust-package ah-config-types starting_point_config
        status: passed
 
      - test_name: e2e_image_backed_starting_points_cloud_mock
@@ -5037,8 +5069,10 @@
        remote terminal status.
 
 *** Outstanding Tasks
-     - Add live task-launch validation from image-backed VM artifacts, including
-       provider cleanup after task completion.
+     - Add live QEMU/KVM task-launch validation from image-backed VM artifacts
+       using the configured local VM image launcher, including target REST
+       access-point discovery/tunneling and provider cleanup after a real task
+       reaches terminal status.
      - Add live Linux QEMU/KVM coverage for Layer-3/Layer-4 image build, launch,
        reuse, and cleanup rather than only the deterministic mock-orchestrator
        QEMU-style path.

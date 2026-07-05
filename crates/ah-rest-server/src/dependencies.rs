@@ -18,6 +18,7 @@ use ah_bot_manager::{
     ChannelStore, DbChannelStore, PlatformTokenSource, RealTelegramApiClient, SupervisorChannelRow,
     TelegramApiClient, TenantDataKeyManager, TokenCipher,
 };
+use ah_config_types::starting_point::StartingPointConfig;
 use ah_core::channel_registry::{ChannelRegistration, ChannelRegistry};
 use ah_core::communication::ChannelRouter;
 use ah_core::task_manager_wire::TaskManagerMessage;
@@ -25,7 +26,11 @@ use ah_local_db::{Database, TenantContext, TenantId};
 use ah_starting_point::branch_maintenance::BranchMaintenanceService;
 use anyhow::Result;
 use async_trait::async_trait;
-use std::{collections::HashMap, path::PathBuf, sync::Arc};
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 use tokio::sync::broadcast;
 
 /// Injectable renderer for converting deterministic conversation HTML into PDF bytes.
@@ -765,7 +770,9 @@ fn build_default_task_executor(
         config.config_file.clone(),
         config.execution.agent_env_overrides.clone(),
     )
-    .with_provider_native_image_launcher(default_provider_native_image_launcher())
+    .with_provider_native_image_launcher(default_provider_native_image_launcher(
+        config.starting_point.as_ref(),
+    ))
     .with_source_only_delta_applier(Arc::new(crate::executor::RestSourceOnlyDeltaApplier::new()));
 
     let launch_layer4_build_service =
@@ -776,10 +783,12 @@ fn build_default_task_executor(
     }
 }
 
-fn default_provider_native_image_launcher() -> Arc<dyn ProviderNativeImageLauncher> {
+fn default_provider_native_image_launcher(
+    starting_point: Option<&StartingPointConfig>,
+) -> Arc<dyn ProviderNativeImageLauncher> {
     let devcontainer_launcher: Arc<dyn ProviderNativeImageLauncher> =
         Arc::new(crate::devcontainer_image_launcher::DevcontainerOciImageLauncher::new());
-    let local_vm_launcher = default_local_vm_image_launcher();
+    let local_vm_launcher = default_local_vm_image_launcher(starting_point);
     Arc::new(
         RoutedProviderNativeImageLauncher::devcontainer_oci_and_local_vm_qemu(
             devcontainer_launcher,
@@ -788,16 +797,53 @@ fn default_provider_native_image_launcher() -> Arc<dyn ProviderNativeImageLaunch
     )
 }
 
-fn default_local_vm_image_launcher() -> Arc<dyn ProviderNativeImageLauncher> {
-    // Keep the local-VM route installed without probing or initializing QEMU
-    // during server dependency construction. `QemuKvmOrchestrator::new()`
-    // creates `~/.ah-vm/qemu`, so production wiring must wait for an explicit
-    // configured launcher before touching host VM state.
-    Arc::new(
-        crate::local_vm_image_launcher::LocalVmImageLauncher::unavailable(
+fn default_local_vm_image_launcher(
+    starting_point: Option<&StartingPointConfig>,
+) -> Arc<dyn ProviderNativeImageLauncher> {
+    local_vm_image_launcher_for_config(starting_point, |qemu_base_dir| {
+        let orchestrator = match qemu_base_dir {
+            Some(base_dir) => ah_vm::backends::qemu_kvm::QemuKvmOrchestrator::with_base_dir(
+                base_dir.to_path_buf(),
+            ),
+            None => ah_vm::backends::qemu_kvm::QemuKvmOrchestrator::new(),
+        }?;
+        Ok(Arc::new(orchestrator) as Arc<dyn ah_vm::VmOrchestrator>)
+    })
+}
+
+fn local_vm_image_launcher_for_config<F>(
+    starting_point: Option<&StartingPointConfig>,
+    build_orchestrator: F,
+) -> Arc<dyn ProviderNativeImageLauncher>
+where
+    F: FnOnce(Option<&Path>) -> std::result::Result<Arc<dyn ah_vm::VmOrchestrator>, ah_vm::VmError>,
+{
+    let Some(starting_point) = starting_point else {
+        return unavailable_local_vm_image_launcher(
             "no configured QEMU/KVM local-VM image launcher; live VM REST handoff support is not wired",
-        ),
-    )
+        );
+    };
+
+    if !starting_point.local_vm_image_launcher_enabled() {
+        return unavailable_local_vm_image_launcher(
+            "QEMU/KVM local-VM image launcher is disabled; set starting-point.local-vm-image-launcher.enabled=true to enable live VM REST handoff support",
+        );
+    }
+
+    match build_orchestrator(starting_point.local_vm_image_launcher_qemu_base_dir()) {
+        Ok(orchestrator) => Arc::new(crate::local_vm_image_launcher::LocalVmImageLauncher::new(
+            orchestrator,
+        )),
+        Err(error) => unavailable_local_vm_image_launcher(format!(
+            "configured QEMU/KVM local-VM image launcher is unavailable: {error}"
+        )),
+    }
+}
+
+fn unavailable_local_vm_image_launcher(
+    reason: impl Into<String>,
+) -> Arc<dyn ProviderNativeImageLauncher> {
+    Arc::new(crate::local_vm_image_launcher::LocalVmImageLauncher::unavailable(reason))
 }
 
 fn launch_layer4_build_service_for_config(
@@ -1141,13 +1187,18 @@ mod tests {
         install_test_command_runner,
     };
     use crate::starting_point_image_launcher::ProviderNativeImageLaunchRequest;
+    use ah_config_types::starting_point::LocalVmImageLauncherConfig;
     use ah_core::WorkingCopyMode;
     use ah_domain_types::starting_point::{ProviderNativeArtifactRef, StartingPointArtifactKind};
     use ah_rest_api_contract::RuntimeType;
+    use ah_vm::mock::MockVmOrchestrator;
     use std::collections::BTreeMap;
     use std::io::Write as _;
     use std::path::Path;
-    use std::sync::Mutex;
+    use std::sync::{
+        Mutex,
+        atomic::{AtomicBool, Ordering},
+    };
 
     struct TestLog {
         path: PathBuf,
@@ -1378,6 +1429,145 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn local_vm_image_launcher_config_disabled_does_not_probe_qemu() -> anyhow::Result<()> {
+        let mut log =
+            TestLog::create("local_vm_image_launcher_config_disabled_does_not_probe_qemu");
+        let factory_called = Arc::new(AtomicBool::new(false));
+        let factory_called_clone = Arc::clone(&factory_called);
+
+        let launcher = local_vm_image_launcher_for_config(None, move |_| {
+            factory_called_clone.store(true, Ordering::SeqCst);
+            Ok(Arc::new(MockVmOrchestrator::new()) as Arc<dyn ah_vm::VmOrchestrator>)
+        });
+
+        assert!(
+            !factory_called.load(Ordering::SeqCst),
+            "missing config must not probe or initialize QEMU; {}",
+            log.context()
+        );
+
+        let error = launcher
+            .launch_image_starting_point(local_vm_launch_request_with_metadata(
+                "session-disabled-no-config",
+                "local-vm.qcow2",
+            ))
+            .await
+            .expect_err("unconfigured local VM launcher should fail closed");
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("no configured QEMU/KVM local-VM image launcher"),
+            "unexpected error: {message}; {}",
+            log.context()
+        );
+        log.record(format!("no_config_error={message}"));
+
+        let disabled = StartingPointConfig {
+            local_vm_image_launcher: Some(LocalVmImageLauncherConfig {
+                enabled: Some(false),
+                qemu_base_dir: Some(PathBuf::from("/tmp/should-not-be-used")),
+            }),
+            ..Default::default()
+        };
+        let factory_called = Arc::new(AtomicBool::new(false));
+        let factory_called_clone = Arc::clone(&factory_called);
+        let launcher = local_vm_image_launcher_for_config(Some(&disabled), move |_| {
+            factory_called_clone.store(true, Ordering::SeqCst);
+            Ok(Arc::new(MockVmOrchestrator::new()) as Arc<dyn ah_vm::VmOrchestrator>)
+        });
+
+        assert!(
+            !factory_called.load(Ordering::SeqCst),
+            "disabled config must not probe or initialize QEMU; {}",
+            log.context()
+        );
+        let error = launcher
+            .launch_image_starting_point(local_vm_launch_request_with_metadata(
+                "session-disabled-explicit",
+                "local-vm.qcow2",
+            ))
+            .await
+            .expect_err("disabled local VM launcher should fail closed");
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("local-VM image launcher is disabled"),
+            "unexpected error: {message}; {}",
+            log.context()
+        );
+        log.record(format!("disabled_error={message}"));
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn local_vm_image_launcher_config_enabled_launches_and_cleans_mock_qemu()
+    -> anyhow::Result<()> {
+        let mut log =
+            TestLog::create("local_vm_image_launcher_config_enabled_launches_and_cleans_mock_qemu");
+        let qemu_base_dir = tempfile::tempdir()?;
+        let qemu_base_dir_path = qemu_base_dir.path().join("qemu-state");
+        let image_reference = "configured-local-vm.qcow2";
+        let config = StartingPointConfig {
+            local_vm_image_launcher: Some(LocalVmImageLauncherConfig {
+                enabled: Some(true),
+                qemu_base_dir: Some(qemu_base_dir_path.clone()),
+            }),
+            ..Default::default()
+        };
+        let observed_base_dir = Arc::new(Mutex::new(None::<PathBuf>));
+        let observed_base_dir_clone = Arc::clone(&observed_base_dir);
+        let orchestrator = Arc::new(MockVmOrchestrator::new().with_image(image_reference));
+        let orchestrator_clone = Arc::clone(&orchestrator);
+
+        let launcher = local_vm_image_launcher_for_config(Some(&config), move |base_dir| {
+            *observed_base_dir_clone.lock().expect("base dir mutex") =
+                base_dir.map(Path::to_path_buf);
+            Ok(orchestrator_clone as Arc<dyn ah_vm::VmOrchestrator>)
+        });
+
+        assert_eq!(
+            *observed_base_dir.lock().expect("base dir mutex"),
+            Some(qemu_base_dir_path.clone()),
+            "enabled config should pass the configured QEMU base dir to the orchestrator factory"
+        );
+
+        let outcome = launcher
+            .launch_image_starting_point(local_vm_launch_request_with_metadata(
+                "session-configured-qemu",
+                image_reference,
+            ))
+            .await?;
+        match outcome.handoff {
+            crate::starting_point_image_launcher::ProviderNativeImageLaunchHandoff::RemoteRestAccessPoint {
+                target_rest_url,
+                target_workspace_identity,
+            } => {
+                assert_eq!(target_rest_url, "http://127.0.0.1:49160");
+                assert_eq!(target_workspace_identity, "/workspace");
+            }
+            other => panic!("expected remote REST handoff, got {other:?}"),
+        }
+
+        assert_eq!(orchestrator.calls_for("create_vm").len(), 1);
+        assert_eq!(orchestrator.calls_for("start_vm").len(), 1);
+        assert_eq!(orchestrator.vm_count(), 1);
+
+        assert!(
+            launcher.cleanup_image_launch("session-configured-qemu").await?,
+            "cleanup should release the retained configured local VM launch"
+        );
+        assert_eq!(orchestrator.vm_count(), 0);
+        assert_eq!(orchestrator.calls_for("delete_vm").len(), 1);
+        log.record(format!(
+            "qemu_base_dir={}\ncreate_calls={:?}\ndelete_calls={:?}",
+            qemu_base_dir_path.display(),
+            orchestrator.calls_for("create_vm"),
+            orchestrator.calls_for("delete_vm")
+        ));
+
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn default_task_executor_wires_provider_native_image_launcher() -> anyhow::Result<()> {
         let mut log = TestLog::create("default_task_executor_wires_provider_native_image_launcher");
         let config = ServerConfig {
@@ -1484,5 +1674,37 @@ mod tests {
         log.record(format!("local_vm_valid_metadata_error={message}"));
 
         Ok(())
+    }
+
+    fn local_vm_launch_request_with_metadata(
+        session_id: &str,
+        image_reference: &str,
+    ) -> ProviderNativeImageLaunchRequest {
+        ProviderNativeImageLaunchRequest {
+            session_id: Some(session_id.to_string()),
+            tenant: TenantContext::default(),
+            project_id: Some("project-1".to_string()),
+            runtime_type: RuntimeType::Local,
+            source_workspace_path: PathBuf::from("/workspace/source"),
+            working_copy_mode: WorkingCopyMode::Isolated,
+            selected_starting_point_id: "sp-local-vm".to_string(),
+            selected_artifact_id: "artifact-local-vm".to_string(),
+            artifact_kind: StartingPointArtifactKind::LocalVmImage,
+            provider_ref: ProviderNativeArtifactRef {
+                provider: "qemu".to_string(),
+                reference: image_reference.to_string(),
+                metadata: BTreeMap::from([
+                    (
+                        crate::local_vm_image_launcher::TARGET_REST_URL_METADATA_KEY.to_string(),
+                        "http://127.0.0.1:49160".to_string(),
+                    ),
+                    (
+                        crate::local_vm_image_launcher::TARGET_WORKSPACE_IDENTITY_METADATA_KEY
+                            .to_string(),
+                        "/workspace".to_string(),
+                    ),
+                ]),
+            },
+        }
     }
 }

@@ -42,6 +42,10 @@
 //! os = "linux"
 //! arch = "x86_64"
 //! artifact-kind = "local-vm-image"
+//!
+//! [starting-point.local-vm-image-launcher]
+//! enabled = true
+//! qemu-base-dir = "/var/lib/agent-harbor/qemu"
 //! ```
 //!
 //! ## Environment Variables
@@ -55,6 +59,8 @@
 //! AH_STARTING_POINT_COST_WEIGHTS_SPACE -> starting-point.cost-weights.space
 //! AH_STARTING_POINT_COST_WEIGHTS_PREDICTABILITY -> starting-point.cost-weights.predictability
 //! AH_STARTING_POINT_CACHE_MAX_SIZE    -> starting-point.cache.max-size
+//! AH_STARTING_POINT_LOCAL_VM_IMAGE_LAUNCHER_ENABLED -> starting-point.local-vm-image-launcher.enabled
+//! AH_STARTING_POINT_LOCAL_VM_IMAGE_LAUNCHER_QEMU_BASE_DIR -> starting-point.local-vm-image-launcher.qemu-base-dir
 //! ```
 //!
 //! ## Precedence (highest to lowest)
@@ -67,6 +73,7 @@
 //! 6. System defaults
 
 use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
 
 /// Configuration for the starting-point subsystem.
 ///
@@ -131,6 +138,34 @@ pub struct StartingPointConfig {
     /// refreshed by the daemon/server maintenance loop.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tracked_refs: Option<Vec<TrackedRefConfig>>,
+
+    /// Provider-native local VM image launcher configuration.
+    ///
+    /// The launcher is disabled by default so REST server startup does not
+    /// probe QEMU/KVM or create the default `~/.ah-vm/qemu` state directory.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub local_vm_image_launcher: Option<LocalVmImageLauncherConfig>,
+}
+
+/// Configuration for launching Layer-4 local VM image artifacts through a
+/// provider-native local QEMU/KVM runtime.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema, Default)]
+#[serde(rename_all = "kebab-case")]
+pub struct LocalVmImageLauncherConfig {
+    /// Enable the QEMU/KVM-backed local VM image launcher.
+    ///
+    /// Defaults to `false`; when unset or false, REST server dependency
+    /// construction remains side-effect-free and the local-VM route fails closed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+
+    /// Base directory for QEMU/KVM VM state.
+    ///
+    /// When omitted and `enabled = true`, the launcher uses the ah-vm default
+    /// `~/.ah-vm/qemu`. Operators can set this to an isolated service-owned
+    /// directory to avoid sharing developer workstation VM state.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub qemu_base_dir: Option<PathBuf>,
 }
 
 /// A project ref that should be kept warm by branch maintenance.
@@ -319,6 +354,22 @@ impl StartingPointConfig {
         self.build_command.as_deref()
     }
 
+    /// Return whether provider-native local VM image launching is enabled.
+    pub fn local_vm_image_launcher_enabled(&self) -> bool {
+        self.local_vm_image_launcher
+            .as_ref()
+            .and_then(|config| config.enabled)
+            .unwrap_or(false)
+    }
+
+    /// Resolve the optional QEMU/KVM state directory for local VM image
+    /// launching.
+    pub fn local_vm_image_launcher_qemu_base_dir(&self) -> Option<&Path> {
+        self.local_vm_image_launcher
+            .as_ref()
+            .and_then(|config| config.qemu_base_dir.as_deref())
+    }
+
     /// Merge another config into this one, with the other config taking precedence.
     ///
     /// Only non-None values from `other` are applied. This is used for config
@@ -370,6 +421,16 @@ impl StartingPointConfig {
         }
         if other.tracked_refs.is_some() {
             self.tracked_refs.clone_from(&other.tracked_refs);
+        }
+        if let Some(ref other_launcher) = other.local_vm_image_launcher {
+            let mut launcher = self.local_vm_image_launcher.clone().unwrap_or_default();
+            if other_launcher.enabled.is_some() {
+                launcher.enabled = other_launcher.enabled;
+            }
+            if other_launcher.qemu_base_dir.is_some() {
+                launcher.qemu_base_dir.clone_from(&other_launcher.qemu_base_dir);
+            }
+            self.local_vm_image_launcher = Some(launcher);
         }
     }
 }
@@ -442,6 +503,9 @@ mod tests {
         eviction-threshold = "8GiB"
         per-repo-quota = "5GiB"
         tombstone-retention = "7d"
+        [local-vm-image-launcher]
+        enabled = false
+        qemu-base-dir = "/srv/ah/qemu"
         "#;
         let base: StartingPointConfig = toml::from_str(base_toml).unwrap();
 
@@ -458,12 +522,20 @@ mod tests {
         assert_eq!(cache.eviction_threshold.as_deref(), Some("8GiB"));
         assert_eq!(cache.per_repo_quota.as_deref(), Some("5GiB"));
         assert_eq!(cache.tombstone_retention.as_deref(), Some("7d"));
+        assert!(!base.local_vm_image_launcher_enabled());
+        assert_eq!(
+            base.local_vm_image_launcher_qemu_base_dir(),
+            Some(Path::new("/srv/ah/qemu"))
+        );
 
         // Override with partial config (simulating env/CLI layer)
         let override_json = serde_json::json!({
             "mode": "clean",
             "cost-weights": {
                 "time": 5.0
+            },
+            "local-vm-image-launcher": {
+                "enabled": true
             }
         });
         let override_cfg: StartingPointConfig = serde_json::from_value(override_json).unwrap();
@@ -474,6 +546,7 @@ mod tests {
         assert_eq!(override_cfg.effective_cost_weight_predictability(), 1.0);
         // Fields not in override are None
         assert!(override_cfg.build_command.is_none());
+        assert!(override_cfg.local_vm_image_launcher_enabled());
     }
 
     /// Verifies that the default `StartingPointConfig` has all-None fields
@@ -489,6 +562,9 @@ mod tests {
         assert!(config.mode.is_none());
         assert!(config.cost_weights.is_none());
         assert!(config.cache.is_none());
+        assert!(config.local_vm_image_launcher.is_none());
+        assert!(!config.local_vm_image_launcher_enabled());
+        assert!(config.local_vm_image_launcher_qemu_base_dir().is_none());
     }
 
     /// Verifies that merging configs applies cost weight overrides from the
@@ -503,6 +579,10 @@ mod tests {
                 space: Some(1.0),
                 predictability: Some(1.0),
             }),
+            local_vm_image_launcher: Some(LocalVmImageLauncherConfig {
+                enabled: Some(false),
+                qemu_base_dir: Some(PathBuf::from("/srv/ah/qemu")),
+            }),
             ..Default::default()
         };
 
@@ -511,6 +591,10 @@ mod tests {
             cost_weights: Some(CostWeightsConfig {
                 time: Some(5.0),
                 ..Default::default()
+            }),
+            local_vm_image_launcher: Some(LocalVmImageLauncherConfig {
+                enabled: Some(true),
+                qemu_base_dir: None,
             }),
             ..Default::default()
         };
@@ -522,6 +606,11 @@ mod tests {
         assert_eq!(base.effective_cost_weight_time(), 5.0); // Overridden
         assert_eq!(base.effective_cost_weight_space(), 1.0); // Unchanged
         assert_eq!(base.effective_cost_weight_predictability(), 1.0); // Unchanged
+        assert!(base.local_vm_image_launcher_enabled()); // Overridden
+        assert_eq!(
+            base.local_vm_image_launcher_qemu_base_dir(),
+            Some(Path::new("/srv/ah/qemu"))
+        ); // Unchanged
     }
 
     /// Verifies that `StartingPointConfig` round-trips through JSON serialization
@@ -546,6 +635,10 @@ mod tests {
                 tombstone_retention: Some("7d".to_string()),
             }),
             tracked_refs: None,
+            local_vm_image_launcher: Some(LocalVmImageLauncherConfig {
+                enabled: Some(true),
+                qemu_base_dir: Some(PathBuf::from("/srv/ah/qemu")),
+            }),
         };
 
         let json = serde_json::to_string_pretty(&config).unwrap();
@@ -561,6 +654,8 @@ mod tests {
         assert!(json.contains("\"eviction-threshold\""));
         assert!(json.contains("\"per-repo-quota\""));
         assert!(json.contains("\"tombstone-retention\""));
+        assert!(json.contains("\"local-vm-image-launcher\""));
+        assert!(json.contains("\"qemu-base-dir\""));
     }
 
     #[test]

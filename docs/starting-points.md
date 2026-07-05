@@ -234,6 +234,10 @@ max-size = "10GiB"                    # Maximum total cache size
 eviction-threshold = "8GiB"           # Start eviction above this threshold
 per-repo-quota = "5GiB"              # Per-repository storage quota
 tombstone-retention = "7d"            # How long to keep tombstone records
+
+[starting-point.local-vm-image-launcher]
+enabled = false                       # Opt in to QEMU/KVM Layer-4 image launch
+qemu-base-dir = "/var/lib/agent-harbor/qemu"
 ```
 
 ### Settings Reference
@@ -300,19 +304,21 @@ All configuration fields can be overridden via environment variables with the
 `AH_STARTING_POINT_` prefix. The variable name is derived from the TOML path by
 uppercasing and replacing hyphens/dots with underscores:
 
-| Environment Variable                            | Maps To                                      |
-| ----------------------------------------------- | -------------------------------------------- |
-| `AH_STARTING_POINT_MODE`                        | `starting-point.mode`                        |
-| `AH_STARTING_POINT_BUILD_COMMAND`               | `starting-point.build-command`               |
-| `AH_STARTING_POINT_MAX_AGE`                     | `starting-point.max-age`                     |
-| `AH_STARTING_POINT_INCLUDE_UNTRACKED`           | `starting-point.include-untracked`           |
-| `AH_STARTING_POINT_COST_WEIGHTS_TIME`           | `starting-point.cost-weights.time`           |
-| `AH_STARTING_POINT_COST_WEIGHTS_SPACE`          | `starting-point.cost-weights.space`          |
-| `AH_STARTING_POINT_COST_WEIGHTS_PREDICTABILITY` | `starting-point.cost-weights.predictability` |
-| `AH_STARTING_POINT_CACHE_MAX_SIZE`              | `starting-point.cache.max-size`              |
-| `AH_STARTING_POINT_CACHE_EVICTION_THRESHOLD`    | `starting-point.cache.eviction-threshold`    |
-| `AH_STARTING_POINT_CACHE_PER_REPO_QUOTA`        | `starting-point.cache.per-repo-quota`        |
-| `AH_STARTING_POINT_CACHE_TOMBSTONE_RETENTION`   | `starting-point.cache.tombstone-retention`   |
+| Environment Variable                                      | Maps To                                                |
+| --------------------------------------------------------- | ------------------------------------------------------ |
+| `AH_STARTING_POINT_MODE`                                  | `starting-point.mode`                                  |
+| `AH_STARTING_POINT_BUILD_COMMAND`                         | `starting-point.build-command`                         |
+| `AH_STARTING_POINT_MAX_AGE`                               | `starting-point.max-age`                               |
+| `AH_STARTING_POINT_INCLUDE_UNTRACKED`                     | `starting-point.include-untracked`                     |
+| `AH_STARTING_POINT_COST_WEIGHTS_TIME`                     | `starting-point.cost-weights.time`                     |
+| `AH_STARTING_POINT_COST_WEIGHTS_SPACE`                    | `starting-point.cost-weights.space`                    |
+| `AH_STARTING_POINT_COST_WEIGHTS_PREDICTABILITY`           | `starting-point.cost-weights.predictability`           |
+| `AH_STARTING_POINT_CACHE_MAX_SIZE`                        | `starting-point.cache.max-size`                        |
+| `AH_STARTING_POINT_CACHE_EVICTION_THRESHOLD`              | `starting-point.cache.eviction-threshold`              |
+| `AH_STARTING_POINT_CACHE_PER_REPO_QUOTA`                  | `starting-point.cache.per-repo-quota`                  |
+| `AH_STARTING_POINT_CACHE_TOMBSTONE_RETENTION`             | `starting-point.cache.tombstone-retention`             |
+| `AH_STARTING_POINT_LOCAL_VM_IMAGE_LAUNCHER_ENABLED`       | `starting-point.local-vm-image-launcher.enabled`       |
+| `AH_STARTING_POINT_LOCAL_VM_IMAGE_LAUNCHER_QEMU_BASE_DIR` | `starting-point.local-vm-image-launcher.qemu-base-dir` |
 
 ### Config File Locations
 
