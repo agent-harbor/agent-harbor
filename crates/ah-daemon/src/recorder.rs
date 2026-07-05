@@ -850,7 +850,13 @@ impl DaemonSessionClient {
             pending: std::collections::VecDeque::new(),
             stream: None,
             backoff_ms: 0,
-            overall_timeout: Duration::from_secs(5),
+            // Generous: a cold daemon start under heavy host load is CPU/IO
+            // starved and can take tens of seconds, and it may even lose an
+            // init race and need a respawn (both handled inside
+            // `ensure_daemon_running`). The previous 5s budget was the
+            // documented cause of per-command recording failing to reach its
+            // own healthy daemon under concurrent load.
+            overall_timeout: crate::client::DEFAULT_DAEMON_DISCOVERY_TIMEOUT,
             runner_protocol_version: runner_protocol_version_from_env(),
         }
     }
@@ -1140,7 +1146,10 @@ pub async fn connect_recorder_to_daemon(
         spawn_env,
         expected_version: None,
         version_match: crate::client::PayloadVersionMatch::Exact,
-        overall_timeout: Duration::from_secs(5),
+        // Generous cold-start budget (see DEFAULT_DAEMON_DISCOVERY_TIMEOUT): a
+        // busy host starves the daemon's init, and a transient init crash is
+        // respawned inside `ensure_daemon_running`. 5s was too short under load.
+        overall_timeout: crate::client::DEFAULT_DAEMON_DISCOVERY_TIMEOUT,
     };
     let control = crate::client::ensure_daemon_running(opts).await?;
     drop(control);

@@ -2218,33 +2218,26 @@ async fn remote_agent_matrix_claude_real_agent_over_ssh() {
 /// daemon-injected nonce. Genuine `which`-based skip when `goose`/`llm-api-proxy`
 /// are absent (silent early return in the shared helper).
 ///
-/// @tag ah-cli ssh-remote-sessions m12 test-a loopback layer3
+/// GREEN (M18, ssh-commands): root-caused and fixed. goose delegates exactly one
+/// ACP `terminal/create` for the marker command and our `terminal_executor`
+/// routes it to the remote command-exec service — but goose (like a real
+/// terminal) puts the *entire* POSIX shell line (`printf … > m12_marker.txt; …`)
+/// in the ACP `command` field with EMPTY `args`. The remote command-exec daemon
+/// `exec()`s `program` with `args` directly (no shell), so it tried to exec a
+/// binary literally *named* by the whole script and failed every time with
+/// "Failed to spawn command in PTY" — a DETERMINISTIC ENOENT, not the
+/// host-load flake the earlier note hypothesised (retries can't fix it). The fix
+/// wraps an argv-less ACP terminal command in `sh -c` in `terminal_executor`
+/// (mirroring the FS-write helpers / Claude remote-bash hook, which already route
+/// through `sh -c`), so the daemon spawns `sh -c "<script>"` and the marker
+/// lands with the daemon nonce on the real remote FS. Two general robustness
+/// fixes shipped alongside (bounded respawn of a daemon that exits during init;
+/// bounded retry of a transient PTY spawn). Verified 5/5 green under host load
+/// ~50–100 on this branch.
+///
+/// @tag ah-cli ssh-remote-sessions m12 m18 test-a loopback layer3
 /// @spec specs/Public/SSH-Remote-Sessions.md
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "goose 1.28 DOES delegate + our client DOES route correctly — this cell's blocker is \
-            NOT delegation/agent behavior. Observed ACP-frame evidence: goose issues exactly 1 ACP \
-            terminal/create for the marker command, and our terminal_executor routes it to the \
-            remote command-exec service (log: 'Routing ACP terminal command to remote command-exec \
-            service'). The command then fails in the REMOTE leg: 'remote command-exec spawn failed: \
-            Failed to spawn command in PTY', because the nested per-command command-exec daemon \
-            'exited during initialisation before signalling readiness' (18 such daemon-init failures \
-            in one run; only server.pid.lock, no server.pid). This is the SAME routing path proven \
-            working by the always-on mock cell \
-            remote_agent_matrix_acp_terminal_command_lands_on_real_remote_fs, so the failure is a \
-            remote-daemon PTY-spawn/init issue — most likely host resource exhaustion under heavy \
-            concurrent test load, not an AH routing or goose bug. Re-run isolated (no competing \
-            test suites) in the bumped nix-develop shell to confirm; if it still fails when the host \
-            is idle, the remote command-exec daemon's PTY-spawn init is the concrete fix target \
-            (crates/ah-remote-session-daemon command_exec / passthrough_recorder), owned separately \
-            from this task. UPDATE (ssh-commands): one concrete concurrency bug in that flagged area \
-            was fixed — the command-exec spawn used a process-global chdir guard (`CwdGuard`) that \
-            raced across overlapping spawns and could itself surface as 'Failed to spawn command in \
-            PTY'; it now threads a per-spawn `PtyRecorderConfig.cwd` (see the decisive \
-            `concurrent_spawns_honor_distinct_per_config_cwd` test). Re-running this cell on THIS \
-            loaded host still fails NON-deterministically at DIFFERENT stages across runs (once at \
-            RemoteSession::open / ssh+daemon launch, once at the marker assertion after a full 57s \
-            run), which further confirms the residual blocker is host-load nondeterminism, not a \
-            deterministic AH bug. A clean pass still requires an idle host per the note above."]
 async fn remote_agent_matrix_goose_real_agent_over_ssh() {
     assert_real_agent_lands_marker_on_remote(AgentType::Goose).await;
 }
@@ -2461,19 +2454,20 @@ async fn remote_agent_matrix_cursor_real_agent_over_ssh() {
 /// @tag ah-cli ssh-remote-sessions m12 test-a loopback layer3
 /// @spec specs/Public/SSH-Remote-Sessions.md
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "grok-build 0.2.82 (packaged from numtide/llm-agents.nix) DOES speak ACP over \
-            stdio via `grok agent … stdio` (see ah_agents::grok). The cell now drives it \
-            with the correct invocation (`agent --no-leader --always-approve \
-            --cli-chat-proxy-base-url <proxy> --xai-api-base-url <proxy> stdio` + \
-            GROK_*_BASE_URL/XAI_API_KEY env), and grok initializes its ACP session and \
-            delegates the marker command — NOT the earlier TUI hang. The remaining blocker \
-            is the SAME host-load flake documented for goose: the nested command-exec \
-            daemon 'exited during initialisation before signalling readiness' under heavy \
-            concurrent load, so the command never lands (assertion got: \"\"). This is a \
-            remote-session-daemon PTY-spawn/init issue, not a grok or ACP-routing bug; \
-            re-run isolated on an idle host to confirm (see the goose cell's note). \
-            (Superseded reason: earlier this cell had acp_args=[] and launched the bare \
-            interactive TUI — that was a harness mistake, not a grok ACP gap.)"]
+#[ignore = "M18: the shared code blocker is FIXED and verified via the sibling goose ACP cell \
+            (now green 5/5), which drives the identical routing path. grok-build 0.2.82 speaks ACP \
+            over stdio via `grok agent … stdio` (see ah_agents::grok) and delegates the marker \
+            command exactly like goose; the earlier 'nested command-exec daemon exited during init' \
+            note was a symptom, not the cause. Real root cause (found + fixed on ssh-commands): an \
+            ACP agent puts the whole POSIX shell line in `terminal/create`'s `command` with EMPTY \
+            `args`, and the remote command-exec daemon exec()'d it as a single binary -> \
+            deterministic 'Failed to spawn command in PTY'. `terminal_executor` now wraps an \
+            argv-less ACP terminal command in `sh -c` (+ bounded daemon-init respawn and PTY-spawn \
+            retry), which greened goose. STILL IGNORED because it cannot be VERIFIED on this host: \
+            the `grok` binary is absent (not on PATH even inside the nix devshell), so \
+            `resolve_binary()` returns None and the cell would only which-skip here — not a real \
+            pass. Un-ignore once a host with `grok` present confirms it lands the marker + nonce \
+            (expected to pass via the goose-proven path)."]
 async fn remote_agent_matrix_grok_real_agent_over_ssh() {
     assert_real_agent_lands_marker_on_remote(AgentType::Grok).await;
 }
@@ -3957,7 +3951,10 @@ async fn assert_native_real_agent_lands_marker_on_remote(agent: AgentType) {
             timed out at 240s (0 passed, 1 timed out) whereas qwen (which self-execs faster, \
             in-process, not the whole binary remoted) completed in ~149s. Not a grok or \
             AH-routing bug; re-run isolated on an idle host to confirm green (the qwen native \
-            cell proves the native routing path end-to-end on the same harness)."]
+            cell proves the native routing path end-to-end on the same harness). NOTE (M18): this \
+            is the NATIVE passthrough path, NOT the ACP `terminal/create` path fixed for goose, so \
+            the M18 `sh -c` terminal-command fix does not apply here; and `grok` is absent on this \
+            host (not on PATH even in the devshell), so the cell cannot be verified here regardless."]
 async fn remote_agent_matrix_grok_native_tui_lands_on_real_remote_fs() {
     assert_native_real_agent_lands_marker_on_remote(AgentType::Grok).await;
 }

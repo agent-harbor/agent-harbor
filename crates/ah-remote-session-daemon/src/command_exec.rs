@@ -48,6 +48,49 @@ use crate::ChildRegistry;
 
 const COMPONENT: &str = "ah-remote-session-daemon::command-exec";
 
+/// Maximum number of times [`spawn_child_under_pty_with_retry`] retries a
+/// transient PTY-spawn failure before giving up and surfacing the error to the
+/// client. Small enough that a genuinely-bad command fails fast, large enough to
+/// ride out a burst of load-induced `openpty`/`fork` failures.
+const MAX_PTY_SPAWN_ATTEMPTS: u32 = 5;
+
+/// Spawn a child under a PTY, retrying on transient failure with a short capped
+/// backoff. See the call site for why this is safe (a failed spawn has no side
+/// effects) and necessary (load-induced `openpty`/`fork` failures were failing
+/// individual command-exec commands outright, so their markers never landed).
+///
+/// Backoff between attempts is 25ms, 50ms, 100ms, 200ms … capped at 500ms —
+/// short, because a PTY/fork resource shortage clears quickly, and this is on
+/// the latency path of an agent's tool command.
+async fn spawn_child_under_pty_with_retry(
+    program: &str,
+    args: &[String],
+    config: &PtyRecorderConfig,
+) -> anyhow::Result<(PtyRecorder, mpsc::UnboundedReceiver<PtyEvent>)> {
+    let mut attempt: u32 = 0;
+    loop {
+        attempt += 1;
+        match PtyRecorder::spawn(program, args, config.clone()) {
+            Ok(pair) => return Ok(pair),
+            Err(e) => {
+                if attempt >= MAX_PTY_SPAWN_ATTEMPTS {
+                    return Err(e);
+                }
+                warn!(
+                    component = COMPONENT,
+                    attempt,
+                    program = %program,
+                    error = %e,
+                    "PTY spawn failed transiently; retrying after backoff"
+                );
+                // Async sleep: never block a tokio worker while backing off.
+                let backoff_ms = 25u64 * (1u64 << (attempt - 1).min(4));
+                tokio::time::sleep(std::time::Duration::from_millis(backoff_ms.min(500))).await;
+            }
+        }
+    }
+}
+
 /// Unregisters a spawned child from the daemon's [`ChildRegistry`] when the
 /// serve loop ends (child exited or client disconnected), so the registry only
 /// ever holds genuinely-live PIDs for the shutdown reaper (M7).
@@ -234,7 +277,19 @@ pub async fn serve_command_exec_connection_tracked<S>(
         ..Default::default()
     };
 
-    let spawn_result = PtyRecorder::spawn(&program, &args, pty_config);
+    // Spawn the child under a PTY, retrying a bounded number of times on a
+    // transient failure. Under heavy host load `openpty(2)` / the child `fork`
+    // can fail momentarily (fd, PTY-slot, thread or memory pressure), surfacing
+    // as "Failed to create PTY" / "Failed to spawn command in PTY". Those are
+    // transient: the daemon serves many overlapping command-exec connections
+    // (an agent like goose forks a Node runtime, git, ripgrep, a persistent
+    // shell) and a single unlucky spawn used to fail the whole command — the
+    // client saw "remote command-exec spawn failed" and the tool command never
+    // ran, so its marker never landed (the M18 SSH real-agent flake). A fresh
+    // spawn has no side effects yet, so retrying is safe and idempotent. A
+    // genuinely bad command (e.g. ENOENT program) fails every attempt and still
+    // surfaces its error to the client after the bounded retries.
+    let spawn_result = spawn_child_under_pty_with_retry(&program, &args, &pty_config).await;
     let (mut recorder, mut event_rx) = match spawn_result {
         Ok(pair) => pair,
         Err(e) => {

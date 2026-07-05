@@ -527,7 +527,28 @@ impl TerminalCommandExecutor {
         // remote host, so we forward the ORIGINAL command unchanged (matching
         // `record.rs`, which forwards `args.command` verbatim to the remote).
         let (effective_command, effective_args) = if remote_cmd_socket.is_some() {
-            (command.to_string(), args.to_vec())
+            // ACP `terminal/create` models a terminal command *line*: agents such
+            // as goose put an entire POSIX shell command (pipes, redirections,
+            // `;`, `$VAR` expansion) in `command` and leave `args` empty,
+            // expecting the terminal to run it through a shell — exactly how a
+            // real interactive terminal behaves. The remote command-exec daemon,
+            // however, `exec()`s `program` with `args` directly (no shell); so
+            // forwarding such a command verbatim makes the daemon try to exec a
+            // binary literally *named* by the whole script and fail every time
+            // with "Failed to spawn command in PTY" (no retry can fix a
+            // deterministic ENOENT). Wrap an argv-less command in `sh -c` so the
+            // shell interprets it — matching the FS-write helpers and the Claude
+            // remote-bash hook, which already route through `sh -c`. When the
+            // agent supplied explicit `args` it followed the program+args
+            // convention (e.g. the mock/native cells), so forward verbatim.
+            if args.is_empty() {
+                (
+                    "sh".to_string(),
+                    vec!["-c".to_string(), command.to_string()],
+                )
+            } else {
+                (command.to_string(), args.to_vec())
+            }
         } else {
             self.build_sandboxed_command(command, args, cwd)
         };

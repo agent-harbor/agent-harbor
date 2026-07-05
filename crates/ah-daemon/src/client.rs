@@ -156,7 +156,13 @@ where
     F: FnOnce(EnsureDaemonOptions) -> Fut + Send + 'static,
     Fut: Future<Output = Result<()>> + Send + 'static,
 {
-    ensure_daemon_running_inner(opts, InProcSpawner { inproc_daemon }).await
+    ensure_daemon_running_inner(
+        opts,
+        InProcSpawner {
+            inproc_daemon: std::sync::Mutex::new(Some(inproc_daemon)),
+        },
+    )
+    .await
 }
 
 trait Spawner {
@@ -164,13 +170,17 @@ trait Spawner {
     /// event-driven readiness channel (production fork+exec path), or `None`
     /// when readiness must be observed by PID-file polling instead (in-process
     /// test spawner, or if the channel could not be created).
-    fn spawn(self, opts: &EnsureDaemonOptions) -> Result<Option<ReadinessWaiter>>;
+    ///
+    /// Takes `&self` (not `self`) so the discovery loop can respawn the daemon
+    /// after a transient crash-during-initialisation without reconstructing the
+    /// spawner — see the retry loop in [`ensure_daemon_running_after_lock`].
+    fn spawn(&self, opts: &EnsureDaemonOptions) -> Result<Option<ReadinessWaiter>>;
 }
 
 struct ProductionSpawner;
 
 impl Spawner for ProductionSpawner {
-    fn spawn(self, opts: &EnsureDaemonOptions) -> Result<Option<ReadinessWaiter>> {
+    fn spawn(&self, opts: &EnsureDaemonOptions) -> Result<Option<ReadinessWaiter>> {
         if std::env::var(INPROC_ENV_VAR).is_ok() {
             bail!(
                 "{} is set but no in-process daemon entry was provided; \
@@ -216,7 +226,12 @@ impl Spawner for ProductionSpawner {
 }
 
 struct InProcSpawner<F> {
-    inproc_daemon: F,
+    // Wrapped in `Mutex<Option<..>>` so `spawn(&self)` can consume the
+    // `FnOnce` entry on its first (and only) call. An in-process test daemon
+    // does not crash during init, so the retry loop never asks it to respawn;
+    // if it somehow did, a consumed spawner surfaces a clear error rather than
+    // silently doing nothing.
+    inproc_daemon: std::sync::Mutex<Option<F>>,
 }
 
 impl<F, Fut> Spawner for InProcSpawner<F>
@@ -224,9 +239,17 @@ where
     F: FnOnce(EnsureDaemonOptions) -> Fut + Send + 'static,
     Fut: Future<Output = Result<()>> + Send + 'static,
 {
-    fn spawn(self, opts: &EnsureDaemonOptions) -> Result<Option<ReadinessWaiter>> {
+    fn spawn(&self, opts: &EnsureDaemonOptions) -> Result<Option<ReadinessWaiter>> {
+        let inproc_daemon = self
+            .inproc_daemon
+            .lock()
+            .expect("in-process daemon spawner mutex poisoned")
+            .take()
+            .ok_or_else(|| {
+                anyhow!("in-process daemon spawner already consumed; cannot respawn in-process daemon")
+            })?;
         let opts = opts.clone();
-        let fut = (self.inproc_daemon)(opts);
+        let fut = (inproc_daemon)(opts);
         tokio::spawn(async move {
             if let Err(err) = fut.await {
                 warn!(?err, "in-process daemon exited with error");
@@ -340,21 +363,101 @@ async fn ensure_daemon_running_after_lock<S: Spawner>(
         }
     }
 
-    let waiter = if no_autospawn {
-        None
-    } else {
-        spawner.spawn(&opts)?
-    };
+    // Spawn the daemon and wait for it to signal readiness, retrying a bounded
+    // number of times if it exits *during initialisation* before signalling.
+    //
+    // Under heavy host load the freshly forked daemon can lose an
+    // initialisation race — e.g. constructing its tmux-backed LocalTaskManager
+    // or binding its IPC listeners can fail transiently when fork/thread/socket
+    // resources are momentarily exhausted — and exit before writing its PID
+    // file or signalling readiness. The launcher observes this as
+    // `ReadinessError::Died` (readiness-pipe EOF). That is a *transient* fault,
+    // not a permanent one: the next fork almost always succeeds once the
+    // momentary pressure passes. Historically the launcher failed the whole
+    // discovery call on the first unlucky spawn, which is exactly the
+    // load-induced flake that blocked the SSH real-agent cells (many concurrent
+    // command-exec recordings each spawning a daemon that died during init).
+    //
+    // We hold the per-PID-file spawn lock for the whole loop, so no other
+    // client races us; each retry cleans up any residue the dead daemon left
+    // and respawns after a short capped backoff, bounded by the overall
+    // deadline. A *hang* (`TimedOut`) is NOT retried here — the generous
+    // `overall_timeout` already covers a slow-but-alive cold start, and a
+    // genuinely wedged daemon should surface rather than be respawned in a
+    // loop.
+    let mut attempt: u32 = 0;
+    loop {
+        attempt += 1;
+        let waiter = if no_autospawn {
+            None
+        } else {
+            spawner.spawn(&opts)?
+        };
 
-    match waiter {
-        Some(w) => {
-            wait_for_readiness(w, &opts.pid_file_path, deadline).await?;
+        match waiter {
+            Some(w) => match wait_for_readiness(w, &opts.pid_file_path, deadline).await? {
+                ReadinessOutcome::Ready => {}
+                ReadinessOutcome::Died => {
+                    if attempt < MAX_SPAWN_ATTEMPTS && Instant::now() < deadline {
+                        warn!(
+                            attempt,
+                            pid_file = %opts.pid_file_path.display(),
+                            "daemon exited during initialisation before signalling readiness; \
+                             cleaning up and respawning after backoff (transient under load)"
+                        );
+                        cleanup_stale(&opts.pid_file_path, &opts.control_sock_path).await;
+                        let backoff = spawn_retry_backoff(attempt)
+                            .min(deadline.saturating_duration_since(Instant::now()));
+                        tokio::time::sleep(backoff).await;
+                        continue;
+                    }
+                    return Err(anyhow!(
+                        "daemon exited during initialisation before signalling readiness \
+                         after {attempt} attempt(s) (check the daemon log; PID file {})",
+                        opts.pid_file_path.display()
+                    ));
+                }
+                ReadinessOutcome::TimedOut(timeout) => {
+                    return Err(anyhow!(
+                        "timed out after {:?} waiting for the daemon to signal readiness \
+                         (PID file {})",
+                        timeout,
+                        opts.pid_file_path.display()
+                    ));
+                }
+            },
+            None => {
+                wait_for_pid_file(&opts.pid_file_path, deadline).await?;
+            }
         }
-        None => {
-            wait_for_pid_file(&opts.pid_file_path, deadline).await?;
-        }
+        return connect_with_retry(&opts.control_sock_path, deadline).await;
     }
-    connect_with_retry(&opts.control_sock_path, deadline).await
+}
+
+/// Maximum number of times [`ensure_daemon_running_after_lock`] respawns a
+/// daemon that exited during initialisation before signalling readiness. Small
+/// enough to fail fast on a genuinely-broken daemon binary, large enough to ride
+/// out a burst of transient load-induced init failures.
+const MAX_SPAWN_ATTEMPTS: u32 = 5;
+
+/// Capped exponential backoff between daemon respawn attempts: 100ms, 200ms,
+/// 400ms, 800ms, … capped at 2s. Keeps the retry responsive while avoiding a
+/// tight respawn spin if the daemon keeps dying under sustained pressure.
+fn spawn_retry_backoff(attempt: u32) -> Duration {
+    let base = Duration::from_millis(100);
+    let shift = attempt.saturating_sub(1).min(5);
+    (base * 2u32.saturating_pow(shift)).min(Duration::from_secs(2))
+}
+
+/// Outcome of a single readiness wait, distinguishing the retryable
+/// crash-during-init case from a hang and from success.
+enum ReadinessOutcome {
+    /// The daemon signalled readiness (or the PID-file fallback observed it).
+    Ready,
+    /// The daemon exited before signalling — a transient, retryable init crash.
+    Died,
+    /// The backstop deadline elapsed without a signal (carries the timeout used).
+    TimedOut(Duration),
 }
 
 fn payload_version_matches(
@@ -387,11 +490,16 @@ fn payload_version_matches(
 /// event and a crash during initialisation surfaces as [`ReadinessError::Died`]
 /// immediately instead of stalling until the backstop. The PID-file poll is kept
 /// only as a fallback for an unexpected channel I/O error.
+///
+/// Returns the classified [`ReadinessOutcome`] so the caller can decide whether
+/// to respawn (a transient `Died`) or fail (`TimedOut`). Only a genuine channel
+/// I/O fault — where the fallback PID-file poll itself fails — surfaces as
+/// `Err`.
 async fn wait_for_readiness(
     waiter: ReadinessWaiter,
     pid_file_path: &Path,
     deadline: Instant,
-) -> Result<()> {
+) -> Result<ReadinessOutcome> {
     let timeout = deadline.saturating_duration_since(Instant::now());
     // The readiness wait is a blocking syscall (poll/read on Unix); run it off
     // the async runtime so it cannot stall other tasks.
@@ -399,23 +507,14 @@ async fn wait_for_readiness(
         .await
         .context("readiness wait task panicked")?;
     match outcome {
-        Ok(()) => Ok(()),
-        Err(ReadinessError::Died) => Err(anyhow!(
-            "daemon exited during initialisation before signalling readiness \
-             (check the daemon log; PID file {})",
-            pid_file_path.display()
-        )),
-        Err(ReadinessError::TimedOut) => Err(anyhow!(
-            "timed out after {:?} waiting for the daemon to signal readiness \
-             (PID file {})",
-            timeout,
-            pid_file_path.display()
-        )),
+        Ok(()) => Ok(ReadinessOutcome::Ready),
+        Err(ReadinessError::Died) => Ok(ReadinessOutcome::Died),
+        Err(ReadinessError::TimedOut) => Ok(ReadinessOutcome::TimedOut(timeout)),
         Err(ReadinessError::Io(err)) => {
             // The channel itself faulted; fall back to the PID-file poll so a
             // healthy daemon is still discovered.
             warn!(%err, "readiness channel error; falling back to PID-file polling");
-            wait_for_pid_file(pid_file_path, deadline).await
+            wait_for_pid_file(pid_file_path, deadline).await.map(|()| ReadinessOutcome::Ready)
         }
     }
 }

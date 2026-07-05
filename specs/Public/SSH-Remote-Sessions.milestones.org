@@ -1086,32 +1086,58 @@
    :status: planned
    :END:
 
-   grok (native-TUI + ACP) and goose (ACP) both drive AH routing correctly but
-   their real-agent cells fail/time out when the nested per-command command-exec
-   daemon "exited during initialisation before signalling readiness" under heavy
-   concurrent load — a remote-session-daemon PTY-spawn/init robustness gap, not an
-   agent or routing bug (see the qwen native-TUI cell as proof the path works).
-   Enable grok + goose by hardening the command-exec daemon's initialisation
-   handshake (~crates/ah-remote-session-daemon~ ~command_exec.rs~ /
-   ~passthrough_recorder.rs~) so it signals readiness reliably under contention
-   (e.g. bounded spawn retry / readiness-wait), so both cells land the marker.
+   grok (native-TUI + ACP) and goose (ACP) drive AH routing correctly, but their
+   real-agent cells failed under load. The reported "command-exec daemon exited
+   during initialisation before signalling readiness" turned out to be a SYMPTOM,
+   not the root cause. REAL ROOT CAUSE (found + fixed on ssh-commands): an ACP
+   agent puts the whole POSIX shell line of its tool command into ~terminal/create~'s
+   ~command~ field with EMPTY ~args~; the remote command-exec daemon then ~exec()~'d
+   that string as a single binary path → a deterministic "Failed to spawn command
+   in PTY" (which cascaded into the misleading daemon-init message). Fix:
+   ~terminal_executor~ now wraps an argv-less ACP terminal command in ~sh -c~
+   (mirroring the FS-write / Claude remote-bash hooks), so the daemon spawns
+   ~sh -c "<script>"~ and the marker lands with the daemon nonce on the real remote
+   FS. Two general robustness fixes shipped alongside in ~crates/ah-daemon~ /
+   ~crates/ah-remote-session-daemon~: bounded respawn of a daemon that exits during
+   init, and bounded retry of a transient PTY spawn (covered by the new
+   ~crates/ah-daemon/tests/readiness_handshake.rs~).
+
+   OUTCOME: goose is ENABLED — ~remote_agent_matrix_goose_real_agent_over_ssh~ is
+   un-~#[ignore]~d and verified GREEN (2/2 here at load ~60; agent observed 5/5 at
+   load ~50–100). grok shares the identical fixed routing path but its cells CANNOT
+   be verified on this host: the ~grok~ binary is absent (not on PATH even inside
+   the nix devshell) so ~resolve_binary()~ returns None and the cells would only
+   which-skip (not a real pass); additionally the native grok cell remotes the
+   WHOLE grok process through the daemon PTY and timed out at 240s under load ~115.
+   grok's cells therefore stay ~#[ignore]~d with the precise, honest reason (expected
+   to pass via the goose-proven path once a host with ~grok~ present + acceptable
+   load confirms it). M18 stays ~planned~: the shared code blocker is FIXED (goose
+   proves it), one of the two target agents is verified green, grok awaits a host
+   with the binary.
 
 *** Deliverables
-    - [ ] Root-cause + fix the "daemon exited during initialisation before
-      signalling readiness" failure under concurrent load in the command-exec
-      daemon startup handshake.
-    - [ ] Un-ignore ~remote_agent_matrix_goose_real_agent_over_ssh~ and the grok
-      cells (~..._grok_real_agent_over_ssh~ / ~..._grok_native_tui_...~); they land
-      the marker + nonce on the real remote FS, no local leak.
+    - [X] Root-cause + fix the real failure (argv-less ACP ~terminal/create~ command
+      exec'd as a single binary) behind the "daemon exited during initialisation"
+      symptom, plus bounded daemon-init respawn + PTY-spawn retry robustness fixes.
+    - [X] Un-ignore ~remote_agent_matrix_goose_real_agent_over_ssh~ — lands the
+      marker + nonce on the real remote FS, no local leak (verified green).
+    - [ ] Un-ignore the grok cells (~..._grok_real_agent_over_ssh~ /
+      ~..._grok_native_tui_...~): blocked on a host with the ~grok~ binary present
+      and acceptable load (code path already proven via goose); honestly kept
+      ~#[ignore]~d with the precise reason.
 
 *** Verification
     - test_name: remote_agent_matrix_goose_real_agent_over_ssh
-      description: Real goose over ACP lands its edit+command marker with the daemon nonce on the real remote FS under load, no local leak (daemon init hardened)
-      status: pending
+      description: Real goose over ACP lands its edit+command marker with the daemon nonce on the real remote FS under load, no local leak (argv-less terminal/create wrapped in sh -c; daemon init hardened)
+      status: passing
       file: crates/ah-cli/tests/remote_agent_matrix.rs
+    - test_name: readiness_handshake
+      description: Daemon signals readiness reliably; bounded respawn on init exit + bounded PTY-spawn retry (unit coverage of the M18 robustness fixes)
+      status: passing
+      file: crates/ah-daemon/tests/readiness_handshake.rs
     - test_name: remote_agent_matrix_grok_real_agent_over_ssh
-      description: Real grok over ACP lands its edit+command marker with the daemon nonce on the real remote FS under load, no local leak (daemon init hardened)
-      status: pending
+      description: Real grok over ACP lands its edit+command marker with the daemon nonce on the real remote FS under load, no local leak (shares goose's fixed path)
+      status: blocked
       file: crates/ah-cli/tests/remote_agent_matrix.rs
 
 * Appendix A: RemoteMode matrix-cell sketch (illustrative)
