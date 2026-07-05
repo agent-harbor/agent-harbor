@@ -274,6 +274,7 @@ impl SpecArgs {
             stream,
             deep_research: true,
             thinking_level: ah_config_types::ask::ThinkingLevel::DeepThink,
+            continuation: Default::default(),
         };
 
         // Create output directory

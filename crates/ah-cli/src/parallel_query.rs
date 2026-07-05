@@ -5,7 +5,7 @@
 //!
 //! Fans out questions to multiple providers concurrently using tokio tasks.
 
-use crate::cloud_coding::{self, ProviderResult};
+use crate::cloud_coding::{self, ChatContinuation, ProviderResult};
 use crate::display_session::DisplaySession;
 use crate::provider_discovery::Provider;
 use ah_config_types::ask::ThinkingLevel;
@@ -24,6 +24,10 @@ pub(crate) struct QueryConfig {
     /// submitting (e.g. `deep-think` → ChatGPT "Pro Extended"). Sent on every
     /// query because chat UIs persist the last-used mode.
     pub thinking_level: ThinkingLevel,
+    /// Whether to continue an existing conversation (by id or most-recent)
+    /// instead of starting a fresh chat. Only meaningful for browser-automated
+    /// chat services (ignored by local agent CLIs).
+    pub continuation: ChatContinuation,
 }
 
 /// Query multiple providers in parallel and collect results.
@@ -54,6 +58,7 @@ pub(crate) async fn query_parallel(
                     model: None,
                     duration_ms: None,
                     error: Some(format!("Display session error: {}", e)),
+                    conversation_id: None,
                 })
                 .collect();
         }
@@ -91,6 +96,7 @@ pub(crate) async fn query_parallel(
                     model: None,
                     duration_ms: None,
                     error: Some(format!("Task panicked: {}", e)),
+                    conversation_id: None,
                 });
             }
         }
@@ -125,6 +131,7 @@ async fn query_single(
                     config.stream,
                     config.deep_research,
                     config.thinking_level,
+                    &config.continuation,
                     &display_session,
                 )
                 .unwrap_or_else(|e| ProviderResult {
@@ -133,6 +140,7 @@ async fn query_single(
                     model: None,
                     duration_ms: None,
                     error: Some(e.to_string()),
+                    conversation_id: None,
                 })
             })
             .await
@@ -142,6 +150,7 @@ async fn query_single(
                 model: None,
                 duration_ms: None,
                 error: Some(format!("Task join error: {}", e)),
+                conversation_id: None,
             })
         }
         Provider::Agent { name } => {
@@ -168,6 +177,7 @@ async fn query_agent_cli(question: &str, agent_name: &str, timeout_secs: u64) ->
                 model: None,
                 duration_ms: Some(start.elapsed().as_millis() as u64),
                 error: Some(format!("Unknown agent: {}", other)),
+                conversation_id: None,
             };
         }
     };
@@ -181,6 +191,7 @@ async fn query_agent_cli(question: &str, agent_name: &str, timeout_secs: u64) ->
             model: None,
             duration_ms: Some(elapsed_ms),
             error: None,
+            conversation_id: None,
         },
         Err(e) => ProviderResult {
             provider: agent_name.to_string(),
@@ -188,6 +199,7 @@ async fn query_agent_cli(question: &str, agent_name: &str, timeout_secs: u64) ->
             model: None,
             duration_ms: Some(elapsed_ms),
             error: Some(e.to_string()),
+            conversation_id: None,
         },
     }
 }

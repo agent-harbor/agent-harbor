@@ -79,14 +79,53 @@ pub(crate) fn parse_host_port(s: &str, default_port: u16) -> (String, u16) {
 
 /// Build the `wayvnc` argument vector (pure; testable).
 ///
-/// `wayvnc [--render-cursor] <host> <port>` binds the VNC server to
-/// `host:port` and captures the compositor named by `WAYLAND_DISPLAY`.
-pub(crate) fn wayvnc_args(host: &str, port: u16) -> Vec<String> {
+/// `wayvnc -S <control_socket> [--render-cursor] <host> <port>` binds the VNC
+/// server to `host:port` and captures the compositor named by
+/// `WAYLAND_DISPLAY`.
+///
+/// The explicit `-S`/`--socket` control-socket path is critical for concurrent
+/// and repeated login sessions: wayvnc's default control socket lives at a
+/// single per-`XDG_RUNTIME_DIR` location (`$XDG_RUNTIME_DIR/wayvnc/ctl`). Every
+/// nested-compositor login session on a host shares the same `XDG_RUNTIME_DIR`,
+/// so with the default path a single still-running (or leaked) wayvnc makes
+/// every subsequent `wayvnc` abort at startup with "Another wayvnc process is
+/// already running" — it never binds the VNC port, and the caller sees
+/// "wayvnc did not start listening ... it likely failed to attach to the
+/// Wayland compositor". Giving each host its own control socket removes that
+/// cross-session collision.
+pub(crate) fn wayvnc_args(control_socket: &str, host: &str, port: u16) -> Vec<String> {
     vec![
+        "--socket".to_string(),
+        control_socket.to_string(),
         "--render-cursor".to_string(),
         host.to_string(),
         port.to_string(),
     ]
+}
+
+/// Per-host wayvnc control-socket path.
+///
+/// Derived from the host id (which already embeds the profile name and the
+/// launching process id, so it is unique per login session) and placed under
+/// the session's runtime dir when available, falling back to `/tmp`. The host
+/// id is sanitized so it is always a single safe path segment.
+pub(crate) fn wayvnc_control_socket_path(runtime_dir: &str, host_id: &str) -> String {
+    let sanitized: String = host_id
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let dir = if runtime_dir.is_empty() {
+        "/tmp"
+    } else {
+        runtime_dir
+    };
+    format!("{dir}/wayvnc-{sanitized}.ctl")
 }
 
 /// Build the `novnc_proxy` argument vector (pure; testable).
@@ -143,6 +182,8 @@ pub struct WayvncProvider {
     novnc: Option<Child>,
     /// PID of the `wayvnc` host process (the primary remote-view host).
     host_pid: Option<u32>,
+    /// Per-host wayvnc control-socket path to clean up on stop.
+    control_socket: Option<String>,
     wayland_display_override: Option<String>,
     xdg_runtime_dir_override: Option<String>,
 }
@@ -155,6 +196,7 @@ impl WayvncProvider {
             wayvnc: None,
             novnc: None,
             host_pid: None,
+            control_socket: None,
             wayland_display_override: None,
             xdg_runtime_dir_override: None,
         }
@@ -218,7 +260,14 @@ impl RemoteViewOperations for WayvncProvider {
         // Use a free VNC port (the default 5900 is usually taken by a VM
         // console on hosts running libvirt/QEMU).
         let vnc_port = pick_free_vnc_port(&vnc_host, requested_port);
-        let wl_args = wayvnc_args(&vnc_host, vnc_port);
+        // Give this host its own control socket so a still-running or leaked
+        // wayvnc from another session on the same XDG_RUNTIME_DIR cannot block
+        // startup (see `wayvnc_args`). Remove any stale file at that path first
+        // so a crashed predecessor with the same id cannot leave us wedged.
+        let control_socket = wayvnc_control_socket_path(&runtime_dir, &config.host_id);
+        let _ = std::fs::remove_file(&control_socket);
+        self.control_socket = Some(control_socket.clone());
+        let wl_args = wayvnc_args(&control_socket, &vnc_host, vnc_port);
 
         // Launch wayvnc attached to the session compositor.
         let mut cmd = Command::new("wayvnc");
@@ -246,6 +295,9 @@ impl RemoteViewOperations for WayvncProvider {
                 let _ = c.wait();
             }
             self.host_pid = None;
+            if let Some(path) = self.control_socket.take() {
+                let _ = std::fs::remove_file(&path);
+            }
             return Err(format!(
                 "wayvnc did not start listening on {vnc_host}:{vnc_port}; \
                  it likely failed to attach to the Wayland compositor"
@@ -272,6 +324,9 @@ impl RemoteViewOperations for WayvncProvider {
                         let _ = c.wait();
                     }
                     self.host_pid = None;
+                    if let Some(path) = self.control_socket.take() {
+                        let _ = std::fs::remove_file(&path);
+                    }
                     return Err(format!("failed to launch noVNC proxy: {e}"));
                 }
             }
@@ -294,6 +349,9 @@ impl RemoteViewOperations for WayvncProvider {
         self.state = RemoteViewConnectionState::Disconnected;
         self.host_pid = None;
         self.config = None;
+        if let Some(path) = self.control_socket.take() {
+            let _ = std::fs::remove_file(&path);
+        }
         Ok(())
     }
 
@@ -361,8 +419,34 @@ mod tests {
     #[test]
     fn wayvnc_args_bind_host_and_port() {
         assert_eq!(
-            wayvnc_args("0.0.0.0", 5900),
-            vec!["--render-cursor", "0.0.0.0", "5900"]
+            wayvnc_args("/run/user/1000/wayvnc-x.ctl", "0.0.0.0", 5900),
+            vec![
+                "--socket",
+                "/run/user/1000/wayvnc-x.ctl",
+                "--render-cursor",
+                "0.0.0.0",
+                "5900"
+            ]
+        );
+    }
+
+    #[test]
+    fn control_socket_path_is_unique_per_host_and_sanitized() {
+        // Distinct host ids (which embed the launching pid) yield distinct paths
+        // so concurrent sessions never share a control socket.
+        let a = wayvnc_control_socket_path("/run/user/1000", "login-default-111");
+        let b = wayvnc_control_socket_path("/run/user/1000", "login-default-222");
+        assert_ne!(a, b);
+        assert_eq!(a, "/run/user/1000/wayvnc-login-default-111.ctl");
+
+        // Unsafe characters are collapsed to a single safe path segment.
+        let sanitized = wayvnc_control_socket_path("/run/user/1000", "login/../evil id");
+        assert_eq!(sanitized, "/run/user/1000/wayvnc-login____evil_id.ctl");
+
+        // Empty runtime dir falls back to /tmp.
+        assert_eq!(
+            wayvnc_control_socket_path("", "host-1"),
+            "/tmp/wayvnc-host-1.ctl"
         );
     }
 

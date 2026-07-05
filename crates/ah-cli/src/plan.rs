@@ -817,6 +817,7 @@ impl PlanArgs {
             stream,
             deep_research: true,
             thinking_level: ah_config_types::ask::ThinkingLevel::DeepThink,
+            continuation: Default::default(),
         };
 
         info!(
@@ -953,6 +954,7 @@ impl PlanArgs {
             stream,
             deep_research: true,
             thinking_level: ah_config_types::ask::ThinkingLevel::DeepThink,
+            continuation: Default::default(),
         };
 
         info!("Fixing formatting in: {}", file_path.display());
@@ -1701,6 +1703,7 @@ mod tests {
             model: None,
             error: None,
             duration_ms: Some(100),
+            conversation_id: None,
         }];
 
         let result = first_successful_result(&results);
@@ -2296,6 +2299,7 @@ mod tests {
                 model: None,
                 duration_ms: Some(100),
                 error: Some("timed out".to_string()),
+                conversation_id: None,
             },
             ProviderResult {
                 provider: "good".to_string(),
@@ -2303,6 +2307,7 @@ mod tests {
                 model: Some("test-model".to_string()),
                 duration_ms: Some(200),
                 error: None,
+                conversation_id: None,
             },
         ];
 

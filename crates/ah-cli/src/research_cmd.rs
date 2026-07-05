@@ -245,6 +245,9 @@ impl ResearchArgs {
             allow_login: self.allow_login,
             model: self.model,
             browser_profile: self.browser_profile,
+            // `ah research` always starts fresh conversations.
+            continue_session: false,
+            session: None,
             timeout: self.timeout,
             stream: self.stream,
             no_stream: self.no_stream,
@@ -379,6 +382,7 @@ impl ResearchArgs {
             stream,
             deep_research: true,
             thinking_level: ah_config_types::ask::ThinkingLevel::DeepThink,
+            continuation: Default::default(),
         };
 
         // Create output directory upfront

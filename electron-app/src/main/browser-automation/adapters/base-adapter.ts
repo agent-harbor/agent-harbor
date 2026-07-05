@@ -827,6 +827,85 @@ export abstract class ChatServiceAdapter
     await frame.goto(this.primaryUrl, { waitUntil: 'domcontentloaded' });
   }
 
+  // ============================================================================
+  // Conversation continuation (multi-turn across CLI invocations)
+  // ============================================================================
+
+  /**
+   * URL path segment that precedes a conversation id for this service
+   * (e.g. ChatGPT `/c/{id}` → `'c'`, Gemini `/app/{id}` → `'app'`). Adapters
+   * that expose per-conversation URLs override this; the base returns `null`,
+   * meaning conversations are not URL-addressable and continue-by-id is
+   * unsupported.
+   */
+  protected conversationUrlSegment(): string | null {
+    return null;
+  }
+
+  /**
+   * Parse the service-assigned conversation id out of a page URL.
+   *
+   * Returns `undefined` for a fresh/unsaved chat (the service only mints an id
+   * once the first message is sent), so callers should read this AFTER a
+   * successful submit to learn the id to reuse for a follow-up turn.
+   *
+   * @param url - A page URL (typically `frame.url()`).
+   */
+  conversationIdFromUrl(url: string): string | undefined {
+    const seg = this.conversationUrlSegment();
+    if (!seg) {
+      return undefined;
+    }
+    const match = url.match(new RegExp(`/${seg}/([^/?#]+)`));
+    return match ? match[1] : undefined;
+  }
+
+  /**
+   * Build the absolute URL that opens an existing conversation by id.
+   *
+   * @param conversationId - A service conversation id previously returned by
+   *   {@link conversationIdFromUrl}.
+   * @throws ChatError NotImplemented when the service has no URL-addressable
+   *   conversations.
+   */
+  conversationUrl(conversationId: string): string {
+    const seg = this.conversationUrlSegment();
+    if (!seg) {
+      throw ChatError.notImplemented('conversationUrl');
+    }
+    const origin = new URL(this.primaryUrl).origin;
+    return `${origin}/${seg}/${conversationId}`;
+  }
+
+  /**
+   * Navigate to and open the most recent conversation from the sidebar.
+   *
+   * Used by `--continue-session` when no explicit id is given: pick the top
+   * (most-recently-active) thread and continue it. Returns the conversation id
+   * that was opened, or `undefined` when there is no prior conversation.
+   *
+   * @param frame - The Playwright Frame to navigate.
+   */
+  async openMostRecentConversation(frame: Frame): Promise<string | undefined> {
+    // The sidebar renders asynchronously after auth, so listing immediately
+    // races an empty DOM and would wrongly report "no prior conversation".
+    // Wait for at least one chat item to attach (bounded) before listing.
+    try {
+      const chatItem = this.chatItemSelector() as SelectorBuilder;
+      await chatItem.waitOn(frame, { state: 'attached', timeout: 15000 });
+    } catch {
+      // No chat items appeared within the deadline — treat as no history.
+      return undefined;
+    }
+    const chats = await this.listChats(frame, { limit: 1 });
+    const id = chats[0]?.id;
+    if (!id) {
+      return undefined;
+    }
+    await frame.goto(this.conversationUrl(id), { waitUntil: 'domcontentloaded' });
+    return id;
+  }
+
   /**
    * Type text into the input field.
    * Handles both regular inputs and contenteditable divs.
@@ -834,6 +913,18 @@ export abstract class ChatServiceAdapter
    * @param frame - The Playwright Frame containing the input
    * @param text - Text to type
    */
+  /**
+   * Character count above which we insert the message via a synthetic inline
+   * paste instead of Playwright's char-by-char `type()`. `type()` dispatches one
+   * keystroke round-trip per character; a multi-KB prompt (e.g. a ~4 KB
+   * remediation ask) needs thousands of round-trips and cannot finish within the
+   * default 30 s timeout when the host is under load, throwing
+   * `elementHandle.type: Timeout 30000ms exceeded`. Below this threshold we keep
+   * the faithful keystroke path (some composers only wire up autosize/send-enable
+   * on real key events).
+   */
+  private static readonly INLINE_PASTE_THRESHOLD = 500;
+
   protected async typeIntoInput(frame: Frame, text: string): Promise<void> {
     const selectorObj = this.inputSelector();
     // Cast to SelectorBuilder to access waitOn method
@@ -846,12 +937,54 @@ export abstract class ChatServiceAdapter
     );
 
     if (isContentEditable === 'true') {
-      // For contenteditable, focus and type character by character
+      // For contenteditable composers (ChatGPT / Gemini rich editors).
       await input.focus();
-      // Use input.type() to type text (works on ElementHandle)
-      await input.type(text);
+
+      if (text.length > ChatServiceAdapter.INLINE_PASTE_THRESHOLD) {
+        // Long inline message: dispatch a synthetic `paste` ClipboardEvent
+        // carrying text/plain into the focused composer. This inserts the whole
+        // buffer in one shot (no per-character round-trips) while still firing
+        // the input/paste events the editor listens on to sync its model and
+        // enable the send button. This is the INLINE analogue of ChatGPT's
+        // attachment paste — no file chip, the text lands directly in the box.
+        const inserted = await input
+          .evaluate((el, payload) => {
+            const dt = new DataTransfer();
+            dt.setData('text/plain', payload);
+            const evt = new ClipboardEvent('paste', {
+              clipboardData: dt,
+              bubbles: true,
+              cancelable: true,
+            });
+            el.dispatchEvent(evt);
+            // Some editors don't act on a dispatched paste (they read the OS
+            // clipboard). Detect that by checking whether any text landed; if
+            // not, fall back to execCommand insertText which most rich editors
+            // honor for programmatic insertion.
+            const asEl = el as HTMLElement;
+            const landed = (asEl.textContent ?? '').includes(payload.slice(0, 32));
+            if (!landed) {
+              asEl.focus();
+              document.execCommand?.('insertText', false, payload);
+            }
+            const after = asEl.textContent ?? '';
+            return after.includes(payload.slice(0, 32));
+          }, text)
+          .catch(() => false);
+
+        if (!inserted) {
+          // Last resort: char-by-char type with a length-scaled timeout so the
+          // keystroke round-trips have enough head-room under load (~60ms/char,
+          // floor of 60s) rather than the default 30s that a big prompt busts.
+          await input.type(text, { timeout: Math.max(60_000, text.length * 60) });
+        }
+      } else {
+        // Short instruction: faithful keystroke path, but still give it a
+        // length-scaled timeout to be safe under load.
+        await input.type(text, { timeout: Math.max(60_000, text.length * 60) });
+      }
     } else {
-      // For regular inputs, use fill
+      // For regular inputs, use fill (already single-shot, no per-char timeout).
       await input.fill(text);
     }
   }

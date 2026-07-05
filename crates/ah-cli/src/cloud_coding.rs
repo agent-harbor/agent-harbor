@@ -640,6 +640,16 @@ pub(crate) struct SubmitResearchBriefOptions {
     /// omitted for the default `instant` so unaware adapters are unaffected.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) thinking_level: Option<String>,
+    /// Continue a specific service conversation by id (`--session <ID>`): the
+    /// adapter opens that conversation's URL before submitting so the model
+    /// keeps its prior context. Serialized as `conversationId`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) conversation_id: Option<String>,
+    /// Continue the most recent conversation for this profile
+    /// (`--continue-session`). Serialized as `continueSession`; omitted unless
+    /// set so a fresh chat stays the default.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) continue_session: Option<bool>,
 }
 
 fn build_submit_research_brief_params(
@@ -660,6 +670,9 @@ fn build_submit_research_brief_params(
                 None
             },
             thinking_level: thinking_level_option(resolved.thinking_level),
+            // `ah agent ask-expert` always starts a fresh conversation.
+            conversation_id: None,
+            continue_session: None,
         }),
     }
 }
@@ -699,6 +712,10 @@ pub(crate) struct SubmitResearchBriefResponse {
     pub(crate) content: String,
     pub(crate) model: Option<String>,
     pub(crate) duration_ms: Option<u64>,
+    /// The service's own conversation id (parsed from the page URL after the
+    /// submit). `ah ask` surfaces this so a follow-up can pass `--session <id>`.
+    #[serde(default)]
+    pub(crate) conversation_id: Option<String>,
 }
 
 /// Streaming event from Electron RPC server.
@@ -1959,7 +1976,7 @@ impl Drop for ElectronRpcClient {
 // =============================================================================
 
 /// Result from querying a single provider.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub(crate) struct ProviderResult {
     /// Provider name (e.g., "chatgpt", "claude")
     pub provider: String,
@@ -1971,6 +1988,10 @@ pub(crate) struct ProviderResult {
     pub duration_ms: Option<u64>,
     /// Error message (if failed)
     pub error: Option<String>,
+    /// The chat service's own conversation id for this turn (browser-automated
+    /// services only). Surfaced by `ah ask` so a follow-up can pass
+    /// `--session <id>` (or `--continue-session`) to continue the same thread.
+    pub conversation_id: Option<String>,
 }
 
 /// Query a chat service via browser automation and return the result.
@@ -1987,6 +2008,7 @@ pub(crate) fn query_chat_service(
     stream: bool,
     deep_research: bool,
     thinking_level: ah_config_types::ask::ThinkingLevel,
+    continuation: &ChatContinuation,
     display_session: &crate::display_session::DisplaySession,
 ) -> Result<ProviderResult> {
     let start = std::time::Instant::now();
@@ -1998,6 +2020,7 @@ pub(crate) fn query_chat_service(
         stream,
         deep_research,
         thinking_level,
+        continuation,
         display_session,
     );
 
@@ -2008,6 +2031,7 @@ pub(crate) fn query_chat_service(
             model: response.model,
             duration_ms: Some(response.duration_ms.unwrap_or(start.elapsed().as_millis() as u64)),
             error: None,
+            conversation_id: response.conversation_id,
         }),
         Err(error) if is_authentication_error(&error) => {
             let runtime = crate::login_acquisition::DefaultLoginAcquisitionRuntime::new();
@@ -2035,6 +2059,7 @@ pub(crate) fn query_chat_service(
                     stream,
                     deep_research,
                     thinking_level,
+                    continuation,
                     display_session,
                 ) {
                     Ok(response) => Ok(ProviderResult {
@@ -2045,6 +2070,7 @@ pub(crate) fn query_chat_service(
                             response.duration_ms.unwrap_or(start.elapsed().as_millis() as u64),
                         ),
                         error: None,
+                        conversation_id: response.conversation_id,
                     }),
                     Err(retry_error) => Ok(ProviderResult {
                         provider: service.to_string(),
@@ -2052,6 +2078,7 @@ pub(crate) fn query_chat_service(
                         model: None,
                         duration_ms: Some(start.elapsed().as_millis() as u64),
                         error: Some(retry_error.to_string()),
+                        conversation_id: None,
                     }),
                 },
                 Err(reacquire_error) => Ok(ProviderResult {
@@ -2063,6 +2090,7 @@ pub(crate) fn query_chat_service(
                         "{}; login acquisition failed: {}",
                         error, reacquire_error
                     )),
+                    conversation_id: None,
                 }),
             }
         }
@@ -2072,8 +2100,22 @@ pub(crate) fn query_chat_service(
             model: None,
             duration_ms: Some(start.elapsed().as_millis() as u64),
             error: Some(error.to_string()),
+            conversation_id: None,
         }),
     }
+}
+
+/// How `ah ask` should target an existing conversation, if at all.
+///
+/// The default (`conversation_id: None`, `continue_session: false`) starts a
+/// fresh chat — the historical behavior. `continue_session` continues the most
+/// recent thread for the profile; `conversation_id` targets a specific thread.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ChatContinuation {
+    /// Continue a specific conversation by its service id (`--session <ID>`).
+    pub conversation_id: Option<String>,
+    /// Continue the most recent conversation (`--continue-session`).
+    pub continue_session: bool,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2085,6 +2127,7 @@ fn query_chat_service_once(
     stream: bool,
     deep_research: bool,
     thinking_level: ah_config_types::ask::ThinkingLevel,
+    continuation: &ChatContinuation,
     display_session: &crate::display_session::DisplaySession,
 ) -> Result<SubmitResearchBriefResponse> {
     let electron_config = find_electron_for_automation().map_err(|e| {
@@ -2117,6 +2160,12 @@ fn query_chat_service_once(
             stream,
             deep_research: if deep_research { Some(true) } else { None },
             thinking_level: thinking_level_option(thinking_level),
+            conversation_id: continuation.conversation_id.clone(),
+            continue_session: if continuation.continue_session {
+                Some(true)
+            } else {
+                None
+            },
         }),
     };
 
@@ -4470,6 +4519,8 @@ mod ask_expert_tests {
                 stream: true,
                 deep_research: None,
                 thinking_level: None,
+                conversation_id: None,
+                continue_session: None,
             }),
         };
 
@@ -4503,6 +4554,8 @@ mod ask_expert_tests {
                 stream: false,
                 deep_research: None,
                 thinking_level: None,
+                conversation_id: None,
+                continue_session: None,
             }),
         };
 
@@ -4530,6 +4583,8 @@ mod ask_expert_tests {
                 stream: true,
                 deep_research: Some(true),
                 thinking_level: None,
+                conversation_id: None,
+                continue_session: None,
             }),
         };
 
@@ -4559,6 +4614,8 @@ mod ask_expert_tests {
                 stream: false,
                 deep_research: None, // Not set, should be omitted
                 thinking_level: None,
+                conversation_id: None,
+                continue_session: None,
             }),
         };
 

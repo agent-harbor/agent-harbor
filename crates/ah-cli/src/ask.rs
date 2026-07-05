@@ -125,6 +125,25 @@ pub struct AskArgs {
     #[arg(long, value_name = "NAME")]
     pub browser_profile: Option<String>,
 
+    /// Continue the MOST RECENT conversation for the chosen service/profile,
+    /// instead of starting a fresh chat, so the model keeps its prior context.
+    /// Use for multi-turn workflows (send a review, then ask "now propose
+    /// fixes" in the same thread).
+    #[arg(long, conflicts_with = "all", conflicts_with = "only_agents")]
+    pub continue_session: bool,
+
+    /// Continue a SPECIFIC conversation by its service id (as surfaced by a
+    /// previous `ah ask` on stderr / in `--json`). Implies continuing that
+    /// thread rather than starting a fresh chat.
+    #[arg(
+        long,
+        value_name = "ID",
+        conflicts_with = "continue_session",
+        conflicts_with = "all",
+        conflicts_with = "only_agents"
+    )]
+    pub session: Option<String>,
+
     /// Per-service timeout in seconds (default: 120).
     #[arg(long, value_name = "SECONDS")]
     pub timeout: Option<u64>,
@@ -304,15 +323,34 @@ impl AskArgs {
             "Selected providers"
         );
 
+        // Resolve conversation continuation. Default (neither flag) starts a
+        // fresh chat, preserving backward compatibility. `--session <ID>`
+        // targets a specific thread; `--continue-session` continues the most
+        // recent one for the profile.
+        let continuation = crate::cloud_coding::ChatContinuation {
+            conversation_id: self.session.clone(),
+            continue_session: self.continue_session,
+        };
+
         // Query providers
         let query_config = QueryConfig {
             timeout_secs: timeout,
             stream,
             deep_research,
             thinking_level,
+            continuation,
         };
 
         let results = parallel_query::query_parallel(&question, &providers, &query_config).await;
+
+        // Surface the conversation id(s) so a caller can target a follow-up with
+        // `--session <id>` (or `--continue-session`). Printed to stderr so it
+        // never pollutes the answer on stdout; also included in `--json`.
+        for result in &results {
+            if let Some(ref id) = result.conversation_id {
+                eprintln!("Conversation id [{}]: {}", result.provider, id);
+            }
+        }
 
         // Handle output
         if self.should_write_files() {
@@ -519,6 +557,7 @@ impl AskArgs {
                     "model": r.model,
                     "duration_ms": r.duration_ms,
                     "error": r.error,
+                    "conversation_id": r.conversation_id,
                 })
             }).collect::<Vec<_>>()
         });

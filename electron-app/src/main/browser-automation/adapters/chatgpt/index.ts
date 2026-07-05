@@ -58,6 +58,11 @@ export class ChatGptAdapter extends ChatServiceAdapter {
   /** Primary URL for the ChatGPT web interface */
   readonly primaryUrl = 'https://chatgpt.com';
 
+  /** ChatGPT conversations live at `/c/{id}`. */
+  protected conversationUrlSegment(): string {
+    return 'c';
+  }
+
   /**
    * Features supported by the ChatGPT adapter.
    * Includes DeepResearch which requires Plus/Pro but is fully implemented.
@@ -346,8 +351,46 @@ export class ChatGptAdapter extends ChatServiceAdapter {
       if (hasAttachment) break;
       await page.waitForTimeout(500);
     }
-    // Give any upload/processing a moment to settle.
-    await page.waitForTimeout(2000);
+
+    // The attachment uploads/processes asynchronously; while it does, ChatGPT
+    // keeps the composer disabled (contenteditable false / aria-disabled) and
+    // shows an upload spinner. If we start typing the follow-up instruction
+    // during this window, `typeIntoInput` fires keystrokes into a non-editable
+    // element and times out. Wait for the composer to become actionable AND the
+    // upload spinner to clear before returning, with a generous deadline (large
+    // buffers on a loaded host can take a while to process).
+    const readyDeadline = Date.now() + 90000;
+    const spinnerSelector =
+      '[class*="spinner"], [class*="uploading"], [aria-busy="true"], svg[class*="animate-spin"], [data-testid*="uploading"]';
+    while (Date.now() < readyDeadline) {
+      const ready = await frame
+        .evaluate(
+          ({ inputSel, spinnerSel }) => {
+            const input = document.querySelector(inputSel) as HTMLElement | null;
+            if (!input) return false;
+            // Composer must be editable and not explicitly disabled.
+            const editable =
+              input.getAttribute('contenteditable') === 'true' || input.tagName === 'TEXTAREA';
+            const disabled =
+              (input as HTMLTextAreaElement).disabled === true ||
+              input.getAttribute('aria-disabled') === 'true';
+            if (!editable || disabled) return false;
+            // No upload/processing spinner still visible.
+            const spinnerActive = !!document.querySelector(spinnerSel);
+            return !spinnerActive;
+          },
+          {
+            inputSel:
+              '#prompt-textarea, div[contenteditable="true"], textarea[data-testid], form textarea',
+            spinnerSel: spinnerSelector,
+          },
+        )
+        .catch(() => false);
+      if (ready) break;
+      await page.waitForTimeout(500);
+    }
+    // Give any remaining processing a final moment to settle.
+    await page.waitForTimeout(1000);
   }
 
   /**

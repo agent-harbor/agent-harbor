@@ -457,6 +457,22 @@ export interface SubmitResearchBriefRequest {
      * be used for continuation. Default: false (session is closed).
      */
     keepAlive?: boolean;
+    /**
+     * Continue an existing service conversation instead of starting a fresh
+     * chat. When set, the automation opens the conversation URL
+     * (`/c/{id}`, `/app/{id}`, …) before submitting, so the cloud model
+     * retains the full prior context of that thread. This works across CLI
+     * invocations because it targets the service's own conversation id, not
+     * the in-process `sessionId`. Obtain the id from a prior response's
+     * `conversationId`.
+     */
+    conversationId?: string;
+    /**
+     * Continue the MOST RECENT conversation for this profile instead of a
+     * fresh chat. When true (and no explicit `conversationId` is given) the
+     * automation opens the top thread from the sidebar before submitting.
+     */
+    continueSession?: boolean;
   };
 }
 
@@ -492,6 +508,13 @@ export interface SubmitResearchBriefResponse {
   model?: string;
   /** Duration of the response in milliseconds. */
   durationMs?: number;
+  /**
+   * The service's own conversation id (parsed from the page URL after the
+   * submit completed), or undefined when the service does not expose a
+   * per-conversation URL. Pass this back as `options.conversationId` on a
+   * later call to continue the same thread across CLI invocations.
+   */
+  conversationId?: string;
 }
 
 /**
@@ -2107,8 +2130,14 @@ export class AutomationRpcServer {
         });
       }
 
-      // Determine start URL
-      const startUrl = providerUrlFor(request.provider);
+      // Determine start URL. When continuing a specific conversation, open its
+      // URL directly so the cloud model has the full prior context; otherwise
+      // start at the provider's default (fresh chat) URL. `--continue-session`
+      // (most-recent) is resolved after auth once the sidebar is available.
+      const continueConversationId = request.options?.conversationId;
+      const startUrl = continueConversationId
+        ? adapter.conversationUrl(continueConversationId)
+        : providerUrlFor(request.provider);
 
       const instance = await this.openBrowserAutomationInstance(profilePath, {
         startUrl,
@@ -2181,6 +2210,19 @@ export class AutomationRpcServer {
           provider: request.provider,
           username: loginStatus.username,
         });
+      }
+
+      // `--continue-session` (most recent): no explicit id was given, so pick
+      // the top conversation from the now-authenticated sidebar and open it
+      // before submitting. A specific `conversationId` was already opened as
+      // the start URL above.
+      if (!continueConversationId && request.options?.continueSession === true) {
+        const opened = await adapter.openMostRecentConversation(frame);
+        if (!opened) {
+          console.warn(
+            '[AutomationRpcServer] continueSession requested but no prior conversation was found; starting a fresh chat',
+          );
+        }
       }
 
       // Select model if specified
@@ -2261,6 +2303,12 @@ export class AutomationRpcServer {
       // Session completed successfully
       session.state = 'ready';
 
+      // Read the service's conversation id from the URL now that the submit
+      // has landed (the service mints/updates the id once the first message of
+      // a thread is sent). This is what a caller passes back as
+      // `options.conversationId` to continue the same thread later.
+      const conversationId = adapter.conversationIdFromUrl(frame.url());
+
       // Clear timeout
       if (session.timeoutHandle) {
         clearTimeout(session.timeoutHandle);
@@ -2286,6 +2334,7 @@ export class AutomationRpcServer {
         content,
         model,
         durationMs,
+        conversationId,
       };
     } catch (error) {
       // Handle errors during research brief submission
@@ -2605,6 +2654,20 @@ export class AutomationRpcServer {
         throw new RpcError(
           JsonRpcErrorCode.InvalidParams,
           'options.deepResearch must be a boolean',
+        );
+      }
+
+      if (options.conversationId !== undefined && typeof options.conversationId !== 'string') {
+        throw new RpcError(
+          JsonRpcErrorCode.InvalidParams,
+          'options.conversationId must be a string',
+        );
+      }
+
+      if (options.continueSession !== undefined && typeof options.continueSession !== 'boolean') {
+        throw new RpcError(
+          JsonRpcErrorCode.InvalidParams,
+          'options.continueSession must be a boolean',
         );
       }
     }

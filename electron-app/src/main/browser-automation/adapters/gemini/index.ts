@@ -136,6 +136,11 @@ export class GeminiAdapter extends ChatServiceAdapter implements GeminiService {
   /** Primary URL for the Gemini web interface */
   readonly primaryUrl = 'https://gemini.google.com/app';
 
+  /** Gemini conversations live at `/app/{id}`. */
+  protected conversationUrlSegment(): string {
+    return 'app';
+  }
+
   /**
    * Features supported by Gemini on free tier.
    * Additional features (ExtendedThinking, DeepResearch, Canvas, ExternalIntegrations)

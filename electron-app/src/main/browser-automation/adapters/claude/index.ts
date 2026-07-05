@@ -155,6 +155,11 @@ export class ClaudeAdapter extends ChatServiceAdapter implements ClaudeService {
   /** Primary URL for the Claude web interface */
   readonly primaryUrl = 'https://claude.ai';
 
+  /** Claude conversations live at `/chat/{id}`. */
+  protected conversationUrlSegment(): string {
+    return 'chat';
+  }
+
   /**
    * Features supported by Claude on free tier.
    * Additional features (ExtendedThinking, ModelSelection, McpIntegration)

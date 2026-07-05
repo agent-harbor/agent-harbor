@@ -133,6 +133,11 @@ export class GrokAdapter extends ChatServiceAdapter implements GrokService {
   /** Primary URL for the Grok web interface */
   readonly primaryUrl = 'https://grok.com';
 
+  /** Grok conversations live at `/chat/{id}`. */
+  protected conversationUrlSegment(): string {
+    return 'chat';
+  }
+
   /**
    * Features supported by Grok on free tier.
    * Additional features (CodeExecution, ImageGeneration, VideoGeneration)
