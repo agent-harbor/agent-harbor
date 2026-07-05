@@ -3420,6 +3420,19 @@ mod interpose {
             );
         }
 
+        #[test]
+        fn rename_preflight_detects_raw_dot_leaf_components() {
+            assert!(raw_path_leaf_is_dot_component(c"/workspace/dir/."));
+            assert!(raw_path_leaf_is_dot_component(c"/workspace/dir/.."));
+            assert!(raw_path_leaf_is_dot_component(c"relative/."));
+            assert!(raw_path_leaf_is_dot_component(c"relative/.."));
+            assert!(
+                !raw_path_leaf_is_dot_component(c"/workspace/dir/../file"),
+                "intermediate parent components remain daemon-resolved"
+            );
+            assert!(!raw_path_leaf_is_dot_component(c"/workspace/dir/file"));
+        }
+
         /// Regression test for bench-nim koch-boot's `mkdir -p` chain:
         /// the chdir hook must compute the new cwd from string ops only,
         /// not via `Path::canonicalize`. canonicalize re-enters the shim's
@@ -3577,6 +3590,10 @@ mod interpose {
 
     pub(super) fn is_sandbox_tmp_passthrough_path(path: &Path) -> bool {
         let normalized_path = normalize_lexical_path(path);
+        if is_conventional_sandbox_tmp_path(&normalized_path) {
+            return true;
+        }
+
         let workspace_tmp = std::env::var("AGENTFS_INTERPOSE_WORKSPACE_ROOT")
             .ok()
             .map(|root| normalize_lexical_path(&Path::new(&root).join(".ah-tmp")));
@@ -3606,6 +3623,13 @@ mod interpose {
                         || normalized_path.starts_with(tmp.as_path())
                         || is_tmp_ancestor)
             })
+    }
+
+    fn is_conventional_sandbox_tmp_path(path: &Path) -> bool {
+        ["/tmp", "/var/tmp", "/dev/shm"]
+            .into_iter()
+            .map(Path::new)
+            .any(|root| path == root || path.starts_with(root))
     }
 
     fn is_agentfs_workspace_path(path: &Path) -> bool {
@@ -3661,6 +3685,27 @@ mod interpose {
                 || path_str == "/etc/resolv.conf"
                 || path_str.starts_with("/proc/")
                 || path_str.starts_with("/sys/"))
+    }
+
+    fn raw_path_leaf_is_dot_component(path: &CStr) -> bool {
+        let bytes = path.to_bytes();
+        let mut end = bytes.len();
+        while end > 0 && is_raw_path_separator(bytes[end - 1]) {
+            end -= 1;
+        }
+        if end == 0 {
+            return false;
+        }
+
+        let start = bytes[..end]
+            .iter()
+            .rposition(|byte| is_raw_path_separator(*byte))
+            .map_or(0, |index| index + 1);
+        matches!(&bytes[start..end], b"." | b"..")
+    }
+
+    fn is_raw_path_separator(byte: u8) -> bool {
+        byte == b'/' || (cfg!(windows) && byte == b'\\')
     }
 
     /// Shared open(2) implementation used by both the LD_PRELOAD `open`
@@ -8218,6 +8263,13 @@ mod interpose {
             let c_old_path = unsafe { CStr::from_ptr(old_path) };
             let c_new_path = unsafe { CStr::from_ptr(new_path) };
             log_message(&format!("interposing rename({}, {})", c_old_path.to_string_lossy(), c_new_path.to_string_lossy()));
+            if raw_path_leaf_is_dot_component(c_old_path)
+                || raw_path_leaf_is_dot_component(c_new_path)
+            {
+                log_message("rename: raw dot leaf component rejected before daemon forwarding");
+                unsafe { set_errno(libc::EINVAL) };
+                return -1;
+            }
             let absolute_old = PathBuf::from(absolutize_path_for_daemon(c_old_path));
             let absolute_new = PathBuf::from(absolutize_path_for_daemon(c_new_path));
             if is_sandbox_tmp_passthrough_path(&absolute_old)
@@ -8262,6 +8314,13 @@ mod interpose {
             let c_old_path = unsafe { CStr::from_ptr(old_path) };
             let c_new_path = unsafe { CStr::from_ptr(new_path) };
             log_message(&format!("interposing renameat({}, {}, {}, {})", old_dirfd, c_old_path.to_string_lossy(), new_dirfd, c_new_path.to_string_lossy()));
+            if raw_path_leaf_is_dot_component(c_old_path)
+                || raw_path_leaf_is_dot_component(c_new_path)
+            {
+                log_message("renameat: raw dot leaf component rejected before daemon forwarding");
+                unsafe { set_errno(libc::EINVAL) };
+                return -1;
+            }
             let resolved_old = resolve_at_path(old_dirfd, c_old_path);
             let resolved_new = resolve_at_path(new_dirfd, c_new_path);
             if is_sandbox_tmp_passthrough_path(&resolved_old)

@@ -11546,35 +11546,31 @@ impl FsCore {
         hasher.finish()
     }
 
+    fn path_ends_with_dot_component(path: &Path) -> bool {
+        let bytes = path.as_os_str().as_encoded_bytes();
+        let mut end = bytes.len();
+        while end > 0 && Self::is_raw_path_separator(bytes[end - 1]) {
+            end -= 1;
+        }
+        if end == 0 {
+            return false;
+        }
+
+        let start = bytes[..end]
+            .iter()
+            .rposition(|byte| Self::is_raw_path_separator(*byte))
+            .map_or(0, |index| index + 1);
+        matches!(&bytes[start..end], b"." | b"..")
+    }
+
+    fn is_raw_path_separator(byte: u8) -> bool {
+        byte == b'/' || (cfg!(windows) && byte == b'\\')
+    }
+
     /// Rename a node from old path to new path. Fails if destination exists.
     pub fn rename(&self, pid: &PID, old: &Path, new: &Path) -> FsResult<()> {
-        // Fix 2: Reject rename of "." or ".." as final component
-        if let Some(old_name) = old.file_name().and_then(|n| n.to_str()) {
-            if old_name == "." || old_name == ".." {
-                return Err(FsError::InvalidArgument);
-            }
-        } else {
-            // No file_name means path ends in ".." or is root-like
-            let last = old.components().next_back();
-            if matches!(
-                last,
-                Some(std::path::Component::ParentDir) | Some(std::path::Component::CurDir)
-            ) {
-                return Err(FsError::InvalidArgument);
-            }
-        }
-        if let Some(new_name) = new.file_name().and_then(|n| n.to_str()) {
-            if new_name == "." || new_name == ".." {
-                return Err(FsError::InvalidArgument);
-            }
-        } else {
-            let last = new.components().next_back();
-            if matches!(
-                last,
-                Some(std::path::Component::ParentDir) | Some(std::path::Component::CurDir)
-            ) {
-                return Err(FsError::InvalidArgument);
-            }
+        if Self::path_ends_with_dot_component(old) || Self::path_ends_with_dot_component(new) {
+            return Err(FsError::InvalidArgument);
         }
 
         // Validate PATH_MAX early before any path resolution to ensure ENAMETOOLONG

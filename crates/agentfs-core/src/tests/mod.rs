@@ -328,6 +328,43 @@ fn test_rename_and_sorted_readdir() {
     assert_eq!(names2, vec!["b.txt", "c.txt"]);
 }
 
+/// Verifies rename rejects raw `.`/`..` leaf components before path resolution.
+#[test]
+fn test_rename_rejects_dot_leaf_components() {
+    let core = test_core();
+    let pid = core.register_process(1000, 1000, 0, 0);
+    core.mkdir(&pid, "/dir".as_ref(), 0o755).unwrap();
+    core.mkdir(&pid, "/target".as_ref(), 0o755).unwrap();
+
+    for (old, new) in [
+        ("/dir/.", "/dot-dest"),
+        ("/dir/..", "/dotdot-dest"),
+        ("/dir", "/target/."),
+        ("/dir", "/target/.."),
+    ] {
+        assert!(
+            matches!(
+                core.rename(&pid, old.as_ref(), new.as_ref()),
+                Err(crate::error::FsError::InvalidArgument)
+            ),
+            "rename({old:?}, {new:?}) must reject dot leaf components"
+        );
+    }
+
+    core.getattr(&pid, "/dir".as_ref())
+        .expect("source directory must remain after rejected renames");
+    core.getattr(&pid, "/target".as_ref())
+        .expect("target directory must remain after rejected renames");
+    assert!(matches!(
+        core.getattr(&pid, "/dot-dest".as_ref()),
+        Err(crate::error::FsError::NotFound)
+    ));
+    assert!(matches!(
+        core.getattr(&pid, "/dotdot-dest".as_ref()),
+        Err(crate::error::FsError::NotFound)
+    ));
+}
+
 /// Tests set_mode and set_times update file metadata.
 #[test]
 fn test_set_mode_and_times() {
