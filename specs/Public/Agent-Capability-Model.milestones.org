@@ -1,0 +1,150 @@
+#+TITLE: Agent Capability Model Milestones
+
+* Document
+  :PROPERTIES:
+  :next_steps: Start CM0 — the scenario mode-transition event (enterPlanMode + general enterMode) with agent-restriction metadata, the immediate unblocker for Agent-Question-Automation M12 native-TUI question rendering. CM0 lands the event schema, capability-resolved playback, and the skip-vs-fail semantics; CM1 then generalizes the M9/M11 question registry into the mode-aware (agent, version, mode) model.
+  :last_updated: 2026-07-06
+  :current_milestone: CM0
+  :executive_summary: Planned: a mode-aware, version-aware agent capability model (modes + per-mode question/tool/approval facets + entry mechanisms), scenario mode-events with agent-restriction metadata, ah session feature commands with capability-derived feedback, and a CI workflow that keeps the model current as agents version.
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Describe the differing behaviors of every supported agent in a single capability model that is keyed on (agent, version, mode) — because planning mode is orthogonal to asking questions and to the newer modes/tools (/goal, /loop). Enumerate the modes each agent offers and how to ENTER each (native mechanism: CLI flag, slash command, key chord, ACP set_mode); record per mode which question tools, other tools, approval behavior, and transports are available. Consume the model from scenario mode-transition events (enterPlanMode + a general enterMode) that carry agent-restriction metadata so one scenario serves many agents without duplication, and from ah session feature commands (goal/loop/plan/...) that report clear capability-derived feedback for unsupported features. Keep the model current with an automated CI upkeep workflow: detect new versions, run automated tests, launch a coding-agent session to propose the model update, and land it under human review.
+  :related_specs: [[file:Agent-Capability-Model.md][Agent Capability Model]], [[file:Agent-Question-Automation.md][Agent Question Automation]], [[file:Agent-Question-Automation.milestones.org][Agent Question Automation Milestones]], [[file:Scenario-Format.md][Scenario Format]], [[file:Agent-Request-Fixtures.md][Agent Request Fixtures]], [[file:Milestones-Files.md][Milestone Files Specification]]
+  :END:
+
+  The question-capability registry (Agent-Question-Automation M9/M11, in
+  =crates/ah-scenario-format/src/agent_question/capabilities.rs=) is the first facet of
+  this general model. This initiative generalizes it from "which question tool" to
+  "which modes exist and, per mode, which questions/tools/approval behavior over which
+  transport", adds the scenario mode-events and =ah session= feature commands that
+  consume it, and defines the CI workflow that keeps it correct across agent releases.
+
+* Milestones
+
+** CM0: Scenario Mode-Transition Event with Agent-Restriction Metadata
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :END:
+
+*** Deliverables
+    - [ ] =enterPlanMode= timeline/user event and the general =enterMode { modeId }=
+      event (=enterPlanMode= is sugar for =enterMode { modeId: plan }=).
+    - [ ] Agent-restriction metadata on the event: explicit =agents: [...]= /
+      =exceptAgents: [...]= list form, and the capability-predicate form
+      =requiresMode: <mode>= (default for =enterPlanMode=).
+    - [ ] Capability-resolved playback: per agent, resolve the target mode against
+      (agent, version); execute the agent's native entry mechanism (slash command /
+      launch flag / key chord / ACP set_mode) when included; SKIP as a recorded no-op
+      when the restriction excludes the agent or the agent lacks the mode.
+    - [ ] Skip-vs-fail semantics: an agent that genuinely lacks the mode → benign
+      recorded skip (not an error); an agent that should have the mode but whose entry
+      mechanism is unknown/none → an explicit hard failure with the capability reason.
+    - [ ] Scenario-Format.md documents the event family and its =_meta= restriction
+      alongside the existing =setMode= event.
+
+*** Verification
+    - test_name: test_enter_plan_mode_agent_restricted_drives_only_matching_agent
+      description: A scenario with an agent-restricted enterPlanMode event drives only the matching agent (e.g. Codex) into plan mode during playback via its native mechanism.
+      status: pending
+    - test_name: test_enter_mode_skips_agent_lacking_mode_as_noop
+      description: An agent that lacks the requested mode skips the enterMode/enterPlanMode event as a recorded no-op, not an error.
+      status: pending
+    - test_name: test_enter_mode_requires_mode_predicate_uses_capability_model
+      description: The requiresMode predicate includes/excludes agents based on the capability model's (agent, version) mode resolution.
+      status: pending
+
+** CM1: Mode-Aware (agent, version, mode) Capability Model
+   :PROPERTIES:
+   :status: planned
+   :depends_on: CM0
+   :END:
+
+*** Deliverables
+    - [ ] Generalize the M9/M11 question registry into a mode-aware descriptor keyed on
+      (agent, version, mode): enumerate the modes each agent offers plus each mode's
+      native name and entry mechanism (cli_flag / slash_command / key_chord /
+      acp_set_mode / none).
+    - [ ] Per-mode facets: question capability (the existing facet, now mode-keyed),
+      tools/commands (e.g. /goal, /loop, exitPlanMode), permission/approval behavior,
+      and transports (native TUI vs ACP).
+    - [ ] Promote the question-specific =AgentMode {Default, Plan}= into the model's mode
+      axis; re-express =classify(...)= as a query against the resolved mode so its
+      existing behavior/tests are preserved.
+    - [ ] Fixture-validated: the authored model stays consistent with the captured
+      =agent-requests/{agent}/{version}= corpus (reusing the Agent-Request-Fixtures M2
+      substrate), failing on drift so a human updates it deliberately.
+    - [ ] Populate the bootstrapped modes/tools table for the supported agent set,
+      marking honest unknowns as TBD for the CI workflow.
+
+*** Verification
+    - test_name: test_capability_model_keys_on_agent_version_mode
+      description: Capability lookups resolve per (agent, version, mode); a mode-gated tool (Codex request_user_input in plan) is available only in that mode.
+      status: pending
+    - test_name: test_capability_model_consistent_with_captured_fixtures
+      description: The authored mode-aware model stays consistent with every captured tools.json/request.json fixture; drift fails the test.
+      status: pending
+    - test_name: test_question_classify_preserved_over_mode_axis
+      description: The question validity gate (classify) yields the same Supported/Invalid decisions once re-expressed against the mode-aware model.
+      status: pending
+
+** CM2: ah session Feature Commands with Capability-Derived Feedback
+   :PROPERTIES:
+   :status: planned
+   :depends_on: CM1
+   :END:
+
+*** Deliverables
+    - [ ] =ah session plan=, =ah session goal "<objective>"=, =ah session loop=, and the
+      general =ah session mode <modeId>=, added to =SessionCommands=.
+    - [ ] Each command resolves the session's agent+version, looks the feature up in the
+      capability model, and drives the running agent's mode/tool over the active
+      transport when available.
+    - [ ] Capability-derived feedback: unsupported feature/mode reports a clear message
+      naming the agent, version, feature, and (where relevant) mode/transport — mirroring
+      the question registry's InvalidReason describe strings — instead of failing
+      opaquely or hanging.
+
+*** Verification
+    - test_name: test_ah_session_goal_drives_supported_agent
+      description: ah session goal drives a goal-capable agent (Codex) into its persistent-objective loop via the native mechanism.
+      status: pending
+    - test_name: test_ah_session_feature_unsupported_reports_capability_message
+      description: An ah session feature command against an agent that lacks the feature reports a clear capability-derived message (agent, version, feature) and exits non-zero.
+      status: pending
+
+** CM3: Automated Capability-Model Upkeep CI Workflow
+   :PROPERTIES:
+   :status: planned
+   :depends_on: CM1
+   :END:
+
+*** Deliverables
+    - [ ] Version detection: a scheduled job watches releases/npm/nixpkgs/manifest pins
+      for new (agent, version) and opens a tracking record.
+    - [ ] Automated tests on the new version: real-agent question matrices,
+      request-fixture capture, native-TUI recognizers, and mode-entry smoke checks;
+      emit a capability-facet diff signal.
+    - [ ] Agent-driven update: on a detected change, launch an Agent Harbor coding-agent
+      task that proposes the capability-model edit (add version-scoped entry, adjust a
+      mode's facets, record dropped/renamed tools/new modes) as a reviewed PR with cited
+      evidence.
+    - [ ] Gate/land: proposal lands only when the fixture-validation test passes, the
+      affected matrices/recognizers pass (or expected-diff acknowledged), and a human
+      reviews the PR.
+
+*** Verification
+    - test_name: e2e_capability_upkeep_new_version_triggers_test_and_proposal
+      description: A simulated new (agent, version) triggers version detection, runs the automated tests, and launches the agent-driven model-update proposal.
+      status: pending
+    - test_name: test_capability_upkeep_gate_blocks_on_fixture_drift
+      description: The landing gate blocks a proposed model update when the fixture-validation test still fails against the newly captured fixtures.
+      status: pending
+
+* References
+  - [[file:Agent-Capability-Model.md][Agent Capability Model]] — the design this plan implements.
+  - [[file:Agent-Question-Automation.milestones.org][Agent Question Automation Milestones]] — the question facet (M9/M11); CM0's enterPlanMode unblocks AQA M12/M14 native-TUI question rendering.
+  - [[file:Scenario-Format.md][Scenario Format]] — the timeline/user events and =setMode= the mode-events build on.
+  - [[file:Agent-Request-Fixtures.md][Agent Request Fixtures]] — the fixture corpus + schema-drift check used as the model's validation substrate and the CI capture step.
