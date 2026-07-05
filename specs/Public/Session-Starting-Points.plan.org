@@ -4218,7 +4218,7 @@
     - Wire richer native Docker/QEMU/cloud Layer-4 builders into daemon production branch-maintenance and launch dependencies. DB-backed branch maintenance and default launch-time build-on-miss now have a local command bridge for devcontainer/OCI and local-VM/local-vm-image local checkouts when the configured database is shareable, but cloud-vm-image and native in-process builders remain outstanding.
     - Wire QEMU/local-VM and cloud provider-native image launchers into REST/default production dependencies; this slice wires only devcontainer/OCI.
     - Add live Docker/Podman E2E coverage for the devcontainer/OCI launcher; unit tests cover validation, launch construction, no-host-mount semantics, retention, and executor cleanup hooks without requiring a daemon.
-    - Add durable restart/reconciler cleanup for successful remote-dispatch retained target launches. In-process monitoring now keeps the retained devcontainer/OCI launch alive after successful remote REST handoff and cleans it up once all returned remote session IDs become terminal. Deterministic devcontainer/OCI container names and registry-miss cleanup provide the provider-native removal primitive for a restarted process, but crash-safe launch discovery, daemon-start reconciliation, and resuming/recreating the remote monitor across process restart remain outstanding.
+    - Add durable restart/reconciler cleanup for successful remote-dispatch retained target launches. In-process monitoring now keeps the retained devcontainer/OCI launch alive after successful remote REST handoff and cleans it up once all returned remote session IDs become terminal. The REST task executor now performs a startup reconciliation pass over completed source-session delegation events, restarts missing remote REST handoff cleanup monitors for valid remote metadata, handles terminal empty-session handoffs as retryable cleanup monitors, and records a cleanup-completed delegation marker only after provider-native cleanup reports that it removed the launch. Deterministic devcontainer/OCI container names and registry-miss cleanup provide the provider-native removal primitive for a restarted process. Remaining work: live daemon restart/fault-injection coverage, crash-safe launch discovery outside the persisted delegation event stream, and equivalent launch cleanup reconciliation for non-devcontainer providers.
     - Wire QEMU/local-VM and cloud provider-native launchers to return real target REST access-point metadata and compatible workspace identities for remote handoffs; the REST executor dispatcher seam is wired, and the devcontainer/OCI launcher now returns concrete REST handoff metadata.
     - Wire legacy `ah agent start` through the same resolver or retire the divergent resolver so `auto`, specific image-backed IDs, and artifact metadata behave consistently.
     - Wire QEMU/local-VM and cloud provider-native launchers to expose target REST access metadata for `/api/v1/delta/apply`; the REST source-only delta client/applier path is implemented, and devcontainer/OCI now has a concrete target URL path.
@@ -4249,8 +4249,13 @@
        - Partial prerequisite: devcontainer/OCI image launches now have
          deterministic provider-native container names plus registry-miss
          cleanup by recomputed session/launch id, so a restarted process has a
-         concrete name to remove. Full daemon-start launch reconciliation and
-         resuming/recreating the remote session monitor remain outstanding.
+         concrete name to remove. The REST task executor now reconciles
+         completed source-session remote REST delegation events on background
+         loop startup, recreates pending cleanup monitors from valid target
+         metadata, and records cleanup-completed delegation events to avoid
+         duplicate cleanup. Full live daemon restart/fault-injection coverage,
+         launch discovery outside the persisted delegation event stream, and
+         non-devcontainer provider cleanup reconciliation remain outstanding.
        - Partial: GC now has a provider-neutral image reconciler hook and the
          cloud adapter retains unfinished-intent reconciliation. Daemon startup
          now runs local image reconciliation against the production starting
