@@ -3471,6 +3471,9 @@ mod interpose {
         let workspace_tmp = std::env::var("AGENTFS_INTERPOSE_WORKSPACE_ROOT")
             .ok()
             .map(|root| normalize_lexical_path(&Path::new(&root).join(".ah-tmp")));
+        let backstore_root = std::env::var("AGENTFS_INTERPOSE_BACKSTORE_ROOT")
+            .ok()
+            .map(|root| normalize_lexical_path(Path::new(&root)));
         let backstore_tmp = std::env::var("AGENTFS_INTERPOSE_BACKSTORE_ROOT")
             .ok()
             .map(|root| normalize_lexical_path(&Path::new(&root).join(".ah-tmp")));
@@ -3480,8 +3483,13 @@ mod interpose {
             .filter_map(|key| std::env::var(key).ok())
             .map(|value| normalize_lexical_path(Path::new(&value)))
             .any(|tmp| {
-                let is_launcher_tmp =
-                    workspace_tmp.as_ref() == Some(&tmp) || backstore_tmp.as_ref() == Some(&tmp);
+                let is_under_backstore = backstore_root
+                    .as_ref()
+                    .is_some_and(|root| tmp == *root || tmp.starts_with(root.as_path()));
+                let is_launcher_tmp = workspace_tmp.as_ref() == Some(&tmp)
+                    || backstore_root.as_ref() == Some(&tmp)
+                    || backstore_tmp.as_ref() == Some(&tmp)
+                    || is_under_backstore;
                 is_launcher_tmp
                     && (normalized_path == tmp || normalized_path.starts_with(tmp.as_path()))
             })
@@ -3496,8 +3504,24 @@ mod interpose {
         ]
         .into_iter()
         .filter_map(|key| std::env::var(key).ok())
-        .map(|value| normalize_lexical_path(Path::new(&value)))
+        .flat_map(|value| {
+            let root = normalize_lexical_path(Path::new(&value));
+            let canonical_root =
+                std::fs::canonicalize(&root).ok().map(|path| normalize_lexical_path(&path));
+            std::iter::once(root).chain(canonical_root).collect::<Vec<_>>()
+        })
         .any(|root| normalized_path == root || normalized_path.starts_with(root.as_path()))
+    }
+
+    fn absolute_process_path(path: &CStr) -> PathBuf {
+        let raw = path.to_string_lossy().into_owned();
+        let p = Path::new(&raw);
+        if p.is_absolute() {
+            PathBuf::from(raw)
+        } else {
+            let cwd = with_dirfd_mapping(|mapping| mapping.cwd.clone());
+            cwd.join(p)
+        }
     }
 
     fn should_fastpath_open(path_str: &str, flags: c_int) -> bool {
@@ -6318,7 +6342,7 @@ mod interpose {
                 mode
             ));
 
-            let absolute = PathBuf::from(absolutize_path_for_daemon(c_path));
+            let absolute = absolute_process_path(c_path);
             let absolute_str = absolute.to_string_lossy();
             if is_system_passthrough_path(&absolute_str)
                 || is_sandbox_tmp_passthrough_path(&absolute)
@@ -6459,7 +6483,7 @@ mod interpose {
             }
             log_message(&format!("interposing stat({})", c_path.to_string_lossy()));
 
-            let absolute = PathBuf::from(absolutize_path_for_daemon(c_path));
+            let absolute = absolute_process_path(c_path);
             let absolute_str = absolute.to_string_lossy();
             if is_system_passthrough_path(&absolute_str)
                 || is_sandbox_tmp_passthrough_path(&absolute)
@@ -6523,7 +6547,7 @@ mod interpose {
             }
             log_message(&format!("interposing lstat({})", c_path.to_string_lossy()));
 
-            let absolute = PathBuf::from(absolutize_path_for_daemon(c_path));
+            let absolute = absolute_process_path(c_path);
             let absolute_str = absolute.to_string_lossy();
             if is_system_passthrough_path(&absolute_str)
                 || is_sandbox_tmp_passthrough_path(&absolute)
@@ -7093,7 +7117,7 @@ mod interpose {
             let c_path = unsafe { CStr::from_ptr(path) };
             log_message(&format!("interposing statfs({})", c_path.to_string_lossy()));
 
-            let absolute = PathBuf::from(absolutize_path_for_daemon(c_path));
+            let absolute = absolute_process_path(c_path);
             let absolute_str = absolute.to_string_lossy();
             if is_system_passthrough_path(&absolute_str)
                 || is_sandbox_tmp_passthrough_path(&absolute)
@@ -8242,7 +8266,7 @@ mod interpose {
             let c_path = unsafe { CStr::from_ptr(path) };
             log_message(&format!("interposing unlink({})", c_path.to_string_lossy()));
 
-            let absolute = PathBuf::from(absolutize_path_for_daemon(c_path));
+            let absolute = absolute_process_path(c_path);
             if is_sandbox_tmp_passthrough_path(&absolute) {
                 log_message("unlink: sandbox temp path routed to native syscall");
                 return stackable_hooks::call_next!(path);
@@ -8283,6 +8307,12 @@ mod interpose {
 
             let c_path = unsafe { CStr::from_ptr(path) };
             log_message(&format!("interposing unlinkat({}, {}, {:#x})", dirfd, c_path.to_string_lossy(), flags));
+
+            let absolute = absolute_process_path(c_path);
+            if is_sandbox_tmp_passthrough_path(&absolute) {
+                log_message("unlinkat: sandbox temp path routed to native syscall");
+                return stackable_hooks::call_next!(dirfd, path, flags);
+            }
 
             let resolved_path = resolve_at_path(dirfd, c_path);
             if is_sandbox_tmp_passthrough_path(&resolved_path) {
@@ -8337,6 +8367,12 @@ mod interpose {
             let c_path = unsafe { CStr::from_ptr(path) };
             log_message(&format!("interposing remove({})", c_path.to_string_lossy()));
 
+            let absolute = absolute_process_path(c_path);
+            if is_sandbox_tmp_passthrough_path(&absolute) {
+                log_message("remove: sandbox temp path routed to native syscall");
+                return stackable_hooks::call_next!(path);
+            }
+
             match send_remove_request(c_path) {
                 Ok(()) => {
                     let saved_errno = unsafe { get_errno() };
@@ -8372,7 +8408,7 @@ mod interpose {
             let c_path = unsafe { CStr::from_ptr(path) };
             log_message(&format!("interposing mkdir({}, {:#o})", c_path.to_string_lossy(), mode));
 
-            let absolute = PathBuf::from(absolutize_path_for_daemon(c_path));
+            let absolute = absolute_process_path(c_path);
             if is_sandbox_tmp_passthrough_path(&absolute) {
                 log_message("mkdir: sandbox temp path routed to native syscall");
                 return stackable_hooks::call_next!(path, mode);
@@ -8417,7 +8453,7 @@ mod interpose {
             let c_path = unsafe { CStr::from_ptr(path) };
             log_message(&format!("interposing rmdir({})", c_path.to_string_lossy()));
 
-            let absolute = PathBuf::from(absolutize_path_for_daemon(c_path));
+            let absolute = absolute_process_path(c_path);
             if is_sandbox_tmp_passthrough_path(&absolute) {
                 log_message("rmdir: sandbox temp path routed to native syscall");
                 return stackable_hooks::call_next!(path);
@@ -8457,6 +8493,12 @@ mod interpose {
 
             let c_path = unsafe { CStr::from_ptr(path) };
             log_message(&format!("interposing mkdirat({}, {}, {:#o})", dirfd, c_path.to_string_lossy(), mode));
+
+            let absolute = absolute_process_path(c_path);
+            if is_sandbox_tmp_passthrough_path(&absolute) {
+                log_message("mkdirat: sandbox temp path routed to native syscall");
+                return stackable_hooks::call_next!(dirfd, path, mode);
+            }
 
             let resolved_path = resolve_at_path(dirfd, c_path);
             if is_sandbox_tmp_passthrough_path(&resolved_path) {
@@ -8499,7 +8541,7 @@ mod interpose {
             let c_path = unsafe { CStr::from_ptr(path) };
             log_message(&format!("interposing mkfifo({}, {:#o})", c_path.to_string_lossy(), mode));
 
-            let absolute = PathBuf::from(absolutize_path_for_daemon(c_path));
+            let absolute = absolute_process_path(c_path);
             if is_sandbox_tmp_passthrough_path(&absolute) {
                 log_message("mkfifo: sandbox temp path routed to native syscall");
                 return stackable_hooks::call_next!(path, mode);
@@ -8535,6 +8577,12 @@ mod interpose {
 
             let c_path = unsafe { CStr::from_ptr(path) };
             log_message(&format!("interposing mkfifoat({}, {}, {:#o})", dirfd, c_path.to_string_lossy(), mode));
+
+            let absolute = absolute_process_path(c_path);
+            if is_sandbox_tmp_passthrough_path(&absolute) {
+                log_message("mkfifoat: sandbox temp path routed to native syscall");
+                return stackable_hooks::call_next!(dirfd, path, mode);
+            }
 
             let resolved_path = resolve_at_path(dirfd, c_path);
             if is_sandbox_tmp_passthrough_path(&resolved_path) {
@@ -9188,6 +9236,59 @@ mod interpose {
                 }
             }
             result
+        }
+    }
+
+    /// Interposed getcwd function.
+    ///
+    /// macOS interpose mode starts processes in the logical lower workspace
+    /// while overlay-only directories are represented in the AgentFS daemon.
+    /// Some tools, notably Git, call `getcwd(3)` after `chdir(2)`. If the
+    /// kernel-visible cwd cannot be resolved, return the cwd tracked by the
+    /// shim's `chdir`/`fchdir` hooks so those tools keep operating on the
+    /// daemon-visible path.
+    stackable_hooks::hook! {
+        unsafe fn getcwd(buf: *mut c_char, size: size_t) -> *mut c_char => my_getcwd {
+            let native = stackable_hooks::call_next!(buf, size);
+            if !native.is_null() || !is_socket_configured() {
+                return native;
+            }
+
+            let cwd = with_dirfd_mapping(|mapping| mapping.cwd.clone());
+            let Ok(cwd_cstring) = CString::new(cwd.as_os_str().as_encoded_bytes()) else {
+                unsafe { set_errno(libc::EINVAL) };
+                return std::ptr::null_mut();
+            };
+            let bytes = cwd_cstring.as_bytes_with_nul();
+
+            if buf.is_null() {
+                let alloc_size = if size == 0 { bytes.len() } else { size };
+                if alloc_size < bytes.len() {
+                    unsafe { set_errno(libc::ERANGE) };
+                    return std::ptr::null_mut();
+                }
+                let out = unsafe { libc::malloc(alloc_size) as *mut c_char };
+                if out.is_null() {
+                    unsafe { set_errno(libc::ENOMEM) };
+                    return std::ptr::null_mut();
+                }
+                unsafe {
+                    std::ptr::copy_nonoverlapping(bytes.as_ptr(), out as *mut u8, bytes.len());
+                }
+                log_message(&format!("getcwd synthesized {}", cwd.display()));
+                return out;
+            }
+
+            if size < bytes.len() {
+                unsafe { set_errno(libc::ERANGE) };
+                return std::ptr::null_mut();
+            }
+
+            unsafe {
+                std::ptr::copy_nonoverlapping(bytes.as_ptr(), buf as *mut u8, bytes.len());
+            }
+            log_message(&format!("getcwd synthesized {}", cwd.display()));
+            buf
         }
     }
 

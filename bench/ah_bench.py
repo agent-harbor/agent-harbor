@@ -2413,9 +2413,48 @@ def _agentfs_fskit_available() -> tuple[bool, str]:
         major, minor = (int(x) for x in version.split(".")[:2])
         if (major, minor) < (15, 4):
             return False, f"FSKit requires macOS 15.4+, found {version}"
-        return True, f"macOS {version} supports FSKit (AgentHarborFS extension must be installed)"
+        ah_binary = REPO_ROOT / "target" / "release" / "ah"
+        if not ah_binary.exists():
+            resolved = shutil.which("ah")
+            if resolved:
+                ah_binary = Path(resolved)
+        if ah_binary.exists():
+            import tempfile
+
+            with tempfile.TemporaryDirectory(prefix="ah-bench-fskit-smoke-") as tmp:
+                smoke_root = Path(tmp)
+                (smoke_root / "marker.txt").write_text("fskit-smoke\n")
+                result = subprocess.run(
+                    [
+                        str(ah_binary),
+                        "agent",
+                        "sandbox",
+                        "--fs-snapshots",
+                        "agentfs-fskit",
+                        "--allow-network",
+                        "yes",
+                        "--",
+                        "sh",
+                        "-lc",
+                        "find . -maxdepth 1 -type f -name marker.txt | grep -qx './marker.txt'",
+                    ],
+                    cwd=str(smoke_root),
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.PIPE,
+                    timeout=20,
+                )
+                if result.returncode != 0:
+                    stderr = result.stderr.decode(errors="replace").strip().splitlines()
+                    detail = stderr[-1] if stderr else f"exit={result.returncode}"
+                    return False, (
+                        "FSKit smoke failed: branch root did not expose the source "
+                        f"workspace ({detail})"
+                    )
+        return True, f"macOS {version} supports FSKit and smoke check passed"
     except (ValueError, IndexError) as e:
         return False, f"could not parse macOS version: {e}"
+    except (subprocess.TimeoutExpired, OSError) as e:
+        return False, f"FSKit smoke failed: {e}"
 
 
 def _agentfs_interpose_available() -> tuple[bool, str]:

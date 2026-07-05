@@ -275,10 +275,10 @@ fn macos_sandbox_agentfs_interpose_recursive_copy_stays_consistent() {
 }
 
 /// Regression for parallel build tools such as GNU make. The macOS
-/// interpose launcher exports `TMPDIR=$workspace/.ah-tmp`; make uses
-/// that directory for its jobserver FIFO. The logical temp directory
-/// must therefore exist as a real host directory for kernel FIFO
-/// semantics, and the launcher must clean it after the command exits.
+/// interpose launcher exports `TMPDIR` to the real prepared backstore;
+/// make uses that directory for its jobserver FIFO. The temp directory
+/// must therefore support kernel FIFO semantics, and the launcher must
+/// not leave logical workspace residue behind.
 #[test]
 fn macos_sandbox_agentfs_interpose_tmpdir_supports_fifos_without_residue() {
     let Some(socket_path) = resolve_agentfs_socket_path() else {
@@ -304,6 +304,38 @@ fn macos_sandbox_agentfs_interpose_tmpdir_supports_fifos_without_residue() {
     assert!(
         !ws_path.join(".ah-tmp").exists(),
         "interpose sandbox left .ah-tmp residue in host workspace.\nstdout:\n{stdout}\nstderr:\n{stderr}",
+    );
+}
+
+/// Regression for tools that call `getcwd(3)` after entering a directory
+/// created through AgentFS interpose. Git treats an unresolved cwd as fatal,
+/// so the shim must synthesize cwd from its tracked logical path when the
+/// kernel cannot resolve an overlay-only directory.
+#[test]
+fn macos_sandbox_agentfs_interpose_git_getcwd_in_created_dir() {
+    let Some(socket_path) = resolve_agentfs_socket_path() else {
+        tracing::warn!("[skip] AgentFS daemon socket not available for git getcwd test");
+        return;
+    };
+
+    let ah = ah_binary_path();
+    let workspace = fresh_git_workspace();
+    let ws_path = workspace.path();
+
+    let (rc, stdout, stderr) = run_sandbox(
+        &ah,
+        ws_path,
+        "agentfs-interpose",
+        "mkdir overlay-dir && cd overlay-dir && git init -q && git status --short >/dev/null && cd .. && rm -rf overlay-dir && test ! -e overlay-dir",
+        &socket_path,
+    );
+    assert_eq!(
+        rc, 0,
+        "git getcwd inside interpose-created directory failed ({rc}).\nstdout:\n{stdout}\nstderr:\n{stderr}",
+    );
+    assert!(
+        !ws_path.join("overlay-dir").exists(),
+        "interpose sandbox left overlay-dir residue in host workspace.\nstdout:\n{stdout}\nstderr:\n{stderr}",
     );
 }
 

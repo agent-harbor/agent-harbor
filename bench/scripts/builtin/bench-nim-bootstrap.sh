@@ -34,6 +34,13 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)"
 repo_root=$(pwd)
 echo "Nim bootstrap benchmark in: $repo_root"
 
+# Keep compiler caches inside the measured workspace. The macOS sandbox permits
+# workspace writes but intentionally does not grant broad write access to the
+# user's home cache; Nim otherwise writes koch artifacts under ~/.cache/nim.
+export HOME="$repo_root/.bench-home"
+export XDG_CACHE_HOME="$repo_root/.bench-cache"
+mkdir -p "$HOME" "$XDG_CACHE_HOME"
+
 # --- Sanity checks ---------------------------------------------------------
 
 if [ ! -f koch.nim ]; then

@@ -1152,56 +1152,23 @@ impl SandboxRunArgs {
             let mut daemon_chroot_root: Option<PathBuf> = None;
             let mut launcher_chroot_root: Option<PathBuf> = None;
             let mut extra_rw: Vec<PathBuf> = Vec::new();
-            let mut sandbox_tmp_logical_cleanup: Option<PathBuf> = None;
             if is_agentfs_interpose {
                 extra_rw.push(exec_dir.clone());
-                let sandbox_tmp_physical = exec_dir.join(".ah-tmp");
-                let sandbox_tmp_logical = process_workdir.join(".ah-tmp");
-                let logical_preexisting = sandbox_tmp_logical.exists();
-                if let Err(err) = std::fs::create_dir_all(&sandbox_tmp_physical)
-                    .and_then(|_| std::fs::create_dir_all(&sandbox_tmp_logical))
-                {
+                let sandbox_tmp_dir = exec_dir.join(format!(".ah-tmp-{}", std::process::id()));
+                if let Err(err) = std::fs::create_dir_all(&sandbox_tmp_dir) {
                     tracing::warn!(
-                        physical_path = %sandbox_tmp_physical.display(),
-                        logical_path = %sandbox_tmp_logical.display(),
+                        path = %sandbox_tmp_dir.display(),
                         error = %err,
                         "failed to create AgentFS interpose sandbox temp directory"
                     );
                 } else {
-                    if !logical_preexisting {
-                        sandbox_tmp_logical_cleanup = Some(sandbox_tmp_logical.clone());
-                    }
-                    let sandbox_tmp_value = sandbox_tmp_logical.to_string_lossy().into_owned();
+                    let sandbox_tmp_value = sandbox_tmp_dir.to_string_lossy().into_owned();
                     for key in ["TMPDIR", "TEMP", "TMP"] {
                         env_vars.retain(|(k, _)| k != key);
                         env_vars.push((key.to_string(), sandbox_tmp_value.clone()));
                         std::env::set_var(key, &sandbox_tmp_value);
                     }
-                    extra_rw.push(sandbox_tmp_physical);
-                    extra_rw.push(sandbox_tmp_logical);
                 }
-            }
-            if let Some(tmp_dir) = sandbox_tmp_logical_cleanup.as_ref() {
-                let cleanup_value = tmp_dir
-                    .strip_prefix(&process_workdir)
-                    .unwrap_or(tmp_dir)
-                    .to_string_lossy()
-                    .into_owned();
-                env_vars.retain(|(k, _)| k != "AH_AGENTFS_INTERPOSE_TMP_CLEANUP");
-                env_vars.push((
-                    "AH_AGENTFS_INTERPOSE_TMP_CLEANUP".to_string(),
-                    cleanup_value.clone(),
-                ));
-                std::env::set_var("AH_AGENTFS_INTERPOSE_TMP_CLEANUP", cleanup_value);
-
-                let mut wrapped = vec![
-                    "sh".to_string(),
-                    "-lc".to_string(),
-                    "status=0; \"$@\" || status=$?; if [ -n \"${AH_AGENTFS_INTERPOSE_TMP_CLEANUP:-}\" ]; then env AGENTFS_INTERPOSE_ENABLED=0 AGENTFS_INTERPOSE_SOCKET= DYLD_INSERT_LIBRARIES= perl -e 'sub r{my $d=shift; opendir(my $h,$d) or return; while(defined(my $e=readdir($h))){ next if $e eq q{.} || $e eq q{..}; my $p=\"$d/$e\"; unlink $p or (r($p), rmdir $p); } closedir($h); rmdir $d;} r shift' \"$AH_AGENTFS_INTERPOSE_TMP_CLEANUP\"; fi; exit \"$status\"".to_string(),
-                    "ah-agentfs-interpose-cleanup".to_string(),
-                ];
-                wrapped.extend(command);
-                command = wrapped;
             }
             let mut unix_socket_allow: Vec<PathBuf> = Vec::new();
             let socket_parent = std::env::var("AGENTFS_INTERPOSE_SOCKET")
@@ -1675,20 +1642,6 @@ impl SandboxRunArgs {
                 success = result.is_ok(),
                 "Command execution finished"
             );
-
-            if let Some(tmp_dir) = sandbox_tmp_logical_cleanup {
-                match std::fs::remove_dir_all(&tmp_dir) {
-                    Ok(()) => {}
-                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(err) => {
-                        tracing::warn!(
-                            path = %tmp_dir.display(),
-                            error = %err,
-                            "failed to clean AgentFS interpose sandbox temp directory"
-                        );
-                    }
-                }
-            }
 
             prepared_workspace.cleanup(&workspace_path);
 
