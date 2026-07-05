@@ -1500,7 +1500,7 @@ STATUS: Preserve unrelated user or generated working-tree changes.
    - Remaining failures: expected unresolved is 17 failed JUnit entries before focused fixes, plus 2 passing leak markers to audit after failed entries are drained.
 
 1.109 completed - Fresh post-`2e6b2270b` full Rust baseline refresh:
-   - Commit SHA(s): `TBD`.
+   - Commit SHA(s): `ca78ff59c`.
    - Closed: the mandatory context-file prerequisite requiring exactly one fresh `just test-rust` after upstream advanced to `2e6b2270b`. Focused item 1 was not attempted because `.ah/issue-fixing-campaign-context.md` was authoritative and still marked the baseline as pending.
    - Changed files: `.ah/backlog.md`; local evidence/context files were also updated at `.ah/issue-fixing-campaign-context.md`, `.ah/test-results-2026-07-05-2103-post-2e6b2270b.txt`, `.ah/failed-tests-2026-07-05-2103-post-2e6b2270b.txt`, `.ah/test-results-failures-2026-07-05-2103-post-2e6b2270b.txt`, `.ah/rerun-filter-2026-07-05-2103-post-2e6b2270b.txt`, and `target/issue-fixing-campaign/baselines/junit-2026-07-05-2103-post-2e6b2270b.xml`.
    - Before/after counts: before this pass, the last accepted full Rust baseline was the stale post-`7f4ec5545` run with 17 failed JUnit entries and 2 passing leak markers. Fresh baseline from `just test-rust` reports 18404 parsed JUnit entries including setup scripts: 18386 passed, 18 failed, 0 errors, 0 skipped, 14377.04s summed test time. Nextest console reported 18402 tests run: 18384 passed, 16 failed, 2 timed out, 94 nextest-skipped, 41 slow, and 3 leaky; `collect-skipped-tests` reported 143 skipped tests. Section 5 now has 8 open clusters.
