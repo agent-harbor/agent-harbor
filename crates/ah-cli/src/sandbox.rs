@@ -986,6 +986,8 @@ impl SandboxRunArgs {
                 "Running command inside sandbox workspace"
             );
 
+            set_child_pwd_to_working_dir(&mut env_vars, &sandbox_working_dir);
+
             // Use the new SandboxArgs struct instead of deprecated function
             let mut sandbox = create_sandbox(SandboxArgs {
                 allow_network,
@@ -5029,6 +5031,17 @@ fn cleanup_prepared_workspace(
     }
 }
 
+fn set_child_pwd_to_working_dir(env_vars: &mut Vec<(String, String)>, working_dir: &Path) {
+    // The Unix AgentFS interpose shim initializes AT_FDCWD tracking from
+    // PWD to avoid reentrant getcwd/stat calls while hooks are active.
+    // Keep that logical cwd aligned with the sandbox launcher cwd.
+    env_vars.retain(|(k, _)| k != "PWD");
+    env_vars.push((
+        "PWD".to_string(),
+        working_dir.to_string_lossy().into_owned(),
+    ));
+}
+
 /// Parse a boolean flag string (yes/no, true/false, 1/0)
 pub fn parse_bool_flag(s: &str) -> Result<bool> {
     match s.to_lowercase().as_str() {
@@ -5265,6 +5278,27 @@ mod tests {
             find_agentfs_interpose_shim_in_dir(&lib).as_deref(),
             Some(shim.as_path()),
             "AgentFS interpose lookup must find production package /usr/local/lib and Nix $out/lib layouts"
+        );
+    }
+
+    #[test]
+    fn child_pwd_tracks_sandbox_working_dir() {
+        let mut env_vars = vec![
+            ("PATH".to_string(), "/bin".to_string()),
+            ("PWD".to_string(), "/outer/repo".to_string()),
+        ];
+        let sandbox_working_dir = Path::new("/tmp/ah-workspace");
+
+        set_child_pwd_to_working_dir(&mut env_vars, sandbox_working_dir);
+
+        let pwd_values: Vec<&str> = env_vars
+            .iter()
+            .filter_map(|(key, value)| (key == "PWD").then_some(value.as_str()))
+            .collect();
+        assert_eq!(pwd_values, vec!["/tmp/ah-workspace"]);
+        assert!(
+            env_vars.iter().any(|(key, value)| key == "PATH" && value == "/bin"),
+            "updating PWD must preserve unrelated environment entries"
         );
     }
 
