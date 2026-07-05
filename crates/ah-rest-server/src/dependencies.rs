@@ -779,9 +779,25 @@ fn build_default_task_executor(
 fn default_provider_native_image_launcher() -> Arc<dyn ProviderNativeImageLauncher> {
     let devcontainer_launcher: Arc<dyn ProviderNativeImageLauncher> =
         Arc::new(crate::devcontainer_image_launcher::DevcontainerOciImageLauncher::new());
-    Arc::new(RoutedProviderNativeImageLauncher::devcontainer_oci(
-        devcontainer_launcher,
-    ))
+    let local_vm_launcher = default_local_vm_image_launcher();
+    Arc::new(
+        RoutedProviderNativeImageLauncher::devcontainer_oci_and_local_vm_qemu(
+            devcontainer_launcher,
+            local_vm_launcher,
+        ),
+    )
+}
+
+fn default_local_vm_image_launcher() -> Arc<dyn ProviderNativeImageLauncher> {
+    // Keep the local-VM route installed without probing or initializing QEMU
+    // during server dependency construction. `QemuKvmOrchestrator::new()`
+    // creates `~/.ah-vm/qemu`, so production wiring must wait for an explicit
+    // configured launcher before touching host VM state.
+    Arc::new(
+        crate::local_vm_image_launcher::LocalVmImageLauncher::unavailable(
+            "no configured QEMU/KVM local-VM image launcher; live VM REST handoff support is not wired",
+        ),
+    )
 }
 
 fn launch_layer4_build_service_for_config(
@@ -1129,7 +1145,47 @@ mod tests {
     use ah_domain_types::starting_point::{ProviderNativeArtifactRef, StartingPointArtifactKind};
     use ah_rest_api_contract::RuntimeType;
     use std::collections::BTreeMap;
+    use std::io::Write as _;
+    use std::path::Path;
     use std::sync::Mutex;
+
+    struct TestLog {
+        path: PathBuf,
+        file: std::fs::File,
+    }
+
+    impl TestLog {
+        fn create(test_name: &str) -> Self {
+            let log_dir = PathBuf::from("target")
+                .join("test-logs")
+                .join("ah-rest-server")
+                .join("dependencies");
+            std::fs::create_dir_all(&log_dir).expect("create test log directory");
+            let path = log_dir.join(format!("{test_name}-{}.log", uuid::Uuid::new_v4()));
+            let file = std::fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .open(&path)
+                .expect("create test log file");
+            Self { path, file }
+        }
+
+        fn record(&mut self, line: impl AsRef<str>) {
+            writeln!(self.file, "{}", line.as_ref()).expect("write test log line");
+        }
+
+        fn context(&self) -> String {
+            format!(
+                "log={} ({} bytes)",
+                self.path.display(),
+                log_size(&self.path)
+            )
+        }
+    }
+
+    fn log_size(path: &Path) -> u64 {
+        std::fs::metadata(path).map(|metadata| metadata.len()).unwrap_or(0)
+    }
 
     #[derive(Debug, Default)]
     struct RecordingLayer4CommandRunner {
@@ -1323,6 +1379,7 @@ mod tests {
 
     #[tokio::test]
     async fn default_task_executor_wires_provider_native_image_launcher() -> anyhow::Result<()> {
+        let mut log = TestLog::create("default_task_executor_wires_provider_native_image_launcher");
         let config = ServerConfig {
             database_path: ":memory:".to_string(),
             ..Default::default()
@@ -1338,6 +1395,7 @@ mod tests {
         let launcher = executor
             .provider_native_image_launcher_for_testing()
             .expect("default executor should expose provider-native image launcher to tests");
+
         let error = launcher
             .launch_image_starting_point(ProviderNativeImageLaunchRequest {
                 session_id: Some("session-local-vm".to_string()),
@@ -1357,20 +1415,73 @@ mod tests {
             })
             .await
             .expect_err("default routed launcher must fail closed for unsupported local VM images");
-        let message = error.to_string();
+        let message = format!("{error:#}");
         assert!(
-            message.contains("no provider-native image launcher route registered"),
-            "unexpected error: {message}"
+            message.contains("REST access-point/tunnel support"),
+            "unexpected error: {message}; {}",
+            log.context()
         );
         assert!(
-            message.contains("local-vm-image"),
-            "unexpected error: {message}"
+            message.contains("targetRestUrl"),
+            "unexpected error: {message}; {}",
+            log.context()
         );
-        assert!(message.contains("qemu"), "unexpected error: {message}");
         assert!(
-            message.contains("local-vm.qcow2"),
-            "unexpected error: {message}"
+            !message.contains("no provider-native image launcher route registered"),
+            "default local VM route should be installed, got old no-route error: {message}; {}",
+            log.context()
         );
+        log.record(format!("local_vm_error={message}"));
+
+        let error = launcher
+            .launch_image_starting_point(ProviderNativeImageLaunchRequest {
+                session_id: Some("session-local-vm-with-metadata".to_string()),
+                tenant: TenantContext::default(),
+                project_id: Some("project-1".to_string()),
+                runtime_type: RuntimeType::Local,
+                source_workspace_path: PathBuf::from("/workspace/source"),
+                working_copy_mode: WorkingCopyMode::Isolated,
+                selected_starting_point_id: "sp-local-vm".to_string(),
+                selected_artifact_id: "artifact-local-vm".to_string(),
+                artifact_kind: StartingPointArtifactKind::LocalVmImage,
+                provider_ref: ProviderNativeArtifactRef {
+                    provider: "qemu".to_string(),
+                    reference: "local-vm.qcow2".to_string(),
+                    metadata: BTreeMap::from([
+                        (
+                            crate::local_vm_image_launcher::TARGET_REST_URL_METADATA_KEY
+                                .to_string(),
+                            "http://127.0.0.1:49160".to_string(),
+                        ),
+                        (
+                            crate::local_vm_image_launcher::TARGET_WORKSPACE_IDENTITY_METADATA_KEY
+                                .to_string(),
+                            "/workspace".to_string(),
+                        ),
+                    ]),
+                },
+            })
+            .await
+            .expect_err(
+                "default local VM route must remain installed but fail unavailable after metadata",
+            );
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("no usable VM orchestrator"),
+            "unexpected error: {message}; {}",
+            log.context()
+        );
+        assert!(
+            message.contains("no configured QEMU/KVM local-VM image launcher"),
+            "unexpected error: {message}; {}",
+            log.context()
+        );
+        assert!(
+            !message.contains("targetRestUrl"),
+            "valid metadata should reach orchestrator-unavailable instead: {message}; {}",
+            log.context()
+        );
+        log.record(format!("local_vm_valid_metadata_error={message}"));
 
         Ok(())
     }

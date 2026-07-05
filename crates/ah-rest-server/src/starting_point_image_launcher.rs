@@ -153,6 +153,16 @@ impl ProviderNativeImageLauncherRoute {
         .with_provider_allowlist(["docker", "podman", "oci", "devcontainer"])
     }
 
+    pub fn local_vm_qemu(launcher: Arc<dyn ProviderNativeImageLauncher>) -> Self {
+        Self::new(
+            "local-vm/qemu",
+            RuntimeType::Local,
+            StartingPointArtifactKind::LocalVmImage,
+            launcher,
+        )
+        .with_provider_allowlist(["qemu", "qemu-linux", "qemu-kvm", "qemu-default"])
+    }
+
     pub fn with_provider_allowlist<I, S>(mut self, providers: I) -> Self
     where
         I: IntoIterator<Item = S>,
@@ -203,6 +213,16 @@ impl RoutedProviderNativeImageLauncher {
         Self::new(vec![ProviderNativeImageLauncherRoute::devcontainer_oci(
             launcher,
         )])
+    }
+
+    pub fn devcontainer_oci_and_local_vm_qemu(
+        devcontainer_launcher: Arc<dyn ProviderNativeImageLauncher>,
+        local_vm_launcher: Arc<dyn ProviderNativeImageLauncher>,
+    ) -> Self {
+        Self::new(vec![
+            ProviderNativeImageLauncherRoute::devcontainer_oci(devcontainer_launcher),
+            ProviderNativeImageLauncherRoute::local_vm_qemu(local_vm_launcher),
+        ])
     }
 
     fn find_route(
@@ -513,6 +533,83 @@ mod tests {
             log.context()
         );
         assert_eq!(devcontainer.launch_request_count(), 0, "{}", log.context());
+    }
+
+    #[tokio::test]
+    async fn local_vm_route_selects_local_launcher_without_devcontainer_fallback() {
+        let mut log =
+            TestLog::create("local_vm_route_selects_local_launcher_without_devcontainer_fallback");
+        let devcontainer = Arc::new(FakeImageLauncher::new(
+            ProviderNativeImageLaunchOutcome::remote_rest_access_point(
+                "http://127.0.0.1:49152",
+                "/workspace",
+            ),
+        ));
+        let local_vm = Arc::new(FakeImageLauncher::new(
+            ProviderNativeImageLaunchOutcome::remote_rest_access_point(
+                "http://127.0.0.1:49160",
+                "/workspace",
+            ),
+        ));
+        let router = RoutedProviderNativeImageLauncher::devcontainer_oci_and_local_vm_qemu(
+            devcontainer.clone(),
+            local_vm.clone(),
+        );
+
+        let outcome = router
+            .launch_image_starting_point(launch_request(
+                "session-local-vm",
+                RuntimeType::Local,
+                StartingPointArtifactKind::LocalVmImage,
+                "qemu-kvm",
+                "local.qcow2",
+            ))
+            .await
+            .expect("local VM image should route to the local VM launcher");
+        log.record(format!("local_vm_outcome={outcome:?}"));
+
+        assert_eq!(
+            outcome.handoff,
+            ProviderNativeImageLaunchHandoff::RemoteRestAccessPoint {
+                target_rest_url: "http://127.0.0.1:49160".to_string(),
+                target_workspace_identity: "/workspace".to_string(),
+            },
+            "{}",
+            log.context()
+        );
+        assert_eq!(local_vm.launch_request_count(), 1, "{}", log.context());
+        assert_eq!(devcontainer.launch_request_count(), 0, "{}", log.context());
+
+        let cloud_error = router
+            .launch_image_starting_point(launch_request(
+                "session-cloud-vm",
+                RuntimeType::Local,
+                StartingPointArtifactKind::CloudVmImage,
+                "aws-ec2",
+                "ami-1234567890abcdef0",
+            ))
+            .await
+            .expect_err("cloud VM image must not route to local VM or devcontainer launchers");
+        log.record(format!("cloud_error={cloud_error:#}"));
+        assert!(
+            cloud_error
+                .to_string()
+                .contains("no provider-native image launcher route registered"),
+            "{}",
+            log.context()
+        );
+        assert_eq!(
+            local_vm.launch_request_count(),
+            1,
+            "cloud artifact must not call local VM launcher. {}",
+            log.context()
+        );
+        assert_eq!(
+            devcontainer.launch_request_count(),
+            0,
+            "cloud artifact must not call devcontainer launcher. {}",
+            log.context()
+        );
     }
 
     #[tokio::test]

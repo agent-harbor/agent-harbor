@@ -43,6 +43,7 @@ pub mod group_attention;
 pub mod handlers;
 pub mod irc_inbound;
 pub mod linear_inbound;
+pub mod local_vm_image_launcher;
 pub mod manager_channel_handler;
 pub mod matrix_inbound;
 pub mod middleware;

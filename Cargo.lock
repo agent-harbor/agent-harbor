@@ -2672,6 +2672,7 @@ dependencies = [
  "ah-snapshot-service",
  "ah-starting-point",
  "ah-sudo-broker",
+ "ah-vm",
  "ah-voice",
  "ah-workspace-delta",
  "anyhow",

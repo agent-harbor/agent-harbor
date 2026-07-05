@@ -112,6 +112,7 @@ ah-scheduled-tasks-runtime = { workspace = true }
 ah-semantic-index = { path = "../ah-semantic-index", default-features = false }
 ah-snapshot-service = { workspace = true }
 ah-starting-point = { workspace = true }
+ah-vm = { workspace = true }
 ah-voice = { workspace = true, default-features = false }
 ah-workspace-delta = { workspace = true, features = ["remote"] }
 
