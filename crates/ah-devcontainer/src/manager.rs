@@ -144,6 +144,9 @@ pub struct DevcontainerManager {
     /// Workspace mount policy.
     workspace_mount_mode: WorkspaceMountMode,
 
+    /// Optional caller-provided runtime container name.
+    container_name: Option<String>,
+
     /// Port on the host where the REST access point is exposed.
     ///
     /// This port is always published even if not listed in `forwardPorts`.
@@ -156,6 +159,7 @@ impl std::fmt::Debug for DevcontainerManager {
             .field("container_id", &self.container_id)
             .field("workspace_path", &self.workspace_path)
             .field("workspace_mount_mode", &self.workspace_mount_mode)
+            .field("container_name", &self.container_name)
             .field("access_point_port", &self.access_point_port)
             .finish()
     }
@@ -190,6 +194,7 @@ impl DevcontainerManager {
             container_id: None,
             workspace_path,
             workspace_mount_mode: WorkspaceMountMode::ReadOnly,
+            container_name: None,
             access_point_port: DEFAULT_ACCESS_POINT_PORT,
         })
     }
@@ -217,6 +222,7 @@ impl DevcontainerManager {
             container_id: None,
             workspace_path,
             workspace_mount_mode: WorkspaceMountMode::ReadOnly,
+            container_name: None,
             access_point_port: DEFAULT_ACCESS_POINT_PORT,
         })
     }
@@ -252,6 +258,79 @@ impl DevcontainerManager {
     /// Returns an error on macOS and Windows hosts.
     pub fn with_in_place_workspace(self) -> Result<Self> {
         self.with_workspace_mount_mode(WorkspaceMountMode::InPlace)
+    }
+
+    /// Use a caller-provided Docker/Podman container name when starting.
+    ///
+    /// The default behavior remains a generated `ah-devcontainer-<uuid>` name.
+    /// Custom names are intentionally restricted to an ASCII subset accepted by
+    /// Docker and Podman: `[A-Za-z0-9_.-]`, with an alphanumeric first byte.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the name is empty, starts with punctuation, or
+    /// contains characters outside the supported set.
+    pub fn with_container_name(mut self, name: impl Into<String>) -> Result<Self> {
+        let name = name.into();
+        validate_container_name(&name)?;
+        self.container_name = Some(name);
+        Ok(self)
+    }
+
+    /// Returns the caller-provided runtime container name, if configured.
+    pub fn container_name(&self) -> Option<&str> {
+        self.container_name.as_deref()
+    }
+
+    /// Remove a Docker/Podman devcontainer by a validated runtime name.
+    ///
+    /// This is intended for crash-recovery paths where the original
+    /// [`DevcontainerManager`] handle was lost but the deterministic runtime
+    /// container name is known.
+    ///
+    /// Returns `Ok(true)` after a matching runtime container is found and
+    /// cleanup is attempted. Returns `Ok(false)` when Docker/Podman reports no
+    /// matching container by that name. The underlying Docker/Podman lifecycle
+    /// stop operation is idempotent for already-stopped containers.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the name is invalid, Docker/Podman cannot be
+    /// detected, or invoking the runtime lifecycle fails.
+    pub async fn cleanup_container_by_name(container_name: &str) -> Result<bool> {
+        validate_container_name(container_name)?;
+        let container_manager = DockerContainerManager::detect()
+            .context("failed to detect Docker/Podman for devcontainer cleanup")?;
+        let runtime_bin = runtime_binary_for(container_manager.runtime_kind());
+
+        let inspect_output = tokio::process::Command::new(runtime_bin)
+            .args(["container", "inspect", container_name])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .output()
+            .await
+            .with_context(|| {
+                format!(
+                    "failed to inspect devcontainer container {container_name} with {runtime_bin}"
+                )
+            })?;
+        if !inspect_output.status.success() {
+            debug!(
+                container = %container_name,
+                runtime = runtime_bin,
+                exit_code = inspect_output.status.code(),
+                "no matching devcontainer container found for cleanup"
+            );
+            return Ok(false);
+        }
+
+        container_manager
+            .stop(&ContainerId(container_name.to_string()))
+            .await
+            .with_context(|| {
+                format!("failed to clean up devcontainer container {container_name}")
+            })?;
+        Ok(true)
     }
 
     /// Returns the configured workspace mount mode.
@@ -649,8 +728,10 @@ impl DevcontainerManager {
         // Build the environment variables map.
         let environment: HashMap<String, String> = self.config.container_env.clone();
 
-        // Generate a unique container name.
-        let name = format!("ah-devcontainer-{}", uuid::Uuid::new_v4());
+        let name = self
+            .container_name
+            .clone()
+            .unwrap_or_else(|| format!("ah-devcontainer-{}", uuid::Uuid::new_v4()));
 
         let runtime = self.container_manager.runtime_kind();
 
@@ -932,6 +1013,24 @@ fn runtime_binary_for(kind: RuntimeKind) -> &'static str {
         RuntimeKind::Podman => "podman",
         RuntimeKind::Incus => "incus",
     }
+}
+
+fn validate_container_name(name: &str) -> Result<()> {
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        bail!("devcontainer container name must be non-empty");
+    };
+    if !first.is_ascii_alphanumeric() {
+        bail!(
+            "devcontainer container name {name:?} must start with an ASCII alphanumeric character and contain only [A-Za-z0-9_.-]"
+        );
+    }
+    if !chars.all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '.' | '-')) {
+        bail!(
+            "devcontainer container name {name:?} must contain only ASCII letters, digits, '_', '.', or '-'"
+        );
+    }
+    Ok(())
 }
 
 fn validate_workspace_mount_mode_for_current_platform(mode: WorkspaceMountMode) -> Result<()> {
@@ -1346,6 +1445,117 @@ mod tests {
         assert!(
             container_config.command[2].contains("sleep 2147483647"),
             "keepalive command should be long-lived and POSIX-shell compatible. \
+             log={} ({} bytes)",
+            log_path.display(),
+            log_size(&log_path)
+        );
+    }
+
+    #[test]
+    fn custom_container_name_is_used_in_container_config() {
+        let (log_path, mut log_file) =
+            create_test_log("custom_container_name_is_used_in_container_config");
+        let workspace = tempfile::tempdir().expect("workspace tempdir");
+        let expected_name = "ah-devcontainer-sp-0123_ABCD.ef";
+        writeln!(
+            log_file,
+            "checking custom container name {expected_name} for workspace {}",
+            workspace.path().display()
+        )
+        .ok();
+
+        let manager = DevcontainerManager::with_runtime(
+            minimal_config(),
+            workspace.path().to_path_buf(),
+            RuntimeKind::Docker,
+        )
+        .expect("manager should construct without probing Docker")
+        .with_container_name(expected_name)
+        .expect("custom name should validate");
+        let container_config =
+            manager.to_container_config().expect("container config should render");
+
+        assert_eq!(
+            manager.container_name(),
+            Some(expected_name),
+            "manager should retain the custom container name. log={} ({} bytes)",
+            log_path.display(),
+            log_size(&log_path)
+        );
+        assert_eq!(
+            container_config.name.as_deref(),
+            Some(expected_name),
+            "custom devcontainer name must reach the container runtime config. \
+             log={} ({} bytes)",
+            log_path.display(),
+            log_size(&log_path)
+        );
+    }
+
+    #[test]
+    fn invalid_custom_container_names_fail_closed() {
+        let (log_path, mut log_file) =
+            create_test_log("invalid_custom_container_names_fail_closed");
+        let workspace = tempfile::tempdir().expect("workspace tempdir");
+        let invalid_names = [
+            "",
+            "-starts-with-dash",
+            ".starts-with-dot",
+            "_underscore",
+            "has/slash",
+            "has space",
+            "ümlaut",
+        ];
+
+        for invalid_name in invalid_names {
+            writeln!(log_file, "checking invalid name {invalid_name:?}").ok();
+            let error = DevcontainerManager::with_runtime(
+                minimal_config(),
+                workspace.path().to_path_buf(),
+                RuntimeKind::Docker,
+            )
+            .expect("manager should construct without probing Docker")
+            .with_container_name(invalid_name)
+            .expect_err("invalid container names must be rejected before runtime launch");
+
+            assert!(
+                error.to_string().contains("devcontainer container name"),
+                "error should identify the invalid custom container name {invalid_name:?}: {error}. \
+                 log={} ({} bytes)",
+                log_path.display(),
+                log_size(&log_path)
+            );
+        }
+    }
+
+    #[test]
+    fn default_container_name_generation_remains_prefixed() {
+        let (log_path, mut log_file) =
+            create_test_log("default_container_name_generation_remains_prefixed");
+        let workspace = tempfile::tempdir().expect("workspace tempdir");
+        writeln!(
+            log_file,
+            "checking default generated name for workspace {}",
+            workspace.path().display()
+        )
+        .ok();
+
+        let manager = DevcontainerManager::with_runtime(
+            minimal_config(),
+            workspace.path().to_path_buf(),
+            RuntimeKind::Docker,
+        )
+        .expect("manager should construct without probing Docker");
+        let container_config =
+            manager.to_container_config().expect("container config should render");
+        let generated_name = container_config
+            .name
+            .as_deref()
+            .expect("default devcontainer config should include a generated name");
+
+        assert!(
+            generated_name.starts_with("ah-devcontainer-"),
+            "default generated names must keep the existing prefix; got {generated_name:?}. \
              log={} ({} bytes)",
             log_path.display(),
             log_size(&log_path)

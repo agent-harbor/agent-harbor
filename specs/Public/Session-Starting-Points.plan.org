@@ -3664,6 +3664,7 @@
        - Completed prerequisite: `ah-container-runtime::lifecycle::ContainerConfig` now carries an argv-preserving `command` override, Docker/Podman append it after the image reference, and managed devcontainer starts use a POSIX keepalive command so future concrete devcontainer provider-native launchers can keep the container alive while bootstrapping the REST access point.
        - Completed: default REST task-launch dependencies now wire a concrete devcontainer/OCI provider-native launcher for `RuntimeType::Devcontainer` + `StartingPointArtifactKind::OciImage`. It validates supported OCI provider refs, starts a managed devcontainer without a host `/workspace` bind mount, bootstraps the REST access point, retains the running manager, and returns the target REST URL plus `/workspace` image-workspace identity.
        - Completed: provider-native launchers now expose an idempotent cleanup hook. The devcontainer/OCI launcher removes retained launches by session id, dropping the retained manager handle, and `TaskExecutor` calls the hook from completed-handle cleanup, stop, cancel, and failed start paths after provider-native launch or remote dispatch errors. Unit tests cover retained-handle drop, unknown-id idempotency, terminal executor cleanup, remote dispatch failure cleanup, and the successful remote-dispatch non-cleanup guard with fakes.
+       - Completed prerequisite: devcontainer/OCI provider-native launches now use deterministic runtime container names derived from a stable hash of the session/launch id instead of raw session text. The cleanup hook first removes any retained in-process launch and, after a registry miss such as a process restart, attempts Docker/Podman cleanup by recomputing the deterministic container name. This makes crash/restart cleanup discoverable enough for a future reconciler, but does not yet provide durable restart reconciliation by itself.
        - Missing: QEMU/local-VM and cloud provider-native launchers remain outstanding; live cross-environment dirty E2E against a real devcontainer/OCI image was not run in this slice.
      - [-] Support specific image-backed starting-point IDs
        - Partial: specific image-backed IDs resolve to the selected artifact and expose its artifact id; default runtime launch still fails closed when no provider-native launcher is configured.
@@ -3730,12 +3731,19 @@
        status: passed
        verification: `just test-rust-package ah-devcontainer workspace_mount` passed 4 matching tests, 0 failed, 0 ignored; nextest reported 67 skipped by filter.
 
+     - test_name: container_name
+       description: DevcontainerManager accepts a validated caller-provided Docker/Podman container name, rejects empty/unsafe names, and preserves the existing generated `ah-devcontainer-<uuid>` default.
+       test_type: unit
+       mocks: none
+       status: passed
+       verification: `just test-rust-package ah-devcontainer container_name` passed 3 matching tests, 0 failed, 0 ignored; nextest reported 71 skipped by filter.
+
      - test_name: devcontainer_image_launcher
-       description: REST devcontainer/OCI provider-native launcher accepts only devcontainer OCI image requests, validates non-empty supported OCI provider refs, constructs an image-workspace devcontainer launch, returns remote REST `/workspace` handoff metadata, retains successful managers, and does not retain runtime/bootstrap failed launches.
+       description: REST devcontainer/OCI provider-native launcher accepts only devcontainer OCI image requests, validates non-empty supported OCI provider refs, constructs an image-workspace devcontainer launch with deterministic non-raw container names, returns remote REST `/workspace` handoff metadata, retains successful managers, and falls back to deterministic provider cleanup after registry misses while surfacing runtime cleanup errors.
        test_type: unit
        mocks: fake devcontainer launch runtime; no Docker daemon required
        status: passed
-       verification: `just test-rust-package ah-rest-server devcontainer_image_launcher` passed 7 matching tests, 0 failed, 0 ignored; nextest reported 1163 skipped by filter.
+       verification: `just test-rust-package ah-rest-server devcontainer_image_launcher` passed 11 matching tests, 0 failed, 0 ignored; nextest reported 1169 skipped by filter.
 
      - test_name: default_task_executor_wires_provider_native_image_launcher
        description: Default REST task executor dependencies wire the concrete devcontainer/OCI provider-native image launcher while preserving the source-only delta applier and leaving unsupported launch-time Layer-4 builders unwired.
@@ -4049,8 +4057,11 @@
        verification: `just test-rust-package ah-cli workspace_prepare_in_place_guard_allows_explicit_auto_only` passed 1 test, 0 ignored.
 
      Evidence run on 2026-07-05:
+      - `just test-rust-package ah-devcontainer container_name`
+        passed 3 tests, 0 failed, 0 ignored; nextest reported 71 skipped
+        by filter.
       - `just test-rust-package ah-rest-server devcontainer_image_launcher`
-        passed 8 tests, 0 failed, 0 ignored; nextest reported 1164 skipped
+        passed 11 tests, 0 failed, 0 ignored; nextest reported 1169 skipped
         by filter.
       - `just test-rust-package ah-rest-server --lib
         stop_task_aborts_running_handle_and_marks_session_stopped
@@ -4159,7 +4170,7 @@
     - Wire concrete Docker/QEMU/cloud Layer-4 builders into daemon production branch-maintenance and launch dependencies; default services still use `UnsupportedLayer4ArtifactBuilder`, and launch-time build-on-miss remains unconfigured by default until then.
     - Wire QEMU/local-VM and cloud provider-native image launchers into REST/default production dependencies; this slice wires only devcontainer/OCI.
     - Add live Docker/Podman E2E coverage for the devcontainer/OCI launcher; unit tests cover validation, launch construction, no-host-mount semantics, retention, and executor cleanup hooks without requiring a daemon.
-    - Add durable restart/reconciler cleanup for successful remote-dispatch retained target launches. In-process monitoring now keeps the retained devcontainer/OCI launch alive after successful remote REST handoff and cleans it up once all returned remote session IDs become terminal, but crash-safe cleanup across process restart remains outstanding.
+    - Add durable restart/reconciler cleanup for successful remote-dispatch retained target launches. In-process monitoring now keeps the retained devcontainer/OCI launch alive after successful remote REST handoff and cleans it up once all returned remote session IDs become terminal. Deterministic devcontainer/OCI container names and registry-miss cleanup provide the provider-native removal primitive for a restarted process, but crash-safe launch discovery, daemon-start reconciliation, and resuming/recreating the remote monitor across process restart remain outstanding.
     - Wire QEMU/local-VM and cloud provider-native launchers to return real target REST access-point metadata and compatible workspace identities for remote handoffs; the REST executor dispatcher seam is wired, and the devcontainer/OCI launcher now returns concrete REST handoff metadata.
     - Wire legacy `ah agent start` through the same resolver or retire the divergent resolver so `auto`, specific image-backed IDs, and artifact metadata behave consistently.
     - Wire QEMU/local-VM and cloud provider-native launchers to expose target REST access metadata for `/api/v1/delta/apply`; the REST source-only delta client/applier path is implemented, and devcontainer/OCI now has a concrete target URL path.
@@ -4187,6 +4198,11 @@
          paths still need to instantiate and use that store when broader live
          provider image creation flows are added.
      - [ ] Reconcile in-flight image builds after daemon/server restart
+       - Partial prerequisite: devcontainer/OCI image launches now have
+         deterministic provider-native container names plus registry-miss
+         cleanup by recomputed session/launch id, so a restarted process has a
+         concrete name to remove. Full daemon-start launch reconciliation and
+         resuming/recreating the remote session monitor remain outstanding.
        - Partial: GC now has a provider-neutral image reconciler hook and the
          cloud adapter retains unfinished-intent reconciliation. Daemon startup
          now runs local image reconciliation against the production starting
@@ -4606,9 +4622,11 @@
        - Partial: the Docker-backed package test exercises real Docker Layer-3
          and Layer-4 image builds, artifact recording, and exact no-work cache
          reuse. Deterministic unit coverage now proves devcontainer/OCI
-         retained-launch cleanup hooks and executor terminal cleanup calls with
-         fakes. It does not yet launch a real task from the image or assert live
-         provider cleanup after delegated remote task completion.
+         retained-launch cleanup hooks, deterministic runtime container naming,
+         registry-miss fallback cleanup, and executor terminal cleanup calls
+         with fakes. It does not yet launch a real task from the image or assert
+         live provider cleanup after delegated remote task completion or daemon
+         restart reconciliation.
      - [-] E2E test: local QEMU Layer-3 and Layer-4 image build, launch, and cleanup
        - Partial: the package test exercises the QEMU-style CLI path through the
          deterministic mock orchestrator and verifies artifact recording/cache

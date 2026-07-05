@@ -21,6 +21,8 @@ use crate::starting_point_image_launcher::{
 };
 
 const IMAGE_WORKSPACE_IDENTITY: &str = "/workspace";
+const IMAGE_LAUNCH_CONTAINER_NAME_PREFIX: &str = "ah-devcontainer-sp-";
+const IMAGE_LAUNCH_CONTAINER_HASH_HEX_LEN: usize = 32;
 
 /// Registry retaining running devcontainer image launches for the server lifetime.
 #[derive(Default)]
@@ -70,6 +72,7 @@ impl DevcontainerImageLaunchRegistry {
 pub struct DevcontainerImageLaunchInfo {
     pub launch_id: String,
     pub session_id: Option<String>,
+    pub container_name: String,
     pub image_reference: String,
     pub target_rest_url: String,
     pub target_workspace_identity: String,
@@ -136,14 +139,16 @@ impl ProviderNativeImageLauncher for DevcontainerOciImageLauncher {
             .session_id
             .as_deref()
             .filter(|session_id| !session_id.trim().is_empty())
-            .map(str::to_string)
+            .map(|session_id| session_id.trim().to_string())
             .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+        let container_name = deterministic_container_name_for_launch_id(&launch_id);
 
         let launch_spec = DevcontainerOciLaunchSpec {
             config: devcontainer_config_for_image(&image_reference),
             source_workspace_path: request.source_workspace_path.clone(),
             workspace_mount_mode: WorkspaceMountMode::ImageWorkspace,
             bootstrap_config: BootstrapConfig::default(),
+            container_name: container_name.clone(),
         };
 
         let launched = self.runtime.launch(launch_spec).await.with_context(|| {
@@ -160,6 +165,7 @@ impl ProviderNativeImageLauncher for DevcontainerOciImageLauncher {
             info: DevcontainerImageLaunchInfo {
                 launch_id: launch_id.clone(),
                 session_id: request.session_id.clone(),
+                container_name,
                 image_reference,
                 target_rest_url: target_rest_url.clone(),
                 target_workspace_identity: target_workspace_identity.clone(),
@@ -179,7 +185,17 @@ impl ProviderNativeImageLauncher for DevcontainerOciImageLauncher {
         if launch_id.is_empty() {
             return Ok(false);
         }
-        Ok(self.registry.remove_launch(launch_id).await)
+        if self.registry.remove_launch(launch_id).await {
+            return Ok(true);
+        }
+
+        let container_name = deterministic_container_name_for_launch_id(launch_id);
+        self.runtime.cleanup_container_name(&container_name).await.with_context(|| {
+            format!(
+                "failed to clean up devcontainer OCI starting-point launch container \
+                 `{container_name}` for session `{launch_id}`"
+            )
+        })
     }
 }
 
@@ -189,6 +205,7 @@ struct DevcontainerOciLaunchSpec {
     source_workspace_path: PathBuf,
     workspace_mount_mode: WorkspaceMountMode,
     bootstrap_config: BootstrapConfig,
+    container_name: String,
 }
 
 struct DevcontainerOciRuntimeLaunch {
@@ -201,6 +218,8 @@ struct DevcontainerOciRuntimeLaunch {
 trait DevcontainerOciLaunchRuntime: Send + Sync {
     async fn launch(&self, spec: DevcontainerOciLaunchSpec)
     -> Result<DevcontainerOciRuntimeLaunch>;
+
+    async fn cleanup_container_name(&self, container_name: &str) -> Result<bool>;
 }
 
 struct RealDevcontainerOciLaunchRuntime;
@@ -213,6 +232,8 @@ impl DevcontainerOciLaunchRuntime for RealDevcontainerOciLaunchRuntime {
     ) -> Result<DevcontainerOciRuntimeLaunch> {
         let mut manager = DevcontainerManager::new(spec.config, spec.source_workspace_path)
             .context("failed to create devcontainer manager")?
+            .with_container_name(spec.container_name.clone())
+            .context("failed to configure devcontainer container name")?
             .with_workspace_mount_mode(spec.workspace_mount_mode)
             .context("failed to configure image-workspace devcontainer mount mode")?;
 
@@ -226,6 +247,10 @@ impl DevcontainerOciLaunchRuntime for RealDevcontainerOciLaunchRuntime {
             bootstrap_success: bootstrap.success,
             retained_handle: Box::new(manager),
         })
+    }
+
+    async fn cleanup_container_name(&self, container_name: &str) -> Result<bool> {
+        DevcontainerManager::cleanup_container_by_name(container_name).await
     }
 }
 
@@ -283,6 +308,14 @@ fn devcontainer_config_for_image(image_reference: &str) -> DevcontainerConfig {
     }
 }
 
+fn deterministic_container_name_for_launch_id(launch_id: &str) -> String {
+    let digest = blake3::hash(launch_id.as_bytes()).to_hex().to_string();
+    format!(
+        "{IMAGE_LAUNCH_CONTAINER_NAME_PREFIX}{}",
+        &digest[..IMAGE_LAUNCH_CONTAINER_HASH_HEX_LEN]
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -291,6 +324,7 @@ mod tests {
     use ah_domain_types::starting_point::ProviderNativeArtifactRef;
     use ah_local_db::TenantContext;
     use std::collections::BTreeMap;
+    use std::collections::HashSet;
     use std::io::Write as _;
     use std::path::Path;
     use std::sync::Mutex as StdMutex;
@@ -337,6 +371,9 @@ mod tests {
     #[derive(Default)]
     struct FakeDevcontainerOciLaunchRuntime {
         calls: StdMutex<Vec<DevcontainerOciLaunchSpec>>,
+        cleanup_calls: StdMutex<Vec<String>>,
+        cleanup_existing_names: StdMutex<HashSet<String>>,
+        cleanup_fail_message: StdMutex<Option<String>>,
         fail_message: StdMutex<Option<String>>,
         bootstrap_success: StdMutex<bool>,
         retained_handle_drops: Arc<AtomicUsize>,
@@ -356,8 +393,24 @@ mod tests {
             self.calls.lock().expect("calls mutex").clone()
         }
 
+        fn cleanup_calls(&self) -> Vec<String> {
+            self.cleanup_calls.lock().expect("cleanup calls mutex").clone()
+        }
+
+        fn mark_container_exists_for_cleanup(&self, container_name: &str) {
+            self.cleanup_existing_names
+                .lock()
+                .expect("cleanup names mutex")
+                .insert(container_name.to_string());
+        }
+
         fn fail_with(&self, message: &str) {
             *self.fail_message.lock().expect("fail mutex") = Some(message.to_string());
+        }
+
+        fn fail_cleanup_with(&self, message: &str) {
+            *self.cleanup_fail_message.lock().expect("cleanup fail mutex") =
+                Some(message.to_string());
         }
 
         fn set_bootstrap_success(&self, success: bool) {
@@ -388,6 +441,25 @@ mod tests {
                     drops: Arc::clone(&self.retained_handle_drops),
                 }),
             })
+        }
+
+        async fn cleanup_container_name(&self, container_name: &str) -> Result<bool> {
+            self.cleanup_calls
+                .lock()
+                .expect("cleanup calls mutex")
+                .push(container_name.to_string());
+
+            if let Some(message) =
+                self.cleanup_fail_message.lock().expect("cleanup fail mutex").clone()
+            {
+                bail!("{message}");
+            }
+
+            Ok(self
+                .cleanup_existing_names
+                .lock()
+                .expect("cleanup names mutex")
+                .remove(container_name))
         }
     }
 
@@ -496,6 +568,23 @@ mod tests {
             "{}",
             log.context()
         );
+        assert_eq!(
+            calls[0].container_name,
+            deterministic_container_name_for_launch_id("session-devcontainer-oci"),
+            "{}",
+            log.context()
+        );
+        assert!(
+            calls[0].container_name.starts_with(IMAGE_LAUNCH_CONTAINER_NAME_PREFIX),
+            "{}",
+            log.context()
+        );
+        assert!(
+            !calls[0].container_name.contains("session-devcontainer-oci"),
+            "container name must not expose raw session text. name={}; {}",
+            calls[0].container_name,
+            log.context()
+        );
 
         let infos = launcher.retained_launch_registry().launch_infos().await;
         assert_eq!(infos.len(), 1, "{}", log.context());
@@ -508,6 +597,12 @@ mod tests {
         assert_eq!(
             infos[0].session_id.as_deref(),
             Some("session-devcontainer-oci"),
+            "{}",
+            log.context()
+        );
+        assert_eq!(
+            infos[0].container_name,
+            deterministic_container_name_for_launch_id("session-devcontainer-oci"),
             "{}",
             log.context()
         );
@@ -527,6 +622,74 @@ mod tests {
             infos[0].target_workspace_identity,
             IMAGE_WORKSPACE_IDENTITY,
             "{}",
+            log.context()
+        );
+    }
+
+    #[tokio::test]
+    async fn launch_spec_carries_stable_deterministic_container_name() {
+        let mut log = TestLog::create("launch_spec_carries_stable_deterministic_container_name");
+        let runtime = Arc::new(FakeDevcontainerOciLaunchRuntime::new(49154));
+        let registry = Arc::new(DevcontainerImageLaunchRegistry::new());
+        let launcher =
+            DevcontainerOciImageLauncher::with_runtime_for_testing(runtime.clone(), registry);
+        let mut request = launch_request(
+            RuntimeType::Devcontainer,
+            StartingPointArtifactKind::OciImage,
+            "oci",
+            "registry.example.test/app:stable",
+        );
+        let unsafe_launch_id = "session with spaces/and/slashes";
+        request.session_id = Some(unsafe_launch_id.to_string());
+        log.record(format!("launch_id={unsafe_launch_id:?}"));
+
+        launcher
+            .launch_image_starting_point(request.clone())
+            .await
+            .expect("first launch should succeed");
+        launcher
+            .launch_image_starting_point(request)
+            .await
+            .expect("second launch should succeed");
+        let mut different_request = launch_request(
+            RuntimeType::Devcontainer,
+            StartingPointArtifactKind::OciImage,
+            "oci",
+            "registry.example.test/app:stable",
+        );
+        different_request.session_id = Some("different-launch-id".to_string());
+        launcher
+            .launch_image_starting_point(different_request)
+            .await
+            .expect("different launch id should succeed");
+
+        let calls = runtime.calls();
+        assert_eq!(calls.len(), 3, "{}", log.context());
+        let expected_name = deterministic_container_name_for_launch_id(unsafe_launch_id);
+        assert_eq!(calls[0].container_name, expected_name, "{}", log.context());
+        assert_eq!(
+            calls[1].container_name,
+            calls[0].container_name,
+            "same launch id must produce a stable container name. {}",
+            log.context()
+        );
+        assert_ne!(
+            calls[2].container_name,
+            calls[0].container_name,
+            "different launch ids must produce different container names. {}",
+            log.context()
+        );
+        assert!(
+            calls[0].container_name.starts_with(IMAGE_LAUNCH_CONTAINER_NAME_PREFIX),
+            "{}",
+            log.context()
+        );
+        assert!(
+            !calls[0].container_name.contains(' ')
+                && !calls[0].container_name.contains('/')
+                && !calls[0].container_name.contains("session"),
+            "deterministic runtime name must not expose unsafe raw launch text. name={}; {}",
+            calls[0].container_name,
             log.context()
         );
     }
@@ -567,6 +730,11 @@ mod tests {
 
         assert!(removed, "{}", log.context());
         assert!(
+            runtime.cleanup_calls().is_empty(),
+            "retained registry cleanup should not call provider fallback. {}",
+            log.context()
+        );
+        assert!(
             !launcher
                 .retained_launch_registry()
                 .contains_launch("session-devcontainer-oci")
@@ -584,16 +752,110 @@ mod tests {
             .cleanup_image_launch("unknown-session")
             .await
             .expect("unknown cleanup should be idempotent");
+        let removed_empty = launcher
+            .cleanup_image_launch(" ")
+            .await
+            .expect("empty cleanup should be idempotent");
         log.record(format!(
-            "removed_again={removed_again} removed_unknown={removed_unknown}"
+            "removed_again={removed_again} removed_unknown={removed_unknown} removed_empty={removed_empty}"
         ));
 
         assert!(!removed_again, "{}", log.context());
         assert!(!removed_unknown, "{}", log.context());
+        assert!(!removed_empty, "{}", log.context());
+        assert_eq!(
+            runtime.cleanup_calls(),
+            vec![
+                deterministic_container_name_for_launch_id("session-devcontainer-oci"),
+                deterministic_container_name_for_launch_id("unknown-session"),
+            ],
+            "{}",
+            log.context()
+        );
         assert_eq!(runtime.retained_handle_drop_count(), 1, "{}", log.context());
         assert_eq!(
             launcher.retained_launch_count().await,
             0,
+            "{}",
+            log.context()
+        );
+    }
+
+    #[tokio::test]
+    async fn cleanup_after_registry_miss_uses_deterministic_container_name_idempotently() {
+        let mut log =
+            TestLog::create("cleanup_after_registry_miss_uses_deterministic_container_name");
+        let runtime = Arc::new(FakeDevcontainerOciLaunchRuntime::new(49155));
+        let launcher = DevcontainerOciImageLauncher::with_runtime_for_testing(
+            runtime.clone(),
+            Arc::new(DevcontainerImageLaunchRegistry::new()),
+        );
+        let launch_id = "session-devcontainer-oci";
+        let expected_container_name = deterministic_container_name_for_launch_id(launch_id);
+        runtime.mark_container_exists_for_cleanup(&expected_container_name);
+        log.record(format!(
+            "launch_id={launch_id} expected_container_name={expected_container_name}"
+        ));
+
+        let removed_empty = launcher
+            .cleanup_image_launch("")
+            .await
+            .expect("empty cleanup should succeed without fallback");
+        let removed = launcher
+            .cleanup_image_launch(launch_id)
+            .await
+            .expect("fallback cleanup should succeed");
+        let removed_again = launcher
+            .cleanup_image_launch(launch_id)
+            .await
+            .expect("repeated fallback cleanup should remain idempotent");
+
+        assert!(!removed_empty, "{}", log.context());
+        assert!(removed, "{}", log.context());
+        assert!(!removed_again, "{}", log.context());
+        assert_eq!(
+            runtime.cleanup_calls(),
+            vec![
+                expected_container_name.clone(),
+                expected_container_name.clone(),
+            ],
+            "{}",
+            log.context()
+        );
+    }
+
+    #[tokio::test]
+    async fn cleanup_after_registry_miss_surfaces_runtime_errors() {
+        let mut log = TestLog::create("cleanup_after_registry_miss_surfaces_runtime_errors");
+        let runtime = Arc::new(FakeDevcontainerOciLaunchRuntime::new(49156));
+        runtime.fail_cleanup_with("Docker/Podman probe failed");
+        let launcher = DevcontainerOciImageLauncher::with_runtime_for_testing(
+            runtime.clone(),
+            Arc::new(DevcontainerImageLaunchRegistry::new()),
+        );
+        let launch_id = "session-devcontainer-oci";
+        let expected_container_name = deterministic_container_name_for_launch_id(launch_id);
+
+        let error = launcher
+            .cleanup_image_launch(launch_id)
+            .await
+            .expect_err("fallback runtime cleanup errors must propagate");
+        log.record(format!("error={error:#}"));
+
+        assert!(
+            format!("{error:#}")
+                .contains("failed to clean up devcontainer OCI starting-point launch container"),
+            "{}",
+            log.context()
+        );
+        assert!(
+            format!("{error:#}").contains("Docker/Podman probe failed"),
+            "{}",
+            log.context()
+        );
+        assert_eq!(
+            runtime.cleanup_calls(),
+            vec![expected_container_name],
             "{}",
             log.context()
         );
