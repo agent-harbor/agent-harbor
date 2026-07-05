@@ -1412,7 +1412,7 @@ STATUS: Preserve unrelated user or generated working-tree changes.
    - Remaining failures: expected unresolved is 11 failed JUnit entries before a fresh `just test-rust`, plus the existing 2 leaky tests to audit after failed entries are drained.
 
 1.102 completed - Codex credential registry closure verification:
-   - Commit SHA(s): `TBD`.
+   - Commit SHA(s): `98f31d289`.
    - Closed: Section 5 item 1. Focused reruns confirm the credential-registry corruption layer fixed by `0b622ebc7` no longer reproduces in the original native-TUI or Codex snapshot launch paths. The remaining Codex interactive TUI failure is the already-split recorder/boundary issue, now Section 5 item 1 after reprioritization.
    - Changed files: `.ah/backlog.md`.
    - Before/after counts: expected unresolved remains 11 failed JUnit entries before a fresh `just test-rust`; Section 5 open items drop from 8 to 7. No fresh full baseline was run.
