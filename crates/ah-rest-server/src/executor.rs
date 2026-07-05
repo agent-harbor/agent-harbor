@@ -2060,8 +2060,14 @@ impl TaskExecutor {
         Ok(())
     }
 
-    /// Start a specific task by transitioning it through the state machine.
-    async fn start_task(&self, session_id: &str) -> Result<()> {
+    /// Start a specific queued task by transitioning it through the executor state machine.
+    ///
+    /// This is the same lifecycle entry point used by the background executor loop
+    /// after it selects queued sessions. Embedding callers can use it to exercise
+    /// a single pre-created session without starting the infinite polling loop;
+    /// they remain responsible for session creation, concurrency limits, and
+    /// deciding how to handle returned startup failures.
+    pub async fn start_task(&self, session_id: &str) -> Result<()> {
         let result = self.start_task_inner(session_id).await;
         if result.is_err() {
             self.cleanup_provider_native_image_launch(session_id).await.with_context(|| {

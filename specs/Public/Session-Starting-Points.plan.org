@@ -4759,10 +4759,16 @@
          with fakes. A bounded live launcher smoke builds a tiny local OCI
          image, launches it through the real devcontainer/OCI provider-native
          launcher, verifies REST bootstrap metadata and host health reachability,
-         and cleans up the retained container. It does not yet launch a real
-         task from the image, validate the WebUI/TUI, or assert live provider
-         cleanup after delegated remote task completion or daemon restart
-         reconciliation.
+         and cleans up the retained container. A second live executor smoke now
+         records a real in-memory Layer-4 devcontainer OCI artifact, launches a
+         task through `TaskExecutor::start_task`, delegates it to the launched
+         target REST access point through a fake dispatcher, proves the runtime
+         container remains retained while the remote session is running, and
+         observes monitor-driven cleanup plus the cleanup-completed delegation
+         event after the fake remote session becomes terminal. This still uses a
+         tiny in-image `ah` shim and fake target task dispatcher, so real AH
+         target task execution, WebUI/TUI inspection, and daemon restart/fault
+         reconciliation remain outstanding.
      - [-] E2E test: local QEMU Layer-3 and Layer-4 image build, launch, and cleanup
        - Partial: the package test exercises the QEMU-style CLI path through the
          deterministic mock orchestrator and verifies artifact recording/cache
@@ -4803,6 +4809,13 @@
        test_type: package-scoped live integration smoke (Docker/Podman runtime)
        mocks: tiny in-image `ah`/`wget`/`nohup` shims only; real Docker/Podman build, launch, port publication, bootstrap, REST health, retention, and cleanup
        command: timeout 300s just test-rust-package ah-rest-server devcontainer_oci_image_launcher_live_smoke_launches_rest_and_cleans_container
+       status: passed
+
+     - test_name: devcontainer_oci_image_task_launch_live_cleans_retained_container_after_remote_terminal
+       description: Live executor smoke records a Layer-4 devcontainer OCI artifact, starts a source task through `TaskExecutor::start_task`, launches the real retained devcontainer/OCI target, dispatches to its real target REST URL and `/workspace` identity through a fake remote REST dispatcher, verifies host health and retention while the remote session is running, then marks the fake remote session terminal and waits for monitor-driven cleanup, runtime container removal, registry removal, and the cleanup-completed delegation event
+       test_type: package-scoped live integration smoke (Docker/Podman runtime)
+       mocks: tiny in-image `ah`/`wget`/`nohup` shims and fake remote REST task dispatcher/status reads; real Docker/Podman build, launch, port publication, bootstrap, REST health, retention, and cleanup
+       command: timeout 420s just test-rust-package ah-rest-server devcontainer_oci_image_task_launch_live_cleans_retained_container_after_remote_terminal
        status: passed
 
      - test_name: e2e_image_backed_starting_points_qemu
@@ -4914,8 +4927,12 @@
        behavior without requiring live Docker/QEMU/cloud resources.
 
 *** Outstanding Tasks
-     - Add live task-launch validation from image-backed devcontainer and VM
-       artifacts, including provider cleanup after task completion.
+     - Add live real-AH target task execution validation from image-backed
+       devcontainer artifacts. Current live devcontainer coverage proves
+       executor handoff and cleanup with a shim target plus fake dispatcher, not
+       execution of a real target task.
+     - Add live task-launch validation from image-backed VM artifacts, including
+       provider cleanup after task completion.
      - Add live Linux QEMU/KVM coverage for Layer-3/Layer-4 image build, launch,
        reuse, and cleanup rather than only the deterministic mock-orchestrator
        QEMU-style path.
