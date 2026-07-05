@@ -31,6 +31,18 @@ export const mockSession: Session = {
   status: 'running',
   prompt: 'Implement OAuth2 authentication with refresh token rotation',
   createdAt: '2026-01-26T10:22:00Z',
+  baseSnapshot: {
+    kind: 'starting-point-image',
+    id: 'sp-oauth2-layer4-clean',
+    contentId: 'sha256:oauth2-layer4-selected',
+  } as unknown as NonNullable<Session['baseSnapshot']>,
+  startingPointSelection: {
+    kind: 'image-backed',
+    startingPointId: 'sp-oauth2-layer4-clean',
+    selectedArtifactIdentity: 'sha256:oauth2-layer4-selected',
+    fallbackReason: 'clean request reused the nearest compatible Layer-4 artifact',
+  } as NonNullable<Session['startingPointSelection']>,
+  startingPointFallbackReason: 'clean request reused the nearest compatible Layer-4 artifact',
   vcs: {
     repo_url: 'https://github.com/agent-harbor/core.git',
     branch: 'feature/oauth2',

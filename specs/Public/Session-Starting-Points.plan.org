@@ -4817,7 +4817,16 @@
          `startingPointSelection`, `starting-point-image` base snapshot
          metadata, and `startingPointFallbackReason` for standalone
          parent/child session DAGs.
-         Full live WebUI/TUI and GC-status inspection are still outstanding.
+       - Partial: shared Task Details now derives compact selected
+         starting-point summary metadata from `baseSnapshot`,
+         `startingPointSelection`, and `startingPointFallbackReason`; the live
+         route renders the shared badge from the focused `task()` session, and
+         the canonical Storybook Task Details page uses the same component/VM
+         with image-backed fixture metadata. Automated WebUI VM, component, and
+         live-route source-contract tests cover image-backed, fallback-only,
+         and no-metadata cases.
+         Full live browser inspection, TUI inspection, GC-status visibility, and
+         richer build-progress visibility are still outstanding.
 
 *** Verification
      - test_name: e2e_image_backed_starting_points_devcontainer
@@ -4925,6 +4934,27 @@
        command: timeout 300s yarn test:run src/viewmodel/__tests__/task-details-session-resolution-vm.test.ts
        status: passed
 
+     - test_name: task-details-starting-point-summary-vm.test.ts
+       description: Shared Task Details starting-point summary VM derives image-backed selected artifact metadata, fallback-only metadata, and no-metadata states
+       test_type: WebUI unit/ViewModel
+       mocks: REST-shaped session metadata fixtures
+       command: yarn workspace ah-webui-ssr-sidecar run test:run src/viewmodel/__tests__/task-details-starting-point-summary-vm.test.ts
+       status: passed
+
+     - test_name: StartingPointSummary.test.tsx
+       description: Shared Task Details starting-point badge renders selected starting-point IDs, selected artifact identities, fallback reasons, and stays absent without metadata
+       test_type: WebUI component
+       mocks: Solid testing-library DOM render
+       command: yarn workspace ah-webui-ssr-sidecar run test:run src/components/task-details/__tests__/StartingPointSummary.test.tsx
+       status: passed
+
+     - test_name: task-details-live-wiring.test.ts
+       description: Live Task Details route imports the shared starting-point summary component/VM and derives the badge from the focused `task()` session metadata
+       test_type: WebUI source-contract
+       mocks: static route source inspection
+       command: yarn workspace ah-webui-ssr-sidecar run test:run 'src/routes/(app)/__tests__/task-details-live-wiring.test.ts'
+       status: passed
+
      - test_name: rest-client types.test.ts
        description: TypeScript REST client Session and TaskSessionInfo contract types expose starting-point fallback reasons
        test_type: REST client unit/type-contract
@@ -4963,8 +4993,11 @@
      - REST and WebUI coverage verifies selected artifact/status metadata
        surfaces. Task Details standalone-session DAG conversion now preserves
        both image-backed snapshot metadata and starting-point fallback reasons
-       for parent and child sessions, but the complete live WebUI/TUI inspection
-       flow during a running session remains outstanding.
+       for parent and child sessions, and the shared/live/Storybook Task Details
+       surfaces now render compact selected starting-point summaries from those
+       fields. The complete live browser WebUI/TUI inspection flow during a
+       running session, GC-status visibility, and richer build-progress
+       visibility remain outstanding.
      - Crash/fault coverage now includes deterministic image-GC route
        regressions for interrupted local and cloud image builds. These use
        fake provider surfaces plus SQLite stores, so they verify reconciliation

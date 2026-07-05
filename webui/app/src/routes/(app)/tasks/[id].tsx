@@ -75,6 +75,7 @@ import {
   type HealthChipNavIntent,
   type PreventedHaltSourceEvent,
 } from '../../../viewmodel/task-health-chips-vm';
+import { StartingPointSummary } from '../../../components/task-details/StartingPointSummary';
 import {
   TaskDetailsShell,
   TaskDetailsSidebarToggleButton,
@@ -117,6 +118,7 @@ import {
   buildStandaloneSessionDagFromSessionList,
   resolveSelectedLeafSessionId,
 } from '../../../viewmodel/task-details-session-resolution-vm';
+import { buildTaskDetailsStartingPointSummary } from '../../../viewmodel/task-details-starting-point-summary-vm';
 import {
   isTaskDetailsRouteResolving,
   resolveTaskScopedRouteId,
@@ -741,6 +743,7 @@ export default function TaskDetailsPage() {
   const workspaceName = createMemo(() =>
     getRepoName(task()?.vcs?.repo_url, task()?.workspace?.mountPath),
   );
+  const startingPointSummary = createMemo(() => buildTaskDetailsStartingPointSummary(task()));
 
   // Fetch semantic index status when workspace path is available
   createEffect(() => {
@@ -1540,6 +1543,8 @@ export default function TaskDetailsPage() {
                 {pendingFeedbackCount() > 1 ? 's' : ''}
               </span>
             </Show>
+
+            <StartingPointSummary summary={startingPointSummary()} />
 
             <Show when={sessionOptions().length > 1}>
               <select

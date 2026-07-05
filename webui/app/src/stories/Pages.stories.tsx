@@ -40,9 +40,11 @@ import {
   TaskDetailsShell,
   TaskDetailsSidebarToggleButton,
 } from '../components/task-details/TaskDetailsShell';
+import { StartingPointSummary } from '../components/task-details/StartingPointSummary';
 import type { ActiveAgent } from '../components/task-details/agent-roles';
 import { TaskListItem } from '../components/task-details/TaskListItem';
 import { TaskDetailsLayoutVM } from '../viewmodel/task-details-layout-vm';
+import { buildTaskDetailsStartingPointSummary } from '../viewmodel/task-details-starting-point-summary-vm';
 
 // Admin/portal components
 import { TenantList } from '../components/admin/TenantList';
@@ -88,6 +90,7 @@ import type { MilestoneProgressResponse } from '../lib/api';
 
 // Fixture data — mock API responses using REST client types
 import {
+  mockSession,
   mockEvents,
   mockActiveEvent,
   mockModifiedFiles,
@@ -1513,7 +1516,15 @@ export const TaskDetailsPage: Story = {
             onClick={() => setTaskListVisible(v => !v)}
           />
         }
-        headerCenter={<TaskDetailsBreadcrumbs onProgressClick={() => setShowProgress(true)} />}
+        headerCenter={
+          <>
+            <TaskDetailsBreadcrumbs onProgressClick={() => setShowProgress(true)} />
+            <StartingPointSummary
+              summary={buildTaskDetailsStartingPointSummary(mockSession)}
+              class="flex-shrink"
+            />
+          </>
+        }
         headerRight={
           <TaskDetailsSidebarToggleButton
             side="right"

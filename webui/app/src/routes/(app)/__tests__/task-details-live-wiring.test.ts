@@ -38,17 +38,33 @@ describe('Task details live wiring', () => {
         `imports_useModifiedFiles=${source.includes('import { useModifiedFiles }')}`,
         `imports_useSessionDetails=${source.includes('import { useSessionDetails }')}`,
         `imports_standalone_dag=${source.includes('buildStandaloneSessionDagFromSessionList')}`,
+        `imports_starting_point_summary=${source.includes('../../../components/task-details/StartingPointSummary')}`,
+        `imports_starting_point_vm=${source.includes('../../../viewmodel/task-details-starting-point-summary-vm')}`,
         `declares_taskSessionGraph=${source.includes('const taskSessionGraph = createMemo')}`,
         `declares_modifiedFilesResult=${source.includes('const modifiedFilesResult = useModifiedFiles')}`,
+        `declares_startingPointSummary=${source.includes('const startingPointSummary = createMemo(() => buildTaskDetailsStartingPointSummary(task()))')}`,
+        `renders_startingPointSummary=${source.includes('<StartingPointSummary summary={startingPointSummary()} />')}`,
         `declares_sessionDetails=${source.includes('const sessionDetails = useSessionDetails')}`,
       ].join('\n'),
     );
 
     expect(source, `log: ${logPath}`).toContain('import { useModifiedFiles }');
     expect(source, `log: ${logPath}`).toContain('buildStandaloneSessionDagFromSessionList');
+    expect(source, `log: ${logPath}`).toContain(
+      '../../../components/task-details/StartingPointSummary',
+    );
+    expect(source, `log: ${logPath}`).toContain(
+      '../../../viewmodel/task-details-starting-point-summary-vm',
+    );
     expect(source, `log: ${logPath}`).toContain('const taskSessionGraph = createMemo');
     expect(source, `log: ${logPath}`).toContain('apiClient.listSessions({ perPage: 200 })');
     expect(source, `log: ${logPath}`).toContain('const modifiedFilesResult = useModifiedFiles');
+    expect(source, `log: ${logPath}`).toContain(
+      'const startingPointSummary = createMemo(() => buildTaskDetailsStartingPointSummary(task()))',
+    );
+    expect(source, `log: ${logPath}`).toContain(
+      '<StartingPointSummary summary={startingPointSummary()} />',
+    );
     expect(source, `log: ${logPath}`).not.toContain('import { useSessionDetails }');
     expect(source, `log: ${logPath}`).not.toContain('const sessionDetails = useSessionDetails');
   });
