@@ -1474,6 +1474,21 @@ STATUS: Preserve unrelated user or generated working-tree changes.
    - New issues uncovered: none added to Section 5. The normal commit hook was attempted and failed on unrelated dirty workspace blockers in `crates/ah-core/src/agent_executor.rs` and `crates/ah-tui/src/record.rs`; `4f0a225fe` was committed with hooks skipped after focused verification.
    - Remaining failures: expected unresolved is 13 failed JUnit entries before focused fixes, plus the 2 leaky tests to audit after failed entries are drained.
 
+1.107 partial - Post-`7f4ec5545` baseline build blocker:
+   - Commit SHA(s): `68382b96a`.
+   - Closed: the compile blocker that prevented the mandatory post-`7f4ec5545` `just test-rust` prerequisite from reaching nextest. `68382b96a` covers `crates/agentfs-interpose-shim/src/unix/mod.rs`.
+   - Before/after counts: before this pass, the last accepted full Rust baseline was still the stale post-`3cfec694c` run with 21 failed JUnit entries and 13 expected unresolved after `4f0a225fe`. The required post-`7f4ec5545` `just test-rust` attempt failed before nextest with 0 fresh JUnit entries accepted because `agentfs-interpose-shim` did not compile. After `68382b96a`, the focused package verification passes, but no fresh full baseline has been accepted yet; Section 5 remains the stale 8-cluster post-`3cfec694c` list until the next full run resets it.
+   - Evidence:
+     - `.ah/test-results-2026-07-05-1818-post-7f4ec5545.txt`
+     - `.ah/failed-tests-2026-07-05-1818-post-7f4ec5545.txt`
+     - `.ah/test-results-failures-2026-07-05-1818-post-7f4ec5545.txt`
+     - `.ah/rerun-filter-2026-07-05-1818-post-7f4ec5545.txt`
+   - Tests run:
+     - `just test-rust` failed during `build-rust-test-binaries` before nextest: `crates/agentfs-interpose-shim/src/unix/mod.rs` referenced undefined `should_passthrough_path_to_libc` at lines 5240, 5317, and 5364. No fresh JUnit was produced; `target/nextest/default/junit.xml` remained the old 2026-07-05T17:05 post-`3cfec694c` file.
+     - `cargo fmt --package agentfs-interpose-shim --check` passed after `68382b96a`.
+     - `just test-rust-package agentfs-interpose-shim passthrough_to_libc` passed after `68382b96a`: 2 run, 2 passed, 18 skipped.
+   - New issues uncovered: no Section 5 focused-failure item added because the prerequisite baseline is still pending. Next pass must run exactly one fresh `just test-rust`, archive the resulting post-`7f4ec5545` JUnit under `target/issue-fixing-campaign/baselines/`, regenerate the `.ah/test-results-*` evidence set, and reset Section 5 from that authoritative baseline before choosing focused backlog work.
+
 # Active Passes
 
 - No active focused pass is claimed at launch. The next inner-agent pass should
@@ -1482,27 +1497,50 @@ STATUS: Preserve unrelated user or generated working-tree changes.
 # Test Status
 
 - Baseline command: `just test-rust`
-- Baseline timestamp: 2026-07-05T17:05+03:00 after rebasing onto upstream
-  `3cfec694c` and running from the current dirty in-place working copy.
+- Last accepted baseline timestamp: 2026-07-05T17:05+03:00 after rebasing onto
+  upstream `3cfec694c` and running from the current dirty in-place working
+  copy.
 - Current upstream sync note: `.ah/issue-fixing-campaign-context.md` records the
-  2026-07-05T16:23+03:00 rebase onto `3cfec694c`; at that fetch upstream
-  `dev`, `main`, `agents`, and `agent-dev` all pointed to `3cfec694c`.
-- Parsed JUnit summary: 18388 total including setup scripts; 18367 passed; 21
-  failed; 0 errors; 0 skipped; 12022.16s.
-- Nextest console summary: 18386 tests run; 18365 passed; 20 failed; 1 timed
-  out; 94 nextest-skipped; 19 slow; 2 leaky; `collect-skipped-tests` reported
-  142 skipped tests.
-- Current failed tests: 21 JUnit failed entries as of 2026-07-05T17:05+03:00.
-- Expected unresolved tests after completed passes: 13 before focused fixes.
-- Failure summary: `.ah/test-results-2026-07-05-1705-post-3cfec694c.txt`.
-- Failed test list: `.ah/failed-tests-2026-07-05-1705-post-3cfec694c.txt`.
-- Failure logs: `.ah/test-results-failures-2026-07-05-1705-post-3cfec694c.txt`.
-- Rerun filter: `.ah/rerun-filter-2026-07-05-1705-post-3cfec694c.txt`.
-- Baseline source JUnit:
+  2026-07-05T17:55+03:00 rebase onto `7f4ec5545`; at that fetch upstream
+  `dev`, `main`, `agents`, and `agent-dev` all pointed to `7f4ec5545`.
+- Post-`7f4ec5545` prerequisite status: no fresh full Rust baseline has been
+  accepted. The 2026-07-05T18:18+03:00 `just test-rust` attempt failed during
+  `build-rust-test-binaries` before nextest due to an
+  `agentfs-interpose-shim` compile error fixed by `68382b96a`.
+- Last accepted parsed JUnit summary: 18388 total including setup scripts; 18367
+  passed; 21 failed; 0 errors; 0 skipped; 12022.16s.
+- Last accepted nextest console summary: 18386 tests run; 18365 passed; 20
+  failed; 1 timed out; 94 nextest-skipped; 19 slow; 2 leaky;
+  `collect-skipped-tests` reported 142 skipped tests.
+- Current failed tests: no post-`7f4ec5545` JUnit failed-entry list exists yet.
+  The stale post-`3cfec694c` run had 21 JUnit failed entries as of
+  2026-07-05T17:05+03:00.
+- Expected unresolved tests after completed passes: unknown for current upstream
+  until the next full baseline; stale post-`3cfec694c` expectation was 13 before
+  focused fixes.
+- Failed post-`7f4ec5545` attempt summary:
+  `.ah/test-results-2026-07-05-1818-post-7f4ec5545.txt`.
+- Failed post-`7f4ec5545` attempt failed-test list:
+  `.ah/failed-tests-2026-07-05-1818-post-7f4ec5545.txt`.
+- Failed post-`7f4ec5545` attempt build blocker:
+  `.ah/test-results-failures-2026-07-05-1818-post-7f4ec5545.txt`.
+- Failed post-`7f4ec5545` attempt rerun note:
+  `.ah/rerun-filter-2026-07-05-1818-post-7f4ec5545.txt`.
+- Last accepted failure summary:
+  `.ah/test-results-2026-07-05-1705-post-3cfec694c.txt`.
+- Last accepted failed test list:
+  `.ah/failed-tests-2026-07-05-1705-post-3cfec694c.txt`.
+- Last accepted failure logs:
+  `.ah/test-results-failures-2026-07-05-1705-post-3cfec694c.txt`.
+- Last accepted rerun filter: `.ah/rerun-filter-2026-07-05-1705-post-3cfec694c.txt`.
+- Last accepted baseline source JUnit:
   `target/issue-fixing-campaign/baselines/junit-2026-07-05-1705-post-3cfec694c.xml`.
 - Do not rely on auto-detected parser results after focused `just test-*` runs:
   those runs may overwrite `target/nextest/default/junit.xml` or the newest
   JUnit with a narrow passing subset.
+- Do not rely on the stale 2026-07-05T17:05 `target/nextest/default/junit.xml`
+  as post-`7f4ec5545` evidence; the failed 18:18 run did not produce a fresh
+  JUnit.
 
 # Working Tree Notes
 
@@ -1510,11 +1548,17 @@ STATUS: Preserve unrelated user or generated working-tree changes.
   copy. Run `git status --short` before editing and preserve unrelated user or
   generated changes.
 - Current generated evidence files:
+  - `.ah/test-results-2026-07-05-1818-post-7f4ec5545.txt`
+  - `.ah/failed-tests-2026-07-05-1818-post-7f4ec5545.txt`
+  - `.ah/test-results-failures-2026-07-05-1818-post-7f4ec5545.txt`
+  - `.ah/rerun-filter-2026-07-05-1818-post-7f4ec5545.txt`
   - `.ah/test-results-2026-07-05-1705-post-3cfec694c.txt`
   - `.ah/failed-tests-2026-07-05-1705-post-3cfec694c.txt`
   - `.ah/test-results-failures-2026-07-05-1705-post-3cfec694c.txt`
   - `.ah/rerun-filter-2026-07-05-1705-post-3cfec694c.txt`
   - `target/issue-fixing-campaign/baselines/junit-2026-07-05-1705-post-3cfec694c.xml`
+- No post-`7f4ec5545` baseline JUnit exists yet; the 18:18 run failed before
+  nextest and `target/nextest/default/junit.xml` remained the stale 17:05 file.
 
 # Open Items
 
