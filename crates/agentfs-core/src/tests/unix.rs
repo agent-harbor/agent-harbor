@@ -2638,6 +2638,52 @@ fn test_fd_open_recovers_existing_hostfs_upper_file_when_lower_misses() {
     );
 }
 
+/// Regression for toolchain artifacts created directly in the HostFs upper
+/// layer. The bench-nim csources step builds `bin/nim` with the shim disabled,
+/// so the file exists in the backstore while the daemon has no VFS node for it.
+/// Later intercepted `stat("bin/nim")` / `lstat("bin/nim")` calls must recover
+/// that upper entry instead of reporting ENOENT.
+#[test]
+fn test_stat_recovers_existing_hostfs_upper_file_when_lower_misses() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp_dir = tempfile::TempDir::new().unwrap();
+    let lower_dir = temp_dir.path().join("workspace");
+    let lower_bin = lower_dir.join("bin");
+    std::fs::create_dir_all(&lower_bin).unwrap();
+
+    let core = FsCore::new(bench_nim_like_config(&lower_dir, vec![])).unwrap();
+    let my_uid = unsafe { libc::geteuid() };
+    let my_gid = unsafe { libc::getegid() };
+    core.register_process(4242, 0, my_uid, my_gid);
+    let pid = PID::new(4242);
+
+    let backstore_nim = temp_dir.path().join("agentfs-backstore").join("bin/nim");
+    std::fs::create_dir_all(backstore_nim.parent().unwrap()).unwrap();
+    std::fs::write(&backstore_nim, b"#!/bin/sh\nexit 0\n").unwrap();
+    let mut perms = std::fs::metadata(&backstore_nim).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&backstore_nim, perms).unwrap();
+
+    let workspace_nim = lower_bin.join("nim");
+    assert!(
+        !workspace_nim.exists(),
+        "regression requires the lower workspace bin/nim to be absent"
+    );
+
+    let stat = core
+        .stat(&pid, &workspace_nim)
+        .expect("stat must recover existing HostFs upper file");
+    let lstat = core
+        .lstat(&pid, &workspace_nim)
+        .expect("lstat must recover existing HostFs upper file");
+
+    assert_eq!(stat.st_size, 17);
+    assert_eq!(lstat.st_size, 17);
+    assert_eq!(stat.st_mode & 0o111, 0o111);
+    assert_eq!(lstat.st_mode & 0o111, 0o111);
+}
+
 /// Regression for nested `git init` after the `.git` directory itself was
 /// materialized only in the HostFs backstore. Recovering `.git/config` must
 /// recursively register the upper-only parent directories before linking the

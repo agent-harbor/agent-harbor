@@ -41,18 +41,21 @@ echo "Nim bootstrap benchmark in: $repo_root"
 # cache files, so place cache artifacts in the native prepared backstore.
 export HOME="$repo_root/.bench-home"
 cache_in_backstore=0
-if [ -n "${AGENTFS_INTERPOSE_BACKSTORE_ROOT:-}" ] && [ -d "$AGENTFS_INTERPOSE_BACKSTORE_ROOT" ]; then
+if [ -n "${AGENTFS_INTERPOSE_BACKSTORE_ROOT:-}" ]; then
   export XDG_CACHE_HOME="$AGENTFS_INTERPOSE_BACKSTORE_ROOT/.bench-cache"
   cache_in_backstore=1
 else
   export XDG_CACHE_HOME="$repo_root/.bench-cache"
 fi
+nimcache_dir="$XDG_CACHE_HOME/nimcache"
 mkdir -p "$HOME"
 if [ "$cache_in_backstore" = "1" ]; then
+  nimcache_dir="$XDG_CACHE_HOME/nimcache-$$-$(date +%s)"
   env AGENTFS_INTERPOSE_ENABLED=0 AGENTFS_INTERPOSE_SOCKET= DYLD_INSERT_LIBRARIES= \
-    bash -c 'cd "$1" && mkdir -p .bench-cache' bash "$AGENTFS_INTERPOSE_BACKSTORE_ROOT"
+    bash -c 'mkdir -p "$1"' bash "$nimcache_dir"
 else
-  mkdir -p "$XDG_CACHE_HOME"
+  rm -rf "$XDG_CACHE_HOME"
+  mkdir -p "$nimcache_dir"
 fi
 
 # The nix dev shell exports BASH_ENV to the repository's nix override shim.
@@ -124,7 +127,7 @@ ah_git_init_fetch_checkout() {
 
   local git_dest="$dest"
   local use_native_backstore=0
-  if [ -n "${AGENTFS_INTERPOSE_BACKSTORE_ROOT:-}" ] && [ -d "$AGENTFS_INTERPOSE_BACKSTORE_ROOT" ]; then
+  if [ -n "${AGENTFS_INTERPOSE_BACKSTORE_ROOT:-}" ]; then
     git_dest="$AGENTFS_INTERPOSE_BACKSTORE_ROOT/$dest"
     use_native_backstore=1
   fi
@@ -209,7 +212,7 @@ ah_remove_nested_git_dir() {
     rm -rf "$dest/.git"
   fi
 
-  if [ -n "${AGENTFS_INTERPOSE_BACKSTORE_ROOT:-}" ] && [ -d "$AGENTFS_INTERPOSE_BACKSTORE_ROOT" ]; then
+  if [ -n "${AGENTFS_INTERPOSE_BACKSTORE_ROOT:-}" ]; then
     local backstore_dest="$AGENTFS_INTERPOSE_BACKSTORE_ROOT/$dest"
     if [ -d "$backstore_dest/.git" ]; then
       echo "bench-nim-bootstrap.sh: removing nested git metadata: $backstore_dest/.git"
@@ -221,20 +224,28 @@ ah_remove_nested_git_dir() {
 
 ah_preseed_koch_boot_dependencies() {
   # checksums is treated as bundled by koch when a non-git dist/checksums tree
-  # already exists. The pinned ChecksumsStableCommit is not available from
-  # nim-lang/checksums.git, and plain `git clone` leaves broken metadata under
-  # AgentFS interpose, so seed sources explicitly and then remove `.git`.
-  if [ -n "${AGENTFS_INTERPOSE_BACKSTORE_ROOT:-}" ] && [ -d "$AGENTFS_INTERPOSE_BACKSTORE_ROOT" ]; then
-    ah_git_init_fetch_checkout .bench-deps/checksums https://github.com/nim-lang/checksums.git HEAD
-    rm -rf dist/checksums
-    mkdir -p dist/checksums
+  # already exists. Plain `git clone` leaves broken metadata under AgentFS
+  # interpose, so seed sources explicitly at the pinned revision and then remove
+  # `.git`.
+  if [ -n "${AGENTFS_INTERPOSE_BACKSTORE_ROOT:-}" ]; then
+    ah_git_init_fetch_checkout .bench-deps/checksums https://github.com/nim-lang/checksums.git "$checksums_hash"
     env AGENTFS_INTERPOSE_ENABLED=0 AGENTFS_INTERPOSE_SOCKET= DYLD_INSERT_LIBRARIES= \
       HOME="$AGENTFS_INTERPOSE_BACKSTORE_ROOT/.bench-deps/checksums" \
       GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL= \
-      git -C "$AGENTFS_INTERPOSE_BACKSTORE_ROOT/.bench-deps/checksums" archive --format=tar HEAD |
-      tar -C dist/checksums -xf -
+      bash -c '
+        set -euo pipefail
+        src=$1
+        dest=$2
+        chmod -R u+rwX "$dest" 2>/dev/null || true
+        rm -rf "$dest"
+        mkdir -p "$dest"
+        cd "$src"
+        git archive --format=tar HEAD | tar -C "$dest" -xf -
+      ' bash \
+      "$AGENTFS_INTERPOSE_BACKSTORE_ROOT/.bench-deps/checksums" \
+      "$AGENTFS_INTERPOSE_BACKSTORE_ROOT/dist/checksums"
   else
-    ah_git_init_fetch_checkout dist/checksums https://github.com/nim-lang/checksums.git HEAD
+    ah_git_init_fetch_checkout dist/checksums https://github.com/nim-lang/checksums.git "$checksums_hash"
   fi
   ah_remove_nested_git_dir dist/checksums
 }
@@ -326,66 +337,17 @@ fi
 # --- Phase 1: csources clone ----------------------------------------------
 
 ah_phase_begin csources-clone
-csources_created=0
-if [ ! -d "$csources_dir/.git" ]; then
-  csources_created=1
-  # WORKAROUND (interpose-mode-friendly): `git clone URL` (with or
-  # without `-b BRANCH`) creates the repo with mingw's
-  # `create_default_files` which calls
-  # `_wopen(.../.git/HEAD, O_WRONLY|O_CREAT|O_TRUNC, 0666)` on a
-  # path whose parent (`.git`) is still a freshly-created overlay
-  # directory.  Some MSVCRT/path_conv pre-check inside _wopen bails
-  # before CreateFileW reaches our shim, so HEAD never materialises
-  # in the overlay and clone fails with "could not open '.git/HEAD'
-  # for writing: No such file or directory".
-  #
-  # Replacing `git clone` with the equivalent
-  # `git init` + `git remote add` + `git fetch` + `git checkout`
-  # sidesteps the issue: `git init` writes HEAD via the lockfile
-  # (HEAD.lock + rename) flow that the shim handles correctly, and
-  # the subsequent fetch/checkout reuse the now-materialised HEAD.
-  # The resulting working tree is byte-identical to a clone — same
-  # commit checked out, same remote configured.  Tracked in the
-  # M3+ milestones doc as "git clone HEAD-materialisation".
-  mkdir -p "$csources_dir"
-fi
-(
-  cd "$csources_dir" || exit 1
-  git init -q
-  if git remote get-url origin >/dev/null 2>&1; then
-    git remote set-url origin "$csources_url"
-  else
-    git remote add origin "$csources_url"
-  fi
-)
+# The bench harness's between-cell reset does `git clean -fdx` at the
+# outer nim-bootstrap level, which deliberately skips nested Git repos.
+# Remove the generated csources repo explicitly so interrupted runs cannot
+# leave checkout artifacts that collide with the next AgentFS overlay run.
+rm -rf "$csources_dir"
 
-# Fetch the pinned commit directly; fall back to fetching the named
-# branch (and then unshallow) so that older git servers that refuse
-# arbitrary-SHA fetches still work.  Use `cd` rather than `git -C` —
-# the interpose shim's path resolution is more reliable in a fixed
-# CWD context.
-(
-  cd "$csources_dir" || exit 1
-  git fetch -q --depth 1 origin "$csources_hash" ||
-    git fetch -q --depth 1 origin "$csources_branch" ||
-    git fetch -q --unshallow origin || true
-)
-# Use `cd` rather than `git -C` (see note above re shim path resolution).
-(
-  cd "$csources_dir" || exit 1
-  git checkout -q "$csources_hash"
-  # Wipe stale build artifacts INSIDE the nested csources_v3 repo. The
-  # bench harness's between-cell reset does `git clean -fdx` at the
-  # outer nim-bootstrap level, which SKIPS nested git repositories
-  # (csources_v3 is one). Without this, a previous interrupted run's
-  # .o files corrupt the csources build.
-  # A freshly initialized csources repo cannot contain stale build
-  # artifacts yet, and skipping this avoids immediately traversing
-  # backend-specific phantom directory entries in interpose-mode runs.
-  if [ "$csources_created" = "0" ]; then
-    git clean -fdx
-  fi
-)
+# WORKAROUND (interpose-mode-friendly): route csources through the same
+# `git init` + `fetch` + `checkout` helper used for koch dependencies. In
+# AgentFS interpose mode the helper seeds the repository inside the native
+# HostFs backstore, avoiding checkout-time collisions on lower-dir files.
+ah_git_init_fetch_checkout "$csources_dir" "$csources_url" "$csources_hash"
 ah_phase_end
 
 # --- Phase 2: csources build (stage0 nim.exe) -----------------------------
@@ -393,8 +355,7 @@ ah_phase_end
 ah_phase_begin csources-build
 (
   csources_build_dir="$csources_dir"
-  if [ -n "${AGENTFS_INTERPOSE_BACKSTORE_ROOT:-}" ] &&
-    [ -d "$AGENTFS_INTERPOSE_BACKSTORE_ROOT/$csources_dir" ]; then
+  if [ -n "${AGENTFS_INTERPOSE_BACKSTORE_ROOT:-}" ]; then
     csources_build_dir=$(cd "$AGENTFS_INTERPOSE_BACKSTORE_ROOT/$csources_dir" && pwd -P)
     env AGENTFS_INTERPOSE_ENABLED=0 AGENTFS_INTERPOSE_SOCKET= DYLD_INSERT_LIBRARIES= \
       bash -c 'cd "$1" && eval "$2"' bash "$csources_build_dir" "$csources_build_cmd"
@@ -408,11 +369,6 @@ ah_phase_begin csources-build
 # that synthetic suffix can fail for freshly overlay-created files. Prefer the
 # concrete build.sh output path and let MSYS2/Win32 execute the PE image there.
 stage0_nim="bin/nim"
-if [ -n "${AGENTFS_INTERPOSE_BACKSTORE_ROOT:-}" ] &&
-  [ -d "$AGENTFS_INTERPOSE_BACKSTORE_ROOT/$csources_dir" ]; then
-  backstore_stage0_dir=$(cd "$AGENTFS_INTERPOSE_BACKSTORE_ROOT/bin" && pwd -P)
-  stage0_nim="$backstore_stage0_dir/nim"
-fi
 if [ "${stage0_nim#/}" = "$stage0_nim" ] && [ ! -x "$stage0_nim" ]; then
   if [ "$is_windows" = "1" ] && [ -x "bin/nim.exe" ]; then
     stage0_nim="bin/nim.exe"
@@ -448,7 +404,7 @@ if [ "${stage0_nim#/}" = "$stage0_nim" ]; then
 else
   stage0_cmd="$stage0_nim"
 fi
-nim_cc_flags=(--lib:"$repo_root/lib" --cc:clang --clang.exe:cc --clang.linkerexe:cc --nimcache:"$XDG_CACHE_HOME/nimcache")
+nim_cc_flags=(--lib:"$repo_root/lib" --cc:clang --clang.exe:cc --clang.linkerexe:cc --nimcache:"$nimcache_dir")
 "$stage0_cmd" c --noNimblePath --skipUserCfg --skipParentCfg --hints:off "${nim_cc_flags[@]}" koch
 ah_phase_end
 

@@ -1142,29 +1142,21 @@ impl FsCore {
     /// Best-effort backstore reconciliation for paths that exist on disk
     /// in the upper layer but are NOT registered in the VFS metadata tree.
     ///
-    /// **Why this is needed (interpose-mode only).** On Windows, when the
-    /// daemon returns a real NTFS HANDLE to a backstore file (from
-    /// `windows_fd_open`), the caller can subsequently issue NT calls
-    /// that target the BACKSTORE file directly — bypassing the shim's
-    /// path-based hooks.  In particular, `NtCreateFile` with a non-NULL
-    /// `RootDirectory` (a directory HANDLE) is intentionally passed
-    /// through to ntdll by the shim because there's no general way to
-    /// resolve a HANDLE → path mapping for arbitrary base handles
-    /// without a kernel-side helper.  MSYS2/Cygwin's `open()` on a
-    /// relative path uses exactly this form: it caches a HANDLE to the
-    /// CWD (which, in interpose mode, points at the backstore CWD
-    /// because the original `open(".", O_RDONLY)` came through our
-    /// hooks) and then issues `NtCreateFile(RootDirectory=cwd_handle,
-    /// ObjectName=".gitignore")` to create the file.  The write lands
-    /// in the backstore on disk, but the daemon's VFS metadata tree
-    /// remains empty for that path.
+    /// **Why this is needed (interpose-mode only).** Some operations can
+    /// target the HostFs backstore directly after the daemon returns a native
+    /// file descriptor/HANDLE. On Unix this happens when a build script
+    /// intentionally disables the shim for a toolchain step that writes into
+    /// the backstore bind mount. On Windows, `NtCreateFile` with a non-NULL
+    /// `RootDirectory` can similarly create a file relative to a cached
+    /// backstore directory HANDLE. In both cases the write lands in the
+    /// backstore on disk, but the daemon's VFS metadata tree remains empty
+    /// for that path.
     ///
-    /// **Symptom.** A subsequent `lstat(".gitignore")` reaches the
-    /// daemon via the shim's `GetFileAttributesExW` hook → daemon
-    /// `Request::Stat` → `FsCore::stat()` → `resolve_path()` returns
-    /// `NotFound`.  Without this reconciliation step the stat returns
-    /// ENOENT and `git checkout` aborts with "unable to stat just-
-    /// written file .gitignore: No such file or directory".
+    /// **Symptom.** A subsequent `lstat(".gitignore")` or
+    /// `stat("bin/nim")` reaches the daemon via the shim, then
+    /// `FsCore::stat()`/`FsCore::lstat()` sees `resolve_path()` return
+    /// `NotFound`. Without this reconciliation step the stat returns ENOENT
+    /// even though the upper file exists on disk.
     ///
     /// **The fix.** When `resolve_path()` returns `NotFound` for a
     /// workspace path in interpose mode, and the lower layer also
@@ -1184,32 +1176,28 @@ impl FsCore {
         pid: &PID,
         path: &Path,
     ) -> Option<crate::types::Attributes> {
-        #[cfg(not(target_os = "windows"))]
-        {
-            let _ = (pid, path);
-            None
+        // Only meaningful in interpose mode with a backstore configured.
+        if !self.config.interpose.enabled {
+            return None;
+        }
+        if self.is_whiteout(pid, path) {
+            return None;
         }
 
+        // Compute the backstore disk path.  effective_vfs_path strips
+        // the lower_root prefix and yields a workspace-relative VFS path
+        // (e.g. "/.gitignore"); join it with the backstore root.
+        let vfs_path = self.effective_vfs_path(path).ok()?;
+        let upper_path = self.backstore_path_for_workspace_path(path)?;
+
+        // Probe the backstore on disk.  symlink_metadata is the lstat
+        // equivalent — does NOT follow symlinks.
+        let meta = std::fs::symlink_metadata(&upper_path).ok()?;
+
+        let attrs = Self::attributes_from_host_metadata(&meta);
+
         #[cfg(target_os = "windows")]
-        {
-            // Only meaningful in interpose mode with a backstore configured.
-            if !self.config.interpose.enabled {
-                return None;
-            }
-            if self.is_whiteout(pid, path) {
-                return None;
-            }
-
-            // Compute the backstore disk path.  effective_vfs_path strips
-            // the lower_root prefix and yields a workspace-relative VFS path
-            // (e.g. "/.gitignore"); join it with the backstore root.
-            let vfs_path = self.effective_vfs_path(path).ok()?;
-            let upper_path = self.backstore_path_for_workspace_path(path)?;
-
-            // Probe the backstore on disk.  symlink_metadata is the lstat
-            // equivalent — does NOT follow symlinks.
-            let meta = std::fs::symlink_metadata(&upper_path).ok()?;
-
+        let attrs = {
             // Build Attributes from the disk metadata.  We synthesize uid/gid
             // from the calling process's effective user so the resulting VFS
             // node passes `enforce_posix_permissions` checks owned by the same
@@ -1237,7 +1225,7 @@ impl FsCore {
             // for any Windows file, so reconciled entries behave
             // identically to lower-layer entries from the caller's POV.
             let mode_bits: u32 = 0o777;
-            let attrs = Attributes {
+            Attributes {
                 len: if is_dir { 0 } else { meta.len() },
                 times: FileTimes {
                     atime: modified_secs,
@@ -1272,36 +1260,29 @@ impl FsCore {
                     exec: is_dir,
                 },
                 mode_bits,
-            };
-
-            // Register the entry in VFS metadata so subsequent lookups
-            // resolve without re-probing the disk.  Best-effort: a failure
-            // here (e.g. parent directory still missing in VFS for an
-            // already-deleted ancestor) just means we'll re-probe next
-            // time; the caller still gets the correct attrs.
-            //
-            // **Restricted to regular files.**  Registering directories or
-            // symlinks via this path is risky: a directory created by an
-            // unhooked NtCreateFile is typically followed by hooked file
-            // creations inside it, which take the
-            // `fd_open_windows_resolve` → `register_fd_copyup_node` path
-            // and would observe a "directory child node already exists
-            // with file kind" mismatch.  More importantly, registering a
-            // directory via this synthesized-attrs path bypasses the
-            // parent linkage that the dir-creation hooks set up, and
-            // injecting a synthesized dir node into the VFS tree can
-            // confuse subsequent `chmod`/`stat` flows that read the
-            // node-bound permission bits.  When the missing entry is a
-            // directory we still return synthesized attrs so the caller's
-            // stat succeeds, but we leave the VFS tree untouched and let
-            // a future hooked open re-establish the registration via the
-            // canonical path.
-            if !attrs.is_dir && !attrs.is_symlink {
-                let _ = self.register_fd_copyup_node(pid, path, vfs_path.as_path(), &attrs);
             }
+        };
 
-            Some(attrs)
+        // Register the entry in VFS metadata so subsequent lookups resolve
+        // without re-probing the disk. Best-effort: a failure here (e.g.
+        // parent directory still missing in VFS for an already-deleted
+        // ancestor) just means we'll re-probe next time; the caller still
+        // gets the correct attrs.
+        //
+        // **Restricted to regular files.** Registering directories or
+        // symlinks via this path is risky: a directory created through an
+        // unhooked path is typically followed by hooked file creations inside
+        // it, which take the canonical registration path and would observe a
+        // directory child node already exists with an unexpected kind. When
+        // the missing entry is a directory we still return synthesized attrs
+        // so the caller's stat succeeds, but leave the VFS tree untouched and
+        // let a future hooked open re-establish registration via the canonical
+        // path.
+        if !attrs.is_dir && !attrs.is_symlink {
+            let _ = self.register_fd_copyup_node(pid, path, vfs_path.as_path(), &attrs);
         }
+
+        Some(attrs)
     }
 
     /// Materialise a lower-layer entry into the upper (VFS) layer.
@@ -10527,16 +10508,31 @@ impl FsCore {
             return;
         }
         let Some(lower_fs) = &self.lower_fs else {
+            if let Some(upper_path) = self.backstore_path_for_workspace_path(host_path) {
+                if let Ok(upper_attrs) = std::fs::symlink_metadata(&upper_path)
+                    .map(|m| Self::attributes_from_host_metadata(&m))
+                {
+                    attrs.len = upper_attrs.len;
+                    attrs.times = upper_attrs.times;
+                }
+            }
             return;
         };
-        let Ok(lower_path) = self.lower_lookup_path_for_stat(host_path) else {
-            return;
-        };
-        let Ok(lower_attrs) = lower_fs.stat(&lower_path) else {
-            return;
-        };
-        attrs.len = lower_attrs.len;
-        attrs.times = lower_attrs.times;
+        if let Ok(lower_path) = self.lower_lookup_path_for_stat(host_path) {
+            if let Ok(lower_attrs) = lower_fs.stat(&lower_path) {
+                attrs.len = lower_attrs.len;
+                attrs.times = lower_attrs.times;
+                return;
+            }
+        }
+        if let Some(upper_path) = self.backstore_path_for_workspace_path(host_path) {
+            if let Ok(upper_attrs) = std::fs::symlink_metadata(&upper_path)
+                .map(|m| Self::attributes_from_host_metadata(&m))
+            {
+                attrs.len = upper_attrs.len;
+                attrs.times = upper_attrs.times;
+            }
+        }
     }
 
     /// Get file status (lstat) for a path - does not follow symlinks
