@@ -3305,6 +3305,31 @@ mod interpose {
     mod tests {
         use super::*;
 
+        #[test]
+        fn passthrough_to_libc_accepts_system_paths() {
+            assert!(should_passthrough_path_to_libc("/proc/self/exe"));
+            assert!(should_passthrough_path_to_libc("/nix/store/example"));
+            assert!(!should_passthrough_path_to_libc("/workspace/project/file"));
+        }
+
+        #[test]
+        fn passthrough_to_libc_accepts_launcher_tmp_paths() {
+            let _lock = super::super::ENV_GUARD.lock().unwrap();
+            super::super::set_env_var("AGENTFS_INTERPOSE_WORKSPACE_ROOT", "/workspace");
+            super::super::remove_env_var("AGENTFS_INTERPOSE_BACKSTORE_ROOT");
+            super::super::set_env_var("TMPDIR", "/workspace/.ah-tmp");
+            super::super::remove_env_var("TEMP");
+            super::super::remove_env_var("TMP");
+
+            assert!(should_passthrough_path_to_libc(
+                "/workspace/.ah-tmp/recorder.sock"
+            ));
+            assert!(!should_passthrough_path_to_libc("/workspace/project/file"));
+
+            super::super::remove_env_var("AGENTFS_INTERPOSE_WORKSPACE_ROOT");
+            super::super::remove_env_var("TMPDIR");
+        }
+
         /// Verifies that an empty pathname is rejected locally before any daemon lookup.
         #[test]
         fn fd_open_rejects_empty_path_before_socket_lookup() {
@@ -5458,6 +5483,10 @@ mod interpose {
             || p.starts_with("/run/booted-system/")
             || p.starts_with("/etc/static/")
             || p == "/etc/resolv.conf"
+    }
+
+    fn should_passthrough_path_to_libc(path: &str) -> bool {
+        is_system_passthrough_path(path) || is_sandbox_tmp_passthrough_path(Path::new(path))
     }
 
     fn normalize_interpose_realpath(path: &Path) -> PathBuf {
