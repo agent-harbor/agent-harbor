@@ -91,6 +91,7 @@ impl<T: Send> RetainedDevcontainerHandle for T {}
 pub struct DevcontainerOciImageLauncher {
     runtime: Arc<dyn DevcontainerOciLaunchRuntime>,
     registry: Arc<DevcontainerImageLaunchRegistry>,
+    bootstrap_config: BootstrapConfig,
 }
 
 impl DevcontainerOciImageLauncher {
@@ -102,6 +103,7 @@ impl DevcontainerOciImageLauncher {
         Self {
             runtime: Arc::new(RealDevcontainerOciLaunchRuntime),
             registry,
+            bootstrap_config: BootstrapConfig::default(),
         }
     }
 
@@ -113,12 +115,26 @@ impl DevcontainerOciImageLauncher {
         self.registry.len().await
     }
 
+    /// Override the bootstrap configuration used for launched image access points.
+    ///
+    /// The default remains [`BootstrapConfig::default`]. This seam is used by
+    /// live launcher tests to select a non-default access-point port while
+    /// exercising the same real runtime path used in production.
+    pub fn with_bootstrap_config(mut self, bootstrap_config: BootstrapConfig) -> Self {
+        self.bootstrap_config = bootstrap_config;
+        self
+    }
+
     #[cfg(test)]
     fn with_runtime_for_testing(
         runtime: Arc<dyn DevcontainerOciLaunchRuntime>,
         registry: Arc<DevcontainerImageLaunchRegistry>,
     ) -> Self {
-        Self { runtime, registry }
+        Self {
+            runtime,
+            registry,
+            bootstrap_config: BootstrapConfig::default(),
+        }
     }
 }
 
@@ -142,12 +158,15 @@ impl ProviderNativeImageLauncher for DevcontainerOciImageLauncher {
             .map(|session_id| session_id.trim().to_string())
             .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
         let container_name = deterministic_container_name_for_launch_id(&launch_id);
+        self.bootstrap_config
+            .validate()
+            .context("invalid devcontainer OCI launcher bootstrap configuration")?;
 
         let launch_spec = DevcontainerOciLaunchSpec {
             config: devcontainer_config_for_image(&image_reference),
             source_workspace_path: request.source_workspace_path.clone(),
             workspace_mount_mode: WorkspaceMountMode::ImageWorkspace,
-            bootstrap_config: BootstrapConfig::default(),
+            bootstrap_config: self.bootstrap_config.clone(),
             container_name: container_name.clone(),
         };
 
@@ -230,12 +249,7 @@ impl DevcontainerOciLaunchRuntime for RealDevcontainerOciLaunchRuntime {
         &self,
         spec: DevcontainerOciLaunchSpec,
     ) -> Result<DevcontainerOciRuntimeLaunch> {
-        let mut manager = DevcontainerManager::new(spec.config, spec.source_workspace_path)
-            .context("failed to create devcontainer manager")?
-            .with_container_name(spec.container_name.clone())
-            .context("failed to configure devcontainer container name")?
-            .with_workspace_mount_mode(spec.workspace_mount_mode)
-            .context("failed to configure image-workspace devcontainer mount mode")?;
+        let mut manager = manager_for_launch_spec(&spec)?;
 
         manager.start().await.context("failed to start devcontainer")?;
         let bootstrap = bootstrap_access_point(&manager, &spec.bootstrap_config)
@@ -251,6 +265,42 @@ impl DevcontainerOciLaunchRuntime for RealDevcontainerOciLaunchRuntime {
 
     async fn cleanup_container_name(&self, container_name: &str) -> Result<bool> {
         DevcontainerManager::cleanup_container_by_name(container_name).await
+    }
+}
+
+fn manager_for_launch_spec(spec: &DevcontainerOciLaunchSpec) -> Result<DevcontainerManager> {
+    let manager = DevcontainerManager::new(spec.config.clone(), spec.source_workspace_path.clone())
+        .context("failed to create devcontainer manager")?;
+    configure_manager_for_launch_spec(manager, spec)
+}
+
+fn configure_manager_for_launch_spec(
+    manager: DevcontainerManager,
+    spec: &DevcontainerOciLaunchSpec,
+) -> Result<DevcontainerManager> {
+    let options = manager_launch_options_for_spec(spec);
+    manager
+        .with_container_name(options.container_name)
+        .context("failed to configure devcontainer container name")?
+        .with_workspace_mount_mode(options.workspace_mount_mode)
+        .context("failed to configure image-workspace devcontainer mount mode")
+        .map(|manager| manager.with_access_point_port(options.access_point_port))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DevcontainerManagerLaunchOptions {
+    container_name: String,
+    workspace_mount_mode: WorkspaceMountMode,
+    access_point_port: u16,
+}
+
+fn manager_launch_options_for_spec(
+    spec: &DevcontainerOciLaunchSpec,
+) -> DevcontainerManagerLaunchOptions {
+    DevcontainerManagerLaunchOptions {
+        container_name: spec.container_name.clone(),
+        workspace_mount_mode: spec.workspace_mount_mode,
+        access_point_port: spec.bootstrap_config.access_point_port,
     }
 }
 
@@ -623,6 +673,84 @@ mod tests {
         assert_eq!(
             infos[0].target_workspace_identity,
             IMAGE_WORKSPACE_IDENTITY,
+            "{}",
+            log.context()
+        );
+    }
+
+    #[tokio::test]
+    async fn custom_bootstrap_access_point_port_reaches_launch_spec() {
+        let mut log = TestLog::create("custom_bootstrap_access_point_port_reaches_launch_spec");
+        let runtime = Arc::new(FakeDevcontainerOciLaunchRuntime::new(49280));
+        let registry = Arc::new(DevcontainerImageLaunchRegistry::new());
+        let bootstrap_config = BootstrapConfig {
+            access_point_port: 49280,
+            ..BootstrapConfig::default()
+        };
+        let launcher =
+            DevcontainerOciImageLauncher::with_runtime_for_testing(runtime.clone(), registry)
+                .with_bootstrap_config(bootstrap_config);
+
+        let outcome = launcher
+            .launch_image_starting_point(launch_request(
+                RuntimeType::Devcontainer,
+                StartingPointArtifactKind::OciImage,
+                "docker",
+                "registry.example.test/app:custom-port",
+            ))
+            .await
+            .expect("launch with custom bootstrap port should succeed");
+        log.record(format!("outcome={outcome:?}"));
+
+        let calls = runtime.calls();
+        assert_eq!(calls.len(), 1, "{}", log.context());
+        assert_eq!(
+            calls[0].bootstrap_config.access_point_port,
+            49280,
+            "custom bootstrap port must be carried into the runtime launch spec. {}",
+            log.context()
+        );
+        assert_eq!(
+            outcome.delta_apply_rest_url.as_deref(),
+            Some("http://127.0.0.1:49280"),
+            "{}",
+            log.context()
+        );
+    }
+
+    #[test]
+    fn real_runtime_manager_options_use_custom_bootstrap_access_point_port() {
+        let mut log =
+            TestLog::create("real_runtime_manager_options_use_custom_bootstrap_access_point_port");
+        let spec = DevcontainerOciLaunchSpec {
+            config: devcontainer_config_for_image("registry.example.test/app:manager-port"),
+            source_workspace_path: PathBuf::from("/host/source"),
+            workspace_mount_mode: WorkspaceMountMode::ImageWorkspace,
+            bootstrap_config: BootstrapConfig {
+                access_point_port: 49281,
+                ..BootstrapConfig::default()
+            },
+            container_name: "ah-devcontainer-sp-test-manager-port".to_string(),
+        };
+        let options = manager_launch_options_for_spec(&spec);
+        log.record(format!("manager_options={options:?}"));
+
+        assert_eq!(
+            options.access_point_port,
+            49281,
+            "the real runtime manager path must publish the same port \
+             passed to bootstrap_access_point. {}",
+            log.context()
+        );
+        assert_eq!(
+            options.workspace_mount_mode,
+            WorkspaceMountMode::ImageWorkspace,
+            "{}",
+            log.context()
+        );
+        assert_eq!(
+            options.container_name,
+            "ah-devcontainer-sp-test-manager-port",
             "{}",
             log.context()
         );

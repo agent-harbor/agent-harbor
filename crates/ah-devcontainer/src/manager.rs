@@ -707,14 +707,14 @@ impl DevcontainerManager {
         published_ports.push(PortMap {
             host_ip: Some(LOCALHOST_BIND_IP.to_string()),
             host: self.access_point_port,
-            container: DEFAULT_ACCESS_POINT_PORT,
+            container: self.access_point_port,
             protocol: "tcp".to_string(),
         });
 
         // Add user-defined forwarded ports (1:1 host:container mapping).
         for &port in &self.config.forward_ports {
             // Skip if this port is already published as the access point.
-            if port == DEFAULT_ACCESS_POINT_PORT {
+            if port == self.access_point_port {
                 continue;
             }
             published_ports.push(PortMap {
@@ -1956,5 +1956,43 @@ mod tests {
                 port.container
             );
         }
+    }
+
+    #[test]
+    fn custom_access_point_port_is_published_to_matching_container_port() {
+        let config = DevcontainerConfig::from_json(
+            r#"{ "image": "alpine:latest", "forwardPorts": [9080, 49290] }"#,
+        )
+        .expect("config should parse");
+        let manager = DevcontainerManager::with_runtime(
+            config,
+            PathBuf::from("/workspace"),
+            RuntimeKind::Docker,
+        )
+        .expect("manager should construct")
+        .with_access_point_port(49290);
+
+        let container_config =
+            manager.to_container_config().expect("container config should be generated");
+        let ports = &container_config.network.published_ports;
+
+        assert!(
+            ports.iter().any(|port| {
+                port.host_ip.as_deref() == Some("127.0.0.1")
+                    && port.host == 49290
+                    && port.container == 49290
+            }),
+            "custom access point must publish the same host/container port \
+             that bootstrap_access_point starts. ports={ports:?}"
+        );
+        assert_eq!(
+            ports.iter().filter(|port| port.host == 49290).count(),
+            1,
+            "forwardPorts must not duplicate the configured access point. ports={ports:?}"
+        );
+        assert!(
+            ports.iter().any(|port| port.host == 9080 && port.container == 9080),
+            "non-access forwardPorts should still be published. ports={ports:?}"
+        );
     }
 }

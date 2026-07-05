@@ -4756,9 +4756,13 @@
          reuse. Deterministic unit coverage now proves devcontainer/OCI
          retained-launch cleanup hooks, deterministic runtime container naming,
          registry-miss fallback cleanup, and executor terminal cleanup calls
-         with fakes. It does not yet launch a real task from the image or assert
-         live provider cleanup after delegated remote task completion or daemon
-         restart reconciliation.
+         with fakes. A bounded live launcher smoke builds a tiny local OCI
+         image, launches it through the real devcontainer/OCI provider-native
+         launcher, verifies REST bootstrap metadata and host health reachability,
+         and cleans up the retained container. It does not yet launch a real
+         task from the image, validate the WebUI/TUI, or assert live provider
+         cleanup after delegated remote task completion or daemon restart
+         reconciliation.
      - [-] E2E test: local QEMU Layer-3 and Layer-4 image build, launch, and cleanup
        - Partial: the package test exercises the QEMU-style CLI path through the
          deterministic mock orchestrator and verifies artifact recording/cache
@@ -4792,6 +4796,13 @@
        test_type: package-scoped deterministic e2e (Docker build path)
        mocks: isolated AH_HOME/local DB; no task-launch runtime
        command: timeout 900s just test-rust-package ah-cli e2e_image_backed_starting_points_devcontainer
+       status: passed
+
+     - test_name: devcontainer_oci_image_launcher_live_smoke_launches_rest_and_cleans_container
+       description: Live provider-native devcontainer/OCI launcher smoke builds a tiny local OCI image with an `ah` shim, launches it through the real launcher, verifies remote REST `/workspace` handoff metadata and host `/api/v1/healthz` reachability, retains image/container metadata, and cleans up the container
+       test_type: package-scoped live integration smoke (Docker/Podman runtime)
+       mocks: tiny in-image `ah`/`wget`/`nohup` shims only; real Docker/Podman build, launch, port publication, bootstrap, REST health, retention, and cleanup
+       command: timeout 300s just test-rust-package ah-rest-server devcontainer_oci_image_launcher_live_smoke_launches_rest_and_cleans_container
        status: passed
 
      - test_name: e2e_image_backed_starting_points_qemu
