@@ -1435,6 +1435,20 @@ STATUS: Preserve unrelated user or generated working-tree changes.
    - New issues uncovered: Section 5 was reset from the post-`b7ff953c9` baseline. New or reappeared clusters include Codex credential-registry corruption across six failures, `ah-core::workspace::tests::test_no_workspace_in_empty_dir`, `ah-local-db::models::tests::task_store_session_ids_by_task_groups_ids_for_tenant`, and `ah-rest-server::chat_matrix_addressed_only::chat_matrix_addressed_only_email`. The previous Gemini transparent request-capture, Complete REST M16 task details, and Vim9 single-task failures did not reproduce in this baseline. Leak markers changed to `ah-tui::task_info_tests::pressing_c_in_task_info_sets_status_message` and `ah-tui::rendered_soak_tests::soak_rendered_extreme_task_counts`.
    - Remaining failures: expected unresolved is 16 failed JUnit entries before focused fixes, plus the 2 leaky tests to audit after failed entries are drained.
 
+1.104 completed - Implicit Codex credential projection fallback:
+   - Commit SHA(s): `2bfae9c88`.
+   - Closed: Section 5 item 1's credential-registry corruption layer. `2bfae9c88` covers `crates/ah-cli/src/agent/start.rs`; implicit stored-account projection now falls back to environment credentials when the registry key becomes unreadable between resolution and launch, while explicit `--account` remains strict.
+   - Before/after counts: expected unresolved drops from 16 to 11 failed JUnit entries before a fresh `just test-rust`; Section 5 remains at 8 open clusters because `snapshot_indicator_codex_tui` is now tracked as the unmasked next-layer item 1. No fresh full baseline was run.
+   - Tests run:
+     - `env -u LD_PRELOAD -u DYLD_INSERT_LIBRARIES -u AH_CMDTRACE_SOCKET -u AH_CMDTRACE_LOG just test-rust-package ah-cli corrupt_key` passed: 3 run, 3 passed, 2381 skipped.
+     - `env -u LD_PRELOAD -u DYLD_INSERT_LIBRARIES -u AH_CMDTRACE_SOCKET -u AH_CMDTRACE_LOG just test-rust-package ah-cli remote_agent_matrix_native_tui` passed before `2bfae9c88`: 2 run, 2 passed, 2380 skipped.
+     - Same `remote_agent_matrix_native_tui` command passed after `2bfae9c88`: 2 run, 2 passed, 2382 skipped.
+     - `env -u LD_PRELOAD -u DYLD_INSERT_LIBRARIES -u AH_CMDTRACE_SOCKET -u AH_CMDTRACE_LOG just test-rust-package ah-tui snapshot_indicator_codex` failed in the expected next-layer shape: 4 run, 3 passed, 1 failed, 1869 skipped; only `ah-tui::snapshot_indicator_integration::snapshot_indicator_codex_tui` failed.
+     - `python3 scripts/parse-test-results.py --junit-path target/nextest/single/junit.xml failed` reported only `ah-tui::snapshot_indicator_integration::snapshot_indicator_codex_tui`.
+     - `rg -n "Failed to read credentials from registry|credentials/keys/work/codex|File corruption detected|Expected at least one snapshot|snapshot_indicator_codex_tui" target/nextest/single/junit.xml` found only the `snapshot_indicator_codex_tui` no-snapshot failure text, with no credential-registry corruption.
+   - New issues uncovered: Section 5 item 1 now tracks `snapshot_indicator_codex_tui` as the next-layer recorder-boundary failure. Focused evidence: `target/nextest/single/junit.xml`, trace `/home/zahary/.agent-harbor/agents/codex/.aht-75827dbc/run-1522447/.tmpHM9HME/ah-snapshot-trace-codex_tui-1589142-1783256051416383267.log`, and AHR `/home/zahary/.agent-harbor/agents/codex/.aht-75827dbc/run-1522447/.tmpHM9HME/ah-recording-codex_tui-1589142-1783256051416433487.ahr`.
+   - Remaining failures: expected unresolved is 11 failed JUnit entries before a fresh `just test-rust`, plus the existing 2 leaky tests to audit after failed entries are drained.
+
 # Active Passes
 
 - No active focused pass is claimed at launch. The next inner-agent pass should
@@ -1454,7 +1468,7 @@ STATUS: Preserve unrelated user or generated working-tree changes.
   nextest-skipped; 18 slow; 2 leaky; `collect-skipped-tests` reported 142
   skipped tests.
 - Current failed tests: 16 JUnit failed entries as of 2026-07-05T15:35+03:00.
-- Expected unresolved tests after completed passes: 16 before focused fixes.
+- Expected unresolved tests after completed passes: 11 before a fresh full rerun.
 - Failure summary: `.ah/test-results-2026-07-05-1535-post-b7ff953c9.txt`.
 - Failed test list: `.ah/failed-tests-2026-07-05-1535-post-b7ff953c9.txt`.
 - Failure logs: `.ah/test-results-failures-2026-07-05-1535-post-b7ff953c9.txt`.
@@ -1479,16 +1493,10 @@ STATUS: Preserve unrelated user or generated working-tree changes.
 
 # Open Items
 
-1. high - Codex credential registry corruption reappeared in full baseline:
-   - Failed tests:
-     - `ah-cli::remote_agent_matrix::remote_agent_matrix_native_tui_command_lands_on_real_remote_fs`
-     - `ah-cli::remote_agent_matrix::remote_agent_matrix_native_tui_routing_is_decisive`
-     - `ah-tui::snapshot_indicator_integration::snapshot_indicator_codex_agent_start_transparent_request_capture`
-     - `ah-tui::snapshot_indicator_integration::snapshot_indicator_codex`
-     - `ah-tui::snapshot_indicator_integration::snapshot_indicator_codex_transparent_request_capture`
-     - `ah-tui::snapshot_indicator_integration::snapshot_indicator_codex_tui`
-   - Evidence: `.ah/test-results-failures-2026-07-05-1535-post-b7ff953c9.txt` reports `Failed to read credentials from registry` / `File corruption detected` for `credentials/keys/work/codex.json` in all six Codex failures. This masks the previously split `snapshot_indicator_codex_tui` recorder-boundary shape from iteration 1.102.
-   - Next pass: rerun the narrowest Codex credential cluster first, likely `just test-rust-package ah-cli remote_agent_matrix_native_tui`, inspect the full-baseline credential home/registry setup and the `account_resolution` launch-readability guard from `0b622ebc7`, and add coverage for the full-run corruption shape before returning to the recorder-boundary issue.
+1. high - Codex TUI recorder boundary still misses ToolResult snapshots:
+   - Failed test: `ah-tui::snapshot_indicator_integration::snapshot_indicator_codex_tui`.
+   - Evidence: after `2bfae9c88`, `just test-rust-package ah-tui snapshot_indicator_codex` passed the three non-interactive/transparent Codex cells and failed only `snapshot_indicator_codex_tui` with `Expected at least one snapshot`; `rg` over `target/nextest/single/junit.xml` found no `Failed to read credentials from registry`, `credentials/keys/work/codex`, or `File corruption detected`.
+   - Next pass: rerun `just test-rust-package ah-tui snapshot_indicator_codex_tui`, inspect trace `/home/zahary/.agent-harbor/agents/codex/.aht-75827dbc/run-1522447/.tmpHM9HME/ah-snapshot-trace-codex_tui-1589142-1783256051416383267.log` plus AHR `/home/zahary/.agent-harbor/agents/codex/.aht-75827dbc/run-1522447/.tmpHM9HME/ah-recording-codex_tui-1589142-1783256051416433487.ahr`, and add recorder-boundary coverage around Codex TUI protocol `ToolResult` observation.
 
 2. high - Workspace detection false positive in empty directory:
    - Failed test: `ah-core::workspace::tests::test_no_workspace_in_empty_dir`.
