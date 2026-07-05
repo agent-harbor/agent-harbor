@@ -1439,17 +1439,29 @@ pub async fn run_emacs_stream_states_after_status(
     task_id: &str,
     expected_status: &str,
     session_ids: &[String],
+    session_texts: &[&str],
 ) -> Result<Value> {
+    ensure!(
+        session_ids.len() == session_texts.len(),
+        "session ids and expected stream texts must have the same length"
+    );
     let repo = repo_root()?;
     let emacs_dir = repo.join("ide-plugins").join("emacs");
     let emacs_tests_dir = emacs_dir.join("tests");
     let tmp_dir = repo.join(".tmp").join("codex-tmp");
     std::fs::create_dir_all(&tmp_dir).with_context(|| format!("creating {}", tmp_dir.display()))?;
-    let session_ids_lisp = format!(
+    let stream_checks_lisp = format!(
         "'({})",
         session_ids
             .iter()
-            .map(serde_json::to_string)
+            .zip(session_texts)
+            .map(|(session_id, expected_text)| {
+                Ok(format!(
+                    "({} . {})",
+                    serde_json::to_string(session_id)?,
+                    serde_json::to_string(expected_text)?
+                ))
+            })
             .collect::<serde_json::Result<Vec<_>>>()?
             .join(" ")
     );
@@ -1474,16 +1486,26 @@ pub async fn run_emacs_stream_states_after_status(
           (agent-harbor-e2e-print-json
            (vconcat
             (mapcar
-             (lambda (session-id)
+             (lambda (stream-check)
+               (let ((session-id (car stream-check))
+                     (expected-text (cdr stream-check)))
                (agent-harbor-sidebar-select-stream session-id)
-               (agent-harbor-test-side-panel-state))
-             {session_ids_lisp}))))
+                 (agent-harbor-e2e--wait-state
+                  20.0
+                  (lambda (candidate)
+                    (and (equal (alist-get 'selectedTaskId candidate) {task_id_json})
+                         (equal (alist-get 'selectedSessionId candidate) session-id)
+                         (equal (alist-get 'focusedStatus candidate) {status_json})
+                         (> (or (alist-get 'timelineEventCount candidate) 0) 0)
+                         (agent-harbor-e2e--state-has-timeline-text-p
+                          candidate expected-text))))))
+             {stream_checks_lisp}))))
       (agent-harbor-sidebar-stop-refresh)
       (agent-harbor-daemon-stop-monitor))))
 "#,
         task_id_json = serde_json::to_string(task_id)?,
         status_json = serde_json::to_string(expected_status)?,
-        session_ids_lisp = session_ids_lisp,
+        stream_checks_lisp = stream_checks_lisp,
     );
 
     let output = Command::new("emacs")

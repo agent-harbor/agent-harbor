@@ -292,8 +292,8 @@ test.describe('M9 Enhanced Usage Dashboard UI', () => {
       page.getByTestId('export-csv-btn').click(),
     ]);
 
-    // The filename matches the client-built usage-<date>.csv contract.
-    expect(download.suggestedFilename()).toMatch(/^usage-\d{4}-\d{2}-\d{2}\.csv$/);
+    // The filename matches the client-built usage-<org>.csv contract.
+    expect(download.suggestedFilename()).toBe(`usage-${ORG_ID}.csv`);
 
     // Fetch the export endpoint directly (cookie-session origin) and assert the
     // CSV columns + rows are genuinely present — the double is not hollow.

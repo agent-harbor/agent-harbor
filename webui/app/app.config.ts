@@ -246,6 +246,9 @@ export default defineConfig({
           ]),
     ],
     server: {
+      watch: {
+        ignored: ['**/.vinxi/**', '**/node_modules/.vinxi/**'],
+      },
       proxy: {
         '/api/v1': {
           target: API_TARGET,

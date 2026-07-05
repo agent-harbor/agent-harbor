@@ -2099,8 +2099,8 @@ fn send_monitor_command_to_socket(socket_path: &Path, command: &str) -> std::io:
     use std::os::unix::net::UnixStream;
 
     let mut stream = UnixStream::connect(socket_path)?;
-    stream.write_all(command.as_bytes())?;
-    stream.write_all(b"\n")?;
+    let framed = format!("{command}\n");
+    stream.write_all(framed.as_bytes())?;
     stream.flush()
 }
 

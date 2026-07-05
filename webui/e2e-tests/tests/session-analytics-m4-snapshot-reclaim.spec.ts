@@ -149,11 +149,11 @@ test.describe('Session-Analytics M4 — Snapshot Browser reclaim', () => {
       await page
         .locator('[data-testid="reclamation-row"][data-snapshot-id="chg-1"]')
         .getByTestId('reclamation-checkbox')
-        .check();
+        .click();
       await page
         .locator('[data-testid="reclamation-row"][data-snapshot-id="chg-2"]')
         .getByTestId('reclamation-checkbox')
-        .check();
+        .click();
       await expect(page.getByTestId('reclamation-selection-summary')).toContainText('2 selected');
 
       // Delete selected + confirm.

@@ -155,14 +155,14 @@ test.describe('ChatError factory methods', () => {
       electron: { raw: '32.2.1', major: 32, minor: 2, patch: 1 },
     };
 
-    const error = ChatError.unsupportedBrowserVersion(runtime, { min: 130, max: 133 });
+    const error = ChatError.unsupportedBrowserVersion(runtime, { min: 130, max: 146 });
 
     expect(error.code).toBe('UnsupportedBrowserVersion');
     expect(error.message).toContain('Chromium 129.0.6668.58');
     expect(error.message).toContain('Electron 32.2.1');
-    expect(error.message).toContain('130-133');
+    expect(error.message).toContain('130-146');
     expect(error.details?.chromiumMajor).toBe(129);
-    expect(error.details?.supportedChromiumMajorRange).toBe('130-133');
+    expect(error.details?.supportedChromiumMajorRange).toBe('130-146');
   });
 
   test('navigationFailed should create correct error', () => {

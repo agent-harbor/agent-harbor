@@ -24,10 +24,12 @@ vi.mock('~/components/platform/PlatformOnly', () => ({
   PlatformOnly: ({ children }: any) => <>{children}</>,
 }));
 
-// The shell reads the org context from usePlatform().user().
+// The shell reads the org context from usePlatform().user(). Use an owner so
+// the route-shell invitations case exercises the invite-capable UI path; the
+// platform team viewmodel separately covers legacy admin denial.
 vi.mock('~/contexts/PlatformContext', () => ({
   usePlatform: () => ({
-    user: () => ({ id: 'u-1', email: 'admin@example.com', orgId: 'org-1', orgRole: 'admin' }),
+    user: () => ({ id: 'u-1', email: 'admin@example.com', orgId: 'org-1', orgRole: 'owner' }),
   }),
 }));
 

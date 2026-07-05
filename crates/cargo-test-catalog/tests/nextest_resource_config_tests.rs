@@ -64,6 +64,7 @@ const REQUIRED_FILTER_FRAGMENTS: &[&str] = &[
     "package(ide-e2e-vim)",
     IDE_E2E_HARNESS_EDITOR_SELECTOR,
     "package(ah-command-trace-e2e-tests) & binary(passthrough_recorder)",
+    "package(ah-remote-session)",
 ];
 
 // Filter fragments that must live in the `acp-spawn-heavy` group: tests that

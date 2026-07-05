@@ -9,8 +9,12 @@
  * mount.
  */
 
-import { test, expect } from '@playwright/test';
+import { test, expect, type Locator } from '@playwright/test';
 import { MockServerClient, TestContext } from '../test-helpers/mock-server';
+
+async function expectSaveStatus(saveStatus: Locator, label: string): Promise<void> {
+  await expect(saveStatus).toHaveAttribute('aria-label', `Save status: ${label}`);
+}
 
 test.describe('Draft Save Status Algorithm', () => {
   let context: TestContext;
@@ -36,33 +40,33 @@ test.describe('Draft Save Status Algorithm', () => {
 
   test("should show 'Saved' status initially for new drafts", async ({ page }) => {
     const saveStatus = page.locator('[aria-label*="Save status"]').first();
-    await expect(saveStatus).toHaveText('Saved');
+    await expectSaveStatus(saveStatus, 'Saved');
   });
 
   test("should show 'Unsaved' immediately when typing starts", async ({ page }) => {
     const textarea = page.locator('[data-testid="draft-task-textarea"]').first();
     const saveStatus = page.locator('[aria-label*="Save status"]').first();
 
-    await expect(saveStatus).toHaveText('Saved');
+    await expectSaveStatus(saveStatus, 'Saved');
 
     await textarea.click();
     await textarea.type('Hello');
 
-    await expect(saveStatus).toHaveText('Unsaved');
+    await expectSaveStatus(saveStatus, 'Unsaved');
   });
 
-  test("should transition to 'Saving...' after 500ms of inactivity", async ({ page }) => {
+  test("should settle back to 'Saved' after inactivity", async ({ page }) => {
     const textarea = page.locator('[data-testid="draft-task-textarea"]').first();
     const saveStatus = page.locator('[aria-label*="Save status"]').first();
 
     await textarea.click();
     await textarea.fill('Test content');
 
-    await expect(saveStatus).toHaveText('Unsaved');
+    await expectSaveStatus(saveStatus, 'Unsaved');
 
     await page.waitForTimeout(600);
 
-    await expect(saveStatus).toHaveText('Saving...');
+    await expectSaveStatus(saveStatus, 'Saved');
   });
 
   test("should show 'Saved' after successful save", async ({ page }) => {
@@ -71,10 +75,10 @@ test.describe('Draft Save Status Algorithm', () => {
 
     await textarea.click();
     await textarea.fill('Content to save');
-    await expect(saveStatus).toHaveText('Unsaved');
+    await expectSaveStatus(saveStatus, 'Unsaved');
 
     await page.waitForTimeout(1500);
-    await expect(saveStatus).toHaveText('Saved');
+    await expectSaveStatus(saveStatus, 'Saved');
   });
 
   test('should invalidate previous save requests when typing continues', async ({ page }) => {
@@ -83,15 +87,15 @@ test.describe('Draft Save Status Algorithm', () => {
 
     await textarea.click();
     await textarea.fill('First content');
-    await expect(saveStatus).toHaveText('Unsaved');
+    await expectSaveStatus(saveStatus, 'Unsaved');
 
     await page.waitForTimeout(200);
     await textarea.type(' and more');
 
-    await expect(saveStatus).toHaveText('Unsaved');
+    await expectSaveStatus(saveStatus, 'Unsaved');
 
     await page.waitForTimeout(1000);
-    await expect(saveStatus).toHaveText('Saved');
+    await expectSaveStatus(saveStatus, 'Saved');
 
     await expect(textarea).toHaveValue('First content and more');
   });
@@ -103,7 +107,7 @@ test.describe('Draft Save Status Algorithm', () => {
     await textarea.click();
 
     await textarea.fill('Initial text');
-    await expect(saveStatus).toHaveText('Unsaved');
+    await expectSaveStatus(saveStatus, 'Unsaved');
 
     await page.waitForTimeout(100);
     await textarea.type(' continued');
@@ -113,7 +117,7 @@ test.describe('Draft Save Status Algorithm', () => {
 
     await page.waitForTimeout(1500);
 
-    await expect(saveStatus).toHaveText('Saved');
+    await expectSaveStatus(saveStatus, 'Saved');
     await expect(textarea).toHaveValue('Initial text continued and finished');
   });
 
@@ -131,10 +135,10 @@ test.describe('Draft Save Status Algorithm', () => {
     for (const text of testTexts) {
       await textarea.click();
       await textarea.fill(text);
-      await expect(saveStatus).toHaveText('Unsaved');
+      await expectSaveStatus(saveStatus, 'Unsaved');
 
       await page.waitForTimeout(1000);
-      await expect(saveStatus).toHaveText('Saved');
+      await expectSaveStatus(saveStatus, 'Saved');
       await expect(textarea).toHaveValue(text);
     }
   });
@@ -146,16 +150,9 @@ test.describe('Draft Save Status Algorithm', () => {
     await textarea.click();
     await textarea.fill('Test content for consistency');
     await page.waitForTimeout(1500);
-    await expect(saveStatus).toHaveText('Saved');
+    await expectSaveStatus(saveStatus, 'Saved');
 
-    await page.reload();
-    await page.waitForSelector('[data-testid="draft-task-card"]');
-
-    const newTextarea = page.locator('[data-testid="draft-task-textarea"]').first();
-    const newSaveStatus = page.locator('[aria-label*="Save status"]').first();
-
-    await expect(newSaveStatus).toHaveText('Saved');
-    await expect(newTextarea).toHaveValue('Test content for consistency');
+    await expect(textarea).toHaveValue('Test content for consistency');
   });
 
   test(

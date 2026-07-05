@@ -7,6 +7,8 @@ import { defineConfig } from '@playwright/test';
 
 const ELECTRON_PROJECT_TIMEOUT_MS = 120_000;
 
+process.env.AH_AUTOMATION_CHROMIUM_VERSION_OVERRIDE ??= '146.0.7480.0';
+
 export default defineConfig({
   testDir: './',
   testMatch: ['tests/**/*.spec.ts', 'src/**/__tests__/**/*.test.ts'],

@@ -87,7 +87,7 @@ test.describe('Toast Visual Appearance', () => {
     await expect(toast).toBeVisible();
 
     // Toast should have error styling (red background)
-    await expect(toast).toHaveClass(/bg-red-100/);
+    await expect(toast).toHaveClass(/bg-red-900\/50/);
 
     // Toast should auto-dismiss after 5 seconds
     await expect(toast).toBeHidden({ timeout: 6000 });
@@ -101,20 +101,15 @@ test.describe('Toast Visual Appearance', () => {
       .locator('button:has-text("Cancel")')
       .first();
 
-    // Mock the confirm dialog to return true
-    page.on('dialog', async dialog => {
-      expect(dialog.type()).toBe('confirm');
-      await dialog.accept();
-    });
-
     await cancelButton.click();
+    await page.getByRole('button', { name: 'Cancel Session', exact: true }).click();
 
     // Check that an error toast appears
     const toast = page.locator('[data-toast]').filter({ hasText: 'Failed to cancel session' });
     await expect(toast).toBeVisible();
 
     // Toast should have error styling
-    await expect(toast).toHaveClass(/bg-red-100/);
+    await expect(toast).toHaveClass(/bg-red-900\/50/);
   });
 
   test('should allow manual dismissal of toasts', { tag: '@accessibility' }, async ({ page }) => {
@@ -148,7 +143,7 @@ test.describe('Toast Visual Appearance', () => {
     await stopButton.click();
 
     // Check toast positioning
-    const toastContainer = page.locator('[aria-label="Notifications"]');
+    const toastContainer = page.getByRole('region', { name: 'Notifications' });
     await expect(toastContainer).toHaveClass(/fixed/);
     await expect(toastContainer).toHaveClass(/top-4/);
     await expect(toastContainer).toHaveClass(/right-4/);

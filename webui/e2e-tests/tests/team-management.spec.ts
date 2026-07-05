@@ -6,9 +6,9 @@
  *
  * Milestone: M5 (platform/specs/Platform-Commercial.milestones.org). Covers the
  * four required tests:
- *   - e2e_invite_member        — admin invites by email → appears in pending list
- *   - e2e_change_member_role   — admin changes a member from viewer to operator
- *   - e2e_remove_member        — admin removes a member with confirmation
+ *   - e2e_invite_member        — owner invites by email → appears in pending list
+ *   - e2e_change_member_role   — owner changes a member from viewer to operator
+ *   - e2e_remove_member        — owner removes a member with confirmation
  *   - e2e_seat_limit_warning   — invite button disabled + warning at the seat limit
  *
  * =============================================================================
@@ -68,7 +68,7 @@ interface TeamState {
 /**
  * Enable the platform capabilities (so the route shell renders the real page,
  * not the local-mode UpgradeCTA) and answer `/user/me` with the authenticated
- * admin + the resolved org context (`orgId`/`orgRole`/`orgSeatLimit`) the team
+ * owner + the resolved org context (`orgId`/`orgRole`/`orgSeatLimit`) the team
  * route shell injects into the page.
  */
 async function enablePlatform(page: Page, state: TeamState): Promise<void> {
@@ -91,11 +91,11 @@ async function enablePlatform(page: Page, state: TeamState): Promise<void> {
       status: 200,
       contentType: 'application/json',
       body: JSON.stringify({
-        id: 'u-admin',
-        email: 'admin@team.test',
-        name: 'Admin',
+        id: 'u-owner',
+        email: 'owner@team.test',
+        name: 'Owner',
         orgId: ORG_ID,
-        orgRole: 'admin',
+        orgRole: 'owner',
         orgSeatLimit: state.seatLimit > 0 ? state.seatLimit : null,
       }),
     });
@@ -225,10 +225,10 @@ async function installTeamMock(page: Page, state: TeamState): Promise<void> {
 function baseMembers(): Member[] {
   return [
     {
-      userId: 'u-admin',
-      email: 'admin@team.test',
-      name: 'Admin',
-      role: 'admin',
+      userId: 'u-owner',
+      email: 'owner@team.test',
+      name: 'Owner',
+      role: 'owner',
       joinedAt: '2026-01-01T00:00:00.000Z',
     },
     {
@@ -256,7 +256,7 @@ async function seedCsrfCookie(page: Page): Promise<void> {
 }
 
 test.describe('M5 Team Management', () => {
-  test('e2e_invite_member: admin invites by email and it appears in the pending list', async ({
+  test('e2e_invite_member: owner invites by email and it appears in the pending list', async ({
     page,
   }) => {
     const state: TeamState = {
@@ -292,7 +292,7 @@ test.describe('M5 Team Management', () => {
     await expect(page.getByRole('dialog', { name: 'Invite Member' })).toBeHidden();
   });
 
-  test('e2e_change_member_role: admin changes a member from viewer to operator', async ({
+  test('e2e_change_member_role: owner changes a member from viewer to operator', async ({
     page,
   }) => {
     const state: TeamState = {
@@ -343,11 +343,11 @@ test.describe('M5 Team Management', () => {
     await confirm.getByRole('button', { name: 'Remove' }).click();
 
     // The DELETE fired with CSRF and the viewer row is gone from the roster,
-    // while the admin row remains.
+    // while the owner row remains.
     await expect.poll(() => state.events).toContain('remove:u-viewer');
     await expect(page.getByTestId('member-row')).toHaveCount(1);
     await expect(page.getByText('viewer@team.test')).toBeHidden();
-    await expect(page.getByText('admin@team.test')).toBeVisible();
+    await expect(page.getByText('owner@team.test')).toBeVisible();
   });
 
   test('e2e_seat_limit_warning: invite is disabled with a warning at the seat limit', async ({

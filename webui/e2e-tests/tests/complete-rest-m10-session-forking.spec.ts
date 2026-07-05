@@ -448,7 +448,10 @@ test.describe('Complete REST M10 Session Forking', () => {
 
       const childSessionId = branchResponse!.id;
       const childWorkspace = branchResponse!.workspaceMount;
-      await expect(page.getByTestId('task-details-session-selector')).toContainText(childSessionId);
+      await expect(page.getByTestId('task-details-session-selector')).toHaveAttribute(
+        'title',
+        childSessionId,
+      );
       await expect(page.getByText('child-only.txt').first()).toBeVisible();
       await expect(page.getByText('child diverged').first()).toBeVisible();
       await expect(page.getByText('parent diverged')).toHaveCount(0);

@@ -12,8 +12,14 @@
 
 use std::{
     ffi::{CStr, CString},
+    io::Write as _,
     os::raw::c_char,
 };
+
+extern "C" {
+    #[allow(improper_ctypes)]
+    static mut environ: *mut *mut c_char;
+}
 
 /// Environment keys controlling passthrough rewrite.
 const ENV_PASSTHROUGH: &str = "AH_CMDTRACE_PASSTHROUGH";
@@ -49,6 +55,8 @@ const ENV_REMOTE_COMMAND_EXEC_SOCKET: &str = "AH_REMOTE_COMMAND_EXEC_SOCKET";
 /// behavior (route every exec under remote routing). @spec
 /// specs/Public/SSH-Remote-Sessions.md §4.5
 const ENV_ALLOWLIST_FILE: &str = "AH_CMDTRACE_ALLOWLIST_FILE";
+const ENV_CONNECT_REDIRECT_DEBUG: &str = "AH_CMDTRACE_CONNECT_REDIRECT_DEBUG";
+const ENV_CONNECT_REDIRECT_LOG: &str = "AH_CMDTRACE_CONNECT_REDIRECT_LOG";
 
 /// Environment keys controlling sudo-interception rewrite (Sudo-Broker M7).
 ///
@@ -126,13 +134,12 @@ impl PassthroughConfig {
         // Test-only decisiveness hatch: fully disable the passthrough rewrite so
         // the command runs locally (uninterceptable), bypassing remote routing.
         if is_truthy(std::env::var(ENV_DISABLE_SHIM).ok().as_deref()) {
-            return None;
-        }
-        if is_truthy(std::env::var(ENV_SKIP).ok().as_deref()) {
+            passthrough_debug_log("config-disabled", None);
             return None;
         }
         let passthrough = is_truthy(std::env::var(ENV_PASSTHROUGH).ok().as_deref().or(Some("0")));
         if !passthrough {
+            passthrough_debug_log("config-no-passthrough", None);
             return None;
         }
 
@@ -145,6 +152,22 @@ impl PassthroughConfig {
         // gone by the time the tool command runs and the rewrite would never fire.
         // So we DO NOT consume the marker when allowlist mode is active.
         let allowlist_env = std::env::var_os(ENV_ALLOWLIST_FILE);
+        if is_truthy(std::env::var(ENV_SKIP).ok().as_deref()) {
+            if allowlist_env.is_some() && current_executable_is_not_ah() {
+                std::env::remove_var(ENV_SKIP);
+                passthrough_debug_log("cleared-stale-skip-guard", None);
+            } else {
+                passthrough_debug_log(
+                    "config-skip-guard",
+                    Some(&format!(
+                        "\"allowlist_env\":{},\"exe\":\"{}\"",
+                        allowlist_env.is_some(),
+                        current_executable_for_log()
+                    )),
+                );
+                return None;
+            }
+        }
 
         // Prevent the marker from leaking into grandchildren; once we decide to run
         // in passthrough mode inside the agent process, clear the flag so indirect
@@ -154,11 +177,20 @@ impl PassthroughConfig {
             std::env::remove_var(ENV_PASSTHROUGH);
         }
 
-        let session = std::env::var(ENV_SESSION_SOCKET).ok()?;
+        let Some(session) = std::env::var(ENV_SESSION_SOCKET).ok() else {
+            passthrough_debug_log("config-missing-session-socket", None);
+            return None;
+        };
         let ah = std::env::var(ENV_AH_PATH).ok().unwrap_or_else(|| "ah".into());
 
-        let ah_path = CString::new(ah).ok()?;
-        let session_socket = CString::new(session).ok()?;
+        let Some(ah_path) = CString::new(ah).ok() else {
+            passthrough_debug_log("config-invalid-ah-path", None);
+            return None;
+        };
+        let Some(session_socket) = CString::new(session).ok() else {
+            passthrough_debug_log("config-invalid-session-socket", None);
+            return None;
+        };
         let parent_socket =
             std::env::var(ENV_PARENT_SOCKET).ok().and_then(|p| CString::new(p).ok());
 
@@ -186,6 +218,14 @@ impl PassthroughConfig {
                 })
                 .unwrap_or_default()
         });
+        passthrough_debug_log(
+            "config-ready",
+            Some(&format!(
+                "\"headless\":{},\"allowlist_len\":{}",
+                headless,
+                allowlist.as_ref().map_or(usize::MAX, Vec::len)
+            )),
+        );
 
         Some(Self {
             ah_path,
@@ -250,7 +290,18 @@ impl PassthroughConfig {
         // mode is active, only the agent's DECLARED tool command routes to the
         // remote; its internal helper execs run locally (return None → the caller
         // proceeds with the original, unmodified exec).
-        if !self.command_is_allowed(&cmd_string) {
+        let allowed = self.command_is_allowed(&cmd_string);
+        passthrough_debug_log(
+            "rewrite-decision",
+            Some(&format!(
+                "\"allowed\":{},\"headless\":{},\"allowlist_mode\":{},\"cmd\":\"{}\"",
+                allowed,
+                self.headless,
+                self.allowlist.is_some(),
+                json_escape(&truncate_for_log(&cmd_string, 500))
+            )),
+        );
+        if !allowed {
             return None;
         }
 
@@ -303,6 +354,104 @@ impl PassthroughConfig {
             env_ptrs,
         })
     }
+
+    /// Build a copy of `envp` with the rewrite recursion guard removed.
+    ///
+    /// In allowlist mode, denied helper execs intentionally run locally. They
+    /// must not carry `AH_CMDTRACE_SKIP_REWRITE` onward, because that guard is
+    /// only valid for children that were actually rewritten into `ah agent
+    /// record --passthrough`. If a local helper leaks the guard into a later
+    /// tool-command process, the shim never evaluates the allowlisted command.
+    ///
+    /// # Safety
+    ///
+    /// `envp`, when non-null, must point to a null-terminated environment vector
+    /// whose entries remain valid for the duration of this call. A null `envp`
+    /// reads the process `environ` pointer with the same requirement.
+    pub unsafe fn env_without_rewrite_skip(&self, envp: *const *mut c_char) -> Option<EnvBuffers> {
+        self.allowlist.as_ref()?;
+
+        let mut removed = false;
+        let env_storage = collect_env(envp)
+            .into_iter()
+            .filter_map(|e| {
+                if env_key_matches(&e, ENV_SKIP) {
+                    removed = true;
+                    None
+                } else {
+                    CString::new(e).ok()
+                }
+            })
+            .collect::<Vec<CString>>();
+
+        if !removed {
+            return None;
+        }
+
+        let mut env_ptrs: Vec<*const c_char> =
+            env_storage.iter().map(|c| c.as_ptr() as *const c_char).collect();
+        env_ptrs.push(std::ptr::null());
+
+        passthrough_debug_log("scrubbed-skip-guard", None);
+
+        Some(EnvBuffers {
+            _env_storage: env_storage,
+            env_ptrs,
+        })
+    }
+}
+
+fn passthrough_debug_log(event: &str, fields: Option<&str>) {
+    let path = std::env::var(ENV_CONNECT_REDIRECT_LOG)
+        .ok()
+        .filter(|path| !path.trim().is_empty())
+        .or_else(|| {
+            let enabled = std::env::var(ENV_CONNECT_REDIRECT_DEBUG)
+                .map(|value| value != "0" && !value.eq_ignore_ascii_case("false"))
+                .unwrap_or(false);
+            if !enabled {
+                return None;
+            }
+            std::env::var("AH_RAW_TLS_MITM_OUT_DIR")
+                .ok()
+                .filter(|outdir| !outdir.trim().is_empty())
+                .map(|outdir| format!("{outdir}/native-connect-redirect.log"))
+        });
+    let Some(path) = path else {
+        return;
+    };
+    let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path) else {
+        return;
+    };
+    let extra = fields
+        .filter(|fields| !fields.trim().is_empty())
+        .map(|fields| format!(",{fields}"))
+        .unwrap_or_default();
+    let _ = writeln!(
+        file,
+        "{{\"event\":\"passthrough-{event}\",\"pid\":{}{extra}}}",
+        std::process::id()
+    );
+}
+
+fn truncate_for_log(value: &str, max_chars: usize) -> String {
+    let mut truncated = String::new();
+    for (idx, ch) in value.chars().enumerate() {
+        if idx >= max_chars {
+            truncated.push_str("...");
+            return truncated;
+        }
+        truncated.push(ch);
+    }
+    truncated
+}
+
+fn json_escape(value: &str) -> String {
+    value
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n")
+        .replace('\r', "\\r")
 }
 
 /// The set of elevation-binary basenames the broker intercepts. An exec of any
@@ -437,6 +586,18 @@ impl RewriteBuffers {
     }
 }
 
+/// Environment-only buffers that must outlive an exec/posix_spawn call.
+pub struct EnvBuffers {
+    _env_storage: Vec<CString>,
+    env_ptrs: Vec<*const c_char>,
+}
+
+impl EnvBuffers {
+    pub fn env_ptr(&self) -> *const *mut c_char {
+        self.env_ptrs.as_ptr() as *const *mut c_char
+    }
+}
+
 fn is_truthy(value: Option<&str>) -> bool {
     matches!(
         value.map(|s| s.to_ascii_lowercase()),
@@ -520,6 +681,11 @@ unsafe fn collect_args(argv: *const *mut c_char) -> Vec<Vec<u8>> {
 }
 
 unsafe fn collect_env(envp: *const *mut c_char) -> Vec<Vec<u8>> {
+    let envp = if envp.is_null() {
+        environ as *const *mut c_char
+    } else {
+        envp
+    };
     if envp.is_null() {
         return Vec::new();
     }
@@ -534,6 +700,24 @@ unsafe fn collect_env(envp: *const *mut c_char) -> Vec<Vec<u8>> {
         i += 1;
     }
     out
+}
+
+fn env_key_matches(env: &[u8], key: &str) -> bool {
+    env.strip_prefix(key.as_bytes()).is_some_and(|rest| rest.first() == Some(&b'='))
+}
+
+fn current_executable_is_not_ah() -> bool {
+    std::env::current_exe()
+        .ok()
+        .and_then(|path| path.file_name().map(|name| name.to_string_lossy().into_owned()))
+        .is_none_or(|name| name != "ah")
+}
+
+fn current_executable_for_log() -> String {
+    std::env::current_exe()
+        .ok()
+        .map(|path| json_escape(&path.display().to_string()))
+        .unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -611,6 +795,92 @@ mod tests {
         assert!(!cfg.command_is_allowed(
             "/bin/bash -c -l SNAPSHOT_FILE=/x/snap.sh; echo '# Snapshot file' >| \"$SNAPSHOT_FILE\""
         ));
+    }
+
+    #[test]
+    fn allowlist_denied_exec_scrubs_rewrite_skip_guard_from_child_env() {
+        let cfg = cfg_with_allowlist(Some(vec!["printf remote-only"]));
+        let env = CString::new(format!("{}=1", ENV_SKIP)).unwrap();
+        let path = CString::new("PATH=/usr/bin").unwrap();
+        let env_ptrs: Vec<*mut c_char> = vec![
+            env.as_ptr() as *mut c_char,
+            path.as_ptr() as *mut c_char,
+            std::ptr::null_mut(),
+        ];
+
+        let buffers = unsafe { cfg.env_without_rewrite_skip(env_ptrs.as_ptr()) }
+            .expect("allowlist mode should scrub leaked skip guard");
+        let scrubbed = unsafe { collect_env(buffers.env_ptr()) };
+
+        assert!(
+            scrubbed.iter().all(|entry| !env_key_matches(entry, ENV_SKIP)),
+            "scrubbed env must not contain {ENV_SKIP}: {scrubbed:?}"
+        );
+        assert!(
+            scrubbed.iter().any(|entry| entry == b"PATH=/usr/bin"),
+            "unrelated env vars must be preserved"
+        );
+    }
+
+    #[test]
+    fn allowlist_denied_exec_scrubs_rewrite_skip_guard_from_current_env_when_envp_null() {
+        let _guard = ENV_LOCK.lock().expect("env lock");
+        let cfg = cfg_with_allowlist(Some(vec!["printf remote-only"]));
+        std::env::set_var(ENV_SKIP, "1");
+        std::env::set_var("AH_TEST_KEEP_ENV_FOR_SCRUB", "yes");
+
+        let buffers = unsafe { cfg.env_without_rewrite_skip(std::ptr::null()) }
+            .expect("null envp should be read from current environ and scrubbed");
+        let scrubbed = unsafe { collect_env(buffers.env_ptr()) };
+
+        assert!(
+            scrubbed.iter().all(|entry| !env_key_matches(entry, ENV_SKIP)),
+            "scrubbed env must not contain {ENV_SKIP}: {scrubbed:?}"
+        );
+        assert!(
+            scrubbed.iter().any(|entry| entry == b"AH_TEST_KEEP_ENV_FOR_SCRUB=yes"),
+            "current environment entries must be preserved"
+        );
+
+        std::env::remove_var(ENV_SKIP);
+        std::env::remove_var("AH_TEST_KEEP_ENV_FOR_SCRUB");
+    }
+
+    #[test]
+    fn non_allowlist_env_scrub_is_disabled() {
+        let cfg = cfg_with_allowlist(None);
+        let env = CString::new(format!("{}=1", ENV_SKIP)).unwrap();
+        let env_ptrs: Vec<*mut c_char> = vec![env.as_ptr() as *mut c_char, std::ptr::null_mut()];
+
+        assert!(
+            unsafe { cfg.env_without_rewrite_skip(env_ptrs.as_ptr()) }.is_none(),
+            "skip guard scrubbing is only for allowlist mode"
+        );
+    }
+
+    #[test]
+    fn allowlist_mode_clears_stale_skip_guard_in_non_ah_process() {
+        let _guard = ENV_LOCK.lock().expect("env lock");
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let allowlist = dir.path().join("allowlist.txt");
+        std::fs::write(&allowlist, b"printf remote-only\n").expect("write allowlist");
+
+        std::env::set_var(ENV_SKIP, "1");
+        std::env::set_var(ENV_PASSTHROUGH, "1");
+        std::env::set_var(ENV_SESSION_SOCKET, "/tmp/sock");
+        std::env::set_var(ENV_ALLOWLIST_FILE, &allowlist);
+
+        let cfg = PassthroughConfig::from_env_keep_marker()
+            .expect("non-ah allowlist process should clear stale skip guard");
+        assert_eq!(cfg.allowlist, Some(vec!["printf remote-only".to_string()]));
+        assert!(
+            std::env::var(ENV_SKIP).is_err(),
+            "stale skip guard should be removed from the current process"
+        );
+
+        std::env::remove_var(ENV_ALLOWLIST_FILE);
+        std::env::remove_var(ENV_SESSION_SOCKET);
+        std::env::remove_var(ENV_PASSTHROUGH);
     }
 
     /// Verifies that shell_escape_bytes quotes strings with spaces and escapes quotes.

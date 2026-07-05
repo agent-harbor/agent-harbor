@@ -523,16 +523,6 @@ pub fn set_milestone_status_on_disk(
     let updated = set_status_in_content(&content, milestone_id, new_status);
     std::fs::write(&detail_page, updated)?;
 
-    // For wiki layouts the index stub still holds its own :status: copy.  Sync
-    // it so that re-reading via the index doesn't see a stale/mismatched status.
-    let canonical_path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-    if canonical_path != detail_page {
-        if let Ok(index_content) = std::fs::read_to_string(&canonical_path) {
-            let updated_index = set_status_in_content(&index_content, milestone_id, new_status);
-            std::fs::write(&canonical_path, updated_index)?;
-        }
-    }
-
     Ok(())
 }
 
@@ -2129,19 +2119,33 @@ mod tests {
 
         create_milestone_wiki("WikiStatus", &dir, 2).unwrap();
         let index = dir.join("WikiStatus.milestones.org");
+        let m0_detail = dir
+            .join("WikiStatus")
+            .join("milestones")
+            .join("000-m0-milestone-0.milestones.org");
+        let original_index = std::fs::read_to_string(&index).unwrap();
 
         set_milestone_status_on_disk(&index, "M0", "completed").unwrap();
 
-        let milestones = parse_milestones_from_file(&index).unwrap();
         assert_eq!(
-            milestones.iter().find(|m| m.id == "M0").unwrap().status,
-            "completed",
-            "M0 status must be flipped to completed via wiki stub path"
+            std::fs::read_to_string(&index).unwrap(),
+            original_index,
+            "wiki status updates must not rewrite the index stub"
         );
+
+        let detail_milestones = parse_milestones_from_file(&m0_detail).unwrap();
         assert_eq!(
-            milestones.iter().find(|m| m.id == "M1").unwrap().status,
-            "planned",
-            "M1 status must remain planned"
+            detail_milestones[0].status, "completed",
+            "M0 status must be flipped on the authoritative detail page"
+        );
+
+        let err = match parse_milestones_from_file(&index) {
+            Ok(_) => panic!("stale wiki index status should not parse successfully"),
+            Err(err) => err.to_string(),
+        };
+        assert!(
+            err.contains("Milestone M0 status mismatch"),
+            "stale wiki index status should be reported as a mismatch, got: {err}"
         );
     }
 

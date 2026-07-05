@@ -742,6 +742,276 @@
       description: The VM matrix runs an ah ssh in-place session against each AVAILABLE guest OS (macOS/Windows) and passes the parity assertions; unavailable guests skip with a clear reason
       status: pending
 
+* Per-client enablement milestones (M12 follow-ups)
+
+  Each remaining third-party agent that does NOT yet land its marker on the real
+  remote FS is tracked as its own enablement milestone below. The bar for EACH is
+  a NON-ignored, decisive real-agent cell in
+  ~crates/ah-cli/tests/remote_agent_matrix.rs~ that runs the agent (ACP or
+  native-TUI, whichever is that agent's real AH path) over an in-place
+  ~RemoteSession~ and asserts: (1) the ~edit+command marker~ persists on the REAL
+  remote FS under ~--workdir~ (independent ssh probe); (2) the marker carries the
+  daemon-injected ~AH_REMOTE_EXEC_NONCE~ (proves daemon routing, not a loopback
+  coincidence); (3) NO local leak; (4) a ~.ahr~ recording is produced. Verified
+  GREEN today (do NOT regress): codex + claude (ACP), qwen (native-TUI).
+  opencode is EXCLUDED — it SIGILLs on this host's CPU baseline (an environment
+  block, not an AH bug), so it cannot be enabled in code here.
+
+** M14: Enable copilot (ACP authenticate handshake)
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+   github-copilot-cli's ACP server initializes but ~session/new~ fails
+   "Authentication required": copilot's ACP expects an ~authenticate~ handshake
+   (the ACP ~authenticate~ method / ~copilot login~) that AH's ACP client does not
+   perform and that the BYOK env does not satisfy. Enable copilot by having AH's
+   ACP client perform the ~authenticate~ step when the agent advertises it (fix in
+   ~crates/ah-agents/src/acp_session.rs~ / ~acp.rs~), so copilot completes a turn
+   against the scripted proxy and lands the marker on the remote FS.
+
+   BLOCKED (agent-capability gap, verified against real github-copilot-cli 1.0.40
+   in the devshell): deliverable 1 (the generic ACP ~authenticate~ handshake) is
+   IMPLEMENTED, but it does not — and cannot — unblock copilot, because copilot's
+   ~session/new~ auth gate requires a REAL, GitHub-validated Copilot credential
+   that no headless path satisfies:
+   - copilot's ~initialize~ advertises exactly ONE auth method, ~copilot-login~,
+     whose ~_meta.terminal-auth~ points at the INTERACTIVE ~copilot login~
+     device-flow — not a headless handshake.
+   - Calling ACP ~authenticate~ with ~methodId: "copilot-login"~ returns a no-op
+     success ~{"result":{}}~; it does NOT establish a session credential.
+   - ~session/new~ STILL returns ~{"error":{"code":-32000,"message":"Authentication
+     required"}}~ after that authenticate (and after a re-issued one).
+   - The gate validates the credential OVER THE NETWORK: with ~GH_TOKEN~/
+     ~COPILOT_GITHUB_TOKEN~ set, ~strace~ shows copilot ~connect()~ to
+     ~140.82.121.5:443~ (GitHub Inc.'s netblock, adjacent to ~api.github.com~)
+     before rejecting the fake token; ~COPILOT_OFFLINE=true~ skips the call but
+     fails closed with the same error. BYOK ~COPILOT_PROVIDER_*~ configures only
+     the LLM backend, NOT the ACP session-auth gate.
+   The only credential path is an interactive ~copilot login~ against live GitHub,
+   which the hermetic loopback matrix cannot and must not perform. The cell stays
+   ~#[ignore]~d with this precise reason. Un-gate only if a future copilot build
+   honors a headless BYOK/offline credential for its ACP session-auth gate.
+
+*** Deliverables
+    - [X] AH ACP client performs the ACP ~authenticate~ handshake when the agent's
+      ~initialize~ response advertises an auth method, before ~session/new~
+      (implemented in ~crates/ah-agents/src/acp_session.rs~: fires for any
+      non-empty ~authMethods~, preferring a known API-key method else the first
+      advertised id; guarded so no-auth agents — claude/goose/qwen/grok/opencode,
+      which omit ~authMethods~ — are byte-for-byte unaffected).
+    - [ ] Un-ignore ~remote_agent_matrix_copilot_real_agent_over_ssh~; it lands the
+      marker + nonce on the real remote FS, no local leak, ~.ahr~ produced.
+      BLOCKED: copilot's ~session/new~ requires a real GitHub-validated Copilot
+      credential (see BLOCKED note above); no headless handshake satisfies it.
+
+*** Verification
+    - test_name: remote_agent_matrix_copilot_real_agent_over_ssh
+      description: Real github-copilot-cli over ACP (authenticate handshake performed) lands its edit+command marker with the daemon nonce on the real remote FS, no local leak
+      status: blocked
+      file: crates/ah-cli/tests/remote_agent_matrix.rs
+
+** M15: Enable gemini (proxy serves native Gemini wire)
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+   gemini-cli's native TUI talks the native Gemini API (~v1beta …:generateContent~
+   / ~:streamGenerateContent~) with no OpenAI-compatible base-URL override, so the
+   scripted proxy — which serves OpenAI/OpenAI-Responses/Anthropic — could not
+   drive it. The PROXY half is now done: the scripted LLM API Proxy
+   (~crates/llm-api-proxy~ ~handle_gemini_generate_content~) serves the Gemini
+   ~generateContent~ wire for the canonical edit+command scenario, pointed at the
+   agent via ~GOOGLE_GEMINI_BASE_URL~ (with ~GEMINI_API_KEY~ selecting the
+   gemini-api-key auth flow — no Code Assist / OAuth handshake). This includes a
+   general improvement: gemini-cli 0.40.1 fires an internal ~ModelRouterService~
+   *structured-output* classifier (~generateContent~ with
+   ~responseMimeType: application/json~ + ~responseJsonSchema~) before the main
+   turn; the proxy now detects any Gemini structured-output probe and answers it
+   with a synthesized schema-conforming JSON *without advancing scenario playback*
+   (mirrors the OpenAI session-title short-circuit), so the probe cannot derail the
+   canonical timeline.
+
+   BLOCKER (why the native cell stays ~#[ignore]~d and this milestone is not yet
+   complete): the NATIVE (non-ACP) SSH-Remote-Sessions routing path cannot deliver
+   ONLY gemini's declared tool command to the remote. On the native path
+   ~ah agent start~ execs the agent with ~AH_CMDTRACE_PASSTHROUGH~ armed and does
+   not (and has no protocol to) pre-seed a per-command allowlist, so the shim
+   routes EVERY self-exec'd command to the remote command-exec service. Traced
+   empirically, gemini self-execs a CHAIN before its tool command —
+   ~bin/gemini~ → ~node gemini.js~ → a Node self-RELAUNCH
+   (~node --max-old-space-size=… gemini.js~, its real runtime) — plus ~10
+   local-only helper probes (~git rev-parse~, ~lspci~, ~dmidecode~, ~nvidia-smi~,
+   ~clinfo~, ~xdpyinfo~, ~xrandr~, ~grep~, ~awk~). Route-everything sends the Node
+   relaunch (gemini's brain) to the remote under a bare login env (no
+   ~GOOGLE_GEMINI_BASE_URL~/~GEMINI_API_KEY~, no ~localhost~ proxy) → it never
+   initializes and hangs. A launch-only skip-guard (~AH_CMDTRACE_SKIP_REWRITE~,
+   as armed for the ACP wrapper) does NOT help: the very next exec (the Node
+   relaunch) still routes. gemini needs a per-command allowlist populated at
+   RUNTIME with its declared tool command — exactly what the ACP client does from
+   ~session/update~ (~agent_uses_command_allowlist~), and what the native TUI path
+   has no mechanism to do (it never declares commands before exec'ing them).
+   Contrast qwen (VERIFIED GREEN on the native path): it sets
+   ~QWEN_CODE_NO_RELAUNCH=true~ (no runtime relaunch) and its probes are benign,
+   remote-safe reads, so route-everything works. A test-only pre-seeded allowlist
+   was rejected in review as a crutch (production ~ah ssh --agent gemini~ cannot
+   know the command ahead of time), so the native gemini cell remains ~#[ignore]~d
+   with this precise blocker.
+
+*** Deliverables
+    - [X] Scripted proxy serves the Gemini ~generateContent~ /
+      ~:streamGenerateContent~ (+ its structured-output router/classifier probes)
+      request/response shape for the canonical scenario. (Done + kept.)
+    - [ ] A native-path mechanism to populate ~AH_CMDTRACE_ALLOWLIST_FILE~ at
+      runtime with the agent's declared tool command (e.g. a session-watcher on the
+      command-trace socket), so ONLY that command routes remote while gemini's Node
+      relaunch + helper probes stay local. Blocked: no such mechanism today.
+    - [ ] Un-ignore ~remote_agent_matrix_gemini_native_tui_lands_on_real_remote_fs~;
+      it lands the marker + nonce on the real remote FS, no local leak.
+
+*** Verification
+    - test_name: remote_agent_matrix_gemini_native_tui_lands_on_real_remote_fs
+      description: Real gemini-cli native TUI, its Gemini-wire provider served by the scripted proxy, self-execs its tool command which routes via the shim and lands the marker + daemon nonce on the real remote FS, no local leak
+      status: pending
+      file: crates/ah-cli/tests/remote_agent_matrix.rs
+
+** M16: Enable amp (proxy serves native Amp wire)
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+   STEP-1 VIABILITY (native route-everything path): PASSES — unlike gemini (M15),
+   the REAL Sourcegraph amp agent DOES survive the native route-everything path.
+   Empirically traced (~strace -f -e execve~ on the real ~amp-cli~ 0.0.178…): amp
+   does NOT relaunch its own language runtime — it is a single ~110MB Bun~
+   single-executable ELF whose brain (the Bun runtime making provider HTTP/WS
+   calls) stays as the top-level LOCAL process; the only subprocesses it self-execs
+   at startup are benign, remote-safe reads (~/bin/sh -c 'tmux show-options …'~,
+   ~git rev-parse --show-toplevel~, ~sqlite3 -version~, ~ps -ax~). This is the
+   qwen-like profile (~QWEN_CODE_NO_RELAUNCH~ + remote-safe probes), NOT gemini's
+   fatal profile (Node self-RELAUNCH shipped to a bare-env remote). So amp is NOT
+   blocked by the native-path no-runtime-allowlist root cause that blocks
+   gemini/cursor; route-everything would deliver amp's ONE tool command to the
+   remote cleanly.
+
+   BLOCKER 1 (packaging / binary misidentification — corrects a factual error in
+   the prior M16 + native-cell ~#[ignore]~ text): the devshell provisions the WRONG
+   ~amp~. ~nix/package-sets/tools.nix~ lists ~pkgs.amp~, which in nixpkgs is Jordan
+   MacDonald's modal TEXT EDITOR (~amp~ 0.7.1 — a ~scribe~/~termion~/~luthor~ Rust
+   TUI editor with NORMAL/INSERT modes, verified by binary strings and by driving
+   it: it loads a text buffer, has no ~AMP_URL~/~AMP_API_KEY~/~ampcode.com~/thread/
+   LLM markers at all). It shadows the REAL Sourcegraph agent, which is a SEPARATE
+   package ~pkgs.amp-cli~ (~amp-cli~ 0.0.178…, the Bun SEA above; present in the
+   user profile, available in the pinned nixpkgs). ~ah agent start --agent amp~ →
+   ~AmpAgent~ → ~which amp~ therefore resolves to the text editor in the devshell.
+   The prior claim "amp 0.7.1's native TUI speaks its OWN provider protocol
+   (AMP_URL / AMP_API_KEY against Amp Server)" was written about this misidentified
+   text-editor binary and is FALSE — amp 0.7.1 has no provider protocol. Greening
+   requires ~tools.nix~ to ship ~pkgs.amp-cli~ (not the ~pkgs.amp~ editor) and a
+   devshell rebuild, OR an ~AmpAgent~ binary-path override the test can point at
+   ~amp-cli~.
+
+   BLOCKER 2 (provider wire is proprietary + WebSocket-streamed, NOT a documented
+   provider API): the real ~amp-cli~ talks to ~AMP_URL~ over its own Amp-Server
+   protocol. The auth/plugins handshake is ~POST /api/internal?<method>~ with body
+   ~{"method":…,"params":…}~ and response envelope ~{"ok":true,"result":…}~ /
+   ~{"ok":false,"error":{"code","message"}}~ (cracked here: ~getUserInfo~ result =
+   a user object with ~features~/~team~; ~loadPlugins~ result = a JSON ARRAY). But
+   the actual inference/agent turn does NOT hit a standard provider endpoint —
+   after the handshake amp ~POST /api/thread-actors~ (~{"executorType":
+   "local-client","agentMode":"smart"}~) and then runs the agent loop over a
+   proprietary ~Rivet~ thread-actor **WebSocket JSON-RPC** transport
+   (~transport:"json-rpc"~, ~wsToken~, ~RIVET_PUBLIC_ENDPOINT~, ~client_resume~ /
+   ~client_set_thread_title~ …) which streams the server-side agent's
+   assistant/tool events. Serving this in the scripted proxy is a large,
+   self-contained reverse-engineering effort FAR beyond the M15 gemini
+   ~generateContent~ single request/response handler — it cannot be added as a
+   simple request/response handler (it needs an emulated Rivet actor WS handshake +
+   the proprietary streaming event/tool-call format). Per the review bar
+   ("do NOT build proxy-wire support that can't green the cell"), no partial/
+   speculative Amp-wire handler was added.
+
+   NET: M16 stays ~planned~. The remaining work is (1) ship ~amp-cli~ in the
+   devshell instead of the ~amp~ text editor, and (2) implement amp's proprietary
+   Amp-Server wire — the ~/api/internal~ handshake (envelope ~{ok,result}~) plus
+   the ~/api/thread-actors~ + Rivet thread-actor WebSocket JSON-RPC streaming
+   orchestration — in ~crates/llm-api-proxy~. Neither is the native-routing root
+   cause that blocks gemini; amp itself is route-everything-viable.
+
+*** Deliverables
+    - [ ] Ship the real Sourcegraph agent in the devshell: ~nix/package-sets/tools.nix~
+      uses ~pkgs.amp-cli~ (not the ~pkgs.amp~ modal text editor, which shadows it),
+      so ~ah agent start --agent amp~ launches the agent, not the editor.
+    - [ ] Scripted proxy serves amp's Amp-Server wire for the canonical scenario:
+      the ~/api/internal?<method>~ handshake (envelope ~{ok,result}~;
+      ~getUserInfo~/~loadPlugins~) AND the ~/api/thread-actors~ + Rivet thread-actor
+      WebSocket JSON-RPC streaming turn that yields the edit + tool command.
+    - [ ] Un-ignore ~remote_agent_matrix_amp_native_tui_lands_on_real_remote_fs~;
+      it lands the marker + nonce on the real remote FS, no local leak.
+
+*** Verification
+    - test_name: remote_agent_matrix_amp_native_tui_lands_on_real_remote_fs
+      description: Real amp native TUI, its Amp-Server provider served by the scripted proxy, self-execs its tool command which routes via the shim and lands the marker + daemon nonce on the real remote FS, no local leak
+      status: pending
+      file: crates/ah-cli/tests/remote_agent_matrix.rs
+
+** M17: Enable cursor (Cursor Connect/protobuf wire + native-TUI MITM)
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+   cursor-agent's native TUI speaks Cursor's Connect/protobuf wire
+   (~api2.cursor.sh~ ~StreamChat~) with no OpenAI-compatible base-URL override, so
+   it needs TLS-MITM + ~connect(2)~-redirection (per the transparent-capture
+   matrix) plus a proxy that speaks the Cursor protobuf shape for the canonical
+   scenario. Enable cursor by wiring that transport into the native-TUI cell so
+   cursor's self-exec'd command routes to the remote FS via the shim.
+
+*** Deliverables
+    - [ ] Scripted/MITM proxy serves the Cursor ~StreamChat~ protobuf shape for the
+      canonical scenario; the native-TUI cell wires TLS-MITM + connect-redirection.
+    - [ ] Un-ignore ~remote_agent_matrix_cursor_native_tui_lands_on_real_remote_fs~;
+      it lands the marker + nonce on the real remote FS, no local leak.
+
+*** Verification
+    - test_name: remote_agent_matrix_cursor_native_tui_lands_on_real_remote_fs
+      description: Real cursor-agent native TUI, its Cursor protobuf provider served via TLS-MITM + connect-redirection, self-execs its tool command which routes via the shim and lands the marker + daemon nonce on the real remote FS, no local leak
+      status: pending
+      file: crates/ah-cli/tests/remote_agent_matrix.rs
+
+** M18: Enable grok + goose (command-exec daemon init robustness under load)
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+   grok (native-TUI + ACP) and goose (ACP) both drive AH routing correctly but
+   their real-agent cells fail/time out when the nested per-command command-exec
+   daemon "exited during initialisation before signalling readiness" under heavy
+   concurrent load — a remote-session-daemon PTY-spawn/init robustness gap, not an
+   agent or routing bug (see the qwen native-TUI cell as proof the path works).
+   Enable grok + goose by hardening the command-exec daemon's initialisation
+   handshake (~crates/ah-remote-session-daemon~ ~command_exec.rs~ /
+   ~passthrough_recorder.rs~) so it signals readiness reliably under contention
+   (e.g. bounded spawn retry / readiness-wait), so both cells land the marker.
+
+*** Deliverables
+    - [ ] Root-cause + fix the "daemon exited during initialisation before
+      signalling readiness" failure under concurrent load in the command-exec
+      daemon startup handshake.
+    - [ ] Un-ignore ~remote_agent_matrix_goose_real_agent_over_ssh~ and the grok
+      cells (~..._grok_real_agent_over_ssh~ / ~..._grok_native_tui_...~); they land
+      the marker + nonce on the real remote FS, no local leak.
+
+*** Verification
+    - test_name: remote_agent_matrix_goose_real_agent_over_ssh
+      description: Real goose over ACP lands its edit+command marker with the daemon nonce on the real remote FS under load, no local leak (daemon init hardened)
+      status: pending
+      file: crates/ah-cli/tests/remote_agent_matrix.rs
+    - test_name: remote_agent_matrix_grok_real_agent_over_ssh
+      description: Real grok over ACP lands its edit+command marker with the daemon nonce on the real remote FS under load, no local leak (daemon init hardened)
+      status: pending
+      file: crates/ah-cli/tests/remote_agent_matrix.rs
+
 * Appendix A: RemoteMode matrix-cell sketch (illustrative)
 
   Illustrative only — the exact harness wiring is confirmed against

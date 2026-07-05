@@ -525,7 +525,7 @@ export const ChatGptAdapter = MockAdapter;
 export const ClaudeAdapter = MockAdapter;
 export const GeminiAdapter = MockAdapter;
 export const GrokAdapter = MockAdapter;
-export const SUPPORTED_CHROMIUM_MAJOR_RANGE = { min: 130, max: 133 };
+export const SUPPORTED_CHROMIUM_MAJOR_RANGE = { min: 130, max: 146 };
 export const detectAutomationBrowserRuntime = () => ({
   browserFamily: 'chromium',
   chromium: {
@@ -594,6 +594,29 @@ function testProfilePath(name: string): string {
   const base = process.env.AGENT_BROWSER_PROFILES_DIR;
   if (!base) throw new Error('AGENT_BROWSER_PROFILES_DIR is not set for automation RPC test');
   return join(base, name);
+}
+
+function normalizeSessionPath(profilePath: string): string {
+  return fs.existsSync(profilePath) ? fs.realpathSync(profilePath) : profilePath;
+}
+
+function expectFromPathCalls(state: AutomationRpcTestState, expectedPaths: string[]): void {
+  expect(state.fromPathCalls.map(normalizeSessionPath)).toEqual(
+    expectedPaths.map(normalizeSessionPath),
+  );
+}
+
+function expectLinuxCookiePriming(
+  state: AutomationRpcTestState,
+  expectedCookieSetCalls: unknown[],
+) {
+  if (process.platform === 'linux') {
+    expect(state.sessions[0].cookieSetCalls).toEqual(expectedCookieSetCalls);
+    expect(state.sessions[0].cookieFlushCount).toBe(1);
+  } else {
+    expect(state.sessions[0].cookieSetCalls).toEqual([]);
+    expect(state.sessions[0].cookieFlushCount).toBe(0);
+  }
 }
 
 function createCookieDb(cookieDbPath: string, value: string): void {
@@ -1062,7 +1085,9 @@ test.describe('modern browser automation path', () => {
         expect((await stat(networkDir)).mode & 0o777).toBe(0o700);
         expect((await stat(cookieDbPath)).mode & 0o777).toBe(0o600);
       }
-      expect(state.fromPathCalls).toContain(join(profilePath, 'browsers', 'chromium', 'Default'));
+      expect(state.fromPathCalls.map(normalizeSessionPath)).toContain(
+        normalizeSessionPath(join(profilePath, 'browsers', 'chromium', 'Default')),
+      );
     });
   });
 
@@ -1143,7 +1168,7 @@ test.describe('modern browser automation path', () => {
         await shutdownServer(server);
       }
 
-      expect(state.fromPathCalls).toEqual([join(profilePath, 'browsers', 'chromium')]);
+      expectFromPathCalls(state, [join(profilePath, 'browsers', 'chromium')]);
       expect(state.browserWindows).toHaveLength(1);
       expect(state.browserWindows[0].options.webPreferences?.session).toBe(state.sessions[0]);
       expect(state.launchPersistentContextCalls).toEqual([]);
@@ -1239,7 +1264,7 @@ test.describe('modern browser automation path', () => {
         await shutdownServer(server);
       }
 
-      expect(state.fromPathCalls).toEqual([join(profilePath, 'browsers', 'chromium')]);
+      expectFromPathCalls(state, [join(profilePath, 'browsers', 'chromium')]);
       expect(state.browserWindows).toHaveLength(1);
       expect(state.browserWindows[0].options.webPreferences?.session).toBe(state.sessions[0]);
       expect(state.launchPersistentContextCalls).toEqual([]);
@@ -1280,7 +1305,7 @@ test.describe('modern browser automation path', () => {
         await shutdownServer(server);
       }
 
-      expect(state.fromPathCalls).toEqual([join(profilePath, 'browsers', 'chromium', 'Default')]);
+      expectFromPathCalls(state, [join(profilePath, 'browsers', 'chromium', 'Default')]);
       expect(state.browserWindows).toHaveLength(1);
       expect(state.browserWindows[0].options.webPreferences?.session).toBe(state.sessions[0]);
       expect(state.launchPersistentContextCalls).toEqual([]);
@@ -1324,7 +1349,7 @@ test.describe('modern browser automation path', () => {
         await shutdownServer(server);
       }
 
-      expect(state.fromPathCalls).toEqual([chromiumProfilePath]);
+      expectFromPathCalls(state, [chromiumProfilePath]);
       expect(state.browserWindows).toHaveLength(1);
       expect(state.browserWindows[0].options.webPreferences?.session).toBe(state.sessions[0]);
       expect(state.launchPersistentContextCalls).toEqual([]);
@@ -1370,7 +1395,7 @@ test.describe('modern browser automation path', () => {
         await shutdownServer(server);
       }
 
-      expect(state.fromPathCalls).toEqual([join(profilePath, 'browsers', 'chromium')]);
+      expectFromPathCalls(state, [defaultProfilePath]);
       expect(state.browserWindows).toHaveLength(1);
       expect(state.browserWindows[0].options.webPreferences?.session).toBe(state.sessions[0]);
       expect(state.launchPersistentContextCalls).toEqual([]);
@@ -1422,8 +1447,8 @@ test.describe('modern browser automation path', () => {
         await shutdownServer(server);
       }
 
-      expect(state.fromPathCalls).toEqual([chromiumProfilePath]);
-      expect(state.sessions[0].cookieSetCalls).toEqual([
+      expectFromPathCalls(state, [chromiumProfilePath]);
+      expectLinuxCookiePriming(state, [
         {
           url: 'https://chatgpt.com/app',
           name: '__Secure-next-auth.session-token',
@@ -1435,7 +1460,6 @@ test.describe('modern browser automation path', () => {
           expirationDate: futureUnixSeconds,
         },
       ]);
-      expect(state.sessions[0].cookieFlushCount).toBe(1);
     });
   });
 
@@ -1484,8 +1508,8 @@ test.describe('modern browser automation path', () => {
         await shutdownServer(server);
       }
 
-      expect(state.fromPathCalls).toEqual([join(profilePath, 'browsers', 'chromium')]);
-      expect(state.sessions[0].cookieSetCalls).toEqual([
+      expectFromPathCalls(state, [defaultProfilePath]);
+      expectLinuxCookiePriming(state, [
         {
           url: 'https://chatgpt.com/auth',
           name: '__Secure-next-auth.session-token',
@@ -1497,7 +1521,6 @@ test.describe('modern browser automation path', () => {
           expirationDate: futureUnixSeconds,
         },
       ]);
-      expect(state.sessions[0].cookieFlushCount).toBe(1);
     });
   });
 
@@ -1540,9 +1563,8 @@ test.describe('modern browser automation path', () => {
         await shutdownServer(server);
       }
 
-      expect(state.fromPathCalls).toEqual([defaultProfilePath]);
-      expect(state.sessions[0].cookieSetCalls).toEqual([]);
-      expect(state.sessions[0].cookieFlushCount).toBe(1);
+      expectFromPathCalls(state, [defaultProfilePath]);
+      expectLinuxCookiePriming(state, []);
     });
   });
 
@@ -1589,9 +1611,8 @@ test.describe('modern browser automation path', () => {
         await shutdownServer(server);
       }
 
-      expect(state.fromPathCalls).toEqual([defaultProfilePath]);
-      expect(state.sessions[0].cookieSetCalls).toEqual([]);
-      expect(state.sessions[0].cookieFlushCount).toBe(1);
+      expectFromPathCalls(state, [defaultProfilePath]);
+      expectLinuxCookiePriming(state, []);
     });
   });
 
@@ -1634,9 +1655,8 @@ test.describe('modern browser automation path', () => {
         await shutdownServer(server);
       }
 
-      expect(state.fromPathCalls).toEqual([defaultProfilePath]);
-      expect(state.sessions[0].cookieSetCalls).toEqual([]);
-      expect(state.sessions[0].cookieFlushCount).toBe(1);
+      expectFromPathCalls(state, [defaultProfilePath]);
+      expectLinuxCookiePriming(state, []);
     });
   });
 
@@ -1676,9 +1696,8 @@ test.describe('modern browser automation path', () => {
         await shutdownServer(server);
       }
 
-      expect(state.fromPathCalls).toEqual([join(profilePath, 'browsers', 'chromium')]);
-      expect(state.sessions[0].cookieSetCalls).toEqual([]);
-      expect(state.sessions[0].cookieFlushCount).toBe(1);
+      expectFromPathCalls(state, [join(profilePath, 'browsers', 'chromium')]);
+      expectLinuxCookiePriming(state, []);
     });
   });
 
@@ -1721,9 +1740,8 @@ test.describe('modern browser automation path', () => {
         await shutdownServer(server);
       }
 
-      expect(state.fromPathCalls).toEqual([defaultProfilePath]);
-      expect(state.sessions[0].cookieSetCalls).toEqual([]);
-      expect(state.sessions[0].cookieFlushCount).toBe(1);
+      expectFromPathCalls(state, [defaultProfilePath]);
+      expectLinuxCookiePriming(state, []);
     });
   });
 
@@ -1763,7 +1781,7 @@ test.describe('modern browser automation path', () => {
         await shutdownServer(server);
       }
 
-      expect(state.fromPathCalls).toEqual([chromiumProfilePath]);
+      expectFromPathCalls(state, [chromiumProfilePath]);
       expect(state.browserWindows).toHaveLength(1);
       expect(state.browserWindows[0].options.webPreferences?.session).toBe(state.sessions[0]);
       expect(state.launchPersistentContextCalls).toEqual([]);
@@ -2537,7 +2555,7 @@ test.describe('modern browser automation path', () => {
         await shutdownServer(server);
       }
 
-      expect(state.fromPathCalls).toEqual([join(profilePath, 'browsers', 'chromium')]);
+      expectFromPathCalls(state, [join(profilePath, 'browsers', 'chromium')]);
       expect(state.browserWindows).toHaveLength(1);
       expect(state.browserWindows[0].options.show).toBe(true);
       expect(state.browserWindows[0].options.width).toBe(1440);
@@ -2603,7 +2621,7 @@ test.describe('modern browser automation path', () => {
         await shutdownServer(server);
       }
 
-      expect(state.fromPathCalls).toEqual([join(profilePath, 'browsers', 'chromium')]);
+      expectFromPathCalls(state, [join(profilePath, 'browsers', 'chromium')]);
       expect(state.browserWindows).toHaveLength(1);
       expect(state.browserWindows[0].options.show).toBe(true);
       expect(state.browserWindows[0].closed).toBe(true);
@@ -4789,7 +4807,7 @@ test.describe('automation runtime version enforcement', () => {
             code: 'UnsupportedBrowserVersion',
             details: expect.objectContaining({
               chromiumMajor: 129,
-              supportedChromiumMajorRange: '130-133',
+              supportedChromiumMajorRange: '130-146',
               electronVersion: '32.2.1',
             }),
           }),

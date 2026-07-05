@@ -3538,6 +3538,109 @@ fn parse_gemini_model_method(model_method: &str) -> (&str, bool) {
     }
 }
 
+/// Detect a gemini-cli *internal structured-output* request and return the JSON
+/// schema it expects the model to satisfy.
+///
+/// gemini-cli issues auxiliary `generateContent` calls that are NOT part of the
+/// user conversation — most notably its `ModelRouterService` complexity
+/// classifier (a "Task Routing AI" that scores 1-100), and similar
+/// next-speaker / summarization probes. These are marked by
+/// `generationConfig.responseMimeType == "application/json"` and carry a
+/// `responseJsonSchema` (or legacy `responseSchema`) the reply must conform to.
+///
+/// The scripted proxy answers these with a synthesized, schema-conforming JSON
+/// document *without advancing scenario playback*, so a real agent's internal
+/// machinery cannot derail or consume the canonical scenario timeline — exactly
+/// analogous to [`is_openai_chat_session_title_request`]. This keeps the Gemini
+/// wire a general, faithful serving of gemini-cli's request pattern rather than
+/// a test-specific special case.
+fn gemini_structured_output_schema(body: &serde_json::Value) -> Option<serde_json::Value> {
+    let generation_config = body.get("generationConfig")?;
+    let mime = generation_config.get("responseMimeType").and_then(|v| v.as_str())?;
+    if !mime.eq_ignore_ascii_case("application/json") {
+        return None;
+    }
+    Some(
+        generation_config
+            .get("responseJsonSchema")
+            .or_else(|| generation_config.get("responseSchema"))
+            .cloned()
+            .unwrap_or(serde_json::Value::Null),
+    )
+}
+
+/// Synthesize a minimal JSON value conforming to a Gemini `responseJsonSchema`.
+///
+/// Gemini schemas are a subset of JSON Schema using upper-case `type` tokens
+/// (`OBJECT`, `STRING`, `INTEGER`, …). Objects fill every `required` property
+/// (falling back to all declared properties when none are marked required);
+/// scalars take benign defaults (numbers → `1`, so a router classifier keeps to
+/// its lowest-risk branch). This is intentionally schema-driven rather than
+/// hard-coded to any single classifier so the proxy satisfies whatever
+/// structured-output probe an agent happens to send.
+fn synthesize_json_for_gemini_schema(schema: &serde_json::Value) -> serde_json::Value {
+    if let Some(first) = schema.get("enum").and_then(|e| e.as_array()).and_then(|e| e.first()) {
+        return first.clone();
+    }
+    let ty = schema
+        .get("type")
+        .and_then(|t| t.as_str())
+        .map(|t| t.to_ascii_uppercase())
+        .unwrap_or_default();
+    match ty.as_str() {
+        "OBJECT" => {
+            let mut obj = serde_json::Map::new();
+            if let Some(props) = schema.get("properties").and_then(|p| p.as_object()) {
+                let required: Vec<String> = schema
+                    .get("required")
+                    .and_then(|r| r.as_array())
+                    .map(|arr| arr.iter().filter_map(|v| v.as_str().map(String::from)).collect())
+                    .unwrap_or_default();
+                for (key, child) in props {
+                    if required.is_empty() || required.contains(key) {
+                        obj.insert(key.clone(), synthesize_json_for_gemini_schema(child));
+                    }
+                }
+            }
+            serde_json::Value::Object(obj)
+        }
+        "ARRAY" => {
+            let min = schema.get("minItems").and_then(|m| m.as_u64()).unwrap_or(0);
+            let mut arr = Vec::new();
+            if min > 0 {
+                if let Some(items) = schema.get("items") {
+                    for _ in 0..min {
+                        arr.push(synthesize_json_for_gemini_schema(items));
+                    }
+                }
+            }
+            serde_json::Value::Array(arr)
+        }
+        "INTEGER" | "NUMBER" => serde_json::json!(1),
+        "BOOLEAN" => serde_json::Value::Bool(false),
+        // STRING and any unrecognized type → empty-string placeholder.
+        _ => serde_json::Value::String(String::new()),
+    }
+}
+
+/// Build a native Gemini `generateContent` response whose single text part
+/// carries `json_text` (the serialized structured-output answer). Gemini returns
+/// structured output as JSON text in an ordinary model part.
+fn gemini_structured_response_payload(json_text: &str) -> serde_json::Value {
+    serde_json::json!({
+        "candidates": [{
+            "content": { "role": "model", "parts": [{ "text": json_text }] },
+            "finishReason": "STOP",
+            "index": 0,
+        }],
+        "usageMetadata": {
+            "promptTokenCount": 0,
+            "candidatesTokenCount": 0,
+            "totalTokenCount": 0,
+        },
+    })
+}
+
 /// Handle Google Gemini GenerateContent requests.
 ///
 /// The scenario engine is chat-shaped internally, so this translates Gemini's
@@ -3564,6 +3667,46 @@ async fn handle_gemini_generate_content(
     let mut request_headers = extract_headers_for_proxy(&headers);
     normalize_gemini_headers(&mut request_headers);
     let request_id = format!("req-{}", uuid::Uuid::new_v4());
+
+    // gemini-cli issues internal structured-output probes (the model-router
+    // complexity classifier, next-speaker checks, …) that are not part of the
+    // conversation. In scenario mode answer them with a synthesized,
+    // schema-conforming JSON WITHOUT advancing scenario playback, so they cannot
+    // consume or derail the canonical timeline (mirrors the OpenAI
+    // session-title short-circuit).
+    if mode == llm_api_proxy::proxy::ProxyMode::Scenario {
+        if let Some(schema) = gemini_structured_output_schema(&body) {
+            let synthesized = synthesize_json_for_gemini_schema(&schema);
+            let json_text =
+                serde_json::to_string(&synthesized).unwrap_or_else(|_| "{}".to_string());
+            let gemini_payload = gemini_structured_response_payload(&json_text);
+            tracing::debug!(
+                request_id = %request_id,
+                model,
+                "Answering gemini structured-output probe without advancing scenario"
+            );
+            if stream_response {
+                return proxy_response_to_axum_response(ProxyResponse {
+                    status: 200,
+                    payload: serde_json::Value::Null,
+                    headers: std::collections::HashMap::from([
+                        ("content-type".to_string(), "text/event-stream".to_string()),
+                        ("cache-control".to_string(), "no-cache".to_string()),
+                    ]),
+                    sse_data: Some(gemini_sse_payload(&gemini_payload)),
+                    serving_credential_account: None,
+                });
+            }
+            return proxy_response_to_axum_response(ProxyResponse {
+                status: 200,
+                payload: gemini_payload,
+                headers: std::collections::HashMap::new(),
+                sse_data: None,
+                serving_credential_account: None,
+            });
+        }
+    }
+
     let openai_payload = gemini_generate_content_to_openai_chat(&body, model);
 
     if let Some(tx) = &event_tx {

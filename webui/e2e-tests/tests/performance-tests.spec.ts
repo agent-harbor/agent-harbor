@@ -370,7 +370,11 @@ test.describe('M15: Performance & Load Tests', () => {
    *       internal metric) which excludes external network overhead from the
    *       test runner process.
    */
-  test('test_perf_tti_under_2s_3g_fast', async ({ page, context }) => {
+  test('test_perf_tti_under_2s_3g_fast', async ({ page, context, browserName }) => {
+    test.skip(
+      browserName !== 'chromium',
+      'Network emulation for this 3G Fast performance budget uses Chromium CDP',
+    );
     // Simulate 3G Fast network conditions
     // 3G Fast: ~1.6 Mbps download, ~0.75 Mbps upload, ~560ms RTT
     const client = await context.newCDPSession(page);
@@ -421,7 +425,11 @@ test.describe('M15: Performance & Load Tests', () => {
    * Verification: Measures CLS using web-vitals library
    * Target: CLS < 0.1 (good)
    */
-  test('test_perf_cumulative_layout_shift', async ({ page }) => {
+  test('test_perf_cumulative_layout_shift', async ({ page, browserName }) => {
+    test.skip(
+      browserName !== 'chromium',
+      'CLS capture uses Layout Instability entries that are not exposed by this Firefox fallback',
+    );
     // Navigate to home page
     await page.goto('/', { waitUntil: 'domcontentloaded' });
 

@@ -106,7 +106,7 @@
 
 ** M3: Make `ah-sudo-broker` compile on Windows (cfg-gate now; finish Windows support later)
    :PROPERTIES:
-   :status: in-progress
+   :status: in_progress
    :depends_on: M1
    :external_prereqs:
    :END:

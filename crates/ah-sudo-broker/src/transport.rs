@@ -114,9 +114,30 @@ pub fn send_request_with_fds(
     line.push(b'\n');
     let iov = [IoSlice::new(&line)];
     let cmsg = ControlMessage::ScmRights(fds);
-    sendmsg::<()>(stream.as_raw_fd(), &iov, &[cmsg], MsgFlags::empty(), None)
-        .map_err(std::io::Error::from)?;
-    Ok(())
+    retry_transient_sendmsg(|| {
+        sendmsg::<()>(stream.as_raw_fd(), &iov, &[cmsg], MsgFlags::empty(), None)
+    })
+}
+
+#[cfg(unix)]
+fn retry_transient_sendmsg(
+    mut send_once: impl FnMut() -> Result<usize, nix::errno::Errno>,
+) -> std::io::Result<()> {
+    use nix::errno::Errno;
+
+    for attempt in 0..50 {
+        match send_once() {
+            Ok(_) => return Ok(()),
+            Err(Errno::EINTR | Errno::EAGAIN) => {
+                if attempt == 49 {
+                    return Err(std::io::Error::from(Errno::EAGAIN));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err(err) => return Err(std::io::Error::from(err)),
+        }
+    }
+    unreachable!("bounded retry loop always returns")
 }
 
 /// Receive a one-line JSON request together with any `SCM_RIGHTS` FDs.
@@ -290,5 +311,33 @@ pub fn close_fds(fds: &[RawFd]) {
         unsafe {
             libc::close(fd);
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use nix::errno::Errno;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn sendmsg_retry_tolerates_transient_eagain_before_success() {
+        let attempts = AtomicUsize::new(0);
+
+        retry_transient_sendmsg(|| {
+            let attempt = attempts.fetch_add(1, Ordering::SeqCst);
+            if attempt < 2 {
+                Err(Errno::EAGAIN)
+            } else {
+                Ok(1)
+            }
+        })
+        .expect("transient EAGAIN should be retried");
+
+        assert_eq!(
+            attempts.load(Ordering::SeqCst),
+            3,
+            "two transient failures should be retried before success"
+        );
     }
 }

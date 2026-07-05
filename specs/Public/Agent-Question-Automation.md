@@ -1,7 +1,7 @@
 ---
 title: Agent Question Automation & Test Design
 status: Draft
-last_updated: 2026-07-04
+last_updated: 2026-07-05
 ---
 
 # Agent Question Automation & Test Design
@@ -39,6 +39,85 @@ This is a test-design spec in the spirit of
 and [`tests/fleet-e2e/Fleet-E2E-Test-Design.md`](../../tests/fleet-e2e/Fleet-E2E-Test-Design.md),
 and follows the principles in
 [`docs/contributors/Designing-Automated-Tests.md`](../../docs/contributors/Designing-Automated-Tests.md).
+
+## Status & Known Gaps (read this first)
+
+This initiative's real-agent coverage to date is **honest but partial**, and the partial part is
+the mode most users actually run. Two gaps are called out plainly so nobody mistakes the current
+state for "question automation works for real agents":
+
+### Gap 1 — real-agent coverage is ACP-only; **native TUI question automation is NOT delivered for any agent**
+
+Every real-agent milestone delivered so far (M2, M3, M8, M10) was built and validated **entirely
+over ACP** — the `acp-client-runs-scenario` harness driving `session/request_permission` (and, in
+M10, a _scripted_ inbound `request_user_input`). The **native TUI mode** — the normal terminal UI
+users run agents in via `ah codex`, `ah claude`, `ah <agent>` — has **no working question
+automation for any agent today**. Concretely, as verified in the current tree:
+
+- The per-agent TUI recognizer/driver in
+  `crates/ah-scenario-format/src/agent_question/tui.rs` (`recognize`, `drive`, `QuestionDriver`,
+  `keystrokes_to_bytes`, `confirm_landed`) are **pure functions with ZERO production callers** —
+  exercised only by golden-screen unit tests
+  (`crates/ah-scenario-format/tests/agent_question_tui.rs` +
+  `crates/ah-scenario-format/tests/golden-screens/`).
+- The native-TUI runner `crates/ah-agents/src/pty_running_agent.rs` (`PtyRunningAgent`) does
+  **not** emulate a vt100 screen from PTY output, does **not** call `recognize()`, and does **not**
+  inject answer keystrokes. Its permission/question handling is an explicit **TODO**:
+  `respond_to_permission` returns `NotSupported` ("permission responses require keystroke macros
+  (TODO)").
+- The native-TUI E2E matrices
+  (`tests/e2e-tests/acp-client-runs-scenario/tests/matrix_native_tui.rs`,
+  `crates/ah-cli/tests/remote_agent_matrix.rs`) drive real agents and cover prompts / tools /
+  events but contain **zero `agentQuestion` scenarios**.
+- **Net effect:** when a real agent asks a question in native TUI, Agent Harbor does nothing — the
+  session waits for a human at the terminal. This is true for **every** agent.
+
+This is a direct consequence of the M1→M2 history: **M1** scoped the TUI question model as a
+golden-fixture **pure-function** model and explicitly noted the golden fixtures were "to be
+replaced with byte-for-byte real captures in M2's real-agent matrix." But **M2 pivoted to ACP
+`request_permission`**, so the real-agent validation of the native-TUI recognizers **never
+happened**, and no milestone since has wired `recognize`/`drive` into a production runner. The
+recognizers are plausible but **unproven against real terminal output**, and nothing in production
+calls them. Closing this is the core user-facing deliverable, planned in **M12+** (see the
+[milestones](Agent-Question-Automation.milestones.org)).
+
+### Gap 2 — the capability model is aligned to the wrong agent set
+
+The authoritative supported-agent list is the `AgentSoftware` enum
+(`crates/ah-domain-types/src/agent.rs`). The non-cloud CLI agents with a real `ah <agent>` launcher
+(`has_direct_launcher`) are:
+
+> **Codex, Claude, Copilot, Gemini, OpenCode, Qwen, Cursor (CLI), Goose, Grok, Amp.**
+
+The AQA `QuestionAgent` / capability model
+(`crates/ah-scenario-format/src/agent_question/capabilities.rs`) is currently **out of sync** with
+that set:
+
+- It models agents Agent Harbor does **not** support: **Cline**, **Continue**, **Aider** — none
+  have an `AgentSoftware` variant or an `ah <agent>` launcher (Cline/Continue are editor
+  extensions; Aider is not supported).
+- It **omits** supported agents: **Copilot**, **Qwen**, **Cursor**, **Amp**.
+- Captured request fixtures exist for only **5** agents
+  (`agent-requests/{claude, claude-code, codex, grok, opencode}`); there are **none** for
+  gemini, goose, copilot, qwen, cursor, or amp — so most of the capability table is authored
+  without a fixture to validate it against.
+
+The native-TUI initiative must target the **actual supported set** and drop/deprecate the
+unsupported Cline/Continue/Aider entries from the model. This realignment (and building/validating
+a recognizer for every genuinely supported agent) is planned in **M13**. See also the M9/M11
+capability model (§"Fixture-Grounded Capability Registry & Validity" and §"The transport dimension
+— declared ≠ reachable (M11)") and the M4 park/release machinery (§"Synchronous Blocking Questions
+vs. Async Feedback Requests") that M12 reuses.
+
+### What IS delivered (so the credit is honest too)
+
+The ACP path is genuinely built and tested end-to-end: the first-class blocking-question category
+and contract event (M4), the `--auto-answer` knob → `ConsentBoundary` (M5), the WebUI/TUI inline
+human-answer cards + inbox-on-stop (M6/M7), the Manager-stream golden-snapshot real-agent E2E over
+a held `request_permission` gate (M8), the fixture-grounded no-substitution capability registry
+(M9), the scripted genuine-`request_user_input` production pipe (M10, with the real-Codex-over-ACP
+leg an externally-blocked tracked skip), and the transport-aware model (M11). All of that is real.
+It is just **not** the native-TUI pipe, which remains the gap above.
 
 ## Goals
 
@@ -473,6 +552,16 @@ parsing (the `native_tui_*` harness) with a question-detection model:
 This model is the reusable primitive that makes "automate the answer in each supported agent"
 testable, and it is exactly what a real Manager-reply flow exercises in production when the
 agent asks via its TUI.
+
+> **Not yet wired to production (see §"Status & Known Gaps").** As of today the recognizer/driver
+> (`crates/ah-scenario-format/src/agent_question/tui.rs`) exists **only** as golden-tested pure
+> functions with **no production caller**; the native-TUI runner
+> (`crates/ah-agents/src/pty_running_agent.rs`) does not emulate a screen, does not call
+> `recognize()`, and its `respond_to_permission` is a `NotSupported` TODO. Wiring this model into
+> `PtyRunningAgent` — the screen-emulation → `recognize` → **park (M4)** → answer → `drive`
+> keystrokes → `confirm_landed` → resume pipe — is the **M12** deliverable, with per-agent
+> recognizer coverage realigned to the supported set in **M13** and real-agent native-TUI E2E in
+> **M14**.
 
 ## Test Design
 

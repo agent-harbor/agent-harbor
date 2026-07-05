@@ -2005,6 +2005,10 @@ impl ScenarioSession {
                     return self.collect_following_agent_actions(scenario, idx, response_parts);
                 }
                 TimelineEvent::AgentEdits { agent_edits, .. } => {
+                    if Self::response_parts_end_with_edit_tool_use(response_parts) {
+                        idx += 1;
+                        continue;
+                    }
                     response_parts.push(ResponsePart::FileEdit(agent_edits.clone()));
                     idx += 1;
                     return self.collect_following_agent_actions(scenario, idx, response_parts);
@@ -2118,6 +2122,10 @@ impl ScenarioSession {
                     idx += 1;
                 }
                 TimelineEvent::AgentEdits { agent_edits, .. } => {
+                    if Self::response_parts_end_with_edit_tool_use(response_parts) {
+                        idx += 1;
+                        continue;
+                    }
                     response_parts.push(ResponsePart::FileEdit(agent_edits.clone()));
                     idx += 1;
                 }
@@ -2139,6 +2147,21 @@ impl ScenarioSession {
             }
         }
         idx
+    }
+
+    fn response_parts_end_with_edit_tool_use(response_parts: &[ResponsePart]) -> bool {
+        response_parts
+            .iter()
+            .rev()
+            .find_map(|part| match part {
+                ResponsePart::ToolUse(tool_use) => Some(matches!(
+                    tool_use.tool_name.as_str(),
+                    "editFile" | "edit_file" | "Edit" | "edit" | "search_replace"
+                )),
+                ResponsePart::FileEdit(_) | ResponsePart::ToolResult(_) => Some(false),
+                ResponsePart::Assistant(_) | ResponsePart::Think(_) => None,
+            })
+            .unwrap_or(false)
     }
 
     /// Extract the tool call ID associated with the last tool result, when the
@@ -8047,6 +8070,91 @@ timeline:
         assert_eq!(
             session.current_event_index, 3,
             "follow-up response should advance past the terminal llmResponse"
+        );
+    }
+
+    #[test]
+    fn scripted_edit_tool_use_consumes_following_agent_edits_without_duplicate_tool_call() {
+        let mut log = TestLog::new(
+            "scripted_edit_tool_use_consumes_following_agent_edits_without_duplicate_tool_call",
+        );
+        let scenario = parse_scenario(
+            r#"
+name: edit_tool_with_agent_edits_metadata
+timeline:
+  - userInputs:
+      - relativeTime: 0
+        input: "Update the greeting"
+  - llmResponse:
+      - assistant:
+          - relativeTime: 50
+            content: "I'll update the greeting."
+  - agentToolUse:
+      toolName: editFile
+      toolCallId: edit-hello-1
+      args:
+        file_path: hello.py
+        old_string: print("Hello")
+        new_string: print("Hello from Grok")
+      result: File edited
+      status: ok
+  - agentEdits:
+      path: hello.py
+      linesAdded: 0
+      linesRemoved: 0
+  - llmResponse:
+      - assistant:
+          - relativeTime: 50
+            content: "Done."
+"#,
+        );
+        let mut session = make_session(None);
+        session.agent_type = tool_profiles::AgentSoftware::Grok;
+
+        let prompt = ProxyRequest {
+            client_format: crate::converters::ApiFormat::OpenAI,
+            mode: crate::proxy::ProxyMode::Scenario,
+            payload: serde_json::json!({
+                "messages": [
+                    {"role": "user", "content": "Update the greeting"}
+                ]
+            }),
+            headers: std::collections::HashMap::new(),
+            request_id: "test-edit-tool-with-agent-edits-metadata".to_string(),
+            streaming: false,
+        };
+
+        let response = session
+            .find_response_for_user_input(
+                &scenario,
+                &prompt,
+                crate::converters::ApiFormat::OpenAI,
+                false,
+            )
+            .expect("prompt should produce only the scripted edit tool call");
+        let _ = writeln!(log.file, "payload={}", response.payload);
+
+        let tool_calls = response.payload["choices"][0]["message"]["tool_calls"]
+            .as_array()
+            .expect("response should include tool calls");
+        assert_eq!(
+            tool_calls.len(),
+            1,
+            "agentEdits metadata after editFile must not become a duplicate tool call"
+        );
+        assert_eq!(
+            tool_calls[0]["function"]["name"].as_str(),
+            Some("search_replace"),
+            "Grok editFile should map to the native edit tool"
+        );
+        assert_eq!(
+            tool_calls[0]["id"].as_str(),
+            Some("edit-hello-1"),
+            "the scripted edit tool id should be preserved"
+        );
+        assert_eq!(
+            session.current_event_index, 4,
+            "agentEdits metadata should still be consumed so it is not replayed"
         );
     }
 

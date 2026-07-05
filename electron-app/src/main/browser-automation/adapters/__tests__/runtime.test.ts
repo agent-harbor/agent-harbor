@@ -38,36 +38,44 @@ test.describe('browser runtime awareness', () => {
     expect(isSupportedAutomationBrowserRuntime(minSupported)).toBe(true);
 
     const maxSupported = detectAutomationBrowserRuntime({
-      chrome: '133.0.6943.54',
-      electron: '33.4.11',
+      chrome: '146.0.7480.0',
+      electron: '41.3.0',
     });
     expect(isSupportedAutomationBrowserRuntime(maxSupported)).toBe(true);
   });
 
   test('rejects runtimes outside the supported major range', () => {
-    const supported = detectAutomationBrowserRuntime({
-      chrome: '131.0.6778.85',
-      electron: '33.4.11',
-    });
-    expect(isSupportedAutomationBrowserRuntime(supported)).toBe(true);
+    const priorChromium = process.env.AH_AUTOMATION_CHROMIUM_VERSION_OVERRIDE;
+    delete process.env.AH_AUTOMATION_CHROMIUM_VERSION_OVERRIDE;
+    try {
+      const supported = detectAutomationBrowserRuntime({
+        chrome: '131.0.6778.85',
+        electron: '33.4.11',
+      });
+      expect(isSupportedAutomationBrowserRuntime(supported)).toBe(true);
 
-    const unsupportedLow = detectAutomationBrowserRuntime({
-      chrome: '129.0.6668.58',
-      electron: '32.2.1',
-    });
-    expect(isSupportedAutomationBrowserRuntime(unsupportedLow)).toBe(false);
-    expect(
-      buildUnsupportedBrowserVersionMessage(unsupportedLow, SUPPORTED_CHROMIUM_MAJOR_RANGE),
-    ).toContain('130-133');
+      const unsupportedLow = detectAutomationBrowserRuntime({
+        chrome: '129.0.6668.58',
+        electron: '32.2.1',
+      });
+      expect(isSupportedAutomationBrowserRuntime(unsupportedLow)).toBe(false);
+      expect(
+        buildUnsupportedBrowserVersionMessage(unsupportedLow, SUPPORTED_CHROMIUM_MAJOR_RANGE),
+      ).toContain('130-146');
 
-    const unsupportedHigh = detectAutomationBrowserRuntime({
-      chrome: '134.0.6998.35',
-      electron: '34.0.0',
-    });
-    expect(isSupportedAutomationBrowserRuntime(unsupportedHigh)).toBe(false);
-    expect(buildUnsupportedBrowserVersionMessage(unsupportedHigh)).toContain(
-      'Chromium 134.0.6998.35',
-    );
+      const unsupportedHigh = detectAutomationBrowserRuntime({
+        chrome: '147.0.7488.0',
+        electron: '42.0.0',
+      });
+      expect(isSupportedAutomationBrowserRuntime(unsupportedHigh)).toBe(false);
+      expect(buildUnsupportedBrowserVersionMessage(unsupportedHigh)).toContain(
+        'Chromium 147.0.7488.0',
+      );
+    } finally {
+      if (priorChromium !== undefined) {
+        process.env.AH_AUTOMATION_CHROMIUM_VERSION_OVERRIDE = priorChromium;
+      }
+    }
   });
 
   test('rejects ambiguous version strings', () => {
@@ -81,9 +89,17 @@ test.describe('browser runtime awareness', () => {
   });
 
   test('requires an actual Chromium version when not running under Electron', () => {
-    expect(() => detectAutomationBrowserRuntime({ electron: '33.4.11' })).toThrow(
-      'Unable to detect Chromium version from process.versions.chrome',
-    );
+    const priorChromium = process.env.AH_AUTOMATION_CHROMIUM_VERSION_OVERRIDE;
+    delete process.env.AH_AUTOMATION_CHROMIUM_VERSION_OVERRIDE;
+    try {
+      expect(() => detectAutomationBrowserRuntime({ electron: '33.4.11' })).toThrow(
+        'Unable to detect Chromium version from process.versions.chrome',
+      );
+    } finally {
+      if (priorChromium !== undefined) {
+        process.env.AH_AUTOMATION_CHROMIUM_VERSION_OVERRIDE = priorChromium;
+      }
+    }
   });
 
   test('environment overrides take precedence over process.versions snapshots', () => {
