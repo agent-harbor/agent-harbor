@@ -1344,6 +1344,19 @@ STATUS: Preserve unrelated user or generated working-tree changes.
    - New issues uncovered: none added to `# Open Items`.
    - Remaining failures: expected unresolved is 16 failed JUnit entries before a fresh `just test-rust`, plus the existing 3 leaky tests to audit after failed entries are drained.
 
+1.97 partial - Codex implicit credential metadata guard:
+   - Commit SHA(s): `3a11a8b7f`.
+   - Root cause layer closed: implicit account resolution trusted active registry metadata before checking whether `keys/<account>/<agent>.*` existed. A metadata-only `work` Codex account could therefore block env-token native-TUI/recording launches with `File corruption detected: .../credentials/keys/work/codex.json`.
+   - Changed files: `crates/ah-cli/src/agent/account_resolution.rs`.
+   - Regression coverage: `agent::account_resolution::tests::test_single_active_account_without_key_file_falls_back_to_env` covers a Codex active account present in `accounts.toml` with no key file; explicit `--account` behavior remains unchanged.
+   - Before/after counts: authoritative campaign state remains 16 expected unresolved failed JUnit entries before a fresh `just test-rust`; item 1 is narrowed rather than closed because `snapshot_indicator_codex_tui` still fails in the focused filter. Focused credential-layer coverage went from no lower-layer regression to 8 account-resolution tests passing.
+   - Tests run:
+     - `env -u LD_PRELOAD -u DYLD_INSERT_LIBRARIES -u AH_CMDTRACE_SOCKET -u AH_CMDTRACE_LOG just test-rust-package ah-cli account_resolution` passed: 8 run, 8 passed, 2372 skipped.
+     - `env -u LD_PRELOAD -u DYLD_INSERT_LIBRARIES -u AH_CMDTRACE_SOCKET -u AH_CMDTRACE_LOG just test-rust-package ah-cli remote_agent_matrix_native_tui_command_lands_on_real_remote_fs` passed: 1 run, 1 passed, 2379 skipped.
+     - `env -u LD_PRELOAD -u DYLD_INSERT_LIBRARIES -u AH_CMDTRACE_SOCKET -u AH_CMDTRACE_LOG just test-rust-package ah-tui snapshot_indicator_codex` failed: 4 run, 3 passed, 1 failed, 1869 skipped; only `ah-tui::snapshot_indicator_integration::snapshot_indicator_codex_tui` failed.
+   - New issues uncovered: Section 5 item 9 tracks the next-layer interactive Codex TUI recording failure. The 1.97 focused run had no credential files under `/home/zahary/.agent-harbor/agents/codex/.aht-75827dbc/run-134308`, and the failing trace `/home/zahary/.agent-harbor/agents/codex/.aht-75827dbc/run-134308/.tmp6sa9NH/ah-snapshot-trace-codex_tui-279813-1783243267047490168.log` only reached `CODEX_TUI_TOOL_BOUNDARY enabled=false` and `[cmdtrace] task started`.
+   - Remaining failures: expected unresolved remains 16 failed JUnit entries before a fresh `just test-rust`, plus the existing 3 leaky tests to audit after failed entries are drained.
+
 # Active Passes
 
 - No active focused pass is claimed at launch. The next inner-agent pass should
@@ -1388,16 +1401,16 @@ STATUS: Preserve unrelated user or generated working-tree changes.
 
 # Open Items
 
-1. high - Codex credential registry corruption blocks native-TUI and recording launches:
+1. high - Codex implicit credential metadata can poison native-TUI and recording launches:
    - Failed tests:
      - `ah-cli::remote_agent_matrix::remote_agent_matrix_native_tui_command_lands_on_real_remote_fs`
      - `ah-cli::remote_agent_matrix::remote_agent_matrix_native_tui_routing_is_decisive`
      - `ah-tui::snapshot_indicator_integration::snapshot_indicator_codex`
-     - `ah-tui::snapshot_indicator_integration::snapshot_indicator_codex_tui`
      - `ah-tui::snapshot_indicator_integration::snapshot_indicator_codex_agent_start_transparent_request_capture`
      - `ah-tui::snapshot_indicator_integration::snapshot_indicator_codex_transparent_request_capture`
    - Evidence: `.ah/test-results-failures-2026-07-05-1139-post-9bc76d787.txt` reports `Failed to read credentials from registry` and `File corruption detected: .../credentials/keys/work/codex.json`; the TUI recording cases then record zero snapshots.
-   - Next pass: rerun one remote native-TUI Codex cell and one `snapshot_indicator_codex` filter, inspect credential seeding/registry writes under isolated `HOME` and `AH_HOME`, and add lowest-layer coverage for corrupted or concurrently written credential files before fixing the shared launcher path.
+   - 1.97 update: `3a11a8b7f` makes implicit resolution skip task/default/active accounts whose key file is missing, while preserving explicit `--account` error behavior. Focused reruns passed `ah-cli::remote_agent_matrix::remote_agent_matrix_native_tui_command_lands_on_real_remote_fs` and the three headless Codex snapshot/request-capture tests; no credential files existed under `/home/zahary/.agent-harbor/agents/codex/.aht-75827dbc/run-134308`.
+   - Next pass: rerun the remaining remote native-TUI routing cell and, if possible, a failed-list Codex subset under the full baseline wrapper to confirm the registry error is drained; if no `Failed to read credentials from registry` remains, close this item and leave `snapshot_indicator_codex_tui` to item 9.
 
 2. high - REST task list loop-state session IDs contract:
    - Failed test: `ah-rest-server::task_list_api::list_tasks_is_tenant_scoped_and_reports_unpaginated_total`.
@@ -1442,6 +1455,11 @@ STATUS: Preserve unrelated user or generated working-tree changes.
      - `ah-tui::interleaved_event_fuzz_tests::fuzz_interleaved_high_frequency_events`
    - Evidence: the 2026-07-05T11:39 `just test-rust` console summary reported 3 leaky tests while their assertions counted as passed.
    - Next pass: after failed entries are handled, rerun the affected filters and fix leaked process/thread/resource cleanup if the leak markers reproduce.
+
+9. high - Codex interactive TUI recording exits before snapshots:
+   - Failed test: `ah-tui::snapshot_indicator_integration::snapshot_indicator_codex_tui`.
+   - Evidence: the 1.97 focused `snapshot_indicator_codex` run failed only this test after `snapshot_indicator_codex`, `snapshot_indicator_codex_agent_start_transparent_request_capture`, and `snapshot_indicator_codex_transparent_request_capture` passed. The failure reported `max_snapshot_count=0`, `pty_closed=true`, blank last screen, and AHR `/home/zahary/.agent-harbor/agents/codex/.aht-75827dbc/run-134308/.tmp6sa9NH/ah-recording-codex_tui-279813-1783243267047592041.ahr` at 2.1K.
+   - Next pass: rerun the single `snapshot_indicator_codex_tui` test, inspect Codex TUI launch/input timing and terminal-boundary marker enablement around `crates/ah-tui/src/record.rs` and `crates/ah-tui/tests/snapshot_indicator_integration.rs`, and add recorder/launcher coverage before changing the scripted interaction.
 
 # Campaign Conventions
 
