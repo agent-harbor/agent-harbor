@@ -4013,33 +4013,49 @@ impl AgentStartArgs {
         if home_isolation_enabled {
             match resolved_credentials {
                 ResolvedCredentials::Account(account) => {
-                    // Copy credentials from registry to agent home directory.
-                    let projection =
-                        self.copy_registry_credentials(account.as_ref(), &home_dir).await?;
-                    let credential_path = projection.credential_path.clone();
+                    match self.copy_registry_credentials(account.as_ref(), &home_dir).await {
+                        Ok(projection) => {
+                            let credential_path = projection.credential_path.clone();
 
-                    // Disable default credential copying since we've already set them up
-                    config = config.copy_credentials(false);
-                    if account.agent == AgentSoftware::Claude {
-                        config = config.env(
-                            "AH_CLAUDE_CREDENTIALS_JSON_FILE",
-                            credential_path.to_string_lossy().to_string(),
-                        );
-                    }
-                    if account.agent == AgentSoftware::Grok {
-                        if let Some(credential) =
-                            Self::grok_proxy_credential_info(&projection.credentials)
-                                .filter(|credential| credential.auth_mode == AgentAuthMode::ApiKey)
-                        {
-                            config = config.env("XAI_API_KEY", credential.token);
+                            // Disable default credential copying since we've already set them up
+                            config = config.copy_credentials(false);
+                            if account.agent == AgentSoftware::Claude {
+                                config = config.env(
+                                    "AH_CLAUDE_CREDENTIALS_JSON_FILE",
+                                    credential_path.to_string_lossy().to_string(),
+                                );
+                            }
+                            if account.agent == AgentSoftware::Grok {
+                                if let Some(credential) =
+                                    Self::grok_proxy_credential_info(&projection.credentials)
+                                        .filter(|credential| {
+                                            credential.auth_mode == AgentAuthMode::ApiKey
+                                        })
+                                {
+                                    config = config.env("XAI_API_KEY", credential.token);
+                                }
+                            }
+
+                            tracing::info!(
+                                account = %account.name,
+                                agent = ?account.agent,
+                                "Using stored credential account"
+                            );
                         }
+                        Err(error)
+                            if self.account.is_none()
+                                && Self::is_unreadable_registry_credential_error(&error) =>
+                        {
+                            tracing::warn!(
+                                account = %account.name,
+                                agent = ?account.agent,
+                                error = %error,
+                                "Ignoring unreadable implicit stored credential account and falling back to environment credentials"
+                            );
+                            config = config.copy_credentials(self.llm_api.is_none());
+                        }
+                        Err(error) => return Err(error),
                     }
-
-                    tracing::info!(
-                        account = %account.name,
-                        agent = ?account.agent,
-                        "Using stored credential account"
-                    );
                 }
                 ResolvedCredentials::EnvironmentFallback => {
                     // Enable default credential copying (fallback to env vars / system credentials)
@@ -4282,6 +4298,24 @@ impl AgentStartArgs {
         }
 
         Ok(config)
+    }
+
+    fn is_unreadable_registry_credential_error(error: &anyhow::Error) -> bool {
+        error.chain().any(|cause| {
+            let Some(error) = cause.downcast_ref::<ah_credentials::Error>() else {
+                return false;
+            };
+
+            match error {
+                ah_credentials::Error::FileCorruption(_) | ah_credentials::Error::Json(_) => true,
+                ah_credentials::Error::Io(error)
+                    if error.kind() == std::io::ErrorKind::NotFound =>
+                {
+                    true
+                }
+                _ => false,
+            }
+        })
     }
 
     /// Resolve credentials using the M5 priority chain.
@@ -9630,6 +9664,153 @@ mod tests {
         )
         .expect("copied credentials should be valid JSON");
         assert_eq!(copied_credentials, stored_credentials);
+    }
+
+    /// Verifies an implicit stored account with a corrupted key file does not
+    /// abort launches that can fall back to environment credentials.
+    #[tokio::test]
+    #[serial_test::serial(custom_llm_api_env)]
+    async fn implicit_stored_account_with_corrupt_key_falls_back_to_environment() {
+        use super::super::account_resolution::ResolvedCredentials;
+
+        let _log = create_test_log("implicit-corrupt-account-fallback");
+        let temp_dir = tempfile::TempDir::new().expect("temp AH_HOME should be created");
+        let _ah_home = EnvVarGuard::set_path("AH_HOME", temp_dir.path());
+
+        let config = ah_credentials::CredentialsConfig::default();
+        let account =
+            ah_credentials::Account::new("work".to_string(), ah_credentials::AgentSoftware::Codex);
+        let registry = ah_credentials::AccountRegistry::new(config.clone());
+        registry.load().await.expect("registry should load");
+        registry
+            .add_account(account.clone())
+            .await
+            .expect("implicit account should be registered");
+        registry.save().await.expect("registry should be saved");
+
+        let credential_path = ah_credentials::storage::credential_file_path(
+            &config,
+            &account.name,
+            &account.agent,
+            account.encrypted,
+        )
+        .expect("credential path should resolve");
+        tokio::fs::create_dir_all(credential_path.parent().unwrap())
+            .await
+            .expect("credential parent should be created");
+        tokio::fs::write(&credential_path, b"{not valid json")
+            .await
+            .expect("corrupt credential should be written");
+
+        #[derive(Parser)]
+        struct Wrapper {
+            #[command(flatten)]
+            args: AgentStartArgs,
+        }
+
+        let wrapper = Wrapper::parse_from([
+            "cmd",
+            "--agent",
+            "codex",
+            "--prompt",
+            "hello",
+            "--non-interactive",
+        ]);
+
+        let config = wrapper
+            .args
+            .build_agent_config(
+                AgentSoftware::Codex,
+                &ResolvedCredentials::Account(Box::new(account)),
+            )
+            .await
+            .expect("implicit corrupt account should fall back to environment credentials");
+
+        assert!(
+            config.copy_credentials,
+            "implicit corrupt stored accounts should use the normal environment fallback"
+        );
+        assert!(
+            !config.home_dir.join(".codex/auth.json").exists(),
+            "the corrupt registry credential must not be projected into the agent home"
+        );
+        assert!(
+            !AgentStartArgs::agent_home_projection_marker_path(&config.home_dir).exists(),
+            "environment fallback must not leave a stored-account projection marker"
+        );
+    }
+
+    /// Verifies explicit `--account` remains strict when the selected key file
+    /// is corrupted.
+    #[tokio::test]
+    #[serial_test::serial(custom_llm_api_env)]
+    async fn explicit_stored_account_with_corrupt_key_still_errors() {
+        use super::super::account_resolution::ResolvedCredentials;
+
+        let _log = create_test_log("explicit-corrupt-account-error");
+        let temp_dir = tempfile::TempDir::new().expect("temp AH_HOME should be created");
+        let _ah_home = EnvVarGuard::set_path("AH_HOME", temp_dir.path());
+
+        let config = ah_credentials::CredentialsConfig::default();
+        let account =
+            ah_credentials::Account::new("work".to_string(), ah_credentials::AgentSoftware::Codex);
+        let registry = ah_credentials::AccountRegistry::new(config.clone());
+        registry.load().await.expect("registry should load");
+        registry
+            .add_account(account.clone())
+            .await
+            .expect("explicit account should be registered");
+        registry.save().await.expect("registry should be saved");
+
+        let credential_path = ah_credentials::storage::credential_file_path(
+            &config,
+            &account.name,
+            &account.agent,
+            account.encrypted,
+        )
+        .expect("credential path should resolve");
+        tokio::fs::create_dir_all(credential_path.parent().unwrap())
+            .await
+            .expect("credential parent should be created");
+        tokio::fs::write(&credential_path, b"{not valid json")
+            .await
+            .expect("corrupt credential should be written");
+
+        #[derive(Parser)]
+        struct Wrapper {
+            #[command(flatten)]
+            args: AgentStartArgs,
+        }
+
+        let wrapper = Wrapper::parse_from([
+            "cmd",
+            "--agent",
+            "codex",
+            "--account",
+            "work",
+            "--prompt",
+            "hello",
+            "--non-interactive",
+        ]);
+
+        let error = wrapper
+            .args
+            .build_agent_config(
+                AgentSoftware::Codex,
+                &ResolvedCredentials::Account(Box::new(account)),
+            )
+            .await
+            .expect_err("explicit corrupt account should remain a hard error");
+
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("Failed to read credentials from registry"),
+            "explicit account error should preserve registry context: {message}"
+        );
+        assert!(
+            message.contains("JSON parsing error") || message.contains("File corruption detected"),
+            "explicit account error should expose the corrupt credential cause: {message}"
+        );
     }
 
     #[tokio::test]
