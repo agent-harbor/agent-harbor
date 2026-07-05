@@ -780,4 +780,70 @@ Backlog advanced without creating a commit because the campaign is in-place.
     expect(result.decision).toBe('CONTINUE_DEVELOPMENT');
     expect(transitions).toContainEqual(expect.objectContaining({ phase: 'paused' }));
   });
+
+  it('blocks in in-place dogfooding mode when the session makes no measurable progress', async () => {
+    const backlogPath = path.join(tmpDir, '.ah', 'backlog.md');
+    await mkdir(path.dirname(backlogPath), { recursive: true });
+    await writeFile(
+      backlogPath,
+      `# Section 0 — Mission
+
+Dogfood an intentionally dirty in-place workspace.
+
+# Section 5 — Open Items
+
+## 5.1 First task
+
+Do the thing.
+
+# Iterations
+`,
+      'utf8',
+    );
+
+    const strategy = new CuratedBacklogStrategy();
+    (strategy as any).runDispatchedSession = async () => ({
+      success: true,
+      sessionId: 'sess-in-place-no-progress',
+      events: [],
+      finalStatus: 'completed',
+    });
+
+    const transitions: Array<{ phase: string; reason: string; decision?: string }> = [];
+    const result = await strategy.execute({
+      config: {
+        workspace: tmpDir,
+        prompt: 'test prompt',
+        maxIterations: 1,
+        curatedBacklogPath: backlogPath,
+        workingCopyMode: 'in_place',
+      },
+      decision: { strategy: 'CUSTOM', customLoopConfig: { maxIterations: 1 } },
+      state: { loopId: 'loop-test', phase: 'startup', iteration: 0, sessions: [] },
+      apiClient: {},
+      recorder: null,
+      transitionTo: async (phase: string, reason: string, decision?: string) => {
+        transitions.push({ phase, reason, decision });
+      },
+      emit: () => undefined,
+      log: () => undefined,
+      incrementIteration: () => undefined,
+      setCurrentMilestone: () => undefined,
+      addSessionId: () => undefined,
+      setActiveSessionId: () => undefined,
+      setError: () => undefined,
+      setStrategy: () => undefined,
+      isCancelled: () => false,
+      pauseCheckpoint: async () => true,
+      checkAndDeliverFeedback: async () => [],
+    } as any);
+
+    expect(result.success).toBe(false);
+    expect(result.decision).toBe('BLOCKED');
+    expect(result.summary).toContain('produced no new commit');
+    expect(result.summary).toContain('did not append a 1.X entry');
+    expect(transitions).toContainEqual(
+      expect.objectContaining({ phase: 'failed', decision: 'BLOCKED' }),
+    );
+  });
 });

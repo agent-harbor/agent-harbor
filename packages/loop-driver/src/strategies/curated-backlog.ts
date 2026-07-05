@@ -16,7 +16,9 @@
  *      commit SHA if available
  *   5. Wait for the session to complete
  *   6. Verify cheaply: `git log` shows new commits + backlog file has a new
- *      1.X entry. If verification fails, log a warning but continue.
+ *      1.X entry. In in-place dogfooding mode, a missing commit is allowed
+ *      only when the backlog advances; a no-commit/no-backlog-entry pass is
+ *      treated as blocked so the outer restart loop cannot spin forever.
  *
  * Outer restart signal:
  *   When `inner_max_iterations` is reached without draining section 5, the
@@ -317,6 +319,20 @@ export class CuratedBacklogStrategy implements ExecutionStrategy {
       const backlogAfter = await this.parseBacklog(backlogPath);
       const newEntryAppended = backlogAfter.highestIterationNumber > backlog.highestIterationNumber;
 
+      if (!movedHead && !newEntryAppended) {
+        const msg =
+          `[curated-backlog] Iteration ${nextIterationId} produced no new commit and did not ` +
+          `append a 1.X entry to ${backlogRelPath}; stopping before outer restart to avoid ` +
+          `spinning on a no-progress session.`;
+        log(msg);
+        await transitionTo('failed', msg, 'BLOCKED');
+        return {
+          success: false,
+          decision: 'BLOCKED',
+          summary: msg,
+          completedMilestones: [],
+        };
+      }
       if (!movedHead && config.workingCopyMode !== 'in_place') {
         const msg =
           `[curated-backlog] Iteration ${nextIterationId} produced no new commit on ` +
