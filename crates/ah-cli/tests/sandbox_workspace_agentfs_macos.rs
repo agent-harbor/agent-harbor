@@ -307,6 +307,52 @@ fn macos_sandbox_agentfs_interpose_tmpdir_supports_fifos_without_residue() {
     );
 }
 
+/// Regression for LLVM/clang under active macOS AgentFS interpose.
+/// The shim must not interpose Darwin's variadic `fcntl(2)` with a
+/// fixed-arity hook: clang uses pointer-valued commands while building
+/// its compilation jobs, and corrupt forwarding used to crash with
+/// SIGBUS before producing the object file.
+#[test]
+fn macos_sandbox_agentfs_interpose_compiles_c_without_leaking_outputs() {
+    let Some(socket_path) = resolve_agentfs_socket_path() else {
+        tracing::warn!("[skip] AgentFS daemon socket not available for clang interpose test");
+        return;
+    };
+    if Command::new("cc").arg("--version").output().is_err() {
+        tracing::warn!("[skip] cc is not available for clang interpose test");
+        return;
+    }
+
+    let ah = ah_binary_path();
+    let workspace = fresh_git_workspace();
+    let ws_path = workspace.path();
+    std::fs::write(
+        ws_path.join("compile_check.c"),
+        "int compile_check(void) { return 42; }\n",
+    )
+    .expect("write compile check source");
+
+    let (rc, stdout, stderr) = run_sandbox(
+        &ah,
+        ws_path,
+        "agentfs-interpose",
+        "cc -c compile_check.c -o compile_check.o && test -f compile_check.o && rm compile_check.o",
+        &socket_path,
+    );
+    assert_eq!(
+        rc, 0,
+        "C compilation inside interpose sandbox failed ({rc}).\nstdout:\n{stdout}\nstderr:\n{stderr}",
+    );
+    assert!(
+        !ws_path.join("compile_check.o").exists(),
+        "compiled object leaked into host workspace.\nstdout:\n{stdout}\nstderr:\n{stderr}",
+    );
+    assert!(
+        !ws_path.join(".ah-tmp").exists(),
+        "interpose sandbox left .ah-tmp residue after C compilation.\nstdout:\n{stdout}\nstderr:\n{stderr}",
+    );
+}
+
 /// Regression for build/test workloads that create a binary inside the
 /// writable workspace and then execute it. Seatbelt `process-exec`
 /// checks the executable's path independently from `file-write*`, so a

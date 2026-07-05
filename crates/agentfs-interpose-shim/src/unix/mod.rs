@@ -1450,6 +1450,34 @@ fn is_untracked_positive_dirfd(dirfd: RawFd) -> bool {
     dirfd >= 0 && resolve_dirfd(dirfd).is_none()
 }
 
+#[cfg(target_os = "macos")]
+fn native_dirfd_path(dirfd: RawFd) -> Option<PathBuf> {
+    let mut buf = [0 as libc::c_char; libc::PATH_MAX as usize];
+    let rc = unsafe { libc::fcntl(dirfd, libc::F_GETPATH, buf.as_mut_ptr()) };
+    if rc != 0 {
+        return None;
+    }
+    let path = unsafe { CStr::from_ptr(buf.as_ptr()) };
+    Some(PathBuf::from(path.to_string_lossy().into_owned()))
+}
+
+#[cfg(target_os = "linux")]
+fn native_dirfd_path(dirfd: RawFd) -> Option<PathBuf> {
+    std::fs::read_link(format!("/proc/self/fd/{dirfd}")).ok()
+}
+
+fn resolve_native_dirfd_at_path(dirfd: RawFd, path: &CStr) -> Option<PathBuf> {
+    let path_text = path.to_str().ok()?;
+    let requested = Path::new(path_text);
+    if requested.is_absolute() {
+        return Some(normalize_lexical_path(requested));
+    }
+
+    Some(normalize_lexical_path(
+        &native_dirfd_path(dirfd)?.join(requested),
+    ))
+}
+
 fn normalize_lexical_path(path: &Path) -> PathBuf {
     let mut normalized = PathBuf::new();
     for component in path.components() {
@@ -3183,6 +3211,20 @@ mod interpose {
             );
         }
 
+        #[test]
+        fn nix_metadata_roots_are_system_passthrough_paths() {
+            assert!(is_system_passthrough_path("/nix"));
+            assert!(is_system_passthrough_path("/nix/store"));
+            assert!(is_system_passthrough_path("/nix/store/abcd-clang"));
+            assert!(is_system_passthrough_path(
+                "/nix/var/nix/profiles/default/bin/cc"
+            ));
+            assert!(
+                !is_system_passthrough_path("/workspace/nix/store/file"),
+                "only absolute host Nix paths should bypass the daemon"
+            );
+        }
+
         /// Regression test for bench-nim koch-boot's `mkdir -p` chain:
         /// the chdir hook must compute the new cwd from string ops only,
         /// not via `Path::canonicalize`. canonicalize re-enters the shim's
@@ -3357,6 +3399,19 @@ mod interpose {
                 is_launcher_tmp
                     && (normalized_path == tmp || normalized_path.starts_with(tmp.as_path()))
             })
+    }
+
+    fn is_agentfs_workspace_path(path: &Path) -> bool {
+        let normalized_path = normalize_lexical_path(path);
+
+        [
+            "AGENTFS_INTERPOSE_WORKSPACE_ROOT",
+            "AGENTFS_INTERPOSE_BACKSTORE_ROOT",
+        ]
+        .into_iter()
+        .filter_map(|key| std::env::var(key).ok())
+        .map(|value| normalize_lexical_path(Path::new(&value)))
+        .any(|root| normalized_path == root || normalized_path.starts_with(root.as_path()))
     }
 
     fn should_fastpath_open(path_str: &str, flags: c_int) -> bool {
@@ -5144,7 +5199,13 @@ mod interpose {
     fn is_system_passthrough_path(p: &str) -> bool {
         p.starts_with("/proc/")
             || p.starts_with("/sys/")
+            || p == "/nix"
+            || p == "/nix/store"
             || p.starts_with("/nix/store/")
+            || p == "/nix/var"
+            || p == "/nix/var/nix"
+            || p == "/nix/var/nix/profiles"
+            || p.starts_with("/nix/var/nix/profiles/")
             || p.starts_with("/run/current-system/")
             || p.starts_with("/run/booted-system/")
             || p.starts_with("/etc/static/")
@@ -6237,7 +6298,42 @@ mod interpose {
             ));
 
             let stat_flags = flags & libc::AT_SYMLINK_NOFOLLOW;
-            if is_untracked_positive_dirfd(dirfd) {
+            if is_untracked_positive_dirfd(dirfd) && !Path::new(c_path.to_string_lossy().as_ref()).is_absolute() {
+                if let Some(resolved_path) = resolve_native_dirfd_at_path(dirfd, c_path) {
+                    let resolved_str = resolved_path.to_string_lossy();
+                    if is_agentfs_workspace_path(&resolved_path)
+                        && !is_system_passthrough_path(&resolved_str)
+                        && !is_sandbox_tmp_passthrough_path(&resolved_path)
+                    {
+                        log_message(&format!(
+                            "faccessat: inherited dirfd resolved to workspace path {}, routing through daemon",
+                            resolved_str
+                        ));
+                        let c_resolved = match CString::new(resolved_str.as_bytes()) {
+                            Ok(path) => path,
+                            Err(_) => {
+                                unsafe { set_errno(libc::EINVAL) };
+                                return -1;
+                            }
+                        };
+                        let stat_result = if stat_flags != 0 {
+                            send_lstat_request_typed(c_resolved.as_c_str())
+                        } else {
+                            send_stat_request_typed(c_resolved.as_c_str())
+                        };
+                        let result = finish_access_check(
+                            stat_result,
+                            mode,
+                            (flags & libc::AT_EACCESS) != 0,
+                            "faccessat",
+                        );
+                        if result == -2 {
+                            log_message("faccessat: socket not configured, falling back to native syscall");
+                            return stackable_hooks::call_next!(dirfd, path, mode, flags);
+                        }
+                        return result;
+                    }
+                }
                 log_message("faccessat: inherited dirfd routed to native syscall");
                 return stackable_hooks::call_next!(dirfd, path, mode, flags);
             }
@@ -6478,7 +6574,51 @@ mod interpose {
             }
             log_message(&format!("interposing fstatat({}, {}, {:#x})", dirfd, c_path.to_string_lossy(), flags));
 
-            if is_untracked_positive_dirfd(dirfd) {
+            if is_untracked_positive_dirfd(dirfd) && !Path::new(c_path.to_string_lossy().as_ref()).is_absolute() {
+                if let Some(resolved_path) = resolve_native_dirfd_at_path(dirfd, c_path) {
+                    let resolved_str = resolved_path.to_string_lossy();
+                    if is_agentfs_workspace_path(&resolved_path)
+                        && !is_system_passthrough_path(&resolved_str)
+                        && !is_sandbox_tmp_passthrough_path(&resolved_path)
+                    {
+                        log_message(&format!(
+                            "fstatat: inherited dirfd resolved to workspace path {}, routing through daemon",
+                            resolved_str
+                        ));
+                        let c_resolved = match CString::new(resolved_str.as_bytes()) {
+                            Ok(path) => path,
+                            Err(_) => {
+                                unsafe { set_errno(libc::EINVAL) };
+                                return -1;
+                            }
+                        };
+                        let stat_result = if (flags & libc::AT_SYMLINK_NOFOLLOW) != 0 {
+                            send_lstat_request_typed(c_resolved.as_c_str())
+                        } else {
+                            send_stat_request_typed(c_resolved.as_c_str())
+                        };
+                        match stat_result {
+                            Ok(stat_data) => {
+                                let libc_stat = stat_data_to_libc_stat(&stat_data, None);
+                                unsafe { *buf = libc_stat };
+                                unsafe { clear_errno_after_interpose_success() };
+                                return 0;
+                            }
+                            Err(InterposeError::DaemonError(err)) => {
+                                unsafe { set_errno(daemon_error_to_errno(&err)) };
+                                return -1;
+                            }
+                            Err(InterposeError::NeverConnected(_)) => {
+                                log_message("fstatat: socket not configured, falling back to native syscall");
+                                return stackable_hooks::call_next!(dirfd, path, buf, flags);
+                            }
+                            Err(_) => {
+                                unsafe { set_errno(libc::EIO) };
+                                return -1;
+                            }
+                        }
+                    }
+                }
                 log_message("fstatat: inherited dirfd routed to native syscall");
                 return stackable_hooks::call_next!(dirfd, path, buf, flags);
             }
@@ -6876,6 +7016,15 @@ mod interpose {
 
             let c_path = unsafe { CStr::from_ptr(path) };
             log_message(&format!("interposing statfs({})", c_path.to_string_lossy()));
+
+            let absolute = PathBuf::from(absolutize_path_for_daemon(c_path));
+            let absolute_str = absolute.to_string_lossy();
+            if is_system_passthrough_path(&absolute_str)
+                || is_sandbox_tmp_passthrough_path(&absolute)
+            {
+                log_message("statfs: passthrough path routed to native syscall");
+                return stackable_hooks::call_next!(path, buf);
+            }
 
             match send_statfs_request(c_path) {
                 Ok(statfs_data) => {
@@ -8884,7 +9033,10 @@ mod interpose {
     /// Directory walkers such as GNU find duplicate directory fds through
     /// `fcntl(F_DUPFD*)` before issuing relative `fstatat` calls. Preserve the
     /// AgentFS dirfd mapping for those duplicates just like `dup(2)`.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    // macOS `fcntl` is variadic and commonly receives pointer arguments
+    // such as F_GETPATH. A fixed-arity interposer corrupts calls from LLVM,
+    // so only use this fd-tracking helper on Linux where the ABI is stable.
+    #[cfg(target_os = "linux")]
     stackable_hooks::hook! {
         unsafe fn fcntl(fd: c_int, cmd: c_int, arg: libc::c_ulong) -> c_int => my_fcntl_fd_tracking {
             let result = stackable_hooks::call_next!(fd, cmd, arg);
@@ -9719,6 +9871,15 @@ mod interpose {
             log_message(&format!("interposing getattrlist({}, attr_list={:p}, attr_buf={:p}, size={}, options={:#x})",
                 c_path.to_string_lossy(), attr_list, attr_buf, attr_buf_size, options));
 
+            let absolute = PathBuf::from(absolutize_path_for_daemon(c_path));
+            let absolute_str = absolute.to_string_lossy();
+            if is_system_passthrough_path(&absolute_str)
+                || is_sandbox_tmp_passthrough_path(&absolute)
+            {
+                log_message("getattrlist: passthrough path routed to native syscall");
+                return stackable_hooks::call_next!(path, attr_list, attr_buf, attr_buf_size, options);
+            }
+
             // For now, serialize the attrlist structure as binary data
             let attr_list_data = unsafe {
                 std::slice::from_raw_parts(attr_list as *const u8, std::mem::size_of::<attrlist>())
@@ -9771,6 +9932,15 @@ mod interpose {
 
             log_message(&format!("interposing setattrlist({}, attr_list={:p}, attr_buf={:p}, size={}, options={:#x})",
                 c_path.to_string_lossy(), attr_list, attr_buf, attr_buf_size, options));
+
+            let absolute = PathBuf::from(absolutize_path_for_daemon(c_path));
+            let absolute_str = absolute.to_string_lossy();
+            if is_system_passthrough_path(&absolute_str)
+                || is_sandbox_tmp_passthrough_path(&absolute)
+            {
+                log_message("setattrlist: passthrough path routed to native syscall");
+                return stackable_hooks::call_next!(path, attr_list, attr_buf, attr_buf_size, options);
+            }
 
             // Serialize the attrlist structure
             let attr_list_data = unsafe {
