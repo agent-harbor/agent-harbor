@@ -735,11 +735,36 @@ fn test_u18_fd_open_control_plane_logic() {
             Err(e) => panic!("fd_open should succeed for small file: {}", e),
         }
 
-        // Test fd_open on large file (should fail due to size limit)
+        // Test fd_open on a large read-only file. This should not copy the
+        // file into the backstore; the daemon can pass the lower fd directly.
         let large_path = lower_dir.join("large.txt");
         let result = core.fd_open(1, &large_path, libc::O_RDONLY as u32, 0o644);
         match result {
-            Ok(_) => panic!("fd_open should fail for large file"),
+            Ok(fd) => {
+                use std::io::Read;
+                use std::os::unix::io::FromRawFd;
+
+                let backstore_path = temp_dir.path().join("backstore1/large.txt");
+                assert!(
+                    !backstore_path.exists(),
+                    "large read-only lower file should not be copied to backstore"
+                );
+
+                let mut file = unsafe { std::fs::File::from_raw_fd(fd as libc::c_int) };
+                let mut buf = [0u8; 8];
+                file.read_exact(&mut buf).unwrap();
+                assert_eq!(&buf, b"xxxxxxxx");
+            }
+            Err(e) => panic!("fd_open should direct-open large read-only file: {}", e),
+        }
+
+        // A large write open still requires copy-up and must respect the size limit.
+        let result = core.fd_open(1, &large_path, libc::O_RDWR as u32, 0o644);
+        match result {
+            Ok(fd) => {
+                unsafe { libc::close(fd as libc::c_int) };
+                panic!("fd_open should fail for large write copy-up")
+            }
             Err(e) => assert!(
                 e.contains("too large"),
                 "Should fail with size error: {}",

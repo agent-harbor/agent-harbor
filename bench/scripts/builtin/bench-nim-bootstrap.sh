@@ -91,6 +91,161 @@ fi
 
 echo "csources: url=$csources_url branch=$csources_branch hash=$csources_hash dir=$csources_dir"
 
+ah_koch_commit() {
+  local name="$1"
+  local value
+  value=$(grep -E "^  ${name} = " koch.nim | head -n 1 | cut -d'"' -f2)
+  if [ -z "$value" ]; then
+    echo "FATAL: failed to parse $name from koch.nim" >&2
+    exit 2
+  fi
+  printf '%s\n' "$value"
+}
+
+nimble_hash=$(ah_koch_commit NimbleStableCommit)
+atlas_hash=$(ah_koch_commit AtlasStableCommit)
+checksums_hash=$(ah_koch_commit ChecksumsStableCommit)
+sat_hash=$(ah_koch_commit SatStableCommit)
+
+ah_git_init_fetch_checkout() {
+  local dest="$1"
+  local url="$2"
+  local commit="$3"
+
+  # Extend the interpose-friendly clone workaround used for csources to the
+  # dependency repositories that koch creates internally. If a previous failed
+  # run left an incomplete nested .git directory, remove it before re-seeding;
+  # otherwise Git may walk up to the outer Nim repository and report confusing
+  # success while the dependency repo is still unusable.
+  if [ -d "$dest/.git" ] && { [ ! -f "$dest/.git/HEAD" ] || [ ! -f "$dest/.git/config" ]; }; then
+    echo "bench-nim-bootstrap.sh: removing incomplete dependency repo: $dest"
+    rm -rf "$dest"
+  fi
+
+  local git_dest="$dest"
+  local use_native_backstore=0
+  if [ -n "${AGENTFS_INTERPOSE_BACKSTORE_ROOT:-}" ] && [ -d "$AGENTFS_INTERPOSE_BACKSTORE_ROOT" ]; then
+    git_dest="$AGENTFS_INTERPOSE_BACKSTORE_ROOT/$dest"
+    use_native_backstore=1
+  fi
+
+  if [ -d "$git_dest/.git" ] && { [ ! -f "$git_dest/.git/HEAD" ] || [ ! -f "$git_dest/.git/config" ]; }; then
+    echo "bench-nim-bootstrap.sh: removing incomplete dependency repo: $git_dest"
+    if [ "$use_native_backstore" = "1" ]; then
+      env AGENTFS_INTERPOSE_ENABLED=0 AGENTFS_INTERPOSE_SOCKET= DYLD_INSERT_LIBRARIES= \
+        rm -rf "$git_dest"
+    else
+      rm -rf "$git_dest"
+    fi
+  fi
+
+  if [ "$use_native_backstore" = "1" ]; then
+    env AGENTFS_INTERPOSE_ENABLED=0 AGENTFS_INTERPOSE_SOCKET= DYLD_INSERT_LIBRARIES= \
+      bash -c '
+        set -euo pipefail
+        git_dest="$1"
+        url="$2"
+        commit="$3"
+        mkdir -p "$git_dest"
+        cd "$git_dest"
+        git init -q
+        if git remote get-url origin >/dev/null 2>&1; then
+          git remote set-url origin "$url"
+        else
+          git remote add origin "$url"
+        fi
+
+        if [ "$commit" = "HEAD" ]; then
+          git fetch -q --depth 1 origin HEAD || git fetch -q --depth 1 origin
+          git checkout -q FETCH_HEAD
+          exit 0
+        fi
+
+        if ! git cat-file -e "$commit^{commit}" >/dev/null 2>&1; then
+          git fetch -q --depth 1 origin "$commit" ||
+            git fetch -q --depth 1 origin "+refs/heads/*:refs/remotes/origin/*" "+refs/tags/*:refs/tags/*" ||
+            git fetch -q origin
+        fi
+        if ! git cat-file -e "$commit^{commit}" >/dev/null 2>&1; then
+          git fetch -q origin
+        fi
+        git checkout -q "$commit"
+      ' bash "$git_dest" "$url" "$commit"
+    return
+  fi
+
+  mkdir -p "$git_dest"
+  (
+    cd "$git_dest" || exit 1
+    git init -q
+    if git remote get-url origin >/dev/null 2>&1; then
+      git remote set-url origin "$url"
+    else
+      git remote add origin "$url"
+    fi
+
+    if [ "$commit" = "HEAD" ]; then
+      git fetch -q --depth 1 origin HEAD || git fetch -q --depth 1 origin
+      git checkout -q FETCH_HEAD
+      exit 0
+    fi
+
+    if ! git cat-file -e "$commit^{commit}" >/dev/null 2>&1; then
+      git fetch -q --depth 1 origin "$commit" ||
+        git fetch -q --depth 1 origin '+refs/heads/*:refs/remotes/origin/*' '+refs/tags/*:refs/tags/*' ||
+        git fetch -q origin
+    fi
+    if ! git cat-file -e "$commit^{commit}" >/dev/null 2>&1; then
+      git fetch -q origin
+    fi
+    git checkout -q "$commit"
+  )
+}
+
+ah_remove_nested_git_dir() {
+  local dest="$1"
+  if [ -d "$dest/.git" ]; then
+    echo "bench-nim-bootstrap.sh: removing nested git metadata: $dest/.git"
+    rm -rf "$dest/.git"
+  fi
+
+  if [ -n "${AGENTFS_INTERPOSE_BACKSTORE_ROOT:-}" ] && [ -d "$AGENTFS_INTERPOSE_BACKSTORE_ROOT" ]; then
+    local backstore_dest="$AGENTFS_INTERPOSE_BACKSTORE_ROOT/$dest"
+    if [ -d "$backstore_dest/.git" ]; then
+      echo "bench-nim-bootstrap.sh: removing nested git metadata: $backstore_dest/.git"
+      env AGENTFS_INTERPOSE_ENABLED=0 AGENTFS_INTERPOSE_SOCKET= DYLD_INSERT_LIBRARIES= \
+        rm -rf "$backstore_dest/.git"
+    fi
+  fi
+}
+
+ah_preseed_koch_boot_dependencies() {
+  # checksums is treated as bundled by koch when a non-git dist/checksums tree
+  # already exists. The pinned ChecksumsStableCommit is not available from
+  # nim-lang/checksums.git, and plain `git clone` leaves broken metadata under
+  # AgentFS interpose, so seed sources explicitly and then remove `.git`.
+  if [ -n "${AGENTFS_INTERPOSE_BACKSTORE_ROOT:-}" ] && [ -d "$AGENTFS_INTERPOSE_BACKSTORE_ROOT" ]; then
+    ah_git_init_fetch_checkout .bench-deps/checksums https://github.com/nim-lang/checksums.git HEAD
+    rm -rf dist/checksums
+    mkdir -p dist/checksums
+    env AGENTFS_INTERPOSE_ENABLED=0 AGENTFS_INTERPOSE_SOCKET= DYLD_INSERT_LIBRARIES= \
+      HOME="$AGENTFS_INTERPOSE_BACKSTORE_ROOT/.bench-deps/checksums" \
+      GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL= \
+      git -C "$AGENTFS_INTERPOSE_BACKSTORE_ROOT/.bench-deps/checksums" archive --format=tar HEAD |
+      tar -C dist/checksums -xf -
+  else
+    ah_git_init_fetch_checkout dist/checksums https://github.com/nim-lang/checksums.git HEAD
+  fi
+  ah_remove_nested_git_dir dist/checksums
+}
+
+ah_preseed_koch_tools_dependencies() {
+  ah_git_init_fetch_checkout dist/c2nim https://github.com/nim-lang/c2nim.git HEAD
+  ah_git_init_fetch_checkout dist/nimble https://github.com/nim-lang/nimble.git "$nimble_hash"
+  ah_git_init_fetch_checkout dist/atlas https://github.com/nim-lang/atlas.git "$atlas_hash"
+  ah_git_init_fetch_checkout dist/atlas/dist/sat https://github.com/nim-lang/sat.git "$sat_hash"
+}
+
 # Pick the right C compiler / build entrypoint for this host. The Nim
 # csources_v* build.bat hardcodes `gcc` (MinGW) and build.sh defaults to
 # `gcc` but honors $CC. We force gcc explicitly so the run is comparable
@@ -255,7 +410,7 @@ ah_phase_begin csources-build
 stage0_nim="bin/nim"
 if [ -n "${AGENTFS_INTERPOSE_BACKSTORE_ROOT:-}" ] &&
   [ -d "$AGENTFS_INTERPOSE_BACKSTORE_ROOT/$csources_dir" ]; then
-  backstore_stage0_dir=$(cd "$AGENTFS_INTERPOSE_BACKSTORE_ROOT/$csources_dir/bin" && pwd -P)
+  backstore_stage0_dir=$(cd "$AGENTFS_INTERPOSE_BACKSTORE_ROOT/bin" && pwd -P)
   stage0_nim="$backstore_stage0_dir/nim"
 fi
 if [ "${stage0_nim#/}" = "$stage0_nim" ] && [ ! -x "$stage0_nim" ]; then
@@ -293,7 +448,7 @@ if [ "${stage0_nim#/}" = "$stage0_nim" ]; then
 else
   stage0_cmd="$stage0_nim"
 fi
-nim_cc_flags=(--cc:clang --clang.exe:cc --clang.linkerexe:cc --nimcache:"$XDG_CACHE_HOME/nimcache")
+nim_cc_flags=(--lib:"$repo_root/lib" --cc:clang --clang.exe:cc --clang.linkerexe:cc --nimcache:"$XDG_CACHE_HOME/nimcache")
 "$stage0_cmd" c --noNimblePath --skipUserCfg --skipParentCfg --hints:off "${nim_cc_flags[@]}" koch
 ah_phase_end
 
@@ -309,12 +464,14 @@ fi
 
 # --- Phase 4: koch boot (real compiler) -----------------------------------
 
+ah_preseed_koch_boot_dependencies
 ah_phase_begin koch-boot
 "$koch_bin" boot -d:release --skipUserCfg --skipParentCfg --hints:off "${nim_cc_flags[@]}"
 ah_phase_end
 
 # --- Phase 5: koch tools --------------------------------------------------
 
+ah_preseed_koch_tools_dependencies
 ah_phase_begin koch-tools
 "$koch_bin" tools --skipUserCfg --skipParentCfg --hints:off "${nim_cc_flags[@]}"
 ah_phase_end

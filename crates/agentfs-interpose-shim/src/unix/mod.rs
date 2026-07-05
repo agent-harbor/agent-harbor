@@ -613,6 +613,17 @@ static EVER_CONNECTED: std::sync::atomic::AtomicBool = std::sync::atomic::Atomic
 /// reconnect when the current process discovers it no longer matches —
 /// this gives each forked child its own private socket.
 static LAST_STREAM_PID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static CONTROL_STREAM_FD: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
+const ERR_RECONNECT_IN_PROGRESS: &str = "agentfs reconnect in progress";
+
+thread_local! {
+    static RECONNECT_IN_PROGRESS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+pub(super) fn set_control_stream_fd_for_test(fd: c_int) {
+    CONTROL_STREAM_FD.store(fd, std::sync::atomic::Ordering::SeqCst);
+}
 
 const LOG_PREFIX: &str = "[agentfs-interpose]";
 const ENV_ENABLED: &str = "AGENTFS_INTERPOSE_ENABLED";
@@ -1843,6 +1854,7 @@ fn initialize() {
 
     match attempt_handshake(&socket_path, &exe, &allow) {
         Ok(stream) => {
+            CONTROL_STREAM_FD.store(stream.as_raw_fd(), std::sync::atomic::Ordering::SeqCst);
             let stream_arc = Arc::new(Mutex::new(stream));
             let mut stream_guard = STREAM.lock().unwrap();
             if stream_guard.is_none() {
@@ -2126,6 +2138,11 @@ fn send_request<F, T>(request: Request, extract_response: F) -> Result<T, String
 where
     F: Fn(Response) -> Option<T>,
 {
+    if RECONNECT_IN_PROGRESS.with(|cell| cell.get()) {
+        log_message("daemon request attempted while reconnect is in progress");
+        return Err(ERR_RECONNECT_IN_PROGRESS.to_string());
+    }
+
     // Detect post-fork: the inherited socket FD is now shared between
     // parent and child; if both processes hit the daemon concurrently
     // their frames interleave and the connection is unusable.  Force a
@@ -2205,9 +2222,21 @@ where
 fn try_reconnect_to_daemon() -> Result<(), String> {
     log_message("Attempting to reconnect to AgentFS daemon");
 
+    let was_reconnecting = RECONNECT_IN_PROGRESS.with(|cell| {
+        let previous = cell.get();
+        cell.set(true);
+        previous
+    });
+    let result = try_reconnect_to_daemon_inner();
+    RECONNECT_IN_PROGRESS.with(|cell| cell.set(was_reconnecting));
+    result
+}
+
+fn try_reconnect_to_daemon_inner() -> Result<(), String> {
     // Clear existing stream
     {
         let mut stream_guard = STREAM.lock().unwrap();
+        CONTROL_STREAM_FD.store(-1, std::sync::atomic::Ordering::SeqCst);
         *stream_guard = None;
     }
 
@@ -2224,6 +2253,8 @@ fn try_reconnect_to_daemon() -> Result<(), String> {
             let allow = AllowDecision::from_env(&exe); // Assume we were previously allowed
             match attempt_handshake(&socket_path, &exe, &allow) {
                 Ok(stream) => {
+                    CONTROL_STREAM_FD
+                        .store(stream.as_raw_fd(), std::sync::atomic::Ordering::SeqCst);
                     let stream_arc = Arc::new(Mutex::new(stream));
                     {
                         let mut stream_guard = STREAM.lock().unwrap();
@@ -2397,6 +2428,7 @@ fn attempt_handshake(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write;
     use std::os::fd::AsRawFd;
 
     #[test]
@@ -2419,7 +2451,10 @@ mod tests {
 
     #[test]
     fn resolve_at_path_uses_native_path_for_untracked_dirfd_duplicates() {
-        let tmp = tempfile::tempdir().expect("tempdir");
+        let tmp_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/agentfs-interpose-shim-tests");
+        std::fs::create_dir_all(&tmp_root).expect("create temp root");
+        let tmp = tempfile::tempdir_in(tmp_root).expect("tempdir");
         let dir = std::fs::File::open(tmp.path()).expect("open tempdir");
         let native_base = native_dirfd_path(dir.as_raw_fd()).expect("native dirfd path");
 
@@ -2498,6 +2533,59 @@ mod tests {
         remove_env_var("XDG_CACHE_HOME");
         remove_env_var("AGENTFS_INTERPOSE_BACKSTORE_ROOT");
         remove_env_var("AGENTFS_INTERPOSE_WORKSPACE_ROOT");
+    }
+
+    #[test]
+    fn workspace_ancestors_are_native_metadata_paths() {
+        let _lock = ENV_GUARD.lock().unwrap();
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let workspace = tmp.path().join("workspace");
+        let backstore = tmp.path().join("backstore");
+        std::fs::create_dir_all(&workspace).expect("create workspace");
+        std::fs::create_dir_all(&backstore).expect("create backstore");
+
+        set_env_var(
+            "AGENTFS_INTERPOSE_WORKSPACE_ROOT",
+            &workspace.to_string_lossy(),
+        );
+        set_env_var(
+            "AGENTFS_INTERPOSE_BACKSTORE_ROOT",
+            &backstore.to_string_lossy(),
+        );
+
+        let tmp_parent = tmp.path().parent().expect("tempdir parent");
+        assert!(interpose::is_agentfs_workspace_ancestor_path(Path::new(
+            "/"
+        )));
+        assert!(interpose::is_agentfs_workspace_ancestor_path(tmp_parent));
+        assert!(interpose::is_agentfs_workspace_ancestor_path(tmp.path()));
+        assert!(interpose::is_agentfs_workspace_ancestor_path(
+            workspace.parent().expect("workspace parent")
+        ));
+        assert!(!interpose::is_agentfs_workspace_ancestor_path(&workspace));
+        assert!(!interpose::is_agentfs_workspace_ancestor_path(
+            &workspace.join("src/lib.rs")
+        ));
+        assert!(!interpose::is_agentfs_workspace_ancestor_path(
+            &backstore.join("upper/file")
+        ));
+
+        remove_env_var("AGENTFS_INTERPOSE_BACKSTORE_ROOT");
+        remove_env_var("AGENTFS_INTERPOSE_WORKSPACE_ROOT");
+    }
+
+    #[test]
+    fn close_cleanup_preserves_agentfs_control_socket_fd() {
+        let _lock = ENV_GUARD.lock().unwrap();
+        let mut file = tempfile::tempfile().expect("tempfile");
+        let fd = file.as_raw_fd();
+
+        set_control_stream_fd_for_test(fd);
+        let cleanup_result = unsafe { interpose::cleanup_before_close_for_test(fd) };
+        set_control_stream_fd_for_test(-1);
+
+        assert_eq!(cleanup_result, Some(0));
+        file.write_all(b"still-open").expect("control fd guard must not close fd");
     }
 
     /// Verifies that all executables are allowed when the allowlist environment variable is not set.
@@ -3367,6 +3455,13 @@ mod interpose {
         }
 
         #[test]
+        fn reconnect_reentrant_requests_are_graceful_fallbacks() {
+            let err = connection_error(ERR_RECONNECT_IN_PROGRESS.to_string());
+
+            assert!(matches!(err, InterposeError::NeverConnected(_)));
+        }
+
+        #[test]
         fn device_paths_bypass_daemon_even_when_writable() {
             assert!(
                 should_fastpath_open("/dev/null", libc::O_WRONLY | libc::O_CREAT),
@@ -3632,9 +3727,7 @@ mod interpose {
             .any(|root| path == root || path.starts_with(root))
     }
 
-    fn is_agentfs_workspace_path(path: &Path) -> bool {
-        let normalized_path = normalize_lexical_path(path);
-
+    fn agentfs_workspace_roots() -> Vec<PathBuf> {
         [
             "AGENTFS_INTERPOSE_WORKSPACE_ROOT",
             "AGENTFS_INTERPOSE_BACKSTORE_ROOT",
@@ -3647,7 +3740,48 @@ mod interpose {
                 std::fs::canonicalize(&root).ok().map(|path| normalize_lexical_path(&path));
             std::iter::once(root).chain(canonical_root).collect::<Vec<_>>()
         })
-        .any(|root| normalized_path == root || normalized_path.starts_with(root.as_path()))
+        .collect()
+    }
+
+    fn is_agentfs_workspace_path(path: &Path) -> bool {
+        let normalized_path = normalize_lexical_path(path);
+
+        agentfs_workspace_roots()
+            .into_iter()
+            .any(|root| normalized_path == root || normalized_path.starts_with(root.as_path()))
+    }
+
+    pub(super) fn is_agentfs_workspace_ancestor_path(path: &Path) -> bool {
+        let normalized_path = normalize_lexical_path(path);
+
+        agentfs_workspace_roots()
+            .into_iter()
+            .filter(|root| root != &normalized_path)
+            .any(|root| root.starts_with(normalized_path.as_path()))
+    }
+
+    fn is_agentfs_native_metadata_path(path: &Path) -> bool {
+        is_sandbox_tmp_passthrough_path(path) || is_agentfs_workspace_ancestor_path(path)
+    }
+
+    fn is_agentfs_native_metadata_or_system_path(path: &Path) -> bool {
+        let path_str = path.to_string_lossy();
+        is_system_passthrough_path(&path_str) || is_agentfs_native_metadata_path(path)
+    }
+
+    fn is_agentfs_native_mkdir_path(path: &Path) -> bool {
+        is_sandbox_tmp_passthrough_path(path) || is_agentfs_workspace_ancestor_path(path)
+    }
+
+    fn is_agentfs_native_mutation_path(path: &Path) -> bool {
+        is_sandbox_tmp_passthrough_path(path)
+    }
+
+    fn is_agentfs_daemon_workspace_path(path: &Path) -> bool {
+        let path_str = path.to_string_lossy();
+        is_agentfs_workspace_path(path)
+            && !is_system_passthrough_path(&path_str)
+            && !is_agentfs_native_metadata_path(path)
     }
 
     fn absolute_process_path(path: &CStr) -> PathBuf {
@@ -5767,7 +5901,9 @@ mod interpose {
     /// If socket is not configured, returns NeverConnected (allows graceful fallback).
     /// If socket is configured, returns ConnectionFailed (fail with EIO).
     fn connection_error(msg: String) -> InterposeError {
-        if is_socket_configured() {
+        if msg == ERR_RECONNECT_IN_PROGRESS {
+            InterposeError::NeverConnected(msg)
+        } else if is_socket_configured() {
             InterposeError::ConnectionFailed(msg)
         } else {
             InterposeError::NeverConnected(msg)
@@ -6559,10 +6695,7 @@ mod interpose {
             ));
 
             let absolute = absolute_process_path(c_path);
-            let absolute_str = absolute.to_string_lossy();
-            if is_system_passthrough_path(&absolute_str)
-                || is_sandbox_tmp_passthrough_path(&absolute)
-            {
+            if is_agentfs_native_metadata_or_system_path(&absolute) {
                 log_message("access: passthrough path routed to native syscall");
                 return stackable_hooks::call_next!(path, mode);
             }
@@ -6617,10 +6750,7 @@ mod interpose {
             if is_untracked_positive_dirfd(dirfd) && !Path::new(c_path.to_string_lossy().as_ref()).is_absolute() {
                 if let Some(resolved_path) = resolve_native_dirfd_at_path(dirfd, c_path) {
                     let resolved_str = resolved_path.to_string_lossy();
-                    if is_agentfs_workspace_path(&resolved_path)
-                        && !is_system_passthrough_path(&resolved_str)
-                        && !is_sandbox_tmp_passthrough_path(&resolved_path)
-                    {
+                    if is_agentfs_daemon_workspace_path(&resolved_path) {
                         log_message(&format!(
                             "faccessat: inherited dirfd resolved to workspace path {}, routing through daemon",
                             resolved_str
@@ -6659,10 +6789,7 @@ mod interpose {
             } else {
                 resolve_at_path(dirfd, c_path)
             };
-            let resolved_str = resolved_path.to_string_lossy();
-            if is_system_passthrough_path(&resolved_str)
-                || is_sandbox_tmp_passthrough_path(&resolved_path)
-            {
+            if is_agentfs_native_metadata_or_system_path(&resolved_path) {
                 log_message("faccessat: passthrough path routed to native syscall");
                 return stackable_hooks::call_next!(dirfd, path, mode, flags);
             }
@@ -6700,10 +6827,7 @@ mod interpose {
             log_message(&format!("interposing stat({})", c_path.to_string_lossy()));
 
             let absolute = absolute_process_path(c_path);
-            let absolute_str = absolute.to_string_lossy();
-            if is_system_passthrough_path(&absolute_str)
-                || is_sandbox_tmp_passthrough_path(&absolute)
-            {
+            if is_agentfs_native_metadata_or_system_path(&absolute) {
                 log_message("stat: passthrough path routed to native syscall");
                 return stackable_hooks::call_next!(path, buf);
             }
@@ -6769,10 +6893,7 @@ mod interpose {
             log_message(&format!("interposing lstat({})", c_path.to_string_lossy()));
 
             let absolute = absolute_process_path(c_path);
-            let absolute_str = absolute.to_string_lossy();
-            if is_system_passthrough_path(&absolute_str)
-                || is_sandbox_tmp_passthrough_path(&absolute)
-            {
+            if is_agentfs_native_metadata_or_system_path(&absolute) {
                 log_message("lstat: passthrough path routed to native syscall");
                 return stackable_hooks::call_next!(path, buf);
             }
@@ -6906,10 +7027,7 @@ mod interpose {
             if is_untracked_positive_dirfd(dirfd) && !Path::new(c_path.to_string_lossy().as_ref()).is_absolute() {
                 if let Some(resolved_path) = resolve_native_dirfd_at_path(dirfd, c_path) {
                     let resolved_str = resolved_path.to_string_lossy();
-                    if is_agentfs_workspace_path(&resolved_path)
-                        && !is_system_passthrough_path(&resolved_str)
-                        && !is_sandbox_tmp_passthrough_path(&resolved_path)
-                    {
+                    if is_agentfs_daemon_workspace_path(&resolved_path) {
                         log_message(&format!(
                             "fstatat: inherited dirfd resolved to workspace path {}, routing through daemon",
                             resolved_str
@@ -6953,10 +7071,7 @@ mod interpose {
             }
 
             let resolved_path = resolve_at_path(dirfd, c_path);
-            let resolved_str = resolved_path.to_string_lossy();
-            if is_system_passthrough_path(&resolved_str)
-                || is_sandbox_tmp_passthrough_path(&resolved_path)
-            {
+            if is_agentfs_native_metadata_or_system_path(&resolved_path) {
                 log_message("fstatat: passthrough path routed to native syscall");
                 return stackable_hooks::call_next!(dirfd, path, buf, flags);
             }
@@ -7382,10 +7497,7 @@ mod interpose {
             log_message(&format!("interposing statfs({})", c_path.to_string_lossy()));
 
             let absolute = absolute_process_path(c_path);
-            let absolute_str = absolute.to_string_lossy();
-            if is_system_passthrough_path(&absolute_str)
-                || is_sandbox_tmp_passthrough_path(&absolute)
-            {
+            if is_agentfs_native_metadata_or_system_path(&absolute) {
                 log_message("statfs: passthrough path routed to native syscall");
                 return stackable_hooks::call_next!(path, buf);
             }
@@ -8561,7 +8673,7 @@ mod interpose {
             log_message(&format!("interposing unlink({})", c_path.to_string_lossy()));
 
             let absolute = absolute_process_path(c_path);
-            if is_sandbox_tmp_passthrough_path(&absolute) {
+            if is_agentfs_native_mutation_path(&absolute) {
                 log_message("unlink: sandbox temp path routed to native syscall");
                 return stackable_hooks::call_next!(path);
             }
@@ -8601,8 +8713,15 @@ mod interpose {
 
             let c_path = unsafe { CStr::from_ptr(path) };
             log_message(&format!("interposing unlinkat({}, {}, {:#x})", dirfd, c_path.to_string_lossy(), flags));
+
+            let absolute = absolute_process_path(c_path);
+            if is_agentfs_native_mutation_path(&absolute) {
+                log_message("unlinkat: sandbox temp path routed to native syscall");
+                return stackable_hooks::call_next!(dirfd, path, flags);
+            }
+
             let resolved_path = resolve_at_path(dirfd, c_path);
-            if is_sandbox_tmp_passthrough_path(&resolved_path) {
+            if is_agentfs_native_mutation_path(&resolved_path) {
                 log_message("unlinkat: sandbox temp path routed to native syscall");
                 return stackable_hooks::call_next!(dirfd, path, flags);
             }
@@ -8660,7 +8779,7 @@ mod interpose {
             }
 
             let absolute = absolute_process_path(c_path);
-            if is_sandbox_tmp_passthrough_path(&absolute) {
+            if is_agentfs_native_mutation_path(&absolute) {
                 log_message("remove: sandbox temp path routed to native syscall");
                 return stackable_hooks::call_next!(path);
             }
@@ -8701,8 +8820,8 @@ mod interpose {
             log_message(&format!("interposing mkdir({}, {:#o})", c_path.to_string_lossy(), mode));
 
             let absolute = absolute_process_path(c_path);
-            if is_sandbox_tmp_passthrough_path(&absolute) {
-                log_message("mkdir: sandbox temp path routed to native syscall");
+            if is_agentfs_native_mkdir_path(&absolute) {
+                log_message("mkdir: native path routed to native syscall");
                 return stackable_hooks::call_next!(path, mode);
             }
 
@@ -8746,7 +8865,7 @@ mod interpose {
             log_message(&format!("interposing rmdir({})", c_path.to_string_lossy()));
 
             let absolute = absolute_process_path(c_path);
-            if is_sandbox_tmp_passthrough_path(&absolute) {
+            if is_agentfs_native_mutation_path(&absolute) {
                 log_message("rmdir: sandbox temp path routed to native syscall");
                 return stackable_hooks::call_next!(path);
             }
@@ -8787,14 +8906,14 @@ mod interpose {
             log_message(&format!("interposing mkdirat({}, {}, {:#o})", dirfd, c_path.to_string_lossy(), mode));
 
             let absolute = absolute_process_path(c_path);
-            if is_sandbox_tmp_passthrough_path(&absolute) {
-                log_message("mkdirat: sandbox temp path routed to native syscall");
+            if is_agentfs_native_mkdir_path(&absolute) {
+                log_message("mkdirat: native path routed to native syscall");
                 return stackable_hooks::call_next!(dirfd, path, mode);
             }
 
             let resolved_path = resolve_at_path(dirfd, c_path);
-            if is_sandbox_tmp_passthrough_path(&resolved_path) {
-                log_message("mkdirat: sandbox temp path routed to native syscall");
+            if is_agentfs_native_mkdir_path(&resolved_path) {
+                log_message("mkdirat: native path routed to native syscall");
                 return stackable_hooks::call_next!(dirfd, path, mode);
             }
 
@@ -8834,7 +8953,7 @@ mod interpose {
             log_message(&format!("interposing mkfifo({}, {:#o})", c_path.to_string_lossy(), mode));
 
             let absolute = absolute_process_path(c_path);
-            if is_sandbox_tmp_passthrough_path(&absolute) {
+            if is_agentfs_native_mutation_path(&absolute) {
                 log_message("mkfifo: sandbox temp path routed to native syscall");
                 return stackable_hooks::call_next!(path, mode);
             }
@@ -8871,13 +8990,13 @@ mod interpose {
             log_message(&format!("interposing mkfifoat({}, {}, {:#o})", dirfd, c_path.to_string_lossy(), mode));
 
             let absolute = absolute_process_path(c_path);
-            if is_sandbox_tmp_passthrough_path(&absolute) {
+            if is_agentfs_native_mutation_path(&absolute) {
                 log_message("mkfifoat: sandbox temp path routed to native syscall");
                 return stackable_hooks::call_next!(dirfd, path, mode);
             }
 
             let resolved_path = resolve_at_path(dirfd, c_path);
-            if is_sandbox_tmp_passthrough_path(&resolved_path) {
+            if is_agentfs_native_mutation_path(&resolved_path) {
                 log_message("mkfifoat: sandbox temp path routed to native syscall");
                 return stackable_hooks::call_next!(dirfd, path, mode);
             }
@@ -9324,6 +9443,11 @@ mod interpose {
     }
 
     unsafe fn cleanup_before_close(fd: c_int) -> Option<c_int> {
+        if fd == CONTROL_STREAM_FD.load(std::sync::atomic::Ordering::SeqCst) {
+            log_message(&format!("close({}) ignored for AgentFS control socket", fd));
+            return Some(0);
+        }
+
         // FD-less remote mode (SSH-Remote-Sessions M2): if this fd is a
         // placeholder for a remote daemon handle, forward `FsRequest::Close`
         // and close the local memfd. Done first so the daemon-side handle
@@ -9400,6 +9524,11 @@ mod interpose {
         });
         FD_HANDLE_MAP.lock().unwrap().remove(&fd);
         None
+    }
+
+    #[cfg(test)]
+    pub(super) unsafe fn cleanup_before_close_for_test(fd: c_int) -> Option<c_int> {
+        unsafe { cleanup_before_close(fd) }
     }
 
     #[cfg(target_os = "macos")]
@@ -10374,10 +10503,7 @@ mod interpose {
                 c_path.to_string_lossy(), attr_list, attr_buf, attr_buf_size, options));
 
             let absolute = PathBuf::from(absolutize_path_for_daemon(c_path));
-            let absolute_str = absolute.to_string_lossy();
-            if is_system_passthrough_path(&absolute_str)
-                || is_sandbox_tmp_passthrough_path(&absolute)
-            {
+            if is_agentfs_native_metadata_or_system_path(&absolute) {
                 log_message("getattrlist: passthrough path routed to native syscall");
                 return stackable_hooks::call_next!(path, attr_list, attr_buf, attr_buf_size, options);
             }
@@ -10436,10 +10562,7 @@ mod interpose {
                 c_path.to_string_lossy(), attr_list, attr_buf, attr_buf_size, options));
 
             let absolute = PathBuf::from(absolutize_path_for_daemon(c_path));
-            let absolute_str = absolute.to_string_lossy();
-            if is_system_passthrough_path(&absolute_str)
-                || is_sandbox_tmp_passthrough_path(&absolute)
-            {
+            if is_agentfs_native_metadata_or_system_path(&absolute) {
                 log_message("setattrlist: passthrough path routed to native syscall");
                 return stackable_hooks::call_next!(path, attr_list, attr_buf, attr_buf_size, options);
             }

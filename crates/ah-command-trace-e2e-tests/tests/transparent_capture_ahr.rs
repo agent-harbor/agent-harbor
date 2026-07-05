@@ -142,6 +142,7 @@ fn proxy_llm_api_call_notification_decodes_with_core_client_wire_shape() {
             latency_ms: 1_000,
             credential_wait_ms: 100,
             rate_limit_wait_ms: 200,
+            serving_credential_account: Vec::new(),
         },
     );
 

@@ -976,6 +976,7 @@ impl TaskCreateArgs {
             delivery: None,
             output: self.rest_output_config(),
             task_executor: Some(TaskExecutorRequest::agent_harbor()),
+            manager: None,
             labels: labels.iter().cloned().collect(),
             webhooks: vec![],
             fleet: None,
@@ -1526,6 +1527,7 @@ impl TaskCreateArgs {
                     id: Some(task_id.clone()),
                     prompt: processed_prompt.clone(),
                     workspace_path: Some(prepared_workspace.exec_path.to_string_lossy().to_string()),
+                    created_by_user_id: None,
                 })
                 .await
                 .context("Failed to create task record")?;

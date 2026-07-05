@@ -1379,7 +1379,7 @@ mod tests {
         use crate::task_manager::TaskLaunchParams;
         use ah_domain_types::{AgentChoice, AgentSoftware, AgentSoftwareBuild};
 
-        let _env_guard = ENV_LOCK.lock().expect("env lock");
+        let _env_guard = ENV_LOCK.blocking_lock();
         let temp = tempfile::TempDir::new().expect("tempdir");
         let ah_path = create_fake_ah(&temp);
         let _restore_ah_bin = RestoreEnv::set_path("AH_BIN", &ah_path);
@@ -1447,7 +1447,7 @@ mod tests {
 
     #[test]
     fn grok_launcher_command_uses_direct_launcher_shape() {
-        let _env_guard = ENV_LOCK.lock().expect("env lock");
+        let _env_guard = ENV_LOCK.blocking_lock();
         let temp = tempfile::TempDir::new().expect("tempdir");
         let ah_path = create_fake_ah(&temp);
         let _restore_ah_bin = RestoreEnv::set_path("AH_BIN", &ah_path);
@@ -1497,7 +1497,7 @@ mod tests {
 
     #[test]
     fn empty_model_omits_model_flag() {
-        let _env_guard = ENV_LOCK.lock().expect("env lock");
+        let _env_guard = ENV_LOCK.blocking_lock();
         let temp = tempfile::TempDir::new().expect("tempdir");
         let ah_path = create_fake_ah(&temp);
         let _restore_ah_bin = RestoreEnv::set_path("AH_BIN", &ah_path);
@@ -1534,7 +1534,7 @@ mod tests {
 
     #[test]
     fn recording_command_disables_inner_recorder_for_grok_launcher() {
-        let _env_guard = ENV_LOCK.lock().expect("env lock");
+        let _env_guard = ENV_LOCK.blocking_lock();
         let temp = tempfile::TempDir::new().expect("tempdir");
         let ah_path = create_fake_ah(&temp);
         let _restore_ah_bin = RestoreEnv::set_path("AH_BIN", &ah_path);

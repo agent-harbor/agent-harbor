@@ -450,6 +450,7 @@ async fn rest_task_detail_and_sessions_reconcile_stale_sql_session_with_running_
             id: Some(TaskId(task_id.to_string())),
             prompt: "stale task row should follow live recording".to_string(),
             workspace_path: Some(workspace_path.clone()),
+            created_by_user_id: None,
         })
         .await
         .expect("insert task row");

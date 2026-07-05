@@ -457,8 +457,6 @@ pub async fn create_task(
         })?;
         request.sandbox = Some(sandbox);
     }
-    let no_sandbox_requested = request.sandbox.is_none();
-
     // Determine the execution mode before any task side effects. Foreground
     // agent executors use `workspace_path` as their working directory; falling
     // back to the server process cwd would expose daemon-local files to tenant
@@ -720,8 +718,7 @@ pub async fn create_task(
                 .task_prompt(request.prompt.clone())
                 .agent(loop_agent)
                 .task_id(task_id.clone())
-                .non_interactive(true)
-                .no_sandbox(no_sandbox_requested);
+                .non_interactive(true);
 
             if let Some(model) = loop_driver_model_for_choices(&request.agents) {
                 executor_config = executor_config.model(model);

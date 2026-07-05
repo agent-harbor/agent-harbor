@@ -56,7 +56,7 @@ use chrono::{DateTime, Utc};
 use futures::{Stream, StreamExt, stream};
 use serde::Deserialize;
 use serde_json::{self, json};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::Read;
 use std::path::{Path as FsPath, PathBuf};
@@ -1276,7 +1276,7 @@ fn linux_descendant_pids_with_depth(root_pid: u32) -> Vec<(u32, usize)> {
     }
 
     let mut descendants = Vec::new();
-    let mut queue = VecDeque::from([(root_pid, 0usize)]);
+    let mut queue = std::collections::VecDeque::from([(root_pid, 0usize)]);
     while let Some((parent_pid, parent_depth)) = queue.pop_front() {
         let Some(children) = children_by_parent.get(&parent_pid) else {
             continue;
@@ -1326,6 +1326,7 @@ fn linux_codex_session_file_from_process(pid: u32) -> Option<PathBuf> {
         })
 }
 
+#[cfg(any(test, target_os = "linux"))]
 fn newest_codex_session_file(native_home: &FsPath) -> Option<PathBuf> {
     let root = native_home.join(".codex").join("sessions");
     let mut newest: Option<(SystemTime, PathBuf)> = None;
@@ -1333,6 +1334,7 @@ fn newest_codex_session_file(native_home: &FsPath) -> Option<PathBuf> {
     newest.map(|(_, path)| path)
 }
 
+#[cfg(any(test, target_os = "linux"))]
 fn collect_codex_session_files(dir: &FsPath, newest: &mut Option<(SystemTime, PathBuf)>) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
@@ -1356,6 +1358,7 @@ fn collect_codex_session_files(dir: &FsPath, newest: &mut Option<(SystemTime, Pa
     }
 }
 
+#[cfg(any(test, target_os = "linux"))]
 fn is_codex_native_session_file(path: &FsPath) -> bool {
     let Some(file_name) = path.file_name().and_then(|name| name.to_str()) else {
         return false;

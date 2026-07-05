@@ -6411,11 +6411,6 @@ impl FsCore {
                                 };
                             }
 
-                            // File exists in lower layer, check size limits
-                            if attrs.len > self.config.interpose.max_copy_bytes {
-                                return Err("File too large for forwarding".to_string());
-                            }
-
                             // Check if backstore supports native reflink
                             let backstore_supports_reflink =
                                 if let Some(backstore) = &self.backstore {
@@ -6423,6 +6418,40 @@ impl FsCore {
                                 } else {
                                     false
                                 };
+
+                            // Large read-only lower files do not need copy-up. Open them
+                            // directly and pass the descriptor to the shim so tools like Git
+                            // can read pack files without inlining or duplicating them.
+                            if attrs.len > self.config.interpose.max_copy_bytes
+                                && !write
+                                && !truncate
+                                && !append
+                            {
+                                let lower_root = self
+                                    .config
+                                    .overlay
+                                    .lower_root
+                                    .as_ref()
+                                    .ok_or("No lower root configured")?;
+                                let lower_path =
+                                    lower_root.join(vfs_path.strip_prefix("/").unwrap_or(vfs_path));
+
+                                let mut open_options = std::fs::OpenOptions::new();
+                                open_options.read(read);
+
+                                return match open_options.open(&lower_path) {
+                                    Ok(file) => {
+                                        use std::os::unix::io::IntoRawFd;
+                                        Ok(file.into_raw_fd() as i64)
+                                    }
+                                    Err(e) => Err(format!("Failed to open lower file: {}", e)),
+                                };
+                            }
+
+                            // File exists in lower layer, check copy-up size limits.
+                            if attrs.len > self.config.interpose.max_copy_bytes {
+                                return Err("File too large for forwarding".to_string());
+                            }
 
                             // Check policy requirements
                             if self.config.interpose.require_reflink && !backstore_supports_reflink

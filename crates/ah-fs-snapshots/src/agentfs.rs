@@ -114,6 +114,11 @@ fn daemon_token_from_interpose_cleanup_token(token: &str) -> Option<&str> {
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
+fn daemon_cleanup_token_for_interpose_session(token: &str) -> &str {
+    daemon_token_from_interpose_cleanup_token(token).unwrap_or(token)
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn cleanup_interpose_branch_from_env(daemon_token: &str) -> Result<()> {
     let socket = std::env::var_os("AGENTFS_INTERPOSE_SOCKET")
         .filter(|value| !value.is_empty())
@@ -160,6 +165,18 @@ mod interpose_cleanup_token_tests {
         assert_eq!(
             daemon_token_from_interpose_cleanup_token("ah_1234_5678_1"),
             None
+        );
+    }
+
+    #[test]
+    fn daemon_cleanup_token_unwraps_interpose_token() {
+        assert_eq!(
+            daemon_cleanup_token_for_interpose_session("agentfs:interpose:agentfs-session:abc"),
+            "agentfs-session:abc"
+        );
+        assert_eq!(
+            daemon_cleanup_token_for_interpose_session("agentfs-session:legacy"),
+            "agentfs-session:legacy"
         );
     }
 }
@@ -2114,10 +2131,9 @@ impl FsSnapshotProvider for AgentFsProvider {
                         // export-release path).
                         match interpose_session.harness.connect() {
                             Ok(mut control) => {
-                                let daemon_token = daemon_token_from_interpose_cleanup_token(
+                                let daemon_token = daemon_cleanup_token_for_interpose_session(
                                     &interpose_session.cleanup_token,
-                                )
-                                .unwrap_or(&interpose_session.cleanup_token);
+                                );
                                 if let Err(err) = control.close_session(daemon_token) {
                                     tracing::debug!(
                                         branch_id = %interpose_session.branch_id,
@@ -2239,7 +2255,10 @@ impl AgentFsProvider {
                 // provider is dropped without an explicit
                 // `cleanup()` call).
                 if let Ok(mut control) = interpose_session.harness.connect() {
-                    if let Err(err) = control.close_session(&interpose_session.branch_id) {
+                    let daemon_token = daemon_cleanup_token_for_interpose_session(
+                        &interpose_session.cleanup_token,
+                    );
+                    if let Err(err) = control.close_session(daemon_token) {
                         tracing::debug!(
                             branch_id = %interpose_session.branch_id,
                             error = %err,

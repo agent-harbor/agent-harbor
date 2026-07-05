@@ -11,7 +11,7 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::thread;
-use tracing::{error, info};
+use tracing::{error, info, warn};
 
 #[cfg(unix)]
 use std::os::unix::net::UnixListener;
@@ -23,6 +23,8 @@ use ah_logging::{CliLogLevel, CliLoggingArgs};
 use clap::Parser;
 
 const COMPONENT: &str = "agentfs-daemon";
+#[cfg(unix)]
+const MIN_NOFILE_LIMIT: libc::rlim_t = 65_536;
 
 #[derive(Parser)]
 #[command(name = "agentfs-daemon")]
@@ -81,6 +83,9 @@ fn main() {
         let _ = writeln!(std::io::stderr(), "Failed to initialize logging: {}", e);
         std::process::exit(1);
     }
+
+    #[cfg(unix)]
+    ensure_nofile_limit();
 
     // Parse backstore mode
     let backstore_mode = match cli.backstore_mode.as_str() {
@@ -203,6 +208,59 @@ fn main() {
     info!(component = COMPONENT, "AgentFS Daemon: shutting down");
 }
 
+#[cfg(unix)]
+fn ensure_nofile_limit() {
+    let mut limits = std::mem::MaybeUninit::<libc::rlimit>::uninit();
+    let rc = unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, limits.as_mut_ptr()) };
+    if rc != 0 {
+        warn!(
+            component = COMPONENT,
+            error = %std::io::Error::last_os_error(),
+            "failed to read RLIMIT_NOFILE"
+        );
+        return;
+    }
+
+    let mut limits = unsafe { limits.assume_init() };
+    if limits.rlim_cur >= MIN_NOFILE_LIMIT {
+        return;
+    }
+
+    let target = limits.rlim_max.min(MIN_NOFILE_LIMIT);
+    if target <= limits.rlim_cur {
+        warn!(
+            component = COMPONENT,
+            current = limits.rlim_cur,
+            hard = limits.rlim_max,
+            target = MIN_NOFILE_LIMIT,
+            "unable to raise RLIMIT_NOFILE because hard limit is not higher"
+        );
+        return;
+    }
+
+    let previous = limits.rlim_cur;
+    limits.rlim_cur = target;
+    let rc = unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limits) };
+    if rc == 0 {
+        info!(
+            component = COMPONENT,
+            previous,
+            current = target,
+            hard = limits.rlim_max,
+            "raised RLIMIT_NOFILE for concurrent AgentFS clients"
+        );
+    } else {
+        warn!(
+            component = COMPONENT,
+            previous,
+            target,
+            hard = limits.rlim_max,
+            error = %std::io::Error::last_os_error(),
+            "failed to raise RLIMIT_NOFILE"
+        );
+    }
+}
+
 /// Accept loop for Unix domain sockets.
 #[cfg(unix)]
 fn accept_loop(
@@ -218,11 +276,28 @@ fn accept_loop(
                 });
             }
             Err(e) => {
+                if is_transient_accept_resource_exhaustion(&e) {
+                    warn!(
+                        component = COMPONENT,
+                        error = %e,
+                        "AgentFS Daemon: transient accept resource exhaustion; backing off"
+                    );
+                    std::thread::sleep(std::time::Duration::from_millis(25));
+                    continue;
+                }
                 error!(component = COMPONENT, "AgentFS Daemon: accept error: {}", e);
                 break;
             }
         }
     }
+}
+
+#[cfg(unix)]
+fn is_transient_accept_resource_exhaustion(error: &std::io::Error) -> bool {
+    matches!(
+        error.raw_os_error(),
+        Some(code) if code == libc::EMFILE || code == libc::ENFILE
+    )
 }
 
 /// Accept loop for Windows named pipes.
@@ -284,5 +359,23 @@ fn accept_loop(
                 break;
             }
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn accept_resource_exhaustion_is_transient() {
+        assert!(is_transient_accept_resource_exhaustion(
+            &std::io::Error::from_raw_os_error(libc::EMFILE)
+        ));
+        assert!(is_transient_accept_resource_exhaustion(
+            &std::io::Error::from_raw_os_error(libc::ENFILE)
+        ));
+        assert!(!is_transient_accept_resource_exhaustion(
+            &std::io::Error::from_raw_os_error(libc::ECONNABORTED)
+        ));
     }
 }

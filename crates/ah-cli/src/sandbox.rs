@@ -5031,6 +5031,7 @@ fn cleanup_prepared_workspace(
     }
 }
 
+#[cfg(any(test, target_os = "linux"))]
 fn set_child_pwd_to_working_dir(env_vars: &mut Vec<(String, String)>, working_dir: &Path) {
     // The Unix AgentFS interpose shim initializes AT_FDCWD tracking from
     // PWD to avoid reentrant getcwd/stat calls while hooks are active.
