@@ -1516,14 +1516,14 @@ impl AcpAgentSession {
             {
                 let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
                 loop {
-                    let count = terminal_executor.lock().await.active_count().await;
+                    let count = terminal_executor.lock().await.running_count().await;
                     if count == 0 {
                         break;
                     }
                     if tokio::time::Instant::now() >= deadline {
                         warn!(
                             session_id = %session_id,
-                            active_commands = count,
+                            running_commands = count,
                             "Timed out waiting for sandbox commands to finish before session end"
                         );
                         break;
@@ -1656,14 +1656,14 @@ impl AcpAgentSession {
             {
                 let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
                 loop {
-                    let count = terminal_executor.lock().await.active_count().await;
+                    let count = terminal_executor.lock().await.running_count().await;
                     if count == 0 {
                         break;
                     }
                     if tokio::time::Instant::now() >= deadline {
                         warn!(
                             session_id = %session_id,
-                            active_commands = count,
+                            running_commands = count,
                             "Timed out waiting for sandbox commands to finish before session end"
                         );
                         break;
@@ -2098,10 +2098,12 @@ impl AcpAgentSession {
                             .await;
                         }
 
-                        // Cleanup
+                        // The ACP terminal lifecycle keeps a completed terminal
+                        // valid until the agent explicitly calls
+                        // terminal/release. Retain the handle so later
+                        // terminal/output and terminal/wait_for_exit requests
+                        // can still observe the final output and exit status.
                         drop(executor);
-                        let mut executor = executor_clone.lock().await;
-                        executor.release(&execution_id).await;
                     });
                 }
                 Err(err) => {
@@ -4000,6 +4002,11 @@ done
         let output_reply = read_reply_json(&mut stdout).await.expect("output reply");
         assert_eq!(output_reply["id"], json!(2));
         assert!(output_reply["result"].get("output").is_some());
+
+        // Wait until the command has finished and the completion monitor has
+        // had time to emit its events. This proves completion does not make the
+        // terminal id unusable before the agent explicitly releases it.
+        tokio::time::sleep(std::time::Duration::from_millis(700)).await;
 
         // 3) terminal/wait_for_exit — must reply with flattened exit status.
         let wait = json!({

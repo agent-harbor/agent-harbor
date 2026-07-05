@@ -891,6 +891,18 @@ impl TerminalCommandExecutor {
         self.active_terminals.lock().await.len()
     }
 
+    /// Get the number of terminal executions whose child command is still running.
+    pub async fn running_count(&self) -> usize {
+        let handles: Vec<_> = self.active_terminals.lock().await.values().cloned().collect();
+        let mut count = 0;
+        for handle in handles {
+            if handle.is_running().await {
+                count += 1;
+            }
+        }
+        count
+    }
+
     /// Get all active terminal execution IDs.
     pub async fn active_execution_ids(&self) -> Vec<String> {
         self.active_terminals.lock().await.keys().cloned().collect()
@@ -954,6 +966,28 @@ mod tests {
     use super::*;
     use std::time::Duration;
 
+    fn test_socket_tempdir() -> tempfile::TempDir {
+        #[cfg(unix)]
+        {
+            let temp_dir = tempfile::Builder::new()
+                .prefix("ahte-")
+                .tempdir_in("/tmp")
+                .expect("Failed to create short socket temp dir");
+            let example_socket = temp_dir.path().join("00000000-0000-0000-0000-000000000000.sock");
+            assert!(
+                example_socket.to_string_lossy().len() < 100,
+                "test socket path must fit Unix sun_path: {}",
+                example_socket.display()
+            );
+            temp_dir
+        }
+
+        #[cfg(not(unix))]
+        {
+            tempfile::TempDir::new().expect("Failed to create temp dir")
+        }
+    }
+
     /// Verifies default config has expected PTY size and limits.
     #[tokio::test]
     async fn test_terminal_executor_config_default() {
@@ -1007,10 +1041,9 @@ mod tests {
     #[tokio::test]
     async fn test_terminal_executor_exit_code_capture() {
         use std::fs;
-        use tempfile::TempDir;
 
         // Create a temporary directory for session sockets
-        let temp_dir = TempDir::new().expect("Failed to create temp dir");
+        let temp_dir = test_socket_tempdir();
         let session_socket_dir = temp_dir.path().to_path_buf();
 
         let config = TerminalExecConfig {
@@ -1057,10 +1090,9 @@ mod tests {
     #[tokio::test]
     async fn test_terminal_executor_get_exit_status() {
         use std::fs;
-        use tempfile::TempDir;
 
         // Create a temporary directory for session sockets
-        let temp_dir = TempDir::new().expect("Failed to create temp dir");
+        let temp_dir = test_socket_tempdir();
         let session_socket_dir = temp_dir.path().to_path_buf();
 
         let config = TerminalExecConfig {
@@ -1129,9 +1161,8 @@ mod tests {
     #[tokio::test]
     async fn test_terminal_executor_no_sandbox_when_none() {
         // Test that commands execute without modification when sandbox_config is None
-        use tempfile::TempDir;
 
-        let temp_dir = TempDir::new().expect("Failed to create temp dir");
+        let temp_dir = test_socket_tempdir();
         let session_socket_dir = temp_dir.path().to_path_buf();
 
         // Create executor without sandbox config
