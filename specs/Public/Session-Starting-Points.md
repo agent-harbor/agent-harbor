@@ -628,6 +628,17 @@ enabled = false
 qemu-base-dir = "/var/lib/agent-harbor/qemu"
 ```
 
+When this launcher is enabled and a selected local-VM image artifact omits
+explicit `targetRestUrl`/`targetWorkspaceIdentity` metadata, launch-time
+bootstrap provisions an in-guest loopback REST access point with
+`ah webui --host 127.0.0.1 --port <guestPort>` and exposes it to the host
+through a retained SSH local port-forward bound to `127.0.0.1:<ephemeralPort>`.
+Explicit metadata remains supported for legacy/test artifacts and bypasses
+tunnel creation. Bootstrapped local-VM images currently use `/workspace` as the
+target workspace identity, matching the Layer-4 image workspace convention used
+by the devcontainer/OCI launcher; live image validation still needs to confirm
+that concrete QEMU/KVM images mount or provide that path.
+
 ### Environment Variables
 
 ```bash

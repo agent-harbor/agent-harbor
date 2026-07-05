@@ -78,6 +78,8 @@ struct MockVm {
     info: VmInfo,
     /// Image used to create this VM.
     image: String,
+    /// Caller-provided cloud-init user-data, captured for deterministic tests.
+    cloud_init_user_data: Option<String>,
     /// Named snapshots stored for this VM, keyed by snapshot name.
     /// The value is the snapshot identifier string returned to callers.
     snapshots: HashMap<String, String>,
@@ -262,6 +264,19 @@ impl MockVmOrchestrator {
     /// Get the number of VMs currently managed by this mock orchestrator.
     pub fn vm_count(&self) -> usize {
         self.vms.lock().expect("lock poisoned").len()
+    }
+
+    /// Return the caller-provided cloud-init user-data captured at VM creation.
+    ///
+    /// The mock stores this separately from method-call logs because user-data
+    /// can contain bootstrap material. Tests that need to inspect it can do so
+    /// explicitly without flooding normal call-output assertions.
+    pub fn cloud_init_user_data_for_vm(&self, vm: &VmId) -> Option<String> {
+        self.vms
+            .lock()
+            .expect("lock poisoned")
+            .get(vm)
+            .and_then(|mock_vm| mock_vm.cloud_init_user_data.clone())
     }
 
     /// Record a method call with the given name and arguments.
@@ -452,9 +467,12 @@ impl VmOrchestrator for MockVmOrchestrator {
             }),
         };
 
+        let cloud_init_user_data =
+            opts.cloud_init.and_then(|path| std::fs::read_to_string(path).ok());
         let mock_vm = MockVm {
             info,
             image: opts.image.to_owned(),
+            cloud_init_user_data,
             snapshots: HashMap::new(),
         };
 

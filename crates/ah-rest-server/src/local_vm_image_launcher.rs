@@ -2,22 +2,24 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! Local-VM-backed provider-native launcher for Layer-4 VM image artifacts.
-//!
-//! The current [`ah_vm::VmOrchestrator`] surface can create, start, and delete
-//! VMs, but it does not yet expose a provider-neutral REST access-point or
-//! tunnel primitive. This launcher therefore fails closed unless the immutable
-//! provider reference metadata supplies the target REST handoff explicitly.
 
 use std::collections::{BTreeMap, HashMap};
+use std::ffi::OsString;
+use std::net::TcpListener;
+use std::process::Stdio;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use ah_domain_types::starting_point::StartingPointArtifactKind;
 use ah_rest_api_contract::RuntimeType;
-use ah_vm::{VmCreateOptions, VmError, VmId, VmOrchestrator};
+use ah_vm::{SshEndpoint, VmCreateOptions, VmError, VmId, VmOrchestrator};
 use anyhow::{Context, Result};
 use async_trait::async_trait;
 use thiserror::Error;
+use tokio::net::TcpStream;
+use tokio::process::{Child, Command};
 use tokio::sync::Mutex;
+use tokio::time::sleep;
 
 use crate::starting_point_image_launcher::{
     ProviderNativeImageLaunchOutcome, ProviderNativeImageLaunchRequest, ProviderNativeImageLauncher,
@@ -28,6 +30,11 @@ pub const TARGET_WORKSPACE_IDENTITY_METADATA_KEY: &str = "targetWorkspaceIdentit
 
 const IMAGE_LAUNCH_VM_NAME_PREFIX: &str = "ah-local-vm-sp-";
 const IMAGE_LAUNCH_VM_HASH_HEX_LEN: usize = 32;
+const BOOTSTRAPPED_GUEST_REST_PORT: u16 = 18080;
+/// Layer-4 local VM images currently expose their task workspace at `/workspace`.
+const BOOTSTRAPPED_TARGET_WORKSPACE_IDENTITY: &str = "/workspace";
+const SSH_TUNNEL_STARTUP_TIMEOUT: Duration = Duration::from_secs(5);
+const SSH_TUNNEL_STARTUP_POLL: Duration = Duration::from_millis(25);
 
 #[derive(Debug, Error)]
 pub enum LocalVmImageLaunchError {
@@ -50,9 +57,7 @@ pub enum LocalVmImageLaunchError {
     #[error("local VM image launcher requires a non-empty VM image reference")]
     EmptyImageReference,
 
-    #[error(
-        "local VM provider-native launch needs REST access-point/tunnel support: artifact metadata key `{key}` is missing or empty"
-    )]
+    #[error("local VM provider-native launch metadata key `{key}` is missing or empty")]
     MissingAccessPointMetadata { key: &'static str },
 
     #[error(
@@ -73,6 +78,19 @@ pub enum LocalVmImageLaunchError {
         "local VM provider-native launcher has no usable VM orchestrator for qemu-compatible providers: {reason}"
     )]
     OrchestratorUnavailable { reason: String },
+
+    #[error(
+        "local VM provider-native launch could not reserve a loopback REST tunnel port: {reason}"
+    )]
+    HostPortUnavailable { reason: String },
+
+    #[error("local VM provider-native launch could not discover the VM SSH endpoint after start")]
+    SshEndpointUnavailable,
+
+    #[error(
+        "local VM provider-native launch could not open the SSH loopback REST tunnel: {reason}"
+    )]
+    TunnelOpenFailed { reason: String },
 }
 
 /// Registry retaining running local VM image launches for the server lifetime.
@@ -128,6 +146,7 @@ pub struct LocalVmImageLaunchInfo {
 
 struct RetainedLocalVmImageLaunch {
     info: LocalVmImageLaunchInfo,
+    tunnel: Option<Box<dyn RetainedLocalVmRestTunnel>>,
 }
 
 /// Provider-native launcher for local VM image starting points.
@@ -135,6 +154,7 @@ pub struct LocalVmImageLauncher {
     orchestrator: Option<Arc<dyn VmOrchestrator>>,
     unavailable_reason: Option<String>,
     registry: Arc<LocalVmImageLaunchRegistry>,
+    tunnel_opener: Arc<dyn LocalVmRestTunnelOpener>,
 }
 
 impl LocalVmImageLauncher {
@@ -150,6 +170,7 @@ impl LocalVmImageLauncher {
             orchestrator: Some(orchestrator),
             unavailable_reason: None,
             registry,
+            tunnel_opener: Arc::new(RealSshLocalRestTunnelOpener),
         }
     }
 
@@ -158,6 +179,7 @@ impl LocalVmImageLauncher {
             orchestrator: None,
             unavailable_reason: Some(reason.into()),
             registry: Arc::new(LocalVmImageLaunchRegistry::new()),
+            tunnel_opener: Arc::new(RealSshLocalRestTunnelOpener),
         }
     }
 
@@ -180,6 +202,20 @@ impl LocalVmImageLauncher {
             .into()
         })
     }
+
+    #[cfg(test)]
+    fn with_registry_and_tunnel_opener(
+        orchestrator: Arc<dyn VmOrchestrator>,
+        registry: Arc<LocalVmImageLaunchRegistry>,
+        tunnel_opener: Arc<dyn LocalVmRestTunnelOpener>,
+    ) -> Self {
+        Self {
+            orchestrator: Some(orchestrator),
+            unavailable_reason: None,
+            registry,
+            tunnel_opener,
+        }
+    }
 }
 
 #[async_trait]
@@ -198,10 +234,17 @@ impl ProviderNativeImageLauncher for LocalVmImageLauncher {
             .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
         let vm_name = deterministic_vm_name_for_launch_id(&launch_id);
 
+        let cloud_init_user_data = match &validated.access_point_plan {
+            LocalVmAccessPointPlan::Explicit(_) => None,
+            LocalVmAccessPointPlan::Bootstrap(bootstrap) => Some(
+                local_vm_rest_bootstrap_cloud_init_user_data(bootstrap.guest_port),
+            ),
+        };
         let vm_id = create_and_start_vm(
             Arc::clone(&orchestrator),
             vm_name.clone(),
             validated.image_reference.clone(),
+            cloud_init_user_data,
         )
         .await
         .with_context(|| {
@@ -210,6 +253,37 @@ impl ProviderNativeImageLauncher for LocalVmImageLauncher {
                 validated.image_reference, validated.provider
             )
         })?;
+
+        let (access_point, tunnel) = match validated.access_point_plan {
+            LocalVmAccessPointPlan::Explicit(access_point) => (access_point, None),
+            LocalVmAccessPointPlan::Bootstrap(bootstrap) => {
+                match bootstrap_local_vm_rest_access_point(
+                    Arc::clone(&orchestrator),
+                    Arc::clone(&self.tunnel_opener),
+                    vm_id.clone(),
+                    bootstrap,
+                )
+                .await
+                {
+                    Ok((access_point, tunnel)) => (access_point, Some(tunnel)),
+                    Err(error) => {
+                        let delete_result =
+                            delete_vm(Arc::clone(&orchestrator), vm_id.clone()).await;
+                        if let Err(delete_error) = delete_result {
+                            return Err(error).with_context(|| {
+                                format!(
+                                    "failed to bootstrap local VM REST access point and failed \
+                                     to delete just-created VM `{vm_id}`: {delete_error}"
+                                )
+                            });
+                        }
+                        return Err(error).context(
+                            "failed to bootstrap local VM REST access point for image-backed launch",
+                        );
+                    }
+                }
+            }
+        };
 
         self.registry
             .retain(
@@ -222,19 +296,17 @@ impl ProviderNativeImageLauncher for LocalVmImageLauncher {
                         vm_name,
                         provider: validated.provider,
                         image_reference: validated.image_reference,
-                        target_rest_url: validated.access_point.target_rest_url.clone(),
-                        target_workspace_identity: validated
-                            .access_point
-                            .target_workspace_identity
-                            .clone(),
+                        target_rest_url: access_point.target_rest_url.clone(),
+                        target_workspace_identity: access_point.target_workspace_identity.clone(),
                     },
+                    tunnel,
                 },
             )
             .await;
 
         Ok(ProviderNativeImageLaunchOutcome::remote_rest_access_point(
-            validated.access_point.target_rest_url,
-            validated.access_point.target_workspace_identity,
+            access_point.target_rest_url,
+            access_point.target_workspace_identity,
         ))
     }
 
@@ -244,7 +316,7 @@ impl ProviderNativeImageLauncher for LocalVmImageLauncher {
             return Ok(false);
         }
 
-        let Some(launch) = self.registry.take_launch(launch_id).await else {
+        let Some(mut launch) = self.registry.take_launch(launch_id).await else {
             return Ok(false);
         };
 
@@ -258,7 +330,12 @@ impl ProviderNativeImageLauncher for LocalVmImageLauncher {
         let vm_id = launch.info.vm_id.clone();
         let delete_result = delete_vm(Arc::clone(&orchestrator), vm_id.clone()).await;
         match delete_result {
-            Ok(()) | Err(VmError::NotFound(_)) => Ok(true),
+            Ok(()) | Err(VmError::NotFound(_)) => {
+                if let Some(tunnel) = launch.tunnel.as_mut() {
+                    tunnel.close().await;
+                }
+                Ok(true)
+            }
             Err(error) => {
                 self.registry.retain(launch.info.launch_id.clone(), launch).await;
                 Err(error).with_context(|| {
@@ -275,7 +352,17 @@ impl ProviderNativeImageLauncher for LocalVmImageLauncher {
 struct ValidatedLocalVmLaunch {
     provider: String,
     image_reference: String,
-    access_point: LocalVmRemoteRestAccessPoint,
+    access_point_plan: LocalVmAccessPointPlan,
+}
+
+enum LocalVmAccessPointPlan {
+    Explicit(LocalVmRemoteRestAccessPoint),
+    Bootstrap(LocalVmRestBootstrap),
+}
+
+struct LocalVmRestBootstrap {
+    guest_port: u16,
+    target_workspace_identity: String,
 }
 
 struct LocalVmRemoteRestAccessPoint {
@@ -319,7 +406,7 @@ fn validate_launch_request(
     Ok(ValidatedLocalVmLaunch {
         provider,
         image_reference: image_reference.to_string(),
-        access_point: access_point_from_metadata(&request.provider_ref.metadata)?,
+        access_point_plan: access_point_plan_from_metadata(&request.provider_ref.metadata)?,
     })
 }
 
@@ -330,31 +417,39 @@ fn is_supported_local_vm_provider(provider: &str) -> bool {
     )
 }
 
-fn access_point_from_metadata(
+fn access_point_plan_from_metadata(
     metadata: &BTreeMap<String, String>,
-) -> Result<LocalVmRemoteRestAccessPoint> {
-    let target_rest_url =
-        validate_target_rest_url(required_metadata(metadata, TARGET_REST_URL_METADATA_KEY)?)?;
-    let target_workspace_identity = validate_target_workspace_identity(required_metadata(
-        metadata,
-        TARGET_WORKSPACE_IDENTITY_METADATA_KEY,
-    )?)?;
+) -> Result<LocalVmAccessPointPlan> {
+    let target_rest_url = optional_metadata(metadata, TARGET_REST_URL_METADATA_KEY);
+    let target_workspace_identity =
+        optional_metadata(metadata, TARGET_WORKSPACE_IDENTITY_METADATA_KEY);
 
-    Ok(LocalVmRemoteRestAccessPoint {
-        target_rest_url,
-        target_workspace_identity,
-    })
+    match (target_rest_url, target_workspace_identity) {
+        (None, None) => Ok(LocalVmAccessPointPlan::Bootstrap(LocalVmRestBootstrap {
+            guest_port: BOOTSTRAPPED_GUEST_REST_PORT,
+            target_workspace_identity: BOOTSTRAPPED_TARGET_WORKSPACE_IDENTITY.to_string(),
+        })),
+        (Some(target_rest_url), Some(target_workspace_identity)) => Ok(
+            LocalVmAccessPointPlan::Explicit(LocalVmRemoteRestAccessPoint {
+                target_rest_url: validate_target_rest_url(target_rest_url)?,
+                target_workspace_identity: validate_target_workspace_identity(
+                    target_workspace_identity,
+                )?,
+            }),
+        ),
+        (None, Some(_)) => Err(LocalVmImageLaunchError::MissingAccessPointMetadata {
+            key: TARGET_REST_URL_METADATA_KEY,
+        }
+        .into()),
+        (Some(_), None) => Err(LocalVmImageLaunchError::MissingAccessPointMetadata {
+            key: TARGET_WORKSPACE_IDENTITY_METADATA_KEY,
+        }
+        .into()),
+    }
 }
 
-fn required_metadata<'a>(
-    metadata: &'a BTreeMap<String, String>,
-    key: &'static str,
-) -> Result<&'a str> {
-    metadata
-        .get(key)
-        .map(|value| value.trim())
-        .filter(|value| !value.is_empty())
-        .ok_or_else(|| LocalVmImageLaunchError::MissingAccessPointMetadata { key }.into())
+fn optional_metadata<'a>(metadata: &'a BTreeMap<String, String>, key: &str) -> Option<&'a str> {
+    metadata.get(key).map(|value| value.trim()).filter(|value| !value.is_empty())
 }
 
 fn validate_target_rest_url(value: &str) -> Result<String> {
@@ -415,8 +510,22 @@ async fn create_and_start_vm(
     orchestrator: Arc<dyn VmOrchestrator>,
     vm_name: String,
     image_reference: String,
+    cloud_init_user_data: Option<String>,
 ) -> Result<VmId> {
     tokio::task::spawn_blocking(move || {
+        let cloud_init_dir = if cloud_init_user_data.is_some() {
+            Some(tempfile::Builder::new().prefix("ah-local-vm-rest-").tempdir()?)
+        } else {
+            None
+        };
+        let cloud_init_path = match (cloud_init_dir.as_ref(), cloud_init_user_data.as_ref()) {
+            (Some(dir), Some(user_data)) => {
+                let path = dir.path().join("user-data.yaml");
+                std::fs::write(&path, user_data)?;
+                Some(path)
+            }
+            _ => None,
+        };
         let opts = VmCreateOptions {
             name: Some(&vm_name),
             image: &image_reference,
@@ -425,7 +534,7 @@ async fn create_and_start_vm(
             disk_gb: None,
             mounts: Vec::new(),
             ssh_user: None,
-            cloud_init: None,
+            cloud_init: cloud_init_path.as_deref(),
         };
         let vm_id = orchestrator.create_vm(&opts)?;
         if let Err(error) = orchestrator.start_vm(&vm_id) {
@@ -437,6 +546,226 @@ async fn create_and_start_vm(
     .await
     .context("local VM create/start task panicked")?
     .map_err(Into::into)
+}
+
+async fn bootstrap_local_vm_rest_access_point(
+    orchestrator: Arc<dyn VmOrchestrator>,
+    tunnel_opener: Arc<dyn LocalVmRestTunnelOpener>,
+    vm_id: VmId,
+    bootstrap: LocalVmRestBootstrap,
+) -> Result<(
+    LocalVmRemoteRestAccessPoint,
+    Box<dyn RetainedLocalVmRestTunnel>,
+)> {
+    let ssh_endpoint = ssh_endpoint_for_vm(Arc::clone(&orchestrator), vm_id.clone()).await?;
+    let host_port = reserve_loopback_port()?;
+    let request = LocalVmRestTunnelRequest {
+        ssh_endpoint,
+        host_port,
+        guest_port: bootstrap.guest_port,
+    };
+    let tunnel = tunnel_opener.open(request).await.map_err(|error| {
+        LocalVmImageLaunchError::TunnelOpenFailed {
+            reason: error.to_string(),
+        }
+    })?;
+    Ok((
+        LocalVmRemoteRestAccessPoint {
+            target_rest_url: format!("http://127.0.0.1:{host_port}"),
+            target_workspace_identity: bootstrap.target_workspace_identity,
+        },
+        tunnel,
+    ))
+}
+
+async fn ssh_endpoint_for_vm(
+    orchestrator: Arc<dyn VmOrchestrator>,
+    vm_id: VmId,
+) -> Result<SshEndpoint> {
+    tokio::task::spawn_blocking(move || orchestrator.ssh_endpoint(&vm_id))
+        .await
+        .context("local VM SSH endpoint task panicked")?
+        .map_err(|error| match error {
+            VmError::SshFailed(_) | VmError::NotAvailable(_) => {
+                LocalVmImageLaunchError::SshEndpointUnavailable.into()
+            }
+            other => anyhow::Error::new(other),
+        })
+}
+
+fn reserve_loopback_port() -> Result<u16> {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).map_err(|error| {
+        LocalVmImageLaunchError::HostPortUnavailable {
+            reason: error.to_string(),
+        }
+    })?;
+    Ok(listener
+        .local_addr()
+        .map_err(|error| LocalVmImageLaunchError::HostPortUnavailable {
+            reason: error.to_string(),
+        })?
+        .port())
+}
+
+fn local_vm_rest_bootstrap_cloud_init_user_data(guest_port: u16) -> String {
+    format!(
+        r#"#cloud-config
+runcmd:
+  - [ mkdir, -p, /var/log/agent-harbor, /run/agent-harbor ]
+  - [ sh, -lc, 'nohup ah webui --host 127.0.0.1 --port {guest_port} >/var/log/agent-harbor/local-vm-rest.log 2>&1 & echo $! >/run/agent-harbor/local-vm-rest.pid' ]
+"#
+    )
+}
+
+#[derive(Clone, Debug)]
+struct LocalVmRestTunnelRequest {
+    ssh_endpoint: SshEndpoint,
+    host_port: u16,
+    guest_port: u16,
+}
+
+#[async_trait]
+trait LocalVmRestTunnelOpener: Send + Sync {
+    async fn open(
+        &self,
+        request: LocalVmRestTunnelRequest,
+    ) -> Result<Box<dyn RetainedLocalVmRestTunnel>>;
+}
+
+#[async_trait]
+trait RetainedLocalVmRestTunnel: Send {
+    async fn close(&mut self);
+}
+
+struct RealSshLocalRestTunnelOpener;
+
+#[async_trait]
+impl LocalVmRestTunnelOpener for RealSshLocalRestTunnelOpener {
+    async fn open(
+        &self,
+        request: LocalVmRestTunnelRequest,
+    ) -> Result<Box<dyn RetainedLocalVmRestTunnel>> {
+        RealSshLocalRestTunnel::open(request).await.map(|tunnel| Box::new(tunnel) as _)
+    }
+}
+
+struct RealSshLocalRestTunnel {
+    child: Option<Child>,
+}
+
+impl RealSshLocalRestTunnel {
+    async fn open(request: LocalVmRestTunnelRequest) -> Result<Self> {
+        let argv = build_local_rest_tunnel_argv(
+            &request.ssh_endpoint,
+            request.host_port,
+            request.guest_port,
+        );
+        let mut command = Command::new("ssh");
+        command.kill_on_drop(true);
+        command.args(&argv);
+        command.stdin(Stdio::null());
+        command.stdout(Stdio::null());
+        command.stderr(Stdio::null());
+
+        let mut child =
+            command.spawn().map_err(|error| LocalVmImageLaunchError::TunnelOpenFailed {
+                reason: format!("failed to spawn ssh tunnel process: {error}"),
+            })?;
+
+        let deadline = Instant::now() + SSH_TUNNEL_STARTUP_TIMEOUT;
+        let mut last_connect_error = None;
+        loop {
+            if let Some(status) =
+                child.try_wait().map_err(|error| LocalVmImageLaunchError::TunnelOpenFailed {
+                    reason: format!("failed to inspect ssh tunnel process: {error}"),
+                })?
+            {
+                return Err(LocalVmImageLaunchError::TunnelOpenFailed {
+                    reason: format!(
+                        "ssh tunnel process exited before the forward was ready ({status})"
+                    ),
+                }
+                .into());
+            }
+            if Instant::now() >= deadline {
+                let _ = child.start_kill();
+                let _ = child.wait().await;
+                let reason = match last_connect_error {
+                    Some(error) => format!(
+                        "ssh tunnel did not open loopback listener on 127.0.0.1:{} within {:?}: {error}",
+                        request.host_port, SSH_TUNNEL_STARTUP_TIMEOUT
+                    ),
+                    None => format!(
+                        "ssh tunnel did not open loopback listener on 127.0.0.1:{} within {:?}",
+                        request.host_port, SSH_TUNNEL_STARTUP_TIMEOUT
+                    ),
+                };
+                return Err(LocalVmImageLaunchError::TunnelOpenFailed { reason }.into());
+            }
+            match TcpStream::connect(("127.0.0.1", request.host_port)).await {
+                Ok(stream) => {
+                    drop(stream);
+                    return Ok(Self { child: Some(child) });
+                }
+                Err(error) => {
+                    last_connect_error = Some(error);
+                }
+            }
+            sleep(SSH_TUNNEL_STARTUP_POLL).await;
+        }
+    }
+}
+
+#[async_trait]
+impl RetainedLocalVmRestTunnel for RealSshLocalRestTunnel {
+    async fn close(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+        }
+    }
+}
+
+impl Drop for RealSshLocalRestTunnel {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.start_kill();
+        }
+    }
+}
+
+fn build_local_rest_tunnel_argv(
+    endpoint: &SshEndpoint,
+    host_port: u16,
+    guest_port: u16,
+) -> Vec<OsString> {
+    let mut argv = vec![
+        OsString::from("-p"),
+        OsString::from(endpoint.port.to_string()),
+        OsString::from("-o"),
+        OsString::from("ExitOnForwardFailure=yes"),
+        OsString::from("-o"),
+        OsString::from("BatchMode=yes"),
+        OsString::from("-o"),
+        OsString::from("StrictHostKeyChecking=no"),
+        OsString::from("-o"),
+        OsString::from("UserKnownHostsFile=/dev/null"),
+        OsString::from("-o"),
+        OsString::from("LogLevel=ERROR"),
+    ];
+    if let Some(identity_file) = &endpoint.identity_file {
+        argv.push(OsString::from("-i"));
+        argv.push(identity_file.as_os_str().to_os_string());
+        argv.push(OsString::from("-o"));
+        argv.push(OsString::from("IdentitiesOnly=yes"));
+    }
+    argv.extend([
+        OsString::from("-N"),
+        OsString::from("-L"),
+        OsString::from(format!("127.0.0.1:{host_port}:127.0.0.1:{guest_port}")),
+        OsString::from(format!("{}@{}", endpoint.user, endpoint.host)),
+    ]);
+    argv
 }
 
 async fn delete_vm(orchestrator: Arc<dyn VmOrchestrator>, vm_id: VmId) -> Result<(), VmError> {
@@ -463,6 +792,8 @@ mod tests {
     use ah_vm::mock::MockVmOrchestrator;
     use std::io::Write as _;
     use std::path::{Path, PathBuf};
+    use std::sync::Mutex as StdMutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     struct TestLog {
         path: PathBuf,
@@ -566,10 +897,102 @@ mod tests {
         )
     }
 
+    fn launcher_with_mock_and_tunnel(
+        image: &str,
+    ) -> (
+        LocalVmImageLauncher,
+        Arc<MockVmOrchestrator>,
+        Arc<LocalVmImageLaunchRegistry>,
+        Arc<RecordingTunnelOpener>,
+    ) {
+        let orchestrator = Arc::new(MockVmOrchestrator::new().with_image(image));
+        let registry = Arc::new(LocalVmImageLaunchRegistry::new());
+        let tunnel_opener = Arc::new(RecordingTunnelOpener::default());
+        let orchestrator_trait: Arc<dyn VmOrchestrator> = orchestrator.clone();
+        let tunnel_opener_trait: Arc<dyn LocalVmRestTunnelOpener> = tunnel_opener.clone();
+        (
+            LocalVmImageLauncher::with_registry_and_tunnel_opener(
+                orchestrator_trait,
+                Arc::clone(&registry),
+                tunnel_opener_trait,
+            ),
+            orchestrator,
+            registry,
+            tunnel_opener,
+        )
+    }
+
+    #[derive(Default)]
+    struct RecordingTunnelOpener {
+        requests: StdMutex<Vec<LocalVmRestTunnelRequest>>,
+        fail_with: StdMutex<Option<String>>,
+        close_count: Arc<AtomicUsize>,
+        drop_count: Arc<AtomicUsize>,
+    }
+
+    impl RecordingTunnelOpener {
+        fn fail_next_open(&self, message: impl Into<String>) {
+            *self.fail_with.lock().expect("lock poisoned") = Some(message.into());
+        }
+
+        fn requests(&self) -> Vec<LocalVmRestTunnelRequest> {
+            self.requests.lock().expect("lock poisoned").clone()
+        }
+
+        fn close_count(&self) -> usize {
+            self.close_count.load(Ordering::SeqCst)
+        }
+
+        fn drop_count(&self) -> usize {
+            self.drop_count.load(Ordering::SeqCst)
+        }
+    }
+
+    #[async_trait]
+    impl LocalVmRestTunnelOpener for RecordingTunnelOpener {
+        async fn open(
+            &self,
+            request: LocalVmRestTunnelRequest,
+        ) -> Result<Box<dyn RetainedLocalVmRestTunnel>> {
+            self.requests.lock().expect("lock poisoned").push(request);
+            if let Some(message) = self.fail_with.lock().expect("lock poisoned").take() {
+                anyhow::bail!(message);
+            }
+            Ok(Box::new(RecordingTunnelHandle {
+                close_count: Arc::clone(&self.close_count),
+                drop_count: Arc::clone(&self.drop_count),
+                closed: false,
+            }))
+        }
+    }
+
+    struct RecordingTunnelHandle {
+        close_count: Arc<AtomicUsize>,
+        drop_count: Arc<AtomicUsize>,
+        closed: bool,
+    }
+
+    #[async_trait]
+    impl RetainedLocalVmRestTunnel for RecordingTunnelHandle {
+        async fn close(&mut self) {
+            if !self.closed {
+                self.close_count.fetch_add(1, Ordering::SeqCst);
+                self.closed = true;
+            }
+        }
+    }
+
+    impl Drop for RecordingTunnelHandle {
+        fn drop(&mut self) {
+            self.drop_count.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
     #[tokio::test]
     async fn local_vm_image_launches_with_metadata_and_retains_vm() {
         let mut log = TestLog::create("local_vm_image_launches_with_metadata_and_retains_vm");
-        let (launcher, orchestrator, registry) = launcher_with_mock("layer4.qcow2");
+        let (launcher, orchestrator, registry, tunnel_opener) =
+            launcher_with_mock_and_tunnel("layer4.qcow2");
         let request = launch_request(
             "session-local-vm",
             RuntimeType::Local,
@@ -623,6 +1046,16 @@ mod tests {
         );
         let start_calls = orchestrator.calls_for("start_vm");
         assert_eq!(start_calls.len(), 1, "{}", log.context());
+        assert!(
+            orchestrator.calls_for("ssh_endpoint").is_empty(),
+            "explicit metadata must not need SSH endpoint discovery. {}",
+            log.context()
+        );
+        assert!(
+            tunnel_opener.requests().is_empty(),
+            "explicit metadata must not open an SSH tunnel. {}",
+            log.context()
+        );
 
         let infos = registry.launch_infos().await;
         assert_eq!(infos.len(), 1, "{}", log.context());
@@ -658,7 +1091,8 @@ mod tests {
     async fn local_vm_image_cleanup_deletes_retained_vm_and_is_idempotent() {
         let mut log =
             TestLog::create("local_vm_image_cleanup_deletes_retained_vm_and_is_idempotent");
-        let (launcher, orchestrator, registry) = launcher_with_mock("cleanup-layer4.qcow2");
+        let (launcher, orchestrator, registry, tunnel_opener) =
+            launcher_with_mock_and_tunnel("cleanup-layer4.qcow2");
 
         let unknown = launcher
             .cleanup_image_launch("unknown-session")
@@ -687,6 +1121,11 @@ mod tests {
         assert!(cleaned, "{}", log.context());
         assert_eq!(orchestrator.vm_count(), 0, "{}", log.context());
         assert!(registry.is_empty().await, "{}", log.context());
+        assert!(
+            tunnel_opener.requests().is_empty(),
+            "explicit metadata cleanup must not have opened a tunnel. {}",
+            log.context()
+        );
 
         let delete_calls = orchestrator.calls_for("delete_vm");
         assert_eq!(delete_calls.len(), 1, "{}", log.context());
@@ -705,12 +1144,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn local_vm_image_missing_access_metadata_fails_closed_before_vm_create() {
-        let mut log =
-            TestLog::create("local_vm_image_missing_access_metadata_fails_closed_before_vm_create");
-        let (launcher, orchestrator, registry) = launcher_with_mock("missing-metadata.qcow2");
+    async fn local_vm_image_missing_access_metadata_bootstraps_rest_tunnel_and_cleanup() {
+        let mut log = TestLog::create(
+            "local_vm_image_missing_access_metadata_bootstraps_rest_tunnel_and_cleanup",
+        );
+        let (launcher, orchestrator, registry, tunnel_opener) =
+            launcher_with_mock_and_tunnel("missing-metadata.qcow2");
 
-        let error = launcher
+        let outcome = launcher
             .launch_image_starting_point(launch_request(
                 "session-missing-metadata",
                 RuntimeType::Local,
@@ -720,27 +1161,118 @@ mod tests {
                 BTreeMap::new(),
             ))
             .await
-            .expect_err("missing target REST metadata must fail closed");
-        log.record(format!("error={error:#}"));
-        let message = error.to_string();
+            .expect("missing explicit metadata should bootstrap a REST tunnel");
+        log.record(format!("outcome={outcome:?}"));
 
-        assert!(
-            message.contains("REST access-point/tunnel support"),
+        let target_rest_url = match outcome.handoff {
+            ProviderNativeImageLaunchHandoff::RemoteRestAccessPoint {
+                target_rest_url,
+                target_workspace_identity,
+            } => {
+                assert_eq!(
+                    target_workspace_identity,
+                    BOOTSTRAPPED_TARGET_WORKSPACE_IDENTITY,
+                    "{}",
+                    log.context()
+                );
+                target_rest_url
+            }
+            other => panic!(
+                "expected remote REST handoff, got {other:?}; {}",
+                log.context()
+            ),
+        };
+        let parsed = url::Url::parse(&target_rest_url).expect("target REST URL should parse");
+        assert_eq!(parsed.scheme(), "http", "{}", log.context());
+        assert_eq!(parsed.host_str(), Some("127.0.0.1"), "{}", log.context());
+        let host_port = parsed.port().expect("host REST URL should include port");
+        assert_eq!(
+            outcome.delta_apply_rest_url.as_deref(),
+            Some(target_rest_url.as_str()),
             "{}",
             log.context()
         );
-        assert!(
-            message.contains(TARGET_REST_URL_METADATA_KEY),
+
+        let infos = registry.launch_infos().await;
+        assert_eq!(infos.len(), 1, "{}", log.context());
+        let vm_id = infos[0].vm_id.clone();
+        assert_eq!(
+            infos[0].target_rest_url,
+            target_rest_url,
             "{}",
             log.context()
         );
+        assert_eq!(
+            infos[0].target_workspace_identity,
+            BOOTSTRAPPED_TARGET_WORKSPACE_IDENTITY,
+            "{}",
+            log.context()
+        );
+
+        let create_calls = orchestrator.calls_for("create_vm");
+        assert_eq!(create_calls.len(), 1, "{}", log.context());
+        assert!(
+            create_calls[0]
+                .args
+                .iter()
+                .any(|arg| arg.starts_with("cloud_init=") && arg != "cloud_init=<none>"),
+            "bootstrap launch must pass cloud-init user-data. {}",
+            log.context()
+        );
+        let user_data = orchestrator
+            .cloud_init_user_data_for_vm(&vm_id)
+            .expect("mock should capture bootstrap cloud-init user-data");
+        assert!(
+            user_data.contains(&format!(
+                "ah webui --host 127.0.0.1 --port {BOOTSTRAPPED_GUEST_REST_PORT}"
+            )),
+            "cloud-init must start loopback ah webui on the guest port. user_data={user_data:?}; {}",
+            log.context()
+        );
+        assert!(
+            user_data.contains("/var/log/agent-harbor/local-vm-rest.log"),
+            "{}",
+            log.context()
+        );
+
+        assert_eq!(
+            orchestrator.calls_for("start_vm").len(),
+            1,
+            "{}",
+            log.context()
+        );
+        assert_eq!(
+            orchestrator.calls_for("ssh_endpoint").len(),
+            1,
+            "{}",
+            log.context()
+        );
+        let tunnel_requests = tunnel_opener.requests();
+        assert_eq!(tunnel_requests.len(), 1, "{}", log.context());
+        assert_eq!(
+            tunnel_requests[0].ssh_endpoint.host,
+            "127.0.0.1",
+            "{}",
+            log.context()
+        );
+        assert_eq!(tunnel_requests[0].host_port, host_port, "{}", log.context());
+        assert_eq!(
+            tunnel_requests[0].guest_port,
+            BOOTSTRAPPED_GUEST_REST_PORT,
+            "{}",
+            log.context()
+        );
+        assert_eq!(orchestrator.vm_count(), 1, "{}", log.context());
+
+        let cleaned = launcher
+            .cleanup_image_launch("session-missing-metadata")
+            .await
+            .expect("cleanup should delete VM and close retained tunnel");
+        assert!(cleaned, "{}", log.context());
         assert_eq!(orchestrator.vm_count(), 0, "{}", log.context());
-        assert!(
-            orchestrator.calls_for("create_vm").is_empty(),
-            "{}",
-            log.context()
-        );
         assert!(registry.is_empty().await, "{}", log.context());
+        assert_eq!(tunnel_opener.close_count(), 1, "{}", log.context());
+        assert_eq!(tunnel_opener.drop_count(), 1, "{}", log.context());
     }
 
     #[tokio::test]
@@ -891,6 +1423,102 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn local_vm_image_tunnel_open_failure_deletes_vm_and_retains_nothing() {
+        let mut log =
+            TestLog::create("local_vm_image_tunnel_open_failure_deletes_vm_and_retains_nothing");
+        let (launcher, orchestrator, registry, tunnel_opener) =
+            launcher_with_mock_and_tunnel("tunnel-failure.qcow2");
+        tunnel_opener.fail_next_open("simulated tunnel failure");
+
+        let error = launcher
+            .launch_image_starting_point(launch_request(
+                "session-tunnel-failure",
+                RuntimeType::Local,
+                StartingPointArtifactKind::LocalVmImage,
+                "qemu",
+                "tunnel-failure.qcow2",
+                BTreeMap::new(),
+            ))
+            .await
+            .expect_err("tunnel-open failure should fail the launch");
+        log.record(format!("error={error:#}"));
+        let message = error.to_string();
+
+        assert!(
+            message.contains("failed to bootstrap local VM REST access point"),
+            "{}",
+            log.context()
+        );
+        assert_eq!(
+            orchestrator.calls_for("create_vm").len(),
+            1,
+            "{}",
+            log.context()
+        );
+        assert_eq!(
+            orchestrator.calls_for("start_vm").len(),
+            1,
+            "{}",
+            log.context()
+        );
+        assert_eq!(
+            orchestrator.calls_for("ssh_endpoint").len(),
+            1,
+            "{}",
+            log.context()
+        );
+        assert_eq!(
+            orchestrator.calls_for("delete_vm").len(),
+            1,
+            "{}",
+            log.context()
+        );
+        assert_eq!(tunnel_opener.requests().len(), 1, "{}", log.context());
+        assert_eq!(tunnel_opener.close_count(), 0, "{}", log.context());
+        assert_eq!(tunnel_opener.drop_count(), 0, "{}", log.context());
+        assert_eq!(orchestrator.vm_count(), 0, "{}", log.context());
+        assert!(registry.is_empty().await, "{}", log.context());
+    }
+
+    #[test]
+    fn local_vm_rest_tunnel_argv_binds_loopback_and_exits_on_forward_failure() {
+        let log = TestLog::create(
+            "local_vm_rest_tunnel_argv_binds_loopback_and_exits_on_forward_failure",
+        );
+        let argv = build_local_rest_tunnel_argv(
+            &SshEndpoint {
+                host: "127.0.0.1".to_string(),
+                port: 2201,
+                user: "agent".to_string(),
+                identity_file: Some(PathBuf::from("/tmp/test-id")),
+            },
+            49152,
+            BOOTSTRAPPED_GUEST_REST_PORT,
+        );
+        let argv: Vec<String> = argv.iter().map(|arg| arg.to_string_lossy().into_owned()).collect();
+
+        let forward_index =
+            argv.iter().position(|arg| arg == "-L").expect("ssh argv should include -L");
+        assert_eq!(
+            argv[forward_index + 1],
+            format!("127.0.0.1:49152:127.0.0.1:{BOOTSTRAPPED_GUEST_REST_PORT}"),
+            "{}",
+            log.context()
+        );
+        assert!(
+            argv.iter().any(|arg| arg == "ExitOnForwardFailure=yes"),
+            "{}",
+            log.context()
+        );
+        assert!(
+            argv.iter().any(|arg| arg == "BatchMode=yes"),
+            "{}",
+            log.context()
+        );
+        assert_eq!(argv.last().map(String::as_str), Some("agent@127.0.0.1"));
+    }
+
+    #[tokio::test]
     async fn local_vm_image_cleanup_orchestrator_unavailable_preserves_retained_launch() {
         let log = TestLog::create(
             "local_vm_image_cleanup_orchestrator_unavailable_preserves_retained_launch",
@@ -900,6 +1528,7 @@ mod tests {
             orchestrator: None,
             unavailable_reason: Some("test orchestrator unavailable".to_string()),
             registry: Arc::clone(&registry),
+            tunnel_opener: Arc::new(RealSshLocalRestTunnelOpener),
         };
         registry
             .retain(
@@ -915,6 +1544,7 @@ mod tests {
                         target_rest_url: "http://127.0.0.1:49160".to_string(),
                         target_workspace_identity: "/workspace".to_string(),
                     },
+                    tunnel: None,
                 },
             )
             .await;

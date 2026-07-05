@@ -1607,13 +1607,19 @@ mod tests {
             .expect_err("default routed launcher must fail closed for unsupported local VM images");
         let message = format!("{error:#}");
         assert!(
-            message.contains("REST access-point/tunnel support"),
+            message.contains("no usable VM orchestrator"),
             "unexpected error: {message}; {}",
             log.context()
         );
         assert!(
-            message.contains("targetRestUrl"),
+            message.contains("no configured QEMU/KVM local-VM image launcher"),
             "unexpected error: {message}; {}",
+            log.context()
+        );
+        assert!(
+            !message.contains("targetRestUrl"),
+            "missing metadata should now reach the unconfigured launcher guard instead \
+             of stale metadata validation: {message}; {}",
             log.context()
         );
         assert!(
