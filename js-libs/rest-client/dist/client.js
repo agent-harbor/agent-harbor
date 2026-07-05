@@ -679,6 +679,15 @@ export class ApiClient {
         return this.request('/starting-points/branch-maintenance/status');
     }
     /**
+     * Gets read-only image artifact GC/cleanup observability for starting points.
+     *
+     * This only reports REST-owned database state; it does not trigger provider
+     * reconciliation or destructive cleanup.
+     */
+    async getStartingPointImageGcStatus() {
+        return this.request('/starting-points/gc/status');
+    }
+    /**
      * Stops a running session gracefully.
      *
      * Allows the agent to complete its current operation before stopping.

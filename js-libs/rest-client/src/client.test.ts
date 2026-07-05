@@ -5,7 +5,10 @@
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ApiClient } from './client.js';
-import type { BranchMaintenanceStatusResponse } from './types.js';
+import type {
+  BranchMaintenanceStatusResponse,
+  StartingPointImageGcStatusResponse,
+} from './types.js';
 
 class TestEventSource {
   static readonly CONNECTING = 0;
@@ -249,6 +252,89 @@ describe('ApiClient', () => {
     expect(response.statuses[0]?.last_result?.artifact?.artifact_identity).toBe(
       'artifact:agent-harbor',
     );
+  });
+
+  it('fetches starting-point image GC status as a read-only GET', async () => {
+    const body = {
+      activeImageArtifactCount: 1,
+      activeProviderNativeReferenceCount: 1,
+      missingProviderNativeReferenceCount: 0,
+      groups: [
+        {
+          artifactKind: 'oci-image',
+          provider: 'oci',
+          count: 1,
+          providerNativeReferenceCount: 1,
+          missingProviderNativeReferenceCount: 0,
+          totalSizeBytes: 4096,
+          totalActualSizeBytes: 2048,
+          totalLogicalSizeBytes: 8192,
+          totalCloudStorageCostMicros: 0,
+          artifacts: [
+            {
+              startingPointId: 'sp-layer4-main',
+              repoUrl: 'https://github.com/agent-harbor/core.git',
+              recordKind: 'clean-build',
+              artifactKind: 'oci-image',
+              artifactIdentity: 'artifact:layer4-main',
+              parentArtifactIdentity: 'artifact:parent',
+              provider: 'oci',
+              providerReference: 'registry.example/core:main',
+              providerMetadata: { layer: '4' },
+              resolvedSourceCommit: 'commit-1',
+              sourceRef: 'refs/heads/main',
+              recipeCacheKey: 'recipe-main',
+              retentionClass: 'cache',
+              sizeBytes: 4096,
+              actualSizeBytes: 2048,
+              logicalSizeBytes: 8192,
+              cloudStorageCostMicros: null,
+              artifactCreatedAt: '2026-07-05T10:01:00Z',
+              artifactLastUsedAt: null,
+              artifactUseCount: 0,
+            },
+          ],
+        },
+      ],
+      intentTracking: {
+        status: 'available',
+        unfinishedCount: 1,
+        malformedCount: 0,
+        unfinishedByProvider: [
+          {
+            provider: 'aws-ec2',
+            count: 1,
+            statuses: [{ status: 'remote-create-in-flight', count: 1 }],
+          },
+        ],
+        message: null,
+      },
+      lastReconciliation: {
+        status: 'not-exposed',
+        message:
+          'last startup image reconciliation outcome is logged by ah-cli but not persisted in REST-owned state yet',
+      },
+    } satisfies StartingPointImageGcStatusResponse;
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      headers: new Headers({ 'content-type': 'application/json' }),
+      text: async () => JSON.stringify(body),
+    });
+    const client = new ApiClient({
+      baseUrl: 'http://example.test/api/v1',
+      fetch: fetchMock as unknown as typeof fetch,
+    });
+
+    const response = await client.getStartingPointImageGcStatus();
+
+    const [url, init] = fetchMock.mock.calls[0] ?? [];
+    expect(url).toBe('http://example.test/api/v1/starting-points/gc/status');
+    expect(init.method).toBeUndefined();
+    expect(response).toEqual(body);
+    expect(response.groups[0]?.artifacts[0]?.providerReference).toBe('registry.example/core:main');
+    expect(response.intentTracking.unfinishedByProvider[0]?.provider).toBe('aws-ec2');
+    expect(response.lastReconciliation.status).toBe('not-exposed');
   });
 
   it('logs retryable EventSource errors as warnings', () => {

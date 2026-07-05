@@ -182,6 +182,7 @@ import type {
   SignUpRequest,
   SnapshotDiffResponse,
   SnapshotMetadata,
+  StartingPointImageGcStatusResponse,
   SubscriptionInfo,
   TaskDiffResponse,
   TaskExecutorRequest,
@@ -1002,6 +1003,16 @@ export class ApiClient {
     return this.request<BranchMaintenanceStatusResponse>(
       '/starting-points/branch-maintenance/status',
     );
+  }
+
+  /**
+   * Gets read-only image artifact GC/cleanup observability for starting points.
+   *
+   * This only reports REST-owned database state; it does not trigger provider
+   * reconciliation or destructive cleanup.
+   */
+  async getStartingPointImageGcStatus(): Promise<StartingPointImageGcStatusResponse> {
+    return this.request<StartingPointImageGcStatusResponse>('/starting-points/gc/status');
   }
 
   /**

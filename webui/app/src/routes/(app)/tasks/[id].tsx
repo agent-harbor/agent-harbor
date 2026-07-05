@@ -77,6 +77,7 @@ import {
 } from '../../../viewmodel/task-health-chips-vm';
 import { StartingPointSummary } from '../../../components/task-details/StartingPointSummary';
 import { StartingPointMaintenanceStatus } from '../../../components/task-details/StartingPointMaintenanceStatus';
+import { StartingPointImageGcStatus } from '../../../components/task-details/StartingPointImageGcStatus';
 import {
   TaskDetailsShell,
   TaskDetailsSidebarToggleButton,
@@ -121,6 +122,7 @@ import {
 } from '../../../viewmodel/task-details-session-resolution-vm';
 import { buildTaskDetailsStartingPointSummary } from '../../../viewmodel/task-details-starting-point-summary-vm';
 import { buildTaskDetailsStartingPointMaintenanceStatus } from '../../../viewmodel/task-details-starting-point-maintenance-vm';
+import { buildTaskDetailsStartingPointImageGcStatus } from '../../../viewmodel/task-details-starting-point-image-gc-vm';
 import {
   isTaskDetailsRouteResolving,
   resolveTaskScopedRouteId,
@@ -759,6 +761,17 @@ export default function TaskDetailsPage() {
       session: task(),
       status: branchMaintenanceStatusData(),
     }),
+  );
+  const [startingPointImageGcStatusData] = createResource(browserTaskId, async id => {
+    if (!id) return null;
+    try {
+      return await apiClient.getStartingPointImageGcStatus();
+    } catch {
+      return null;
+    }
+  });
+  const startingPointImageGcStatus = createMemo(() =>
+    buildTaskDetailsStartingPointImageGcStatus(startingPointImageGcStatusData()),
   );
 
   // Fetch semantic index status when workspace path is available
@@ -1562,6 +1575,7 @@ export default function TaskDetailsPage() {
 
             <StartingPointSummary summary={startingPointSummary()} />
             <StartingPointMaintenanceStatus status={startingPointMaintenanceStatus()} />
+            <StartingPointImageGcStatus status={startingPointImageGcStatus()} />
 
             <Show when={sessionOptions().length > 1}>
               <select

@@ -18,6 +18,7 @@
 //! |--------|-------------------------------|-----------------------------|
 //! | POST   | `/api/v1/starting-points`     | [`create_starting_point`]   |
 //! | GET    | `/api/v1/starting-points`     | [`list_starting_points`]    |
+//! | GET    | `/api/v1/starting-points/gc/status` | [`image_gc_status`] |
 //! | GET    | `/api/v1/starting-points/:id` | [`get_starting_point`]      |
 //! | DELETE | `/api/v1/starting-points/:id` | [`delete_starting_point`]   |
 //!
@@ -31,19 +32,22 @@ use crate::{
 };
 use ah_config_types::starting_point::TrackedRefConfig;
 use ah_domain_types::starting_point::{
-    BuildConfig, StartingPointArtifact, StartingPointId, StartingPointKind,
+    BuildConfig, ProviderNativeArtifactRef, StartingPointArtifact, StartingPointId,
+    StartingPointKind,
 };
-use ah_local_db::TenantContext;
-use ah_starting_point::StartingPointProvider;
+use ah_local_db::starting_point_selection::provider_native_artifact_ref;
+use ah_local_db::{StartingPointRecord, StartingPointStore, TenantContext};
 use ah_starting_point::branch_maintenance::{
     BranchMaintenanceRefresh, BranchMaintenanceService, BranchMaintenanceStatus, RefreshTrigger,
 };
+use ah_starting_point::{CloudImageIntent, CloudImageIntentStatus, StartingPointProvider};
 use axum::{
     Extension, Json,
     extract::{Path, Query, State},
 };
 use serde::{Deserialize, Serialize};
-use std::sync::Arc;
+use sqlx::Row;
+use std::{collections::BTreeMap, sync::Arc};
 use tracing::{debug, info};
 
 // ---------------------------------------------------------------------------
@@ -124,6 +128,102 @@ pub struct ListStartingPointsResponse {
     pub starting_points: Vec<StartingPointResponse>,
 
     /// Number of starting points in the response.
+    pub count: usize,
+}
+
+/// Response for `GET /api/v1/starting-points/gc/status`.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StartingPointImageGcStatusResponse {
+    /// Active non-filesystem starting-point artifact records visible to this tenant.
+    pub active_image_artifact_count: usize,
+    /// Active image artifact records with a provider-native reference.
+    pub active_provider_native_reference_count: usize,
+    /// Active image artifact records missing the provider-native reference needed for cleanup.
+    pub missing_provider_native_reference_count: usize,
+    /// Active artifacts grouped by provider-neutral artifact kind and provider family.
+    pub groups: Vec<StartingPointImageArtifactGroup>,
+    /// Durable cloud-image create/delete intent visibility.
+    pub intent_tracking: StartingPointImageIntentTrackingStatus,
+    /// Last startup/destructive reconciliation outcome availability.
+    pub last_reconciliation: StartingPointGcAvailability,
+}
+
+/// Active image artifacts sharing an artifact kind/provider cleanup boundary.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StartingPointImageArtifactGroup {
+    pub artifact_kind: String,
+    pub provider: Option<String>,
+    pub count: usize,
+    pub provider_native_reference_count: usize,
+    pub missing_provider_native_reference_count: usize,
+    pub total_size_bytes: u64,
+    pub total_actual_size_bytes: u64,
+    pub total_logical_size_bytes: u64,
+    pub total_cloud_storage_cost_micros: u64,
+    pub artifacts: Vec<StartingPointImageArtifactStatus>,
+}
+
+/// Per-artifact cleanup diagnostic metadata recorded in the starting-point store.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StartingPointImageArtifactStatus {
+    pub starting_point_id: String,
+    pub repo_url: String,
+    pub record_kind: String,
+    pub artifact_kind: String,
+    pub artifact_identity: Option<String>,
+    pub parent_artifact_identity: Option<String>,
+    pub provider: Option<String>,
+    pub provider_reference: Option<String>,
+    pub provider_metadata: BTreeMap<String, String>,
+    pub resolved_source_commit: Option<String>,
+    pub source_ref: Option<String>,
+    pub recipe_cache_key: Option<String>,
+    pub retention_class: Option<String>,
+    pub size_bytes: Option<u64>,
+    pub actual_size_bytes: Option<u64>,
+    pub logical_size_bytes: Option<u64>,
+    pub cloud_storage_cost_micros: Option<u64>,
+    pub artifact_created_at: Option<String>,
+    pub artifact_last_used_at: Option<String>,
+    pub artifact_use_count: Option<u64>,
+}
+
+/// Availability marker for status data that is intentionally observational.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StartingPointGcAvailability {
+    pub status: String,
+    pub message: String,
+}
+
+/// Read-only cloud image intent visibility.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StartingPointImageIntentTrackingStatus {
+    pub status: String,
+    pub unfinished_count: usize,
+    pub malformed_count: usize,
+    pub unfinished_by_provider: Vec<StartingPointImageIntentProviderStatus>,
+    pub message: Option<String>,
+}
+
+/// Unfinished cloud image intent count for one provider.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StartingPointImageIntentProviderStatus {
+    pub provider: String,
+    pub count: usize,
+    pub statuses: Vec<StartingPointImageIntentStatusCount>,
+}
+
+/// Count of unfinished cloud image intents in one adapter status.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StartingPointImageIntentStatusCount {
+    pub status: String,
     pub count: usize,
 }
 
@@ -245,6 +345,262 @@ fn configured_branch_maintenance_refs(state: &AppState) -> ServerResult<Vec<Trac
         ));
     }
     Ok(tracked_refs)
+}
+
+fn is_image_artifact_kind(kind: Option<&str>) -> bool {
+    matches!(
+        kind,
+        Some("oci-image" | "local-vm-image" | "cloud-vm-image")
+    )
+}
+
+fn non_negative_i64_to_u64(value: Option<i64>) -> Option<u64> {
+    value.and_then(|value| u64::try_from(value).ok())
+}
+
+fn artifact_from_record(record: &StartingPointRecord) -> Option<StartingPointArtifact> {
+    record
+        .artifact_json
+        .as_deref()
+        .and_then(|json| serde_json::from_str::<StartingPointArtifact>(json).ok())
+}
+
+fn cloud_storage_cost_micros(artifact: Option<&StartingPointArtifact>) -> Option<u64> {
+    artifact.and_then(|artifact| {
+        artifact
+            .cloud_storage_cost
+            .as_ref()
+            .and_then(|cost| cost.estimated_monthly_storage_cost_micros)
+    })
+}
+
+fn provider_metadata(reference: Option<&ProviderNativeArtifactRef>) -> BTreeMap<String, String> {
+    reference.map(|reference| reference.metadata.clone()).unwrap_or_default()
+}
+
+fn artifact_status_from_record(record: &StartingPointRecord) -> StartingPointImageArtifactStatus {
+    let provider_ref = provider_native_artifact_ref(record);
+    let artifact = artifact_from_record(record);
+    StartingPointImageArtifactStatus {
+        starting_point_id: record.id.clone(),
+        repo_url: record.repo_url.clone(),
+        record_kind: record.kind.clone(),
+        artifact_kind: record.artifact_kind.clone().unwrap_or_default(),
+        artifact_identity: record.artifact_identity.clone(),
+        parent_artifact_identity: record.parent_artifact_identity.clone(),
+        provider: provider_ref.as_ref().map(|reference| reference.provider.clone()),
+        provider_reference: provider_ref.as_ref().map(|reference| reference.reference.clone()),
+        provider_metadata: provider_metadata(provider_ref.as_ref()),
+        resolved_source_commit: record.resolved_source_commit.clone(),
+        source_ref: record.source_ref.clone(),
+        recipe_cache_key: record.recipe_cache_key.clone(),
+        retention_class: record.retention_class.clone(),
+        size_bytes: non_negative_i64_to_u64(record.artifact_size_bytes),
+        actual_size_bytes: artifact.as_ref().and_then(|artifact| artifact.actual_size_bytes),
+        logical_size_bytes: artifact.as_ref().and_then(|artifact| artifact.logical_size_bytes),
+        cloud_storage_cost_micros: cloud_storage_cost_micros(artifact.as_ref()),
+        artifact_created_at: record.artifact_created_at.clone(),
+        artifact_last_used_at: record.artifact_last_used_at.clone(),
+        artifact_use_count: non_negative_i64_to_u64(record.artifact_use_count),
+    }
+}
+
+#[derive(Default)]
+struct ImageArtifactGroupAccumulator {
+    artifacts: Vec<StartingPointImageArtifactStatus>,
+}
+
+impl ImageArtifactGroupAccumulator {
+    fn push(&mut self, artifact: StartingPointImageArtifactStatus) {
+        self.artifacts.push(artifact);
+    }
+
+    fn into_group(
+        self,
+        artifact_kind: String,
+        provider: Option<String>,
+    ) -> StartingPointImageArtifactGroup {
+        let provider_native_reference_count = self
+            .artifacts
+            .iter()
+            .filter(|artifact| artifact.provider_reference.is_some())
+            .count();
+        let total_size_bytes =
+            self.artifacts.iter().filter_map(|artifact| artifact.size_bytes).sum();
+        let total_actual_size_bytes =
+            self.artifacts.iter().filter_map(|artifact| artifact.actual_size_bytes).sum();
+        let total_logical_size_bytes =
+            self.artifacts.iter().filter_map(|artifact| artifact.logical_size_bytes).sum();
+        let total_cloud_storage_cost_micros = self
+            .artifacts
+            .iter()
+            .filter_map(|artifact| artifact.cloud_storage_cost_micros)
+            .sum();
+        StartingPointImageArtifactGroup {
+            artifact_kind,
+            provider,
+            count: self.artifacts.len(),
+            provider_native_reference_count,
+            missing_provider_native_reference_count: self
+                .artifacts
+                .len()
+                .saturating_sub(provider_native_reference_count),
+            total_size_bytes,
+            total_actual_size_bytes,
+            total_logical_size_bytes,
+            total_cloud_storage_cost_micros,
+            artifacts: self.artifacts,
+        }
+    }
+}
+
+fn group_image_artifacts(
+    records: Vec<StartingPointRecord>,
+) -> Vec<StartingPointImageArtifactGroup> {
+    let mut grouped: BTreeMap<(String, Option<String>), ImageArtifactGroupAccumulator> =
+        BTreeMap::new();
+    for record in records
+        .into_iter()
+        .filter(|record| is_image_artifact_kind(record.artifact_kind.as_deref()))
+    {
+        let status = artifact_status_from_record(&record);
+        let key = (status.artifact_kind.clone(), status.provider.clone());
+        grouped.entry(key).or_default().push(status);
+    }
+
+    grouped
+        .into_iter()
+        .map(|((artifact_kind, provider), group)| group.into_group(artifact_kind, provider))
+        .collect()
+}
+
+fn cloud_image_intent_status_label(status: CloudImageIntentStatus) -> String {
+    serde_json::to_value(status)
+        .ok()
+        .and_then(|value| value.as_str().map(String::from))
+        .unwrap_or_else(|| format!("{status:?}"))
+}
+
+fn cloud_image_intent_is_unfinished(status: CloudImageIntentStatus) -> bool {
+    !matches!(
+        status,
+        CloudImageIntentStatus::Ready
+            | CloudImageIntentStatus::Deleted
+            | CloudImageIntentStatus::Failed
+    )
+}
+
+fn build_intent_tracking_status(
+    intents: Vec<CloudImageIntent>,
+    malformed_count: usize,
+) -> StartingPointImageIntentTrackingStatus {
+    let mut providers: BTreeMap<String, BTreeMap<String, usize>> = BTreeMap::new();
+    for intent in intents
+        .into_iter()
+        .filter(|intent| cloud_image_intent_is_unfinished(intent.status))
+    {
+        let status = cloud_image_intent_status_label(intent.status);
+        *providers.entry(intent.request.provider).or_default().entry(status).or_default() += 1;
+    }
+
+    let unfinished_by_provider = providers
+        .into_iter()
+        .map(|(provider, statuses)| {
+            let statuses: Vec<_> = statuses
+                .into_iter()
+                .map(|(status, count)| StartingPointImageIntentStatusCount { status, count })
+                .collect();
+            let count = statuses.iter().map(|status| status.count).sum();
+            StartingPointImageIntentProviderStatus {
+                provider,
+                count,
+                statuses,
+            }
+        })
+        .collect::<Vec<_>>();
+    let unfinished_count = unfinished_by_provider.iter().map(|status| status.count).sum();
+    let status = if malformed_count > 0 {
+        "partial"
+    } else {
+        "available"
+    }
+    .to_string();
+    let message = (malformed_count > 0)
+        .then(|| format!("{malformed_count} cloud image intent row(s) could not be decoded"));
+
+    StartingPointImageIntentTrackingStatus {
+        status,
+        unfinished_count,
+        malformed_count,
+        unfinished_by_provider,
+        message,
+    }
+}
+
+async fn cloud_image_intent_tracking_status(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+) -> StartingPointImageIntentTrackingStatus {
+    let rows = sqlx::query(
+        r#"
+        SELECT intent_json
+        FROM cloud_image_intents
+        WHERE tenant_id = ?
+        ORDER BY updated_at ASC, logical_artifact_id ASC
+        "#,
+    )
+    .bind(tenant_ctx.tenant_id().as_str())
+    .fetch_all(state.db.pool())
+    .await;
+
+    let rows = match rows {
+        Ok(rows) => rows,
+        Err(error) => {
+            tracing::warn!(
+                error = %error,
+                "failed to inspect starting-point cloud image intents"
+            );
+            return StartingPointImageIntentTrackingStatus {
+                status: "unavailable".to_string(),
+                unfinished_count: 0,
+                malformed_count: 0,
+                unfinished_by_provider: Vec::new(),
+                message: Some(format!(
+                    "cloud image intent tracking is unavailable: {error}"
+                )),
+            };
+        }
+    };
+
+    let mut intents = Vec::new();
+    let mut malformed_count = 0;
+    for row in rows {
+        let json: Result<String, _> = row.try_get(0);
+        let intent = json.map_err(|error| error.to_string()).and_then(|json| {
+            serde_json::from_str::<CloudImageIntent>(&json).map_err(|error| error.to_string())
+        });
+        match intent {
+            Ok(intent) => intents.push(intent),
+            Err(error) => {
+                malformed_count += 1;
+                tracing::warn!(
+                    error = %error,
+                    "failed to decode starting-point cloud image intent row"
+                );
+            }
+        }
+    }
+
+    build_intent_tracking_status(intents, malformed_count)
+}
+
+fn last_reconciliation_availability() -> StartingPointGcAvailability {
+    StartingPointGcAvailability {
+        status: "not-exposed".to_string(),
+        message:
+            "last startup image reconciliation outcome is logged by ah-cli but not persisted in REST-owned state yet"
+                .to_string(),
+    }
 }
 
 fn branch_maintenance_refs_for_request(
@@ -578,6 +934,36 @@ pub async fn delete_starting_point(
     Ok(Json(serde_json::json!({ "deleted": id })))
 }
 
+/// Report read-only image artifact GC/cleanup observability.
+///
+/// `GET /api/v1/starting-points/gc/status`
+///
+/// This endpoint only inspects REST-owned database state. It does not run
+/// reconciliation, delete artifacts, or contact provider-native backends.
+pub async fn image_gc_status(
+    State(state): State<AppState>,
+    Extension(tenant_ctx): Extension<TenantContext>,
+) -> ServerResult<Json<StartingPointImageGcStatusResponse>> {
+    let store = StartingPointStore::new(state.db.pool(), &tenant_ctx);
+    let records = store.list_all().await?;
+    let groups = group_image_artifacts(records);
+    let active_image_artifact_count = groups.iter().map(|group| group.count).sum();
+    let active_provider_native_reference_count =
+        groups.iter().map(|group| group.provider_native_reference_count).sum();
+    let missing_provider_native_reference_count =
+        groups.iter().map(|group| group.missing_provider_native_reference_count).sum();
+    let intent_tracking = cloud_image_intent_tracking_status(&state, &tenant_ctx).await;
+
+    Ok(Json(StartingPointImageGcStatusResponse {
+        active_image_artifact_count,
+        active_provider_native_reference_count,
+        missing_provider_native_reference_count,
+        groups,
+        intent_tracking,
+        last_reconciliation: last_reconciliation_availability(),
+    }))
+}
+
 /// List in-flight and last-result status for tracked-ref branch maintenance.
 ///
 /// `GET /api/v1/starting-points/branch-maintenance/status`
@@ -635,8 +1021,8 @@ pub async fn trigger_branch_maintenance_webhook(
 #[cfg(test)]
 mod tests {
     use super::{
-        BranchMaintenanceRefreshRequest, branch_maintenance_status, is_recognised_remote_repo_url,
-        trigger_branch_maintenance_refresh,
+        BranchMaintenanceRefreshRequest, branch_maintenance_status, image_gc_status,
+        is_recognised_remote_repo_url, trigger_branch_maintenance_refresh,
     };
     use crate::{
         config::ServerConfig, error::ServerError, mock_dependencies::MockServerDependencies,
@@ -645,15 +1031,26 @@ mod tests {
     use ah_config_types::starting_point::{
         StartingPointConfig, TrackedExecutionEnvironmentConfig, TrackedRefConfig,
     };
+    use ah_domain_types::starting_point::{
+        StartingPointArchitecture, StartingPointArtifactKind, StartingPointExecutionEnvironment,
+        StartingPointExecutionEnvironmentKind,
+    };
+    use ah_local_db::{
+        CreateStartingPointParams, RecordLayer4BranchStartingPointArtifactParams,
+        StartingPointStore,
+    };
     use ah_starting_point::branch_maintenance::{
         BranchMaintenanceError, BranchMaintenanceKey, BranchMaintenanceOutcome,
         BranchMaintenanceService, BranchRefResolver, Layer4ArtifactBuilder, Layer4ArtifactCatalog,
         Layer4ArtifactSummary, Layer4BuildRequest, RefreshTrigger,
     };
+    use ah_starting_point::{
+        CloudImageCreateRequest, CloudImageIntent, CloudImageIntentStatus, CloudImageSource,
+    };
     use async_trait::async_trait;
-    use axum::{Json, extract::State};
+    use axum::{Extension, Json, extract::State};
     use chrono::{DateTime, Utc};
-    use std::{sync::Arc, time::Duration};
+    use std::{collections::BTreeMap, sync::Arc, time::Duration};
     use tokio::sync::Mutex;
 
     #[test]
@@ -841,6 +1238,151 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn image_gc_status_groups_active_artifacts_and_preserves_store_rows() {
+        let config = ServerConfig::default();
+        let deps = MockServerDependencies::new(config.clone()).await.expect("mock dependencies");
+        let mut state = deps.into_state();
+        state.starting_point_provider = None;
+        let tenant = ah_local_db::TenantContext::default();
+        let store = StartingPointStore::new(state.db.pool(), &tenant);
+
+        let layer4 = store
+            .record_layer4_branch_starting_point_artifact(
+                &RecordLayer4BranchStartingPointArtifactParams {
+                    repo_url: "memory://repo".to_string(),
+                    resolved_source_commit: "commit-1".to_string(),
+                    source_ref: Some("refs/heads/main".to_string()),
+                    recipe_cache_key: "recipe-main".to_string(),
+                    recipe_name: "test-recipe".to_string(),
+                    mode: "clean".to_string(),
+                    parent_artifact_identity: "artifact:parent".to_string(),
+                    artifact_kind: StartingPointArtifactKind::OciImage,
+                    provider: "oci".to_string(),
+                    provider_reference: "registry.example/repo:main".to_string(),
+                    provider_metadata: BTreeMap::from([(
+                        "registry".to_string(),
+                        "registry.example".to_string(),
+                    )]),
+                    execution_environment: StartingPointExecutionEnvironment {
+                        kind: StartingPointExecutionEnvironmentKind::Devcontainer,
+                        name: "default".to_string(),
+                    },
+                    architecture: StartingPointArchitecture {
+                        os: "linux".to_string(),
+                        arch: "x86_64".to_string(),
+                        variant: None,
+                    },
+                    size_bytes: 4096,
+                    actual_size_bytes: Some(2048),
+                    logical_size_bytes: Some(8192),
+                    build_duration: Duration::from_millis(25),
+                    created_at: Utc::now(),
+                },
+            )
+            .await
+            .expect("record layer4 image artifact");
+        store
+            .insert(&CreateStartingPointParams {
+                id: Some("filesystem-starting-point".to_string()),
+                kind: "clean-clone".to_string(),
+                repo_url: "memory://repo".to_string(),
+                base_commit: "commit-1".to_string(),
+                working_copy_patch: None,
+                storage_json: serde_json::json!({
+                    "type": "filesystem-snapshot",
+                    "provider": "git",
+                    "reference": "snapshot-1",
+                })
+                .to_string(),
+                disk_usage_bytes: 128,
+                creation_duration_ms: 1,
+                artifact: None,
+            })
+            .await
+            .expect("record filesystem starting point");
+        let tombstoned = store
+            .record_layer4_branch_starting_point_artifact(
+                &RecordLayer4BranchStartingPointArtifactParams {
+                    repo_url: "memory://repo".to_string(),
+                    resolved_source_commit: "commit-2".to_string(),
+                    source_ref: Some("refs/heads/old".to_string()),
+                    recipe_cache_key: "recipe-old".to_string(),
+                    recipe_name: "test-recipe".to_string(),
+                    mode: "clean".to_string(),
+                    parent_artifact_identity: "artifact:parent".to_string(),
+                    artifact_kind: StartingPointArtifactKind::OciImage,
+                    provider: "oci".to_string(),
+                    provider_reference: "registry.example/repo:old".to_string(),
+                    provider_metadata: BTreeMap::new(),
+                    execution_environment: StartingPointExecutionEnvironment {
+                        kind: StartingPointExecutionEnvironmentKind::Devcontainer,
+                        name: "default".to_string(),
+                    },
+                    architecture: StartingPointArchitecture {
+                        os: "linux".to_string(),
+                        arch: "x86_64".to_string(),
+                        variant: None,
+                    },
+                    size_bytes: 1024,
+                    actual_size_bytes: Some(512),
+                    logical_size_bytes: Some(1024),
+                    build_duration: Duration::from_millis(25),
+                    created_at: Utc::now(),
+                },
+            )
+            .await
+            .expect("record tombstoned image artifact");
+        store.set_tombstone(&tombstoned.id).await.expect("tombstone old artifact");
+        seed_cloud_image_intent(
+            state.db.pool(),
+            &tenant,
+            CloudImageIntentStatus::RemoteCreateInFlight,
+        )
+        .await;
+
+        let Json(response) = image_gc_status(State(state.clone()), Extension(tenant.clone()))
+            .await
+            .expect("image gc status should read db state without provider config");
+
+        assert_eq!(response.active_image_artifact_count, 1);
+        assert_eq!(response.active_provider_native_reference_count, 1);
+        assert_eq!(response.missing_provider_native_reference_count, 0);
+        assert_eq!(response.groups.len(), 1);
+        let group = &response.groups[0];
+        assert_eq!(group.artifact_kind, "oci-image");
+        assert_eq!(group.provider.as_deref(), Some("oci"));
+        assert_eq!(group.count, 1);
+        assert_eq!(group.total_size_bytes, 4096);
+        assert_eq!(group.total_actual_size_bytes, 2048);
+        assert_eq!(group.total_logical_size_bytes, 8192);
+        assert_eq!(group.artifacts[0].starting_point_id, layer4.id);
+        assert_eq!(
+            group.artifacts[0].provider_reference.as_deref(),
+            Some("registry.example/repo:main")
+        );
+        assert_eq!(response.intent_tracking.status, "available");
+        assert_eq!(response.intent_tracking.unfinished_count, 1);
+        assert_eq!(
+            response.intent_tracking.unfinished_by_provider[0].provider,
+            "aws-ec2"
+        );
+        assert_eq!(response.last_reconciliation.status, "not-exposed");
+
+        let active_after = store
+            .get(&layer4.id)
+            .await
+            .expect("read active after status")
+            .expect("active artifact remains present");
+        assert_eq!(active_after.status, "active");
+        let tombstoned_after = store
+            .get_including_tombstoned(&tombstoned.id)
+            .await
+            .expect("read tombstoned after status")
+            .expect("tombstoned artifact remains present");
+        assert_eq!(tombstoned_after.status, "tombstone");
+    }
+
     async fn branch_maintenance_state(
         tracked_refs: Vec<TrackedRefConfig>,
         service: Arc<BranchMaintenanceService>,
@@ -941,5 +1483,51 @@ mod tests {
                 created_at: Utc::now(),
             })
         }
+    }
+
+    async fn seed_cloud_image_intent(
+        pool: &sqlx::AnyPool,
+        tenant: &ah_local_db::TenantContext,
+        status: CloudImageIntentStatus,
+    ) {
+        let now = Utc::now();
+        let mut intent = CloudImageIntent::new(
+            CloudImageCreateRequest {
+                logical_artifact_id: "cloud-artifact-1".to_string(),
+                provider: "aws-ec2".to_string(),
+                source: CloudImageSource::ExistingReference {
+                    reference: ah_domain_types::starting_point::ProviderNativeArtifactRef {
+                        provider: "oci".to_string(),
+                        reference: "registry.example/repo:main".to_string(),
+                        metadata: BTreeMap::new(),
+                    },
+                },
+                target_name: "ah-cloud-artifact-1".to_string(),
+                primary_region: "us-east-1".to_string(),
+                replica_regions: Vec::new(),
+                architecture: "x86_64".to_string(),
+                idempotency_token: "intent-token-1".to_string(),
+                tags: BTreeMap::new(),
+                retention_class:
+                    ah_domain_types::starting_point::StartingPointRetentionClass::Cache,
+            },
+            now,
+        );
+        intent.status = status;
+        let intent_json = serde_json::to_string(&intent).expect("serialize cloud image intent");
+        sqlx::query(
+            r#"
+            INSERT INTO cloud_image_intents
+                (tenant_id, logical_artifact_id, intent_json, updated_at)
+            VALUES (?, ?, ?, ?)
+            "#,
+        )
+        .bind(tenant.tenant_id().as_str())
+        .bind(&intent.logical_artifact_id)
+        .bind(intent_json)
+        .bind(now.to_rfc3339())
+        .execute(pool)
+        .await
+        .expect("insert cloud image intent");
     }
 }

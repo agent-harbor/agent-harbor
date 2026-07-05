@@ -1302,6 +1302,10 @@ impl Server {
                 get(handlers::starting_points::list_starting_points),
             )
             .route(
+                "/starting-points/gc/status",
+                get(handlers::starting_points::image_gc_status),
+            )
+            .route(
                 "/starting-points/branch-maintenance/status",
                 get(handlers::starting_points::branch_maintenance_status),
             )

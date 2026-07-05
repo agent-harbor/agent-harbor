@@ -622,6 +622,75 @@ export interface BranchMaintenanceStatusResponse {
   count: number;
 }
 
+export interface StartingPointImageArtifactStatus {
+  startingPointId: string;
+  repoUrl: string;
+  recordKind: string;
+  artifactKind: StartingPointArtifactKind | string;
+  artifactIdentity: string | null;
+  parentArtifactIdentity: string | null;
+  provider: string | null;
+  providerReference: string | null;
+  providerMetadata: Record<string, string>;
+  resolvedSourceCommit: string | null;
+  sourceRef: string | null;
+  recipeCacheKey: string | null;
+  retentionClass: string | null;
+  sizeBytes: number | null;
+  actualSizeBytes: number | null;
+  logicalSizeBytes: number | null;
+  cloudStorageCostMicros: number | null;
+  artifactCreatedAt: string | null;
+  artifactLastUsedAt: string | null;
+  artifactUseCount: number | null;
+}
+
+export interface StartingPointImageArtifactGroup {
+  artifactKind: StartingPointArtifactKind | string;
+  provider: string | null;
+  count: number;
+  providerNativeReferenceCount: number;
+  missingProviderNativeReferenceCount: number;
+  totalSizeBytes: number;
+  totalActualSizeBytes: number;
+  totalLogicalSizeBytes: number;
+  totalCloudStorageCostMicros: number;
+  artifacts: StartingPointImageArtifactStatus[];
+}
+
+export interface StartingPointGcAvailability {
+  status: 'not-exposed' | string;
+  message: string;
+}
+
+export interface StartingPointImageIntentStatusCount {
+  status: string;
+  count: number;
+}
+
+export interface StartingPointImageIntentProviderStatus {
+  provider: string;
+  count: number;
+  statuses: StartingPointImageIntentStatusCount[];
+}
+
+export interface StartingPointImageIntentTrackingStatus {
+  status: 'available' | 'partial' | 'unavailable' | string;
+  unfinishedCount: number;
+  malformedCount: number;
+  unfinishedByProvider: StartingPointImageIntentProviderStatus[];
+  message: string | null;
+}
+
+export interface StartingPointImageGcStatusResponse {
+  activeImageArtifactCount: number;
+  activeProviderNativeReferenceCount: number;
+  missingProviderNativeReferenceCount: number;
+  groups: StartingPointImageArtifactGroup[];
+  intentTracking: StartingPointImageIntentTrackingStatus;
+  lastReconciliation: StartingPointGcAvailability;
+}
+
 /**
  * Version control system configuration for a session.
  *

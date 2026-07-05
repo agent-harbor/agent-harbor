@@ -4833,8 +4833,21 @@
          VM/component to show in-flight/build outcome, resolved commit,
          selected/previous artifact identity, messages, failures, and retry
          metadata when available.
-         Full live browser inspection, TUI inspection, and GC-status visibility
-         are still outstanding.
+       - Completed bounded observability slice: REST now exposes read-only
+         `GET /starting-points/gc/status` from REST-owned SQLite state without
+         running image reconciliation, deleting artifacts, or contacting
+         Docker/cloud providers. The response groups active image artifacts by
+         artifact kind/provider, includes provider-native reference details and
+         size/cost fields recorded in the starting-point store, reports
+         unfinished cloud-image intents from the tenant-scoped intent table, and
+         explicitly marks last reconciliation as not exposed because startup
+         reconciliation outcomes are not persisted in REST-owned state yet.
+         `@agent-harbor/rest-client` exposes typed access, and shared/live/
+         Storybook Task Details renders the compact image-cleanup risk badge
+         from the same VM/component with focused VM, component, and route
+         source-contract tests.
+         Full live browser inspection, TUI inspection, and persisted
+         last-reconciliation status remain outstanding.
 
 *** Verification
      - test_name: e2e_image_backed_starting_points_devcontainer
@@ -5005,9 +5018,11 @@
        surfaces now render compact selected starting-point summaries from those
        fields. The REST client and shared/live/Storybook Task Details now also
        surface focused-session branch-maintenance build progress and artifact
-       metadata from `/starting-points/branch-maintenance/status`. The complete
-       live browser WebUI/TUI inspection flow during a running session and
-       GC-status visibility remain outstanding.
+       metadata from `/starting-points/branch-maintenance/status`, plus
+       read-only starting-point image cleanup risk from
+       `/starting-points/gc/status`. The complete live browser WebUI/TUI
+       inspection flow during a running session and persisted
+       last-reconciliation status remain outstanding.
      - Crash/fault coverage now includes deterministic image-GC route
        regressions for interrupted local and cloud image builds. These use
        fake provider surfaces plus SQLite stores, so they verify reconciliation
@@ -5040,8 +5055,12 @@
        GC reconciliation route with fakes/SQLite, not OS-process crashes during
        live provider mutation.
      - Extend live WebUI/TUI validation to inspect artifact status, selected
-       artifact, branch-maintenance build progress, and GC status while
-       sessions are running.
+       artifact, branch-maintenance build progress, and the read-only image GC
+       status while sessions are running.
+     - Persist and expose the last startup image reconciliation outcome in
+       REST-owned state if operators need it in session monitoring; today that
+       outcome remains logged by `ah-cli` and is reported by REST as not
+       exposed rather than faked.
 
 ** M67: Remote Project-Session Starting-Point Boundaries
     :PROPERTIES:
