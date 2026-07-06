@@ -1658,49 +1658,113 @@ STATUS: Preserve unrelated user or generated working-tree changes.
    - New issues uncovered: none added to Section 5.
    - Remaining failures: expected unresolved is 0 failed JUnit entries and 0 leak markers before a fresh `just test-rust`.
 
+1.121 completed - July 6 Rust baseline refresh:
+   - Root cause: the prior backlog was expected-green before a fresh full
+     baseline, but the current dirty in-place working copy still had failures
+     after upstream/campaign changes and the outer supervisor's WebUI work.
+   - Changed files: `.ah/backlog.md`,
+     `.ah/issue-fixing-campaign-monitoring.md`; generated artifact
+     `target/issue-fixing-campaign/baselines/junit-2026-07-06-0733-baseline.xml`.
+   - Baseline command: `just test-rust` from the in-place working copy.
+   - Baseline result: 18,423 nextest tests run in 1483.607s; 18,400 passed; 13
+     failed; 10 timed out; 94 nextest-skipped. The skip collector reported 186
+     skipped tests.
+   - Parsed JUnit summary: 18,425 total including setup scripts; 18,402 passed;
+     23 failed; 0 errors; 0 skipped; 17036.50s.
+   - Failure clusters opened below:
+     - REST/task/session/control-plane surfaces, including repo-init launch,
+       Matrix M1 persisted cursor delivery, session input routing, SSE status
+       timestamp validation, voice intervention linkage, REST task details
+       full-surface timeout, and ultimate loop feedback request accounting.
+     - TUI snapshot indicator rendering/timeouts for Copilot, Cursor, Cursor
+       request-capture modes, Cursor/Gemini/Goose TUI, and gutter-line
+       correspondence.
+     - Sandbox/REST matrix and command-trace/PTY timeouts.
+     - IDE Vim9 single-task daemon-history convergence.
+   - Tests/results commands run:
+     - `just test-rust` failed as above.
+     - `just test-results-failures` was used to inspect detailed logs.
+     - `python3 scripts/parse-test-results.py --junit-path target/issue-fixing-campaign/baselines/junit-2026-07-06-0733-baseline.xml failed`
+       listed the 23 failed JUnit entries.
+     - `python3 scripts/parse-test-results.py --junit-path target/issue-fixing-campaign/baselines/junit-2026-07-06-0733-baseline.xml rerun-filter`
+       generated the focused nextest filter.
+   - New issues uncovered: Section 5 is reopened with the July 6 baseline
+     clusters.
+
+1.122 completed - REST starting-point rehydration and Mutagen status settling:
+   - Root cause: `DatabaseSessionStore::record_to_internal_session` rehydrated
+     persisted `base_snapshot_id` as a generic `kind: snapshot` reference,
+     while `from_snapshot` task launches are starting-point bases. Separately,
+     `test_mutagen_sync_to_container` asserted on one immediate `mutagen sync
+     list` sample after `flush`; the file fence had succeeded, but the daemon's
+     externally visible status can briefly lag before returning to `Watching`.
+   - Changed files: `crates/ah-rest-server/src/models.rs`,
+     `crates/ah-mutagen-sync/tests/local_sync_tests.rs`,
+     `.ah/issue-fixing-campaign-monitoring.md`, `.ah/backlog.md`.
+   - Regression coverage: existing failing test
+     `database_store_preserves_from_snapshot_as_starting_point_base` proves DB
+     reload preserves `kind: starting-point`; existing failing integration test
+     `test_mutagen_sync_to_container` now waits briefly for the healthy Mutagen
+     status and reports the last status if it never settles.
+   - Tests run:
+     - `just test-rust-single database_store_preserves_from_snapshot_as_starting_point_base`
+       passed: 1 run, 1 passed, 18,516 skipped.
+     - `just test-rust-single test_mutagen_sync_to_container` passed twice: 1
+       run, 1 passed, 18,516 skipped.
+     - `cargo fmt --check --package ah-mutagen-sync` passed.
+     - `cargo check -p ah-mutagen-sync --test local_sync_tests` passed.
+     - `git diff --check -- crates/ah-rest-server/src/models.rs crates/ah-mutagen-sync/tests/local_sync_tests.rs`
+       passed.
+   - New issues uncovered: none.
+   - Remaining failures: expected unresolved drops from 23 to 21 failed JUnit
+     entries before a fresh `just test-rust`.
+
+1.123 completed - REST SSE status timestamp replay validation:
+   - Commit SHA(s): `91936b50c7cb16396986e2c374848b63a3e48ee0`.
+   - Closed: one Section 5 item 1 subcase,
+     `ah-rest-server::sse_event_filtering_tests::test_sse_status_event_field_validation`.
+     `crates/ah-rest-server/tests/sse_event_filtering_tests.rs` now validates
+     replayed status-event timestamps against the test start instead of the
+     later live-injection base timestamp.
+   - Before/after counts: expected unresolved drops from 21 to 20 failed JUnit
+     entries before a fresh `just test-rust`; Section 5 open-item count remains
+     4 because the broader REST/task/session/control-plane cluster is still
+     open.
+   - Tests run:
+     - `just test-rust-single test_sse_status_event_field_validation` passed:
+       1 run, 1 passed, 18,527 skipped.
+   - New issues uncovered: none.
+
 # Active Passes
 
-- No active focused pass is claimed at launch. No open focused items remain for
-  the accepted post-`0c217c502` baseline; the next campaign boundary should run
-  a fresh `just test-rust` baseline or follow the outer-supervisor upstream
-  reconciliation note.
+- No active focused pass is claimed at launch. The next inner loop pass should
+  start from the July 6 archived JUnit and choose one high-leverage cluster
+  below.
 
 # Test Status
 
 - Baseline command: `just test-rust`
-- Last accepted baseline timestamp: 2026-07-05T22:07+03:00 after rebasing onto
-  upstream `0c217c502` and running from the current dirty in-place working
-  copy.
-- Current upstream sync note: `.ah/issue-fixing-campaign-context.md` records the
-  2026-07-05T21:32+03:00 rebase onto `0c217c502`; at that fetch upstream
-  `dev`, `main`, `agents`, and `agent-dev` all pointed to `0c217c502`.
-- Post-`0c217c502` prerequisite status: satisfied by iteration 1.110. Earlier
-  post-`2e6b2270b` baseline artifacts are historical only; the 22:07 run
-  reached nextest and is the
-  authoritative current baseline.
-- Last accepted parsed JUnit summary: 18406 total including setup scripts; 18383
-  passed; 23 failed; 0 errors; 0 skipped; 14250.60s.
-- Last accepted nextest console summary: 18404 tests run; 18381 passed; 15
-  failed; 8 timed out; 94 nextest-skipped; 37 slow; 1 leaky;
-  `collect-skipped-tests` reported 143 skipped tests.
-- Current failed tests: 23 failed JUnit entries from
-  `.ah/failed-tests-2026-07-05-2207-post-0c217c502.txt`.
-- Expected unresolved tests after completed passes: 0 failed JUnit entries and
-  0 leak markers before a fresh `just test-rust`.
-- Last accepted failure summary:
-  `.ah/test-results-2026-07-05-2207-post-0c217c502.txt`.
-- Last accepted failed test list:
-  `.ah/failed-tests-2026-07-05-2207-post-0c217c502.txt`.
-- Last accepted failure logs:
-  `.ah/test-results-failures-2026-07-05-2207-post-0c217c502.txt`.
-- Last accepted rerun filter: `.ah/rerun-filter-2026-07-05-2207-post-0c217c502.txt`.
+- Last accepted baseline timestamp: 2026-07-06T07:33:17+03:00 from the current
+  dirty in-place working copy.
+- Last accepted parsed JUnit summary: 18,425 total including setup scripts;
+  18,402 passed; 23 failed; 0 errors; 0 skipped; 17036.50s.
+- Last accepted nextest console summary: 18,423 tests run; 18,400 passed; 13
+  failed; 10 timed out; 94 nextest-skipped; 28 slow; skip collector reported
+  186 skipped tests.
+- Current failed tests: 23 failed JUnit entries from the July 6 archived JUnit.
+- Expected unresolved tests after completed passes: 20 failed JUnit entries
+  before a fresh `just test-rust`.
+- Fixed from this baseline:
+  - `ah-mutagen-sync::local_sync_tests::test_mutagen_sync_to_container`
+  - `ah-rest-server::models::tests::database_store_preserves_from_snapshot_as_starting_point_base`
+  - `ah-rest-server::sse_event_filtering_tests::test_sse_status_event_field_validation`
 - Last accepted baseline source JUnit:
-  `target/issue-fixing-campaign/baselines/junit-2026-07-05-2207-post-0c217c502.xml`.
+  `target/issue-fixing-campaign/baselines/junit-2026-07-06-0733-baseline.xml`.
 - Do not rely on auto-detected parser results after focused `just test-*` runs:
   those runs may overwrite `target/nextest/default/junit.xml` or the newest
   JUnit with a narrow passing subset.
-- Do not rely on stale campaign JUnit files from earlier upstream tips; use the
-  explicit 22:07 archived JUnit above.
+- Inspect the current baseline with:
+  `python3 scripts/parse-test-results.py --junit-path target/issue-fixing-campaign/baselines/junit-2026-07-06-0733-baseline.xml ...`
 
 # Working Tree Notes
 
@@ -1708,14 +1772,15 @@ STATUS: Preserve unrelated user or generated working-tree changes.
   copy. Run `git status --short` before editing and preserve unrelated user or
   generated changes.
 - Current generated evidence files:
+  - `target/issue-fixing-campaign/baselines/junit-2026-07-06-0733-baseline.xml`
+  - `.ci-skipped-tests/report.txt`
+- Historical generated evidence files:
+  - `target/issue-fixing-campaign/baselines/junit-2026-07-05-2207-post-0c217c502.xml`
   - `.ah/test-rust-2026-07-05-2135-post-0c217c502.console.log`
   - `.ah/test-results-2026-07-05-2207-post-0c217c502.txt`
   - `.ah/failed-tests-2026-07-05-2207-post-0c217c502.txt`
   - `.ah/test-results-failures-2026-07-05-2207-post-0c217c502.txt`
   - `.ah/rerun-filter-2026-07-05-2207-post-0c217c502.txt`
-  - `target/issue-fixing-campaign/baselines/junit-2026-07-05-2207-post-0c217c502.xml`
-  - `.ci-skipped-tests/report.txt`
-- Historical generated evidence files:
   - `.ah/test-results-2026-07-05-2103-post-2e6b2270b.txt`
   - `.ah/failed-tests-2026-07-05-2103-post-2e6b2270b.txt`
   - `.ah/test-results-failures-2026-07-05-2103-post-2e6b2270b.txt`
@@ -1738,16 +1803,36 @@ STATUS: Preserve unrelated user or generated working-tree changes.
 
 # Open Items
 
-- No open items remain from the accepted post-`0c217c502` baseline. The next
-  campaign boundary should run a fresh `just test-rust` baseline or follow the
-  outer-supervisor upstream reconciliation note in
-  `.ah/issue-fixing-campaign-context.md`.
+1. high - REST/task/session/control-plane cluster from the July 6 baseline:
+   - `ah-cli::repo_init_integration::repo_init_runs_agent_session_with_mock_provider`
+   - `ah-rest-server::matrix_m1::matrix_m1_since_token_persisted`
+   - `ah-rest-server::session_input_route_delivery::e2e_input_route_dispatches_through_session_live`
+   - `ah-rest-server::voice::vmc6_manager_thinking_reports_and_interventions_are_linked_to_call`
+   - `unified-e2e::complete_rest_m16_final_gate::e2e_complete_rest_task_details_full_surface`
+   - `unified-e2e::ultimate_e2e::test_ultimate_e2e`
+2. high - TUI snapshot indicator rendering/timeouts from the July 6 baseline:
+   - `ah-tui::snapshot_indicator_integration::snapshot_indicator_copilot`
+   - `ah-tui::snapshot_indicator_integration::snapshot_indicator_cursor`
+   - `ah-tui::snapshot_indicator_integration::snapshot_indicator_cursor_agent_start_transparent_request_capture`
+   - `ah-tui::snapshot_indicator_integration::snapshot_indicator_cursor_transparent_request_capture`
+   - `ah-tui::snapshot_indicator_integration::snapshot_indicator_cursor_tui`
+   - `ah-tui::snapshot_indicator_integration::snapshot_indicator_gemini_tui`
+   - `ah-tui::snapshot_indicator_integration::snapshot_indicator_goose_tui`
+   - `ah-tui::snapshot_indicator_integration::snapshot_indicator_gutter_line_correspondence`
+3. medium - Sandbox/REST matrix and command-trace timeout cluster:
+   - `acp-client-runs-scenario::rest_api_sandbox_matrix::test_rest_api_configuration_matrix`
+   - `acp-client-runs-scenario::rest_api_sandbox_matrix::test_real_agents_via_rest_api`
+   - `acp-client-runs-scenario::sandboxed_matrix_fs_isolation::test_cleanup_verification_via_rest_api`
+   - `acp-client-runs-scenario::sandboxed_matrix_fs_isolation::test_full_matrix_fs_and_sandbox_via_rest_api`
+   - `cargo-test-catalog::nextest_resource_config_tests::e2e_pty_terminal_nextest_group_semantics_resolve_command_trace_passthrough_recorder`
+4. medium - IDE Vim9 daemon task-history convergence:
+   - `ide-e2e-vim::vim9_fallback::scenario_vim9_single_task`
 
 # Campaign Conventions
 
 - Start each pass from the failure artifacts listed in `# Test Status`.
 - Inspect the campaign baseline with
-  `python3 scripts/parse-test-results.py --junit-path target/issue-fixing-campaign/baselines/junit-2026-07-05-2207-post-0c217c502.xml ...`
+  `python3 scripts/parse-test-results.py --junit-path target/issue-fixing-campaign/baselines/junit-2026-07-06-0733-baseline.xml ...`
   unless intentionally creating a fresh full `just test-rust` baseline.
 - Use the narrowest documented `just test-*` target that reproduces the selected issue.
 - Do not disable, skip, ignore, delete, or weaken tests or assertions.
