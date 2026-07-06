@@ -846,7 +846,11 @@ mod tests {
 enum NativeTuiQuestionVerdict {
     /// Renders a structured native-TUI question we recognize + drive.
     StructuredChoice,
-    /// Only an on-screen approval prompt (no structured question tool).
+    /// Only an on-screen approval prompt (no structured question tool). Kept for
+    /// completeness with the M13 model; no native-TUI test `AgentType` currently
+    /// maps to it (the approval-gate agents Copilot/Cursor/Amp have no test-harness
+    /// `AgentType`), so it is not constructed here.
+    #[allow(dead_code)]
     ApprovalPromptOnly,
     /// No native-TUI question surface (asks over a tool result / schema form, or
     /// dropped its question tool in the tested build).
