@@ -20,8 +20,8 @@ fi
 repo_root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 if [[ -n "${CARGO_TARGET_DIR:-}" ]]; then
   case "$CARGO_TARGET_DIR" in
-    /*) target_root="$CARGO_TARGET_DIR" ;;
-    *) target_root="$repo_root/$CARGO_TARGET_DIR" ;;
+  /*) target_root="$CARGO_TARGET_DIR" ;;
+  *) target_root="$repo_root/$CARGO_TARGET_DIR" ;;
   esac
 else
   target_root="$repo_root/target"

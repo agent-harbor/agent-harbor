@@ -1136,36 +1136,36 @@ Leverage: high (unblocks the rest of the campaign).
       sessionId = response.id;
     } else {
       const taskRequest = {
-      prompt: dispatchPrompt,
-      repo: { mode: 'none' as const },
-      runtime: { type: 'local' as const },
-      agents: [agentRequest],
-      workspace_path: config.workspace,
-      ...buildExecutionModeFields({
-        workingCopyMode: config.workingCopyMode,
-        noSandbox: config.noSandbox,
-      }),
-      output: {
-        format: 'stream-json' as const,
-        flavor: 'ah' as const,
-        nonInteractive: true,
-      },
-      ...(config.llmProvider
-        ? {
-            llmProvider: {
-              ...config.llmProvider,
-              apiKey: config.llmProvider.apiKey.startsWith('test-key-')
-                ? 'test-key-implementation'
-                : config.llmProvider.apiKey,
-            },
-          }
-        : {}),
-      ...(config.parentSessionId ? { parentSessionId: config.parentSessionId } : {}),
-      // Forward the loop-driver-managed context files so the daemon's
-      // /api/v1/tasks/{id}/context-files endpoints expose them to the
-      // UI and the user.
-      ...(contextFiles.length > 0 ? { taskContextFiles: contextFiles } : {}),
-      labels,
+        prompt: dispatchPrompt,
+        repo: { mode: 'none' as const },
+        runtime: { type: 'local' as const },
+        agents: [agentRequest],
+        workspace_path: config.workspace,
+        ...buildExecutionModeFields({
+          workingCopyMode: config.workingCopyMode,
+          noSandbox: config.noSandbox,
+        }),
+        output: {
+          format: 'stream-json' as const,
+          flavor: 'ah' as const,
+          nonInteractive: true,
+        },
+        ...(config.llmProvider
+          ? {
+              llmProvider: {
+                ...config.llmProvider,
+                apiKey: config.llmProvider.apiKey.startsWith('test-key-')
+                  ? 'test-key-implementation'
+                  : config.llmProvider.apiKey,
+              },
+            }
+          : {}),
+        ...(config.parentSessionId ? { parentSessionId: config.parentSessionId } : {}),
+        // Forward the loop-driver-managed context files so the daemon's
+        // /api/v1/tasks/{id}/context-files endpoints expose them to the
+        // UI and the user.
+        ...(contextFiles.length > 0 ? { taskContextFiles: contextFiles } : {}),
+        labels,
       };
 
       if (recorder) {

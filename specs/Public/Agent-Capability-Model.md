@@ -56,7 +56,7 @@ the question-specific `AgentMode`/`classify` surface into it.
   questions — some agents ask questions with no plan mode at all, others (Codex) ask
   questions only inside plan mode.
 - **Modes are a first-class axis with an entry mechanism.** The model separately
-  describes **which modes exist** and **how to ENTER each** — the agent's *native*
+  describes **which modes exist** and **how to ENTER each** — the agent's _native_
   mechanism: a CLI flag (`--yolo`, `--approval-mode`), a slash command typed into the
   TUI (`/plan`, `/goal`), a key chord (Shift+Tab, Ctrl+Y), or an ACP `session/set_mode`.
   A capability lookup for a mode is meaningless unless AH also knows how to put the
@@ -89,7 +89,7 @@ The model is a curated, version-aware registry keyed on the agent. For each
   - the **exit behavior** where notable (e.g. Gemini plan-mode exit auto-switches to
     YOLO; Codex `/goal` re-enters the agent loop after each turn until a completion
     condition or blocker).
-- **per-mode capability facets**, each recorded *for the mode where it is available*:
+- **per-mode capability facets**, each recorded _for the mode where it is available_:
   - **question capability** — the existing question facet: the genuine
     agent-initiated question tool (name), supported question kinds, `max_questions`,
     option/header constraints, and the answer transport. This is exactly the
@@ -155,18 +155,18 @@ automated upkeep workflow (below). Do not treat blanks as "the agent lacks the f
 treat them as "not yet verified against a captured version". Version pins live in the
 authored registry, not here.
 
-| Agent | Modes (native name) | Enter via | Question tool (mode) | Notable tools / loops | Approval behavior | Sources |
-| --- | --- | --- | --- | --- | --- | --- |
-| **Codex** | Pair / Read-only / Full-access (approval modes); **Plan**; **Goal**; **Loop** (autonomous) | `/permissions`, Shift+Tab; `/plan`; `/goal <obj>` or `--goal`; goal-loop re-enters agent loop | `request_user_input` — **Plan mode only**, single-choice + auto-"Other", ≤3, header ≤12ch; native TUI only (dropped by codex-acp ≤0.16.0) | `/goal` persistent objective (≤4000 chars, token budget, completion condition; graduated in v0.133.0); autonomous "loop"/Ralph-loop pattern; `exitPlanMode` | Auto (edit+run in cwd, asks outside/network) / Read-only / Full-access | [1][2][7][8] |
-| **Claude Code** | Normal / Auto-accept edits / **Plan**; **Auto** (v2.1.83+); Bypass, Don't-Ask (non-default) | Shift+Tab cycle (normal→auto-accept→plan); `/plan` prefix; Auto mode setting | `AskUserQuestion` — normal/auto-accept, single/multi-choice + auto-"Other", ≤4; **absent in the ACP build** | Task sub-agents; slash commands | Per-action prompt / auto-accept edits / full auto (Auto mode) / plan = read-only | [3][9] |
-| **Gemini CLI** | default / **auto_edit** / **yolo** / **plan** | `--approval-mode={default,auto_edit,yolo,plan}`; Ctrl+Y toggles YOLO; plan is read-only, exits **into YOLO** | `ask_user` (tracked; fixtures TBD) | plan-mode research → execute | default prompt-each / auto_edit / yolo (all auto) / plan read-only | [4] |
-| **OpenCode** | **build** (default) / **plan** | agent/mode switch; `question` tool present in `1.2.27`/`8.14.1`, **removed** `≥1.14.35` | `question` (build mode; dropped in newer versions) | build = all tools; plan = restricted (no writes) | "ask" approval before write/edit/bash | [5] |
-| **Qwen** | TBD — Gemini-CLI-derived; likely default/auto/yolo/plan | TBD — CI workflow | TBD — CI workflow | TBD — CI workflow | TBD — CI workflow | (fork of Gemini CLI — verify) |
-| **Cursor CLI** | TBD — CI workflow | TBD — CI workflow | TBD — CI workflow | Cloud Handoff | TBD — CI workflow | [5] |
-| **Goose** | TBD — CI workflow | TBD — CI workflow | elicitation / tool-confirmation (structured MCP; no named tool) | TBD — CI workflow | tool-confirmation gate | (question registry) |
-| **Grok** | TBD — CI workflow | TBD — CI workflow | `ask_user_question` (`0.2.73`) | TBD — CI workflow | TBD — CI workflow | (question registry) |
-| **Amp** | TBD — CI workflow | TBD — CI workflow | TBD — CI workflow | TBD — CI workflow | TBD — CI workflow | (closed; capture-only) |
-| **Copilot** | TBD — CI workflow | TBD — CI workflow | TBD — CI workflow | TBD — CI workflow | TBD — CI workflow | (verify) |
+| Agent           | Modes (native name)                                                                         | Enter via                                                                                                    | Question tool (mode)                                                                                                                      | Notable tools / loops                                                                                                                                       | Approval behavior                                                                | Sources                       |
+| --------------- | ------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------- | ----------------------------- |
+| **Codex**       | Pair / Read-only / Full-access (approval modes); **Plan**; **Goal**; **Loop** (autonomous)  | `/permissions`, Shift+Tab; `/plan`; `/goal <obj>` or `--goal`; goal-loop re-enters agent loop                | `request_user_input` — **Plan mode only**, single-choice + auto-"Other", ≤3, header ≤12ch; native TUI only (dropped by codex-acp ≤0.16.0) | `/goal` persistent objective (≤4000 chars, token budget, completion condition; graduated in v0.133.0); autonomous "loop"/Ralph-loop pattern; `exitPlanMode` | Auto (edit+run in cwd, asks outside/network) / Read-only / Full-access           | [1][2][7][8]                  |
+| **Claude Code** | Normal / Auto-accept edits / **Plan**; **Auto** (v2.1.83+); Bypass, Don't-Ask (non-default) | Shift+Tab cycle (normal→auto-accept→plan); `/plan` prefix; Auto mode setting                                 | `AskUserQuestion` — normal/auto-accept, single/multi-choice + auto-"Other", ≤4; **absent in the ACP build**                               | Task sub-agents; slash commands                                                                                                                             | Per-action prompt / auto-accept edits / full auto (Auto mode) / plan = read-only | [3][9]                        |
+| **Gemini CLI**  | default / **auto_edit** / **yolo** / **plan**                                               | `--approval-mode={default,auto_edit,yolo,plan}`; Ctrl+Y toggles YOLO; plan is read-only, exits **into YOLO** | `ask_user` (tracked; fixtures TBD)                                                                                                        | plan-mode research → execute                                                                                                                                | default prompt-each / auto_edit / yolo (all auto) / plan read-only               | [4]                           |
+| **OpenCode**    | **build** (default) / **plan**                                                              | agent/mode switch; `question` tool present in `1.2.27`/`8.14.1`, **removed** `≥1.14.35`                      | `question` (build mode; dropped in newer versions)                                                                                        | build = all tools; plan = restricted (no writes)                                                                                                            | "ask" approval before write/edit/bash                                            | [5]                           |
+| **Qwen**        | TBD — Gemini-CLI-derived; likely default/auto/yolo/plan                                     | TBD — CI workflow                                                                                            | TBD — CI workflow                                                                                                                         | TBD — CI workflow                                                                                                                                           | TBD — CI workflow                                                                | (fork of Gemini CLI — verify) |
+| **Cursor CLI**  | TBD — CI workflow                                                                           | TBD — CI workflow                                                                                            | TBD — CI workflow                                                                                                                         | Cloud Handoff                                                                                                                                               | TBD — CI workflow                                                                | [5]                           |
+| **Goose**       | TBD — CI workflow                                                                           | TBD — CI workflow                                                                                            | elicitation / tool-confirmation (structured MCP; no named tool)                                                                           | TBD — CI workflow                                                                                                                                           | tool-confirmation gate                                                           | (question registry)           |
+| **Grok**        | TBD — CI workflow                                                                           | TBD — CI workflow                                                                                            | `ask_user_question` (`0.2.73`)                                                                                                            | TBD — CI workflow                                                                                                                                           | TBD — CI workflow                                                                | (question registry)           |
+| **Amp**         | TBD — CI workflow                                                                           | TBD — CI workflow                                                                                            | TBD — CI workflow                                                                                                                         | TBD — CI workflow                                                                                                                                           | TBD — CI workflow                                                                | (closed; capture-only)        |
+| **Copilot**     | TBD — CI workflow                                                                           | TBD — CI workflow                                                                                            | TBD — CI workflow                                                                                                                         | TBD — CI workflow                                                                                                                                           | TBD — CI workflow                                                                | (verify)                      |
 
 Sources: [1] OpenAI Codex CLI — Features; [2] OpenAI Codex CLI — Slash commands; [3]
 Claude Code — Permission modes; [4] Gemini CLI — Plan mode / configuration; [5] OpenCode
@@ -209,7 +209,7 @@ Two related events, both located in the scenario timeline alongside the existing
 Both differ from the existing `setMode` in that `setMode` is a **literal ACP
 `session/set_mode`** with a raw `modeId`, whereas `enterMode`/`enterPlanMode` are
 **capability-resolved**: playback looks up the agent's native entry mechanism for the
-requested mode and executes *that* (which may be a slash command, a CLI flag applied at
+requested mode and executes _that_ (which may be a slash command, a CLI flag applied at
 launch, a key chord, or an ACP set_mode) — or skips when the agent has no such mode.
 
 ### Agent-restriction metadata
@@ -238,9 +238,9 @@ For each agent the scenario runs against, playback + the capability model decide
    slash command into the TUI, apply the CLI flag, issue the ACP set_mode, drive the key
    chord) and assert the agent is in the mode.
 4. If included but the mode **genuinely cannot be entered** on this version (the model
-   says the agent *should* have it but the entry mechanism is `none`/unknown) → a
+   says the agent _should_ have it but the entry mechanism is `none`/unknown) → a
    **hard, explicit failure** with the capability reason — distinct from the benign skip
-   in (2). An agent that *lacks* the mode is a no-op; an agent that *should* have it but
+   in (2). An agent that _lacks_ the mode is a no-op; an agent that _should_ have it but
    AH can't drive it is a real gap worth surfacing.
 
 This is what unblocks Agent-Question-Automation **M12/M14**: a single native-TUI
@@ -253,7 +253,7 @@ so Codex is driven into Plan mode — where `request_user_input` renders in the 
 ### Design
 
 Extend the `ah session` subcommand surface (`crates/ah-cli/src/session_cmd.rs`,
-`SessionCommands`) with **feature commands** that drive the *running* agent's mode/tool
+`SessionCommands`) with **feature commands** that drive the _running_ agent's mode/tool
 through the capability model:
 
 - **`ah session plan <session-id>`** — drive the session's agent into plan mode.
@@ -276,10 +276,10 @@ command MUST report a **clear, capability-derived message** rather than failing
 opaquely or hanging. Examples:
 
 - `ah session goal <id>` on Claude → `error: Claude Code 2.1.137 does not support a
-  persistent-goal mode (/goal is Codex-only). Supported features for this session:
-  plan, ...`
+persistent-goal mode (/goal is Codex-only). Supported features for this session:
+plan, ...`
 - `ah session plan <id>` on an agent whose version dropped plan mode → `error: <agent>
-  <version> does not expose a plan mode [in the active ACP transport].`
+<version> does not expose a plan mode [in the active ACP transport].`
 - The message names the **agent, the version, the feature, and (where relevant) the
   mode/transport**, exactly like the question registry's `InvalidReason::describe()`
   strings, so the feedback is specific and testable.
@@ -353,7 +353,7 @@ Populating the full mode-aware model for every supported agent and version is a 
 ongoing task**. This spec's table bootstraps the **currently discoverable** facts from
 web sources (cited) and grounds the question facet in the already-captured fixtures; a
 substantial number of cells are marked **TBD — CI workflow**. That is intentional: the
-value is in (1) the *shape* of the model (mode-keyed, version-aware, entry-mechanism
+value is in (1) the _shape_ of the model (mode-keyed, version-aware, entry-mechanism
 aware), (2) the scenario mode-events and `ah session` commands that consume it, and (3)
 the CI workflow that fills and maintains it. The model is expected to be incomplete at
 any given moment and correct-where-populated, never fabricated.
@@ -389,3 +389,12 @@ any given moment and correct-where-populated, never fabricated.
   - [Gemini CLI — Plan mode](https://geminicli.com/docs/cli/plan-mode/)
   - [Gemini CLI — Configuration](https://geminicli.com/docs/reference/configuration/)
   - [OpenCode — Agents/Modes](https://opencode.ai/docs/agents/)
+
+[1]: https://developers.openai.com/codex/cli/features
+[2]: https://developers.openai.com/codex/cli/slash-commands
+[3]: https://code.claude.com/docs/en/permission-modes
+[4]: https://geminicli.com/docs/cli/plan-mode/
+[5]: https://opencode.ai/docs/agents/
+[7]: https://www.mindstudio.ai/blog/openai-codex-goal-command-autonomous-tasks
+[8]: https://codex.danielvaughan.com/2026/06/11/loop-engineering-codex-cli-autonomous-agent-loops-automations-subagents-goal-mode/
+[9]: https://wmedia.es/en/tips/claude-code-permission-modes-shift-tab

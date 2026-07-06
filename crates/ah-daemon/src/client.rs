@@ -246,7 +246,9 @@ where
             .expect("in-process daemon spawner mutex poisoned")
             .take()
             .ok_or_else(|| {
-                anyhow!("in-process daemon spawner already consumed; cannot respawn in-process daemon")
+                anyhow!(
+                    "in-process daemon spawner already consumed; cannot respawn in-process daemon"
+                )
             })?;
         let opts = opts.clone();
         let fut = (inproc_daemon)(opts);
@@ -514,7 +516,9 @@ async fn wait_for_readiness(
             // The channel itself faulted; fall back to the PID-file poll so a
             // healthy daemon is still discovered.
             warn!(%err, "readiness channel error; falling back to PID-file polling");
-            wait_for_pid_file(pid_file_path, deadline).await.map(|()| ReadinessOutcome::Ready)
+            wait_for_pid_file(pid_file_path, deadline)
+                .await
+                .map(|()| ReadinessOutcome::Ready)
         }
     }
 }

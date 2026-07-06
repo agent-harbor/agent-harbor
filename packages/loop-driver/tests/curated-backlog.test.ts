@@ -235,7 +235,9 @@ STATUS: Drive the current test baseline to green.
     const parsed = await strategy.parseBacklog(backlogPath);
 
     expect(parsed.openItems.map(i => i.id)).toEqual(['1', '2', '3']);
-    expect(parsed.openItems[0]?.title).toBe('high - Triage the failed JUnit entries into clusters.');
+    expect(parsed.openItems[0]?.title).toBe(
+      'high - Triage the failed JUnit entries into clusters.',
+    );
   });
 
   it('parses plain numbered post-loop campaign clusters under Open Items', async () => {
