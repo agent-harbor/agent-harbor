@@ -427,14 +427,24 @@ async fn ensure_local_daemon_rest_base_url(
 async fn probe_local_daemon_ready(base_url: &str, auth: &AuthConfig) -> Result<()> {
     let base =
         Url::parse(base_url).with_context(|| format!("invalid local daemon URL: {base_url}"))?;
-    let url = base
-        .join("/api/v1/healthz")
-        .context("building local daemon health readiness URL")?;
     let client = reqwest::Client::builder()
         .no_proxy()
         .timeout(LOCAL_DAEMON_HEALTH_PROBE_TIMEOUT)
         .build()
         .context("building local daemon readiness HTTP client")?;
+
+    probe_local_daemon_health_ready(&client, &base, auth).await?;
+    probe_local_daemon_sessions_ready(&client, &base, auth).await
+}
+
+async fn probe_local_daemon_health_ready(
+    client: &reqwest::Client,
+    base: &Url,
+    auth: &AuthConfig,
+) -> Result<()> {
+    let url = base
+        .join("/api/v1/healthz")
+        .context("building local daemon health readiness URL")?;
     let response = client
         .get(url.clone())
         .headers(auth.headers().map_err(|e| anyhow::anyhow!("{e}"))?)
@@ -449,6 +459,30 @@ async fn probe_local_daemon_ready(base_url: &str, auth: &AuthConfig) -> Result<(
 
     let body = response.text().await.unwrap_or_default();
     bail!("local daemon health readiness probe failed with HTTP {status}: {body}");
+}
+
+async fn probe_local_daemon_sessions_ready(
+    client: &reqwest::Client,
+    base: &Url,
+    auth: &AuthConfig,
+) -> Result<()> {
+    let url = base
+        .join("/api/v1/sessions?perPage=1")
+        .context("building local daemon session readiness URL")?;
+    let response = client
+        .get(url.clone())
+        .headers(auth.headers().map_err(|e| anyhow::anyhow!("{e}"))?)
+        .send()
+        .await
+        .with_context(|| format!("probing local daemon session readiness at {url}"))?;
+    let status = response.status();
+    if status.is_success() || status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN
+    {
+        return Ok(());
+    }
+
+    let body = response.text().await.unwrap_or_default();
+    bail!("local daemon session readiness probe failed with HTTP {status}: {body}");
 }
 
 fn local_daemon_session_probe_failure_is_restartable(error: &anyhow::Error) -> bool {
@@ -733,13 +767,27 @@ mod tests {
         serde_json::from_value(serde_json::json!({})).expect("empty CLI config should deserialize")
     }
 
-    async fn spawn_health_probe_server(status: axum::http::StatusCode) -> String {
-        let app = axum::Router::new().route(
-            "/api/v1/healthz",
-            axum::routing::get(move || async move {
-                (status, axum::Json(serde_json::json!({ "status": "ok" })))
-            }),
-        );
+    async fn spawn_readiness_probe_server(
+        health_status: axum::http::StatusCode,
+        sessions_status: axum::http::StatusCode,
+        sessions_body: serde_json::Value,
+    ) -> String {
+        let app = axum::Router::new()
+            .route(
+                "/api/v1/healthz",
+                axum::routing::get(move || async move {
+                    (
+                        health_status,
+                        axum::Json(serde_json::json!({ "status": "ok" })),
+                    )
+                }),
+            )
+            .route(
+                "/api/v1/sessions",
+                axum::routing::get(
+                    move || async move { (sessions_status, axum::Json(sessions_body)) },
+                ),
+            );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind health probe test server");
@@ -752,7 +800,12 @@ mod tests {
 
     #[tokio::test]
     async fn local_daemon_health_probe_accepts_auth_denial_as_reachable() {
-        let base_url = spawn_health_probe_server(axum::http::StatusCode::UNAUTHORIZED).await;
+        let base_url = spawn_readiness_probe_server(
+            axum::http::StatusCode::UNAUTHORIZED,
+            axum::http::StatusCode::UNAUTHORIZED,
+            serde_json::json!({ "error": "unauthorized" }),
+        )
+        .await;
 
         probe_local_daemon_ready(&base_url, &AuthConfig::default())
             .await
@@ -761,8 +814,12 @@ mod tests {
 
     #[tokio::test]
     async fn local_daemon_health_probe_reports_server_error() {
-        let base_url =
-            spawn_health_probe_server(axum::http::StatusCode::INTERNAL_SERVER_ERROR).await;
+        let base_url = spawn_readiness_probe_server(
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            axum::http::StatusCode::OK,
+            serde_json::json!({ "items": [], "total": 0 }),
+        )
+        .await;
 
         let err = probe_local_daemon_ready(&base_url, &AuthConfig::default())
             .await
@@ -772,6 +829,29 @@ mod tests {
             msg.contains("HTTP 500"),
             "probe failure should include the server status: {msg}"
         );
+    }
+
+    #[tokio::test]
+    async fn local_daemon_session_probe_reports_schema_bootstrap_error() {
+        let base_url = spawn_readiness_probe_server(
+            axum::http::StatusCode::OK,
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            serde_json::json!({
+                "title": "Internal Server Error",
+                "detail": "Database error: no such table: sessions"
+            }),
+        )
+        .await;
+
+        let err = probe_local_daemon_ready(&base_url, &AuthConfig::default())
+            .await
+            .expect_err("session schema failure must mark the local daemon unhealthy");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("no such table: sessions"),
+            "probe failure should include the schema error: {msg}"
+        );
+        assert!(local_daemon_session_probe_failure_is_restartable(&err));
     }
 
     #[test]
