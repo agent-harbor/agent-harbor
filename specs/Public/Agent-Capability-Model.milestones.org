@@ -4,7 +4,7 @@
   :PROPERTIES:
   :next_steps: CM0 is COMPLETE — the scenario mode-transition event (enterPlanMode + general enterMode) with agent-restriction metadata, capability-resolved playback dispatch (EnterModeData::dispatch → Drive/Skip/Fail via resolve_mode_entry), and the skip-vs-fail semantics all landed + tested (crates/ah-scenario-format/tests/enter_mode_cm0.rs, 4 tests passing; cargo check --workspace --all-targets clean). The event is wired into the native-TUI recorder harness (inject the resolved native entry into the PTY before the scripted turn). Next: CM1 generalizes the M9/M11 question registry into the mode-aware (agent, version, mode) model — the CM0 bootstrap only models the Plan-mode axis (Codex plan-entry via the /plan slash command, the milestone-documented best-effort entry). REAL-BUILD FINDING for M13/CM1: native codex 0.128.0 DOES ship request_user_input + a Plan/collaboration mode, but its native Plan entry is NOT a `/plan` slash command (no such string in the binary) — it is an EXPERIMENTAL collaboration-mode preset selector (Shift+Tab popup / `-c collaboration_mode=…`), so CM1 must record the real per-version entry mechanism.
   :last_updated: 2026-07-06
-  :current_milestone: CM1
+  :current_milestone: CM2
   :executive_summary: Planned: a mode-aware, version-aware agent capability model (modes + per-mode question/tool/approval facets + entry mechanisms), scenario mode-events with agent-restriction metadata, ah session feature commands with capability-derived feedback, and a CI workflow that keeps the model current as agents version.
   :END:
 
@@ -106,37 +106,53 @@
 
 ** CM1: Mode-Aware (agent, version, mode) Capability Model
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: CM0
    :END:
 
+   LANDED 2026-07-06 (=crates/ah-scenario-format/src/agent_question/modes.rs=). The M9/M11
+   question registry is generalized into a mode-aware model keyed on (agent, version, mode);
+   =classify= is re-expressed against the mode axis with behavior preserved.
+
 *** Deliverables
-    - [ ] Generalize the M9/M11 question registry into a mode-aware descriptor keyed on
-      (agent, version, mode): enumerate the modes each agent offers plus each mode's
-      native name and entry mechanism (cli_flag / slash_command / key_chord /
-      acp_set_mode / none).
-    - [ ] Per-mode facets: question capability (the existing facet, now mode-keyed),
-      tools/commands (e.g. /goal, /loop, exitPlanMode), permission/approval behavior,
-      and transports (native TUI vs ACP).
-    - [ ] Promote the question-specific =AgentMode {Default, Plan}= into the model's mode
-      axis; re-express =classify(...)= as a query against the resolved mode so its
-      existing behavior/tests are preserved.
-    - [ ] Fixture-validated: the authored model stays consistent with the captured
-      =agent-requests/{agent}/{version}= corpus (reusing the Agent-Request-Fixtures M2
-      substrate), failing on drift so a human updates it deliberately.
-    - [ ] Populate the bootstrapped modes/tools table for the supported agent set,
-      marking honest unknowns as TBD for the CI workflow.
+    - [X] Generalize the M9/M11 question registry into a mode-aware descriptor keyed on
+      (agent, version, mode): =AgentModeDescriptor { agent, versions, mode_id, native_name,
+      entry: Option<ModeEntryMechanism>, facets }= in a =MODES= table, with lookups
+      =mode_descriptor= / =modes_for= / =mode_offers_tool=. Each mode records its native name
+      and native entry mechanism (=ModeEntryMechanism::{LaunchFlag, SlashCommand, KeyChord,
+      AcpSetMode}=, or =None= for the no-entry default mode).
+    - [X] Per-mode facets (=ModeFacets=): question capability (=question_available=, the M9
+      facet now mode-keyed), tools/commands (=tools=: e.g. =request_user_input=, =exitPlanMode=),
+      permission/approval behavior (=ApprovalBehavior::{PromptsForApproval, AutoApproved,
+      PlanningReadOnly}=), and transports (=QuestionTransport= native/ACP).
+    - [X] Promote =AgentMode {Default, Plan}= into the model's mode axis (=mode_id_of=) and
+      re-express =classify(...)='s plan-mode gate as =modes::question_available_in_mode(agent,
+      version, mode)= — behavior preserved exactly (proven by
+      =test_question_classify_preserved_over_mode_axis= against the pre-CM1 flat reference for
+      every agent/version/kind/mode).
+    - [X] Fixture-validated: =test_capability_model_consistent_with_captured_fixtures= asserts
+      every captured fixture's declared question tool is listed by SOME mode as
+      =question_available=, failing on drift so a human updates =modes.rs= deliberately.
+    - [X] Bootstrapped the modes/tools table for the supported set: Codex default+Plan (Plan
+      entry = the verified launch flag), Claude default+plan (plan entry an HONEST TBD → a hard
+      =EntryUnknown= when driven, never a silent skip), Gemini/Qwen/Grok/OpenCode/Goose default,
+      Copilot/Cursor/Amp default (approval-gate, no question tool). Also added
+      =resolve_feature(agent, version, feature) -> FeatureResolution::{Available, EntryUnknown,
+      Unsupported}= as the CM2 query surface.
 
 *** Verification
     - test_name: test_capability_model_keys_on_agent_version_mode
-      description: Capability lookups resolve per (agent, version, mode); a mode-gated tool (Codex request_user_input in plan) is available only in that mode.
-      status: pending
+      description: Capability lookups resolve per (agent, version, mode); a mode-gated tool (Codex request_user_input in plan) is available only in that mode; mode ids are normalized.
+      status: passing
+      file: crates/ah-scenario-format/tests/capability_model_cm1.rs
     - test_name: test_capability_model_consistent_with_captured_fixtures
-      description: The authored mode-aware model stays consistent with every captured tools.json/request.json fixture; drift fails the test.
-      status: pending
+      description: The authored mode-aware model stays consistent with every captured tools.json/request.json fixture (each declared question tool is listed by some mode as available); drift fails the test.
+      status: passing
+      file: crates/llm-api-proxy/tests/capability_registry_fixtures.rs
     - test_name: test_question_classify_preserved_over_mode_axis
-      description: The question validity gate (classify) yields the same Supported/Invalid decisions once re-expressed against the mode-aware model.
-      status: pending
+      description: The question validity gate (classify) yields the same Supported/Invalid decisions once re-expressed against the mode-aware model, for every agent/version/kind/mode vs a pre-CM1 flat reference.
+      status: passing
+      file: crates/ah-scenario-format/tests/capability_model_cm1.rs
 
 ** CM2: ah session Feature Commands with Capability-Derived Feedback
    :PROPERTIES:

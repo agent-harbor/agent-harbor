@@ -26,7 +26,7 @@
 
 use std::path::{Path, PathBuf};
 
-use ah_scenario_format::agent_question::{QuestionAgent, capabilities};
+use ah_scenario_format::agent_question::{QuestionAgent, capabilities, modes};
 use llm_api_proxy::scenario::canonical_tool_definitions;
 use llm_api_proxy::scenario::question_tools::fixture_declares_question_tool;
 use serde_json::Value as JsonValue;
@@ -297,6 +297,61 @@ fn test_capability_registry_matches_captured_fixtures_full_supported_set() {
                         );
                     }
                 }
+            }
+        }
+    }
+}
+
+/// The CM1 verification test `test_capability_model_consistent_with_captured_fixtures`.
+///
+/// The mode-aware `(agent, version, mode)` model must stay consistent with the
+/// captured fixtures: whenever a captured fixture declares an agent's genuine
+/// question tool, SOME mode in the mode model must list that tool AND expose it
+/// as `question_available` in that mode. This ties the mode axis to the same
+/// ground truth as the flat registry (which the drift check above already pins),
+/// so a captured tool can never silently be missing from the mode model.
+///
+/// @tag agent-question
+/// @spec specs/Public/Agent-Capability-Model.md
+#[test]
+fn test_capability_model_consistent_with_captured_fixtures() {
+    let root = fixtures_root();
+    assert!(
+        root.join("README.md").exists(),
+        "must run against the committed canonical fixture root"
+    );
+
+    for &agent in QuestionAgent::ALL {
+        // Every supported agent has at least a default mode.
+        assert!(
+            modes::mode_descriptor(agent, None, modes::DEFAULT_MODE).is_some(),
+            "{} must have a default mode in the mode-aware model",
+            agent.label()
+        );
+
+        for (version, dir) in captured_versions(agent) {
+            let Some(tools) = fixture_tool_definitions(&dir) else {
+                continue;
+            };
+            // Whatever genuine tool the REGISTRY claims for this version (already
+            // fixture-validated) must be surfaced by SOME mode in the mode model,
+            // marked question_available there.
+            if let Some(tool) = registry_tool_for(agent, &version) {
+                assert!(
+                    fixture_declares_question_tool(&tools, tool),
+                    "precondition: registry tool must be in the fixture ({}, {version})",
+                    agent.label()
+                );
+                let listed_and_available = modes::modes_for(agent, Some(&version)).any(|d| {
+                    d.facets.tools.contains(&tool) && d.facets.question_available
+                });
+                assert!(
+                    listed_and_available,
+                    "MODE-MODEL DRIFT ({}, {version}): fixture declares `{tool}` but no mode \
+                     lists it as an available question tool. Update the mode-aware model \
+                     (crates/ah-scenario-format/src/agent_question/modes.rs).",
+                    agent.label()
+                );
             }
         }
     }

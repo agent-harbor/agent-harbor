@@ -851,8 +851,13 @@ pub fn classify(
         return QuestionValidity::Invalid { reason };
     };
 
-    // Plan-mode precondition.
-    if cap.plan_mode_only && mode != AgentMode::Plan {
+    // Mode precondition (Agent-Capability-Model CM1): the genuine question tool
+    // must be OFFERED in the mode the agent is being driven in. Re-expressed as a
+    // query against the mode-aware model (`modes::question_available_in_mode`);
+    // for a plan-mode-only tool (Codex `request_user_input`) this reproduces the
+    // old `plan_mode_only && mode != Plan` gate exactly, so behavior is preserved
+    // (see `test_question_classify_preserved_over_mode_axis`).
+    if !super::modes::question_available_in_mode(agent, version, mode) {
         return QuestionValidity::Invalid {
             reason: InvalidReason::PlanModeRequired {
                 agent: agent.label(),

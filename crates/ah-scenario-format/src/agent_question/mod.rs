@@ -29,6 +29,7 @@
 
 mod answer;
 pub mod capabilities;
+pub mod modes;
 mod translation;
 pub mod tui;
 
@@ -37,5 +38,9 @@ pub use capabilities::{
     AgentCapability, AgentMode, AnswerTransport, InvalidReason, ModeEntryMechanism, ModeResolution,
     QuestionAgent, QuestionMechanism, QuestionTransport, QuestionValidity, REGISTRY, VersionScope,
     capability_for, classify, classify_native, classify_question, resolve_mode_entry,
+};
+pub use modes::{
+    AgentModeDescriptor, ApprovalBehavior, FeatureResolution, ModeFacets, MODES,
+    mode_descriptor, mode_offers_tool, modes_for, question_available_in_mode, resolve_feature,
 };
 pub use translation::{ShapedOption, ShapedQuestion, ToolCall, build_tool_call};
