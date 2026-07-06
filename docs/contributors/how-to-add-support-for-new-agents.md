@@ -26,6 +26,11 @@ enumerates — not merely when the adapter compiles. At minimum:
   projection (see [section 13](#13-full-credentials-management-tier-1-agents)).
 - **Session pipeline**: Session file watcher, output matcher (if Native TUI),
   session writer + `SessionForker::register_writer`, and `message_detector` wiring.
+- **Question automation & capability model** (see [section 9.5](#95-agent-question-automation--capability-model)):
+  a `QuestionAgent` variant mapping to the agent's `AgentSoftware`; honest
+  version-scoped capability + mode descriptors; a native-TUI recognizer verdict;
+  captured request fixtures; and the agent's cell in the native-TUI question matrix
+  and `ah session <feature>`.
 - **ACP** (if supported): `AgentType` in acp-client-runs-scenario, handshake E2E,
   and matrix test vectors (`matrix_simple`, `matrix_tools`, …).
 - **Monitoring**: Transparent MITM / `request_capture_default_routes`, AHR event
@@ -418,6 +423,94 @@ mod tests {
     }
 }
 ```
+
+---
+
+## 9.5) Agent-Question Automation & Capability Model
+
+If the agent can **ask the user a question mid-task** (a genuine agent-initiated
+question tool — e.g. Codex `request_user_input`, Claude `AskUserQuestion`, Gemini
+`ask_user` — NOT merely a tool-approval prompt), and/or offers **modes** (Plan,
+goal, loop), you MUST register it in the capability model and the
+question-automation pipeline. This is what lets Agent Harbor detect the question,
+park the session, and answer it (human fallback or the Manager) so the SAME agent
+continues — plus drive `ah session plan/goal/loop/mode`. See
+[Agent-Question-Automation.md](../../specs/Public/Agent-Question-Automation.md),
+[Agent-Capability-Model.md](../../specs/Public/Agent-Capability-Model.md), and the
+obligations section of the
+[per-agent template](../../specs/Public/3rd-Party-Agents/3rd-Party-Agent-Description-Template.md).
+
+Model HONESTLY: if the agent has **no** genuine structured question tool, record
+it as an approval gate (`request_permission_gate: true`) so `classify` returns
+`Invalid { ApprovalGateOnly }` — NEVER invent a tool or map its approval gate onto
+a question. Absent-but-documented tools are "tracked, uncaptured" (consistent),
+not a pass.
+
+### 9.5.1 Files to create/modify
+
+- `crates/ah-scenario-format/src/agent_question/capabilities.rs` — add a
+  `QuestionAgent` variant; wire it into `ALL` / `label` / `from_name` /
+  `fixture_key` / `software_key` (every variant MUST map to a native-launcher
+  `AgentSoftware`); add version-scoped `AgentCapability` REGISTRY entries (genuine
+  question tool or `None`, supported `QuestionKind`s, `plan_mode_only`,
+  `max_questions`, transports via `surfaced_over`, `request_permission_gate`).
+- `crates/ah-scenario-format/src/agent_question/modes.rs` — add
+  `AgentModeDescriptor` rows: a `default` mode plus any `plan` / goal / loop
+  modes, each with its native entry mechanism (`ModeEntryMechanism::{LaunchFlag,
+  SlashCommand, KeyChord, AcpSetMode}`, or `None` for the default) and per-mode
+  `ModeFacets` (question availability, tools/commands, approval behavior,
+  transports). A mode-gated question tool (Codex `request_user_input` in `plan`)
+  goes on the mode, not the default.
+- `crates/ah-scenario-format/src/agent_question/tui.rs` — give the agent a native
+  recognizer OR route it to a shared one, and assign it exactly one verdict in the
+  `test_native_tui_recognizer_per_supported_agent` table: **StructuredChoice**
+  (real `recognize_<agent>` over a golden screen, **screen-size-adaptive**),
+  **ApprovalPromptOnly** (on-screen y/n consent via `recognize_approval_prompt`),
+  or **NoNativeTuiSurface** (`recognize` returns `None`). Never fake a recognizer.
+- `agent-requests/<key>/<version>/` — capture REAL request fixtures
+  (`tools.json`, or `request.json` where the agent has no separate tools artifact)
+  for each tested version.
+- `crates/ah-scenario-format/tests/golden-screens/` — for a StructuredChoice
+  agent, add a real (or faithfully source-derived, cited) golden screen and
+  reference it in that folder's `README.md`.
+- `crates/llm-api-proxy/tests/capability_registry_fixtures.rs` — add the agent's
+  tool name(s) to `known_tool_names`; the drift test then covers the new agent
+  automatically (fails if the registry disagrees with a captured fixture).
+- `crates/ah-cli/src/session_feature.rs` — add the agent's `AgentSoftware` arm to
+  `question_agent_of` so `ah session <feature>` resolves it.
+- `crates/llm-api-proxy/src/scenario/mod.rs` — add the agent to `question_agent_for`
+  if it has a genuine tool the mock proxy should script.
+- `tests/e2e-tests/acp-client-runs-scenario/tests/matrix_native_tui.rs` — add the
+  agent's verdict to `native_tui_question_verdict`, and (StructuredChoice) author a
+  native-TUI question scenario under `tests/scenarios/e2e/` referenced by
+  `native_tui_question_scenario`.
+
+### 9.5.2 Implementation requirements
+
+- **No substitution, no shape-collapse.** `classify` either yields `Supported`
+  (drives the genuine mechanism) or `Invalid { reason }` (skipped as inapplicable).
+  Unsupported kinds / too-many-questions / plan-mode-required / transport-unsupported
+  are Invalid reasons, never silently reshaped.
+- **Recognizers are geometry-agnostic** — read the settled `vt100::Screen` at its
+  actual size; no fixed 80×24 offsets (verified across the `ADAPTIVE_SIZES` matrix).
+- **Mode entry is the real native mechanism** — record how the agent ACTUALLY
+  enters the mode (a launch flag can't switch a running session; `ah session <mode>`
+  then reports `LaunchTimeOnly`). An unknown entry for a mode the model gates is a
+  hard `EntryUnknown`, never a silent skip.
+
+### 9.5.3 Tests
+
+- `test_capability_registry_matches_captured_fixtures_full_supported_set`
+  (crates/llm-api-proxy) — registry ↔ fixtures drift, full supported set.
+- `test_native_tui_recognizer_per_supported_agent` (crates/ah-scenario-format) —
+  the per-agent verdict table includes the new agent.
+- `test_capability_model_keys_on_agent_version_mode` /
+  `test_capability_model_consistent_with_captured_fixtures` — the mode model.
+- `e2e_native_tui_question_human_path_per_agent` /
+  `e2e_native_tui_question_manager_path_golden_per_agent` — the native-TUI matrix
+  records the agent's verdict; a binary-unavailable agent is a tracked skip.
+- `ah session <feature>` against the agent reports a capability-derived message
+  (or drives the resolved mode/tool) — `crates/ah-cli/src/session_feature.rs`.
 
 ---
 
@@ -818,6 +911,10 @@ For a worked example campaign file, copy
 - [ ] Session file watcher with `tool_id` population for event fusion
 - [ ] Session writer + `SessionForker::register_writer` on production paths
 - [ ] `specs/Research/<Agent>-Session-File-Format.md`
+- [ ] Question automation & capability model (section 9.5): `QuestionAgent` variant +
+      `software_key`; honest `AgentCapability` + `AgentModeDescriptor` entries; native-TUI
+      recognizer verdict; captured `agent-requests/` fixtures; `known_tool_names` +
+      `question_agent_of` wiring
 
 ## Phase 5: Monitoring & Credentials (sections 12–13, M17–M18)
 
@@ -834,6 +931,8 @@ For a worked example campaign file, copy
 ## Phase 7: Matrix Closure & Sign-off (sections 16–17, M11–M14, M20, M16)
 
 - [ ] Extend all ACP, Native TUI, launcher, sandbox, resume, and fault matrices
+- [ ] Native-TUI question matrix cell (`native_tui_question_verdict` + scenario) — both
+      auto-answer modes; honest tracked-skip/unsupported verdict
 - [ ] Scenario E2E tests; optional `live_<agent>.rs` smoke
 - [ ] Architecture tables, AHR-Event-Fusion agent row, `just lint-rust`, `prek run`
 
