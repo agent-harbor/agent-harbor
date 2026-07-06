@@ -1004,6 +1004,15 @@ Current implementation notes:
   immediate same-input repeat returned Layer-3 and Layer-4 cache hits without
   booting a VM in 34.94s. The cache-hit path still spends tens of seconds
   hashing qcow2 images and should be optimized separately.
+- A later Linux QEMU validation run on 2026-07-06 after rebuilding/importing
+  the QEMU base image did not complete. With the then-current
+  `.ah/vm-recipe-linux.toml` shape of 4 vCPU, 8192 MiB RAM, and 160 GiB disk,
+  the Layer-3 bootstrap entered the `nix develop path:.#ci` warmup with
+  `--accept-flake-config --command true`, locally built the CI devshell, saturated guest I/O,
+  OOM-killed a compiler, and then hit the 3600s stage timeout. The Linux VM
+  recipe is now sized to the documented AH test guest resource profile
+  (8 vCPU, 16384 MiB RAM, 160 GiB disk); live QEMU materialization after that
+  resize remains unproven.
 - Generated clean starting-point Git bundle carriers are marked
   `cache_key = "metadata"` in the derived recipe. Their semantic identity is
   the resolved commit, submodule manifest, helper scripts, Layer-3 cache key,

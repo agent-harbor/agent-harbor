@@ -4794,6 +4794,16 @@
        - Partial: the package test exercises the QEMU-style CLI path through the
          deterministic mock orchestrator and verifies artifact recording/cache
          reuse. Live QEMU/KVM image launch and cleanup remain unproven.
+       - Partial: a 2026-07-06 live QEMU starting-point validation after
+         rebuilding/importing the QEMU base image did not complete. With the
+         then-current `.ah/vm-recipe-linux.toml` shape of 4 vCPU, 8192 MiB RAM,
+         and 160 GiB disk, the Layer-3 bootstrap entered
+         `nix develop path:.#ci --accept-flake-config --command true`, locally
+         built the CI devshell, saturated guest I/O, OOM-killed a compiler, and
+         then hit the 3600s stage timeout. The Linux VM recipe is now sized to
+         the documented AH test guest profile of 8 vCPU, 16384 MiB RAM, and
+         160 GiB disk; live QEMU materialization after that resize remains
+         unproven.
        - Partial: REST now has a deterministic local-VM provider-native launch
          route backed by `ah_vm::VmOrchestrator` and `MockVmOrchestrator`
          tests for metadata-backed remote REST handoff, retained VM mapping,

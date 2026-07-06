@@ -50,6 +50,53 @@ fn repo_root() -> PathBuf {
     p
 }
 
+struct AhTestGuestResourceProfile {
+    cpus: u32,
+    memory_mb: u32,
+    disk_gb: u32,
+    source: PathBuf,
+}
+
+fn ah_test_guest_resource_profile(repo: &Path) -> AhTestGuestResourceProfile {
+    let source = repo
+        .join("nix")
+        .join("vm-recipes")
+        .join("ah-test-guest")
+        .join("configuration.nix");
+    let text = fs::read_to_string(&source)
+        .unwrap_or_else(|error| panic!("failed to read {}: {error}", source.display()));
+    let disk_mib = parse_nix_let_u32(&text, "defaultDiskSizeMiB", &source);
+    assert_eq!(
+        disk_mib % 1024,
+        0,
+        "{} defaultDiskSizeMiB must convert cleanly to GiB for recipe [base].disk_gb",
+        source.display()
+    );
+
+    AhTestGuestResourceProfile {
+        cpus: parse_nix_let_u32(&text, "defaultVcpus", &source),
+        memory_mb: parse_nix_let_u32(&text, "defaultMemoryMiB", &source),
+        disk_gb: disk_mib / 1024,
+        source,
+    }
+}
+
+fn parse_nix_let_u32(text: &str, binding: &str, source: &Path) -> u32 {
+    let prefix = format!("{binding} =");
+    let line = text
+        .lines()
+        .find(|line| line.trim_start().starts_with(&prefix))
+        .unwrap_or_else(|| panic!("expected {binding} binding in {}", source.display()));
+    let value = line.trim_start().strip_prefix(&prefix).expect("prefix already matched").trim();
+    let value = value.strip_suffix(';').unwrap_or(value).trim();
+    value.parse::<u32>().unwrap_or_else(|error| {
+        panic!(
+            "failed to parse {binding}={value:?} from {} as u32: {error}",
+            source.display()
+        )
+    })
+}
+
 fn write_fake_executable(dir: &Path, name: &str) {
     let path = dir.join(name);
     fs::write(&path, "#!/bin/sh\nexit 0\n").unwrap_or_else(|error| {
@@ -312,6 +359,7 @@ fn agent_harbor_linux_vm_recipe_parses_and_uses_shared_project_bootstrap() {
         .unwrap_or_else(|error| panic!("failed to read {}: {error}", recipe_path.display()));
     let recipe = Recipe::from_str(&text)
         .unwrap_or_else(|error| panic!("failed to parse {}: {error}", recipe_path.display()));
+    let full_test_profile = ah_test_guest_resource_profile(&repo);
 
     assert_eq!(recipe.recipe.name, "agent-harbor");
     assert_eq!(recipe.base.kind, BaseKind::Vm);
@@ -325,20 +373,29 @@ fn agent_harbor_linux_vm_recipe_parses_and_uses_shared_project_bootstrap() {
         Some("agent"),
         "Linux QEMU project recipes must use the base image's sudo-capable agent user"
     );
-    assert_eq!(
-        recipe.base.cpus,
-        Some(4),
-        "Linux VM recipe must declare enough vCPUs for incremental build priming"
+    let cpus = recipe.base.cpus.expect("Linux VM recipe must declare [base].cpus");
+    assert!(
+        cpus >= full_test_profile.cpus,
+        "Linux VM recipe [base].cpus={cpus} is below the documented full-test \
+         AH guest profile {} from {}",
+        full_test_profile.cpus,
+        full_test_profile.source.display()
     );
-    assert_eq!(
-        recipe.base.memory_mb,
-        Some(8192),
-        "Linux VM recipe must declare enough memory for Nix devshell warmup"
+    let memory_mb = recipe.base.memory_mb.expect("Linux VM recipe must declare [base].memory_mb");
+    assert!(
+        memory_mb >= full_test_profile.memory_mb,
+        "Linux VM recipe [base].memory_mb={memory_mb} is below the documented \
+         full-test AH guest profile {} from {}",
+        full_test_profile.memory_mb,
+        full_test_profile.source.display()
     );
-    assert_eq!(
-        recipe.base.disk_gb,
-        Some(160),
-        "Linux VM recipe must declare enough disk for Nix store and cargo target cache"
+    let disk_gb = recipe.base.disk_gb.expect("Linux VM recipe must declare [base].disk_gb");
+    assert!(
+        disk_gb >= full_test_profile.disk_gb,
+        "Linux VM recipe [base].disk_gb={disk_gb} is below the documented \
+         full-test AH guest profile {} from {}",
+        full_test_profile.disk_gb,
+        full_test_profile.source.display()
     );
     assert_eq!(recipe.recipe.output_image_pattern, "ah-{family}-{project}");
 
@@ -412,7 +469,7 @@ fn agent_harbor_linux_vm_recipe_parses_and_uses_shared_project_bootstrap() {
     assert_eq!(
         stage.env.0.get("CARGO_BUILD_JOBS").map(String::as_str),
         Some("2"),
-        "Linux VM recipe must cap cargo parallelism so starting-point warmups fit the default 8 GiB guest"
+        "Linux VM recipe must cap cargo parallelism so starting-point warmups stay bounded"
     );
     assert_eq!(
         stage.env.0.get("CARGO_PROFILE_DEV_DEBUG").map(String::as_str),
