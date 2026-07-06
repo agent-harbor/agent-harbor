@@ -1630,6 +1630,19 @@ STATUS: Preserve unrelated user or generated working-tree changes.
    - New issues uncovered: none added to Section 5. The archived 502-vs-201 raw TLS timing failure did not reproduce under the focused current-worktree reruns.
    - Remaining failures: expected unresolved is 1 failed JUnit entry before focused fixes, plus the 1 passing leak marker.
 
+1.119 completed - Local DB task session ID ordering:
+   - Commit SHA(s): `429709f7f58f6e865d4616e6df414852ae6d42db`.
+   - Closed: Section 5 item 1. `crates/ah-local-db/src/models.rs::TaskStore::session_ids_by_task` now orders grouped session IDs by `task_id` and `id`, and `crates/ah-rest-server/tests/task_list_api.rs` covers the `GET /api/v1/tasks` projection with reversed chronological session rows.
+   - Root cause: the bulk grouped task-session query sorted by `started_at` before `id`, so task-list `loop_state.sessionIds` followed row creation time when a later lexical session ID had an earlier timestamp.
+   - Before/after counts: expected unresolved drops from 1 to 0 failed JUnit entries before a fresh `just test-rust`; Section 5 open items drop from 2 to 1. Focused item-1 check went from 1 archived failed entry to 1 passing focused rerun. No fresh full baseline was run.
+   - Tests run:
+     - `env -u LD_PRELOAD -u DYLD_INSERT_LIBRARIES -u AH_CMDTRACE_SOCKET -u AH_CMDTRACE_LOG just test-rust-package ah-local-db task_store_session_ids_by_task_groups_ids_for_tenant` reproduced the archived ordering failure, then passed after `429709f7f58f6e865d4616e6df414852ae6d42db`: 1 run, 1 passed, 227 skipped.
+     - `env -u LD_PRELOAD -u DYLD_INSERT_LIBRARIES -u AH_CMDTRACE_SOCKET -u AH_CMDTRACE_LOG just test-rust-package ah-rest-server list_tasks_is_tenant_scoped_and_reports_unpaginated_total` passed: 1 run, 1 passed, 1214 skipped.
+     - `cargo fmt --package ah-local-db --package ah-rest-server --check` passed.
+     - `git diff --check -- crates/ah-local-db/src/models.rs crates/ah-rest-server/tests/task_list_api.rs` passed.
+   - New issues uncovered: none added to Section 5.
+   - Remaining failures: expected unresolved is 0 failed JUnit entries before focused fixes, plus the 1 passing leak marker.
+
 # Active Passes
 
 - No active focused pass is claimed at launch. The next inner-agent pass should
@@ -1655,7 +1668,7 @@ STATUS: Preserve unrelated user or generated working-tree changes.
   `collect-skipped-tests` reported 143 skipped tests.
 - Current failed tests: 23 failed JUnit entries from
   `.ah/failed-tests-2026-07-05-2207-post-0c217c502.txt`.
-- Expected unresolved tests after completed passes: 1 failed JUnit entry
+- Expected unresolved tests after completed passes: 0 failed JUnit entries
   before focused fixes, plus 1 passing leak marker to audit later.
 - Last accepted failure summary:
   `.ah/test-results-2026-07-05-2207-post-0c217c502.txt`.
@@ -1708,12 +1721,7 @@ STATUS: Preserve unrelated user or generated working-tree changes.
 
 # Open Items
 
-1. medium - Local DB task session ID ordering is nondeterministic:
-   - Failed test: `ah-local-db::models::tests::task_store_session_ids_by_task_groups_ids_for_tenant`.
-   - Evidence: `.ah/test-results-failures-2026-07-05-2207-post-0c217c502.txt` reports `left: Some(["session-a-2", "session-a-1"])` versus `right: Some(["session-a-1", "session-a-2"])` at `crates/ah-local-db/src/models.rs:3139`.
-   - Next pass: rerun `just test-rust-package ah-local-db task_store_session_ids_by_task_groups_ids_for_tenant`, inspect session ID aggregation ordering, and add deterministic ordering coverage at the query/model layer.
-
-2. medium - Leak marker in otherwise passing test:
+1. medium - Leak marker in otherwise passing test:
    - Affected tests observed in the fresh run:
      - `ah-tui::task_info_tests::pressing_c_in_task_info_sets_status_message`
    - Evidence: the 2026-07-05T22:07 `just test-rust` console summary reported 1 leaky test while its assertions counted as passed.
