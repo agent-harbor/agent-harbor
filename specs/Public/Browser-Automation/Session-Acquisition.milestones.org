@@ -10,7 +10,7 @@
 * Introduction
   :PROPERTIES:
   :initiative_goals: Make Agent Harbor able to acquire and keep an authenticated provider session (ChatGPT/Gemini/Claude/…) for its managed browser profiles on any user machine, without depending on automating the user's arbitrary installed browser, and without being blocked by identity providers that reject embedded browser frameworks (notably Google OAuth).
-  :related_specs: [[file:README.md][Browser-Automation/README.md]] (Session Acquisition and Browser Strategy) ; [[file:../Agent-Browsers/Agent-Browser-Profiles.md][Agent-Browser-Profiles.md]] (Login Acquisition Workflow)
+  :related_specs: [[file:README.md][Browser-Automation/README.md]] (Session Acquisition and Browser Strategy) ; [[file:../Agent-Browsers/Agent-Browser-Profiles.md][Agent-Browser-Profiles.md]] (Login Acquisition Workflow) ; [[file:../Interactive-Login-Requests.md][Interactive-Login-Requests.md]] (interactive-surface tail as a durable Inbox task)
   :END:
 
   The =ah ask= / usage-capture / research-brief flows drive an Electron-hosted
@@ -44,6 +44,18 @@
 
   *Library policy:* prefer mature, permissively-licensed libraries. Cross-browser
   / cross-OS cookie + profile discovery uses =rookie= (MIT).
+
+  *Interactive-surface tail — see
+  [[file:../Interactive-Login-Requests.md][Interactive-Login-Requests.md]].* The
+  surfacing-and-waiting step of the fallback is now defined normatively there:
+  the fallback is raised as a durable =LoginRequest= that lands in the user's
+  Inbox, the browser surface is owned by the request (alive exactly as long as
+  the request is open, no =AH_LOGIN_TIMEOUT_SECS=), the surface registry is
+  per-request (replacing the single global =ah-remote-view-state.json=), and
+  =verifyLogin=-detected completion resumes the durably-parked requester. The
+  transports here (real-Chromium vs. Electron, =LocalDesktop= window vs.
+  =RemoteView= wayvnc→noVNC) are unchanged; only their ownership/lifetime move to
+  the request.
 
 * Milestones
 

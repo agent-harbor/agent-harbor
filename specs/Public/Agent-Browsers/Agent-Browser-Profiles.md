@@ -231,6 +231,18 @@ sequence:
 Steps 2–3 are the zero-friction fast path; steps 4–6 are the reliable fallback. The whole
 sequence re-runs on demand whenever a session later expires.
 
+> **Interactive-surface tail — see [Interactive-Login-Requests.md](../Interactive-Login-Requests.md).**
+> Steps 5–6 (surfacing a login window and waiting for the user) are defined
+> normatively there: the interactive fallback is raised as a durable
+> **`LoginRequest`** that appears in the user's Inbox, the browser surface is
+> **owned by the request** (alive exactly as long as the request is open, no
+> `AH_LOGIN_TIMEOUT_SECS`), the surface registry is **per-request** (replacing
+> the single global `ah-remote-view-state.json`), and completion auto-detected by
+> `verifyLogin` resumes the durably-parked requester. The fast path (steps 1–4)
+> and the transports (real-Chromium vs. Electron, `LocalDesktop` window vs.
+> `RemoteView` wayvnc→noVNC) are unchanged; only their ownership/lifetime move to
+> the request.
+
 ### Cookie Encryption and the OSCrypt Password Store (Linux)
 
 A profile may be **created or logged into** by one Chromium-family process and

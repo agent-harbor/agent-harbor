@@ -1,0 +1,201 @@
+#+TITLE: Interactive Login Requests Milestones
+
+* Document
+  :PROPERTIES:
+  :next_steps: Implement M0 — the LoginRequest record, REST resource, and Pending→Completed|Expired|Withdrawn status lifecycle mirroring FeedbackStatus.
+  :last_updated: 2026-07-06
+  :current_milestone: M0
+  :executive_summary: Turn missing/expired provider logins into durable, resumable Inbox tasks reusing the feedback/agent-question request substrate; retire the ad-hoc timeout-bound login window and global remote-view state.
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Replace the ad-hoc interactive-login tail (timeout-bound browser window, single global remote-view state file, synchronous in-line reacquire) with a first-class durable LoginRequest that appears in the user's Inbox, blocks the requester durably, and resumes it on auto-detected completion — reusing the Session park/resume seam, the FeedbackStatus-shaped REST record, and the WebUI blocked-bucket card.
+  :related_specs: [[file:Interactive-Login-Requests.md][Interactive-Login-Requests.md]] ; [[file:Session-Lifecycle.md][Session-Lifecycle.md]] ; [[file:Agent-Question-Automation.md][Agent-Question-Automation.md]] ; [[file:Notification-Routing.md][Notification-Routing.md]] ; [[file:WebUI-PRD.md][WebUI-PRD.md]] ; [[file:Browser-Automation/Session-Acquisition.milestones.org][Browser-Automation/Session-Acquisition.milestones.org]] ; [[file:Agent-Browsers/Agent-Browser-Profiles.md][Agent-Browsers/Agent-Browser-Profiles.md]]
+  :END:
+
+  This plan takes the current ad-hoc interactive-login flow to the Inbox-task
+  model defined in [[file:Interactive-Login-Requests.md][Interactive-Login-Requests.md]].
+  The zero-friction acquisition fast path (status check → browser survey →
+  session import → final status check) is unchanged; only the interactive
+  fallback tail becomes a durable, request-owned, resumable task. Each milestone
+  reuses an existing layer (the feedback record, the =Session::deliver= seam, the
+  blocked-bucket card) rather than building a parallel system.
+
+* Milestones
+
+** M0: LoginRequest Record + REST Resource + Status Lifecycle
+   :PROPERTIES:
+   :status: planned
+   :complexity: medium
+   :depends_on:
+   :END:
+
+*** Deliverables
+    - [ ] =LoginStatus= enum (=Pending → Completed | Expired | Withdrawn=) mirroring =FeedbackStatus= in =crates/ah-rest-api-contract/src/types.rs=
+    - [ ] =CreateLoginRequest= contract type (provider, optional =task_id=/=session_id=, =profile_path=, optional =expires_at=) modeled on =CreateFeedbackRequest=
+    - [ ] Top-level durable =LoginRequest= record + tenant-scoped store (create / get / list / transition), addressable without a task or session
+    - [ ] REST endpoints: create, get, list, and a complete/withdraw transition, mirroring the feedback handlers
+    - [ ] Status-transition guards (only =Pending= may transition; terminal states are final)
+
+*** Verification
+    - test_name: test_login_status_lifecycle_transitions
+      description: LoginStatus permits Pending→Completed|Expired|Withdrawn and rejects transitions out of terminal states
+      status: pending
+    - test_name: test_create_login_request_record
+      description: A top-level LoginRequest can be created without a task or session and round-trips through the tenant-scoped store
+      status: pending
+    - test_name: e2e_login_request_rest_resource
+      description: REST create/get/list/transition endpoints behave like the feedback resource for a LoginRequest
+      status: pending
+
+** M1: Detection Raises The Request + Requester Park/Resume
+   :PROPERTIES:
+   :status: planned
+   :complexity: large
+   :depends_on: M0
+   :END:
+
+*** Deliverables
+    - [ ] Add =SessionEvent::LoginRequired= (request id + provider + surface handle) mirroring =SessionEvent::AgentQuestion=
+    - [ ] Add =Session::await_login= park transition (Dormant + awaiting_input, emits =SessionAwaitingInput= + =LoginRequired=), released only by the existing =deliver= path
+    - [ ] =LoginAcquisitionOrchestrator::ensure_authenticated= keeps StatusCheck→BrowserSurvey→SessionImport→FinalStatusCheck and replaces the =acquire_interactively= tail with raising a =LoginRequest=
+    - [ ] =query_chat_service= (=crates/ah-cli/src/cloud_coding.rs=) replaces the synchronous =block_on= reacquire arm with raise-LoginRequest + durable wait + single retry of =query_chat_service_once=
+    - [ ] Task-less =ah ask= long-polls request status; task-backed callers park the =Session= via =LoginRequired=
+
+*** Verification
+    - test_name: test_session_await_login_parks_and_emits_login_required
+      description: Session::await_login goes Dormant, sets awaiting_input, and emits SessionAwaitingInput plus LoginRequired correlated by request id
+      status: pending
+    - test_name: test_ensure_authenticated_raises_login_request_on_fallback
+      description: When the fast path fails, ensure_authenticated raises a LoginRequest instead of driving the interactive tail
+      status: pending
+    - test_name: e2e_ah_ask_blocks_on_login_request_and_retries
+      description: A task-less ah ask hitting an auth error raises a LoginRequest, blocks on it, and retries the provider query once the request completes
+      status: pending
+
+** M2: Request-Owned Surface Registry + Browser-Lifetime-Tied-To-Request
+   :PROPERTIES:
+   :status: planned
+   :complexity: large
+   :depends_on: M1
+   :END:
+
+*** Deliverables
+    - [ ] Request-id-keyed surface registry replacing the single global =ah-remote-view-state.json= / =state_path()= in =remote_view_cmd.rs=
+    - [ ] Surface created when a request enters =Pending=, torn down on any terminal transition — no clock-based teardown
+    - [ ] Remove =login_timeout_from_env= / =AH_LOGIN_TIMEOUT_SECS= child-exit race from =login_session_cmd.rs=; window lifetime is the request lifetime
+    - [ ] Own the nested-Sway =DisplaySession= and =wayvnc= endpoint per request (kept transports, moved ownership)
+    - [ ] =LoginSurface= descriptor (=LocalDesktop= vs =RemoteView=; real-Chromium vs Electron by provider class) attached to the request
+
+*** Verification
+    - test_name: test_surface_registry_keyed_by_request_id
+      description: Concurrent LoginRequests each own an isolated surface entry keyed by request id with no global collision
+      status: pending
+    - test_name: test_surface_torn_down_on_terminal_transition
+      description: The owned surface is alive while Pending and torn down exactly on Completed/Expired/Withdrawn, with no timeout-driven teardown
+      status: pending
+    - test_name: e2e_login_surface_outlives_arbitrary_timeout
+      description: A login surface stays alive past any former AH_LOGIN_TIMEOUT_SECS bound as long as the request remains Pending
+      status: pending
+
+** M3: WebUI Inbox Login Card + Live Surface Embed
+   :PROPERTIES:
+   :status: planned
+   :complexity: large
+   :depends_on: M2
+   :END:
+
+*** Deliverables
+    - [ ] New "LOGIN REQUIRED" blocked-bucket card kind in the Input-Required inbox, keyed off the =LoginRequired= event
+    - [ ] Card body embeds the live surface — request-scoped =/novnc/= iframe for =RemoteView=, top-level window handoff for =LocalDesktop= (the =content_dir= iframe is the precedent)
+    - [ ] Blocked visual treatment (amber/red pulsing, sorted ahead of async feedback) and a Cancel action that withdraws the request
+    - [ ] Route through the existing =SessionAwaitingInput= → blocked-bucket / =webui_inbox= path; card resolves and modal advances on completion
+
+*** Verification
+    - test_name: e2e_login_required_card_appears_in_blocked_bucket
+      description: A Pending LoginRequest surfaces as a LOGIN REQUIRED blocked-bucket card sorted ahead of async feedback requests
+      status: pending
+    - test_name: e2e_login_card_embeds_live_surface
+      description: The card body embeds the request-scoped live login surface (novnc iframe / window handoff) rather than a static iframe
+      status: pending
+    - test_name: e2e_login_card_cancel_withdraws_request
+      description: Cancelling from the card transitions the LoginRequest to Withdrawn and tears down the surface
+      status: pending
+
+** M4: Completion Auto-Detect → Resume Seam
+   :PROPERTIES:
+   :status: planned
+   :complexity: medium
+   :depends_on: M3
+   :END:
+
+*** Deliverables
+    - [ ] =handleAwaitLogin= =verifyLogin= poll becomes the request's completion detector; first =authenticated= observation transitions =Pending → Completed=
+    - [ ] Completion fires the resume seam: deliver a synthetic authenticated message via =deliver_to_session= (task-backed) or satisfy the long-poll (task-less)
+    - [ ] Confirmed session imported into the managed profile per the existing same-store / re-encoding rules
+    - [ ] Requester retries the provider call after resume; Prevented-Halts accounting reuses the =SessionResumed= deliverer field
+
+*** Verification
+    - test_name: test_verify_login_detected_completes_request
+      description: The first authenticated verifyLogin observation transitions the LoginRequest Pending→Completed
+      status: pending
+    - test_name: e2e_login_completion_resumes_parked_session
+      description: Completion delivers through Session::deliver, resuming the parked session which retries the provider call successfully
+      status: pending
+    - test_name: e2e_login_completion_unblocks_long_poll
+      description: A task-less ah ask waiting on the request unblocks and retries when the request completes
+      status: pending
+
+** M5: Per-Request Auth + Hosted/Viewer-Centric Surface
+   :PROPERTIES:
+   :status: planned
+   :complexity: large
+   :depends_on: M4
+   :END:
+
+*** Deliverables
+    - [ ] Per-request authorization: only the request =owner= (via their WebUI session) may drive the surface; loopback + same-origin =/novnc/= proxy scoped to the request id
+    - [ ] Viewer-centric surface selection: the surface kind is decided by where the Inbox item is opened, not where the request was raised (headless requester → viewer gets RemoteView)
+    - [ ] Tenant scoping of the record and surface consistent with feedback-request tenant scoping
+    - [ ] Surface survives executor migration and process death like any parked Session
+
+*** Verification
+    - test_name: test_login_surface_authorized_to_request_owner_only
+      description: A non-owner (different WebUI session/tenant) cannot drive or reach another request's login surface
+      status: pending
+    - test_name: e2e_headless_requester_viewer_gets_remote_view
+      description: A headless requester with no display raises a LoginRequest and the user opening the Inbox is served a viewer-reachable RemoteView surface
+      status: pending
+    - test_name: e2e_login_request_survives_process_death
+      description: A login-parked session whose process dies is resumable once the durable LoginRequest completes
+      status: pending
+
+** M6: Remove Ad-Hoc /remote-view + Migrate
+   :PROPERTIES:
+   :status: planned
+   :complexity: medium
+   :depends_on: M5
+   :END:
+
+*** Deliverables
+    - [ ] Remove the globally reachable ad-hoc remote-view session path and the global =ah-remote-view-state.json= entirely
+    - [ ] All surface access flows exclusively through request-scoped, owner-authorized endpoints
+    - [ ] Migrate =ah desktop login-session= / =ah desktop remote-view= callers onto the LoginRequest model
+    - [ ] Documentation and CLI help updated to describe the Inbox-task login flow
+
+*** Verification
+    - test_name: verify_no_global_remote_view_state_remains
+      description: No code path reads or writes the global ah-remote-view-state.json; surface state is request-id-keyed only
+      status: pending
+    - test_name: e2e_no_globally_reachable_remote_view
+      description: There is no globally reachable remote-view session; every surface is created, scoped, authorized, and torn down through a LoginRequest
+      status: pending
+    - test_name: e2e_desktop_login_session_uses_login_request
+      description: ah desktop login-session drives a LoginRequest end to end with no AH_LOGIN_TIMEOUT_SECS and no global state file
+      status: pending
+
+* References
+  - [[file:Interactive-Login-Requests.md][Interactive-Login-Requests.md]] — the design this plan implements.
+  - [[file:Session-Lifecycle.md][Session-Lifecycle.md]] — the =Session::deliver= park/resume seam reused for the requester wait.
+  - [[file:Milestones-Files.md][Milestones-Files.md]] — the milestone file format this plan conforms to.
