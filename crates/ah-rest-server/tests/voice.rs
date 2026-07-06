@@ -2251,7 +2251,7 @@ async fn start_server_with_running_task(
         enable_cors: true,
         ..Default::default()
     };
-    let deps = DefaultServerDependencies::new(config.clone()).await?;
+    let deps = DefaultServerDependencies::new_read_only(config.clone()).await?;
     let state = deps.into_state();
     seed_task(&state, task_id, workspace_path).await?;
     let session_id = seed_running_session(&state, task_id, workspace_path).await?;
@@ -2297,6 +2297,11 @@ async fn seed_running_session(
         .await?
         .pop()
         .expect("seed session id");
+    let mut internal =
+        state.session_store.get_session(&session_id).await?.expect("internal session");
+    internal.session.status = SessionStatus::Running;
+    state.session_store.update_session(&session_id, &internal).await?;
+
     let tenant_ctx = TenantContext::new(
         TenantId::new("00000000-0000-0000-0000-000000000000").expect("default tenant"),
     );
@@ -2305,11 +2310,6 @@ async fn seed_running_session(
     record.task_id = Some(task_id.to_string());
     record.status = SessionStatus::Running.to_string();
     db_sessions.update(&record).await?;
-
-    let mut internal =
-        state.session_store.get_session(&session_id).await?.expect("internal session");
-    internal.session.status = SessionStatus::Running;
-    state.session_store.update_session(&session_id, &internal).await?;
 
     Ok(session_id)
 }
