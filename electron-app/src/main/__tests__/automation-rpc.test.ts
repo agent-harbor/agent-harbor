@@ -488,6 +488,10 @@ class MockAdapter {
   async *startDeepResearch(frame, prompt, options) {
     yield* this.submitPrompt(frame, prompt, options);
   }
+
+  conversationIdFromUrl(url) {
+    return new URL(url).pathname.split('/').filter(Boolean).at(-1) ?? null;
+  }
 }
 
 export class ChatServiceAdapter {}
