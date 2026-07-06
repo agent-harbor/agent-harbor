@@ -4064,27 +4064,33 @@
        status: passed
        verification: `yarn test:run src/viewmodel/__tests__/task-details-session-resolution-vm.test.ts` from `webui/app` passed 7 tests.
 
-     - check_name: rest-client generated dist
+     - test_name: rest_client_generated_dist
+       description: Generated REST client distribution output was rebuilt from the current OpenAPI contract.
        command: `yarn workspace @agent-harbor/rest-client run build`
        status: passed
 
-     - check_name: public OpenAPI generated schema
+     - test_name: public_openapi_generated_schema
+       description: Public OpenAPI JSON was regenerated from the current REST API contract schema.
        command: `cargo run --example dump_openapi -p ah-rest-api-contract --features utoipa > public-repo/api/openapi.json`
        status: passed
 
-     - check_name: rest-client typecheck
+     - test_name: rest_client_typecheck
+       description: REST client TypeScript type checking passed against the updated contract types.
        command: `yarn typecheck` from `js-libs/rest-client`
        status: passed
 
-     - check_name: webui app type-check
+     - test_name: webui_app_type_check
+       description: WebUI application TypeScript type checking passed with the starting-point metadata changes.
        command: `yarn type-check` from `webui/app`
        status: passed
 
-     - check_name: rustfmt
+     - test_name: rustfmt
+       description: Rust formatting check passed after the starting-point launch integration changes.
        command: `cargo fmt --check`
        status: passed
 
-     - check_name: whitespace
+     - test_name: whitespace
+       description: Git whitespace validation passed for the modified files outside the platform submodule.
        command: `git diff --check -- $(git diff --name-only | rg -v '^platform$')`
        status: passed
 
