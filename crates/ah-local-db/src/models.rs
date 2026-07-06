@@ -354,7 +354,7 @@ impl<'a> TaskStore<'a> {
             SELECT task_id, id
             FROM sessions
             WHERE tenant_id = ? AND task_id IS NOT NULL
-            ORDER BY task_id ASC, started_at ASC, id ASC
+            ORDER BY task_id ASC, id ASC
             "#,
         )
         .bind(self.tenant.tenant_id().as_str())
@@ -3189,8 +3189,14 @@ mod tests {
                 .await
                 .expect("insert session row");
             if let Some(task_id) = task_id {
-                sqlx::query("UPDATE sessions SET task_id = ? WHERE id = ?")
+                let started_at = match session_id {
+                    "session-a-2" => "2026-07-05T01:00:00.000Z",
+                    "session-a-1" => "2026-07-05T02:00:00.000Z",
+                    _ => "2026-07-05T03:00:00.000Z",
+                };
+                sqlx::query("UPDATE sessions SET task_id = ?, started_at = ? WHERE id = ?")
                     .bind(task_id)
+                    .bind(started_at)
                     .bind(session_id)
                     .execute(db.pool())
                     .await

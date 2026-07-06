@@ -214,14 +214,16 @@ async fn seeded_state(tenant_a: &str, tenant_b: &str) -> AppState {
         &state,
         tenant_a,
         "aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaa1",
-        "session-a-1",
+        "session-a-2",
+        "2026-07-05T01:00:00.000Z",
     )
     .await;
     seed_task_session(
         &state,
         tenant_a,
         "aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaa1",
-        "session-a-2",
+        "session-a-1",
+        "2026-07-05T02:00:00.000Z",
     )
     .await;
     seed_task_session(
@@ -229,6 +231,7 @@ async fn seeded_state(tenant_a: &str, tenant_b: &str) -> AppState {
         tenant_b,
         "bbbbbbbb-bbbb-4bbb-bbbb-bbbbbbbbbbb1",
         "session-b-1",
+        "2026-07-05T03:00:00.000Z",
     )
     .await;
 
@@ -267,12 +270,19 @@ async fn seed_task(
         .expect("update seeded task");
 }
 
-async fn seed_task_session(state: &AppState, tenant_id: &str, task_id: &str, session_id: &str) {
+async fn seed_task_session(
+    state: &AppState,
+    tenant_id: &str,
+    task_id: &str,
+    session_id: &str,
+    started_at: &str,
+) {
     test_insert_minimal_session_row(state.db.pool(), session_id, tenant_id)
         .await
         .expect("insert seeded session");
-    sqlx::query("UPDATE sessions SET task_id = ? WHERE id = ? AND tenant_id = ?")
+    sqlx::query("UPDATE sessions SET task_id = ?, started_at = ? WHERE id = ? AND tenant_id = ?")
         .bind(task_id)
+        .bind(started_at)
         .bind(session_id)
         .bind(tenant_id)
         .execute(state.db.pool())
