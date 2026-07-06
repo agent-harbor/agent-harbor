@@ -56,6 +56,7 @@ const STARTING_POINT_DELTA_DEST: &str = "/tmp/ah-vm-build/workspace-delta/dirty.
 const STARTING_POINT_BUNDLE_LOCK_TIMEOUT: Duration = Duration::from_secs(120);
 const STARTING_POINT_BUNDLE_LOCK_POLL: Duration = Duration::from_millis(100);
 const STARTING_POINT_DB_URL_ENV: &str = "AH_STARTING_POINT_DB_URL";
+const LOCAL_VM_TARGET_SSH_USER_METADATA_KEY: &str = "targetSshUser";
 
 // ---------------------------------------------------------------------------
 // Args
@@ -706,6 +707,29 @@ fn artifact_provider_for_recipe(recipe: &Recipe, backend: &str) -> String {
         BaseKind::Devcontainer => "oci".to_string(),
         BaseKind::Vm => backend.to_string(),
     }
+}
+
+fn layer4_provider_metadata(
+    recipe: &Recipe,
+    artifact_kind: StartingPointArtifactKind,
+) -> BTreeMap<String, String> {
+    if artifact_kind != StartingPointArtifactKind::LocalVmImage {
+        return BTreeMap::new();
+    }
+
+    recipe
+        .base
+        .ssh_user
+        .as_deref()
+        .map(str::trim)
+        .filter(|user| !user.is_empty())
+        .map(|user| {
+            BTreeMap::from([(
+                LOCAL_VM_TARGET_SSH_USER_METADATA_KEY.to_string(),
+                user.to_string(),
+            )])
+        })
+        .unwrap_or_default()
 }
 
 fn execution_environment_for_recipe(
@@ -2404,6 +2428,7 @@ pub fn run_vm_starting_point<O: VmOrchestrator + ?Sized>(
         } else {
             resolve_git_source_ref(&workdir).or_else(|| Some("HEAD".to_string()))
         };
+        let provider_metadata = layer4_provider_metadata(&recipe, artifact_kind);
         let params = RecordLayer4BranchStartingPointArtifactParams {
             repo_url: repo_url.clone(),
             resolved_source_commit: resolved_commit.clone(),
@@ -2415,7 +2440,7 @@ pub fn run_vm_starting_point<O: VmOrchestrator + ?Sized>(
             artifact_kind,
             provider: provider.clone(),
             provider_reference: sp_image.clone(),
-            provider_metadata: Default::default(),
+            provider_metadata,
             execution_environment: execution_environment.clone(),
             architecture: architecture.clone(),
             size_bytes,
@@ -3254,6 +3279,7 @@ output_image_pattern = "ah-{family}-{project}"
 kind = "vm"
 image = "ah-linux-nixos-base"
 family = "linux-nixos-24.11"
+ssh_user = "agent"
 
 [[stage]]
 name = "bootstrap"
@@ -4265,6 +4291,20 @@ tags = ["latest"]
             log_path.display()
         );
         assert_eq!(environment.name, "mock");
+        let provider_ref: ProviderNativeArtifactRef = serde_json::from_str(
+            layer4.provider_artifact_ref_json.as_deref().expect("provider ref JSON"),
+        )
+        .expect("parse provider ref");
+        assert_eq!(provider_ref.provider, "mock");
+        assert_eq!(
+            provider_ref
+                .metadata
+                .get(LOCAL_VM_TARGET_SSH_USER_METADATA_KEY)
+                .map(String::as_str),
+            Some("agent"),
+            "QEMU-style recipe must persist the recipe SSH user for live local-VM bootstrap; log={}",
+            log_path.display()
+        );
     }
 
     #[tokio::test]

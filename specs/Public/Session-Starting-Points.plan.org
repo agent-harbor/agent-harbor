@@ -4799,7 +4799,9 @@
      - [-] E2E test: local QEMU Layer-3 and Layer-4 image build, launch, and cleanup
        - Partial: the package test exercises the QEMU-style CLI path through the
          deterministic mock orchestrator and verifies artifact recording/cache
-         reuse. Live QEMU/KVM image launch and cleanup remain unproven.
+         reuse plus Layer-4 provider metadata that carries the recipe SSH user
+         for live local-VM bootstrap. Live QEMU/KVM Layer-3/Layer-4 rebuild
+         materialization remains unproven.
        - Partial: a 2026-07-06 live QEMU starting-point validation after
          rebuilding/importing the QEMU base image did not complete. With the
          then-current `.ah/vm-recipe-linux.toml` shape of 4 vCPU, 8192 MiB RAM,
@@ -4813,18 +4815,17 @@
        - Partial: REST now has a deterministic local-VM provider-native launch
          route backed by `ah_vm::VmOrchestrator` and `MockVmOrchestrator`
          tests for metadata-backed remote REST handoff, retained VM mapping,
-         cleanup, unsupported-provider fail-closed behavior, and default
-         production dependency routing. Task-executor coverage now records a
-         metadata-backed Layer-4 `LocalVm`/`local-vm-image` artifact, exact-ID
-         selects it, launches it through the real `LocalVmImageLauncher` seam with
-         `ah_vm::mock::MockVmOrchestrator`, delegates to a fake remote REST
-         target, retains the mock VM while the remote session is running, and
-         verifies monitor-driven provider-native cleanup after the remote
+         cleanup, unsupported-provider fail-closed behavior, recipe SSH-user
+         bootstrap metadata, option-like SSH user rejection before VM creation,
+         and default production dependency routing. Task-executor coverage now
+         records a metadata-backed Layer-4 `LocalVm`/`local-vm-image` artifact,
+         exact-ID selects it, launches it through the real `LocalVmImageLauncher`
+         seam with `ah_vm::mock::MockVmOrchestrator`, delegates to a fake remote
+         REST target, retains the mock VM while the remote session is running,
+         and verifies monitor-driven provider-native cleanup after the remote
          session becomes terminal. The default route is explicitly unavailable
          until a concrete QEMU/KVM launcher is configured. Automatic compatible
-         local-VM selection and live QEMU/KVM launch remain unproven; deterministic
-         REST bootstrap/tunnel support is covered with mock orchestration but not
-         a real image-backed VM.
+         local-VM selection and live QEMU/KVM task launch remain unproven.
        - Partial: REST dependency wiring now exposes an explicit
          `starting-point.local-vm-image-launcher` config block. Defaults remain
          side-effect-free and do not probe QEMU/KVM or create `~/.ah-vm/qemu`;
@@ -4833,9 +4834,13 @@
          the same `LocalVmImageLauncher` provider cleanup path. Deterministic
          tests prove disabled config does not call the orchestrator factory and
          enabled config launches and cleans a retained mock-QEMU VM through the
-         configured path. Live QEMU/KVM task launch, real target REST
-         access-point discovery/tunneling, and provider cleanup after a real
-         VM task completes remain unproven.
+         configured path. A bounded live QEMU/KVM launcher smoke now creates a
+         scoped VM from the AH NixOS base QCOW2 image, applies cloud-init that
+         starts `ah webui` as the recipe-provided `agent` user, opens the
+         loopback SSH tunnel, observes `GET /api/v1/healthz` return 200 through
+         the host handoff URL, and verifies retained-launch cleanup removes the
+         VM and tunnel. Live QEMU/KVM task launch and provider cleanup after a
+         real VM task completes remain unproven.
        - Partial: the AH-bearing NixOS QEMU base image now evaluates through the
          enrollment-daemon/AgentFS service composition; live QCOW2 build and
          launch validation remain outstanding.
@@ -4966,10 +4971,31 @@
        status: passed
 
      - test_name: e2e_image_backed_starting_points_qemu
-       description: Complete QEMU image-backed starting-point workflow
+       description: Complete QEMU-style image-backed starting-point workflow through the deterministic mock orchestrator, including persisted Layer-4 provider metadata that carries the recipe SSH user for live local-VM bootstrap
        test_type: package-scoped deterministic e2e
        mocks: ah-vm-recipe MockOrchestrator; no live QEMU/KVM runtime
        command: timeout 900s just test-rust-package ah-cli e2e_image_backed_starting_points_qemu
+       status: passed
+
+     - test_name: local_vm_image_rejects_option_like_target_ssh_user_before_vm_create
+       description: Local-VM provider-native launcher rejects option-like `targetSshUser` metadata such as a leading hyphen before VM creation so bootstrap values cannot be reinterpreted as command-line flags by guest `sudo` or `chown`
+       test_type: focused deterministic regression
+       mocks: ah-vm MockVmOrchestrator; no live QEMU/KVM runtime
+       command: timeout 900s just test-rust-single local_vm_image_rejects_option_like_target_ssh_user_before_vm_create
+       status: passed
+
+     - test_name: local_vm_image_missing_access_metadata_bootstraps_rest_tunnel_and_cleanup
+       description: Local-VM provider-native launcher bootstraps missing explicit REST metadata by passing recipe-provided `targetSshUser=agent` into VM creation/cloud-init, starting guest `ah webui` with user-scoped AH/XDG state, opening a loopback SSH tunnel to the guest REST port, and closing the retained tunnel when cleanup deletes the VM
+       test_type: focused deterministic unit/integration
+       mocks: ah-vm MockVmOrchestrator and recording SSH tunnel opener; no live QEMU/KVM runtime
+       command: timeout 900s just test-rust-single local_vm_image_missing_access_metadata_bootstraps_rest_tunnel_and_cleanup
+       status: passed
+
+     - test_name: local_vm_image_launcher_live_smoke_bootstraps_rest_and_cleans_qemu_vm
+       description: Live local-VM provider-native launcher smoke creates a scoped QEMU/KVM VM from the AH NixOS base QCOW2 image, bootstraps guest `ah webui` as the `agent` user via cloud-init, opens the retained loopback SSH tunnel, verifies host reachability of target `GET /api/v1/healthz`, then cleans up the retained VM/tunnel with no scoped QEMU VMs left
+       test_type: package-scoped live integration smoke (QEMU/KVM)
+       mocks: none for VM runtime; real local QEMU/KVM, real AH NixOS base QCOW2 image, real SSH tunnel, and guest AH REST health endpoint
+       command: AH_TEST_LOCAL_VM_IMAGE=$HOME/.ah-vm/qemu/images/ah-linux-nixos-base.qcow2 timeout 900s just test-rust-package ah-rest-server local_vm_image_launcher_live_smoke_bootstraps_rest_and_cleans_qemu_vm
        status: passed
 
      - test_name: local_vm provider-native route and launcher seam
@@ -5135,6 +5161,7 @@
      - tests/integration/starting_points_devcontainer.rs
      - tests/integration/starting_points_vm.rs
      - crates/ah-cli/tests/gc_starting_points.rs
+     - crates/ah-rest-server/tests/local_vm_image_launcher_live.rs
      - tests/mock-cloud/
      - crates/ah-cli/src/browser.rs
      - crates/ah-cli/src/browser_playwright_runtime.js
@@ -5192,12 +5219,19 @@
        task/session machinery, exposes terminal status through
        `GET /api/v1/sessions/{id}`, and drives retained-container cleanup after
        remote terminal status.
+     - Local VM Layer-4 artifact recording now preserves the recipe SSH user as
+       provider metadata for local-VM images only. The REST local-VM launcher
+       validates this `targetSshUser` before VM creation, rejects option-like
+       values, uses it for the QEMU SSH endpoint and cloud-init bootstrap, and
+       starts guest `ah webui` with user-scoped AH/XDG state. A bounded live
+       QEMU/KVM smoke proves the AH NixOS base image can be launched, tunneled
+       to, health-checked, and cleaned up through this path.
 
 *** Outstanding Tasks
      - Add live QEMU/KVM task-launch validation from image-backed VM artifacts
-       using the configured local VM image launcher, including target REST
-       access-point discovery/tunneling and provider cleanup after a real task
-       reaches terminal status.
+       using the configured local VM image launcher, including production
+       TaskExecutor delegation through the live target REST handoff and
+       provider cleanup after a real VM-backed task reaches terminal status.
      - Add live Linux QEMU/KVM coverage for Layer-3/Layer-4 image build, launch,
        reuse, and cleanup rather than only the deterministic mock-orchestrator
        QEMU-style path.

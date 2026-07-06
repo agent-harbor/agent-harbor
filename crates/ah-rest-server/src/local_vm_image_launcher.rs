@@ -27,10 +27,12 @@ use crate::starting_point_image_launcher::{
 
 pub const TARGET_REST_URL_METADATA_KEY: &str = "targetRestUrl";
 pub const TARGET_WORKSPACE_IDENTITY_METADATA_KEY: &str = "targetWorkspaceIdentity";
+pub const TARGET_SSH_USER_METADATA_KEY: &str = "targetSshUser";
 
 const IMAGE_LAUNCH_VM_NAME_PREFIX: &str = "ah-local-vm-sp-";
 const IMAGE_LAUNCH_VM_HASH_HEX_LEN: usize = 32;
 const BOOTSTRAPPED_GUEST_REST_PORT: u16 = 18080;
+const DEFAULT_BOOTSTRAPPED_GUEST_SSH_USER: &str = "ah";
 /// Layer-4 local VM images currently expose their task workspace at `/workspace`.
 const BOOTSTRAPPED_TARGET_WORKSPACE_IDENTITY: &str = "/workspace";
 const SSH_TUNNEL_STARTUP_TIMEOUT: Duration = Duration::from_secs(5);
@@ -234,10 +236,14 @@ impl ProviderNativeImageLauncher for LocalVmImageLauncher {
             .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
         let vm_name = deterministic_vm_name_for_launch_id(&launch_id);
 
-        let cloud_init_user_data = match &validated.access_point_plan {
-            LocalVmAccessPointPlan::Explicit(_) => None,
-            LocalVmAccessPointPlan::Bootstrap(bootstrap) => Some(
-                local_vm_rest_bootstrap_cloud_init_user_data(bootstrap.guest_port),
+        let (cloud_init_user_data, ssh_user) = match &validated.access_point_plan {
+            LocalVmAccessPointPlan::Explicit(_) => (None, None),
+            LocalVmAccessPointPlan::Bootstrap(bootstrap) => (
+                Some(local_vm_rest_bootstrap_cloud_init_user_data(
+                    bootstrap.guest_port,
+                    &bootstrap.guest_user,
+                )),
+                Some(bootstrap.guest_user.clone()),
             ),
         };
         let vm_id = create_and_start_vm(
@@ -245,6 +251,7 @@ impl ProviderNativeImageLauncher for LocalVmImageLauncher {
             vm_name.clone(),
             validated.image_reference.clone(),
             cloud_init_user_data,
+            ssh_user,
         )
         .await
         .with_context(|| {
@@ -362,6 +369,7 @@ enum LocalVmAccessPointPlan {
 
 struct LocalVmRestBootstrap {
     guest_port: u16,
+    guest_user: String,
     target_workspace_identity: String,
 }
 
@@ -423,10 +431,15 @@ fn access_point_plan_from_metadata(
     let target_rest_url = optional_metadata(metadata, TARGET_REST_URL_METADATA_KEY);
     let target_workspace_identity =
         optional_metadata(metadata, TARGET_WORKSPACE_IDENTITY_METADATA_KEY);
+    let target_ssh_user = optional_metadata(metadata, TARGET_SSH_USER_METADATA_KEY)
+        .map(validate_target_ssh_user)
+        .transpose()?
+        .unwrap_or_else(|| DEFAULT_BOOTSTRAPPED_GUEST_SSH_USER.to_string());
 
     match (target_rest_url, target_workspace_identity) {
         (None, None) => Ok(LocalVmAccessPointPlan::Bootstrap(LocalVmRestBootstrap {
             guest_port: BOOTSTRAPPED_GUEST_REST_PORT,
+            guest_user: target_ssh_user,
             target_workspace_identity: BOOTSTRAPPED_TARGET_WORKSPACE_IDENTITY.to_string(),
         })),
         (Some(target_rest_url), Some(target_workspace_identity)) => Ok(
@@ -506,11 +519,33 @@ fn validate_target_workspace_identity(value: &str) -> Result<String> {
     Ok(value.to_string())
 }
 
+fn validate_target_ssh_user(value: &str) -> Result<String> {
+    let value = value.trim();
+    let starts_with_safe_name_byte = value
+        .bytes()
+        .next()
+        .is_some_and(|byte| byte.is_ascii_alphanumeric() || byte == b'_');
+    let valid = !value.is_empty()
+        && value.len() <= 64
+        && starts_with_safe_name_byte
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'));
+    if !valid {
+        return Err(anyhow::anyhow!(
+            "local VM provider-native launch metadata key `{}` must be a non-empty POSIX-like user name that starts with an ASCII letter, digit, or '_' and contains only ASCII letters, digits, '_' or '-'",
+            TARGET_SSH_USER_METADATA_KEY
+        ));
+    }
+    Ok(value.to_string())
+}
+
 async fn create_and_start_vm(
     orchestrator: Arc<dyn VmOrchestrator>,
     vm_name: String,
     image_reference: String,
     cloud_init_user_data: Option<String>,
+    ssh_user: Option<String>,
 ) -> Result<VmId> {
     tokio::task::spawn_blocking(move || {
         let cloud_init_dir = if cloud_init_user_data.is_some() {
@@ -533,7 +568,7 @@ async fn create_and_start_vm(
             memory_mb: None,
             disk_gb: None,
             mounts: Vec::new(),
-            ssh_user: None,
+            ssh_user: ssh_user.as_deref(),
             cloud_init: cloud_init_path.as_deref(),
         };
         let vm_id = orchestrator.create_vm(&opts)?;
@@ -607,12 +642,14 @@ fn reserve_loopback_port() -> Result<u16> {
         .port())
 }
 
-fn local_vm_rest_bootstrap_cloud_init_user_data(guest_port: u16) -> String {
+fn local_vm_rest_bootstrap_cloud_init_user_data(guest_port: u16, guest_user: &str) -> String {
+    let home = format!("/home/{guest_user}");
     format!(
         r#"#cloud-config
 runcmd:
-  - [ mkdir, -p, /var/log/agent-harbor, /run/agent-harbor ]
-  - [ sh, -lc, 'nohup ah webui --host 127.0.0.1 --port {guest_port} >/var/log/agent-harbor/local-vm-rest.log 2>&1 & echo $! >/run/agent-harbor/local-vm-rest.pid' ]
+  - [ mkdir, -p, /var/log/agent-harbor, /run/agent-harbor, {home}/.cache, {home}/.config, {home}/.local/share, {home}/.local/state, {home}/.local/share/agent-harbor, {home}/.local/state/agent-harbor ]
+  - [ chown, -R, '{guest_user}:', /var/log/agent-harbor, /run/agent-harbor, {home}/.cache, {home}/.config, {home}/.local ]
+  - [ sh, -lc, 'sudo -H -u {guest_user} env HOME={home} AH_HOME={home}/.local/share/agent-harbor AH_SOCKET_DIR=/run/agent-harbor XDG_CACHE_HOME={home}/.cache XDG_CONFIG_HOME={home}/.config XDG_DATA_HOME={home}/.local/share XDG_STATE_HOME={home}/.local/state nohup ah webui --host 127.0.0.1 --port {guest_port} >/var/log/agent-harbor/local-vm-rest.log 2>&1 & echo $! >/run/agent-harbor/local-vm-rest.pid' ]
 "#
     )
 }
@@ -1150,6 +1187,7 @@ mod tests {
         );
         let (launcher, orchestrator, registry, tunnel_opener) =
             launcher_with_mock_and_tunnel("missing-metadata.qcow2");
+        let bootstrap_user = "agent";
 
         let outcome = launcher
             .launch_image_starting_point(launch_request(
@@ -1158,7 +1196,10 @@ mod tests {
                 StartingPointArtifactKind::LocalVmImage,
                 "qemu",
                 "missing-metadata.qcow2",
-                BTreeMap::new(),
+                BTreeMap::from([(
+                    TARGET_SSH_USER_METADATA_KEY.to_string(),
+                    bootstrap_user.to_string(),
+                )]),
             ))
             .await
             .expect("missing explicit metadata should bootstrap a REST tunnel");
@@ -1219,6 +1260,11 @@ mod tests {
             "bootstrap launch must pass cloud-init user-data. {}",
             log.context()
         );
+        assert!(
+            create_calls[0].args.contains(&format!("ssh_user={bootstrap_user}")),
+            "bootstrap launch must pin the VM SSH/bootstrap user. {}",
+            log.context()
+        );
         let user_data = orchestrator
             .cloud_init_user_data_for_vm(&vm_id)
             .expect("mock should capture bootstrap cloud-init user-data");
@@ -1227,6 +1273,18 @@ mod tests {
                 "ah webui --host 127.0.0.1 --port {BOOTSTRAPPED_GUEST_REST_PORT}"
             )),
             "cloud-init must start loopback ah webui on the guest port. user_data={user_data:?}; {}",
+            log.context()
+        );
+        assert!(
+            user_data.contains(&format!("sudo -H -u {bootstrap_user}")),
+            "cloud-init must start target REST as the VM user, not root. user_data={user_data:?}; {}",
+            log.context()
+        );
+        assert!(
+            user_data.contains(&format!(
+                "AH_HOME=/home/{bootstrap_user}/.local/share/agent-harbor"
+            )),
+            "cloud-init must give the target REST process user-scoped AH state. user_data={user_data:?}; {}",
             log.context()
         );
         assert!(
@@ -1252,6 +1310,12 @@ mod tests {
         assert_eq!(
             tunnel_requests[0].ssh_endpoint.host,
             "127.0.0.1",
+            "{}",
+            log.context()
+        );
+        assert_eq!(
+            tunnel_requests[0].ssh_endpoint.user,
+            bootstrap_user,
             "{}",
             log.context()
         );
@@ -1306,6 +1370,48 @@ mod tests {
             log.context()
         );
         assert!(message.contains("http or https"), "{}", log.context());
+        assert_eq!(orchestrator.vm_count(), 0, "{}", log.context());
+        assert!(
+            orchestrator.calls_for("create_vm").is_empty(),
+            "{}",
+            log.context()
+        );
+        assert!(registry.is_empty().await, "{}", log.context());
+    }
+
+    #[tokio::test]
+    async fn local_vm_image_rejects_option_like_target_ssh_user_before_vm_create() {
+        let mut log =
+            TestLog::create("local_vm_image_rejects_option_like_target_ssh_user_before_vm_create");
+        let (launcher, orchestrator, registry) = launcher_with_mock("invalid-user.qcow2");
+
+        let error = launcher
+            .launch_image_starting_point(launch_request(
+                "session-invalid-user",
+                RuntimeType::Local,
+                StartingPointArtifactKind::LocalVmImage,
+                "qemu",
+                "invalid-user.qcow2",
+                BTreeMap::from([(
+                    TARGET_SSH_USER_METADATA_KEY.to_string(),
+                    "-oProxyCommand=bad".to_string(),
+                )]),
+            ))
+            .await
+            .expect_err("option-like target SSH user must fail closed");
+        log.record(format!("error={error:#}"));
+        let message = error.to_string();
+
+        assert!(
+            message.contains(TARGET_SSH_USER_METADATA_KEY),
+            "{}",
+            log.context()
+        );
+        assert!(
+            message.contains("starts with an ASCII letter, digit, or '_'"),
+            "{}",
+            log.context()
+        );
         assert_eq!(orchestrator.vm_count(), 0, "{}", log.context());
         assert!(
             orchestrator.calls_for("create_vm").is_empty(),
