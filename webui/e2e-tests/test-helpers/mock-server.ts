@@ -239,6 +239,7 @@ export class TestContext {
       body: JSON.stringify({
         tenant_id: this.tenantId,
         project_id: this.projectId,
+        method: config.method,
         url_pattern:
           typeof config.urlPattern === 'string' ? config.urlPattern : config.urlPattern.value,
         response: {

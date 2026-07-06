@@ -41,6 +41,7 @@ const MIN_COMMAND_TIMEOUT_SECS: u64 = 5;
 const MAX_NETWORK_DURATION_SECS: u64 = 120;
 const ELECTRON_WORKER_TIMEOUT_GRACE: Duration = Duration::from_secs(2);
 const LOCAL_SCRIPT_RUNTIME: &str = include_str!("browser_local_runtime.js");
+const PLAYWRIGHT_SCRIPT_RUNTIME: &str = include_str!("browser_playwright_runtime.js");
 const USAGE_SCRIPT_RUNTIME: &str = include_str!("browser_usage_runtime.js");
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1389,13 +1390,33 @@ async fn execute_browser_script(
     script: &str,
     options: BrowserScriptOptions,
 ) -> Result<BrowserScriptExecution> {
-    if std::env::var("AH_BROWSER_SCRIPT_BACKEND").as_deref() == Ok("local") {
-        return execute_browser_script_local(run, script, options);
+    match std::env::var("AH_BROWSER_SCRIPT_BACKEND").as_deref() {
+        Ok("local") => {
+            return execute_browser_script_node_runtime(
+                "local",
+                LOCAL_SCRIPT_RUNTIME,
+                run,
+                script,
+                options,
+            );
+        }
+        Ok("playwright") => {
+            return execute_browser_script_node_runtime(
+                "playwright",
+                PLAYWRIGHT_SCRIPT_RUNTIME,
+                run,
+                script,
+                options,
+            );
+        }
+        _ => {}
     }
     execute_browser_script_electron(run, script, options).await
 }
 
-fn execute_browser_script_local(
+fn execute_browser_script_node_runtime(
+    label: &str,
+    runtime_source: &str,
     run: &BrowserCommandRun,
     script: &str,
     options: BrowserScriptOptions,
@@ -1403,12 +1424,12 @@ fn execute_browser_script_local(
     let node = std::env::var("AH_BROWSER_LOCAL_NODE").unwrap_or_else(|_| "node".to_string());
     let mut child = Command::new(&node)
         .arg("-e")
-        .arg(LOCAL_SCRIPT_RUNTIME)
+        .arg(runtime_source)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .with_context(|| format!("spawning local browser script runtime via {node}"))?;
+        .with_context(|| format!("spawning {label} browser script runtime via {node}"))?;
 
     let request = json!({
         "method": "sessionEvalScript",
@@ -1428,7 +1449,7 @@ fn execute_browser_script_local(
         let stdin = child
             .stdin
             .as_mut()
-            .ok_or_else(|| anyhow!("local browser script runtime stdin unavailable"))?;
+            .ok_or_else(|| anyhow!("{label} browser script runtime stdin unavailable"))?;
         serde_json::to_writer(&mut *stdin, &request)?;
         stdin.flush()?;
     }
@@ -1437,11 +1458,11 @@ fn execute_browser_script_local(
     let stdout = child
         .stdout
         .take()
-        .ok_or_else(|| anyhow!("local browser script runtime stdout unavailable"))?;
+        .ok_or_else(|| anyhow!("{label} browser script runtime stdout unavailable"))?;
     let stderr = child
         .stderr
         .take()
-        .ok_or_else(|| anyhow!("local browser script runtime stderr unavailable"))?;
+        .ok_or_else(|| anyhow!("{label} browser script runtime stderr unavailable"))?;
     let stdout_reader = std::thread::spawn(move || -> Result<String> {
         let mut stdout = stdout;
         let mut body = String::new();
@@ -1466,15 +1487,15 @@ fn execute_browser_script_local(
 
     let stdout = stdout_reader
         .join()
-        .map_err(|_| anyhow!("local browser script stdout reader panicked"))??;
+        .map_err(|_| anyhow!("{label} browser script stdout reader panicked"))??;
     let stderr = stderr_reader
         .join()
-        .map_err(|_| anyhow!("local browser script stderr reader panicked"))??;
+        .map_err(|_| anyhow!("{label} browser script stderr reader panicked"))??;
     if !status.success() && stdout.trim().is_empty() {
-        bail!("local browser script runtime exited with {status}: {stderr}");
+        bail!("{label} browser script runtime exited with {status}: {stderr}");
     }
     let response: LocalRuntimeResponse = serde_json::from_str(stdout.trim())
-        .with_context(|| format!("parsing local browser runtime response: {stdout}"))?;
+        .with_context(|| format!("parsing {label} browser runtime response: {stdout}"))?;
     Ok(BrowserScriptExecution {
         result: response.result,
         artifacts: response.artifacts,

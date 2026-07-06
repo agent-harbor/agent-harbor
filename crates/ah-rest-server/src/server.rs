@@ -1731,6 +1731,10 @@ impl Server {
         if let Some(mock_state) = &state.mock_control_state {
             let mock_router = crate::mock_control::mock_control_router();
             router = router.merge(mock_router.with_state(mock_state.clone()));
+            router = router.layer(axum::middleware::from_fn_with_state(
+                mock_state.clone(),
+                crate::mock_control::mock_expectation_middleware,
+            ));
         }
 
         // Add the IN-MEMORY platform readiness harness ONLY on the OSS / readiness

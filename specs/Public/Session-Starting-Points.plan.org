@@ -4908,8 +4908,23 @@
          branch-maintenance state/commit/artifact/message, and image-GC
          active image count, unfinished intent, provider group, and warning
          message plus successful startup reconciliation metadata from those
-         REST responses. Full live AH-session/`ah browser` WebUI inspection
-         and TUI inspection remain outstanding.
+         REST responses. Full live AH-session creation, real `ah review`, and
+         TUI inspection remain outstanding.
+       - Completed bounded `ah browser` command-surface WebUI slice: `ah
+         browser run-script` now has an opt-in
+         `AH_BROWSER_SCRIPT_BACKEND=playwright` backend for hydrated browser
+         automation in tests, and mock-control expectations now overlay normal
+         mock REST `/api/v1/*` routes so CLI-driven browser runs can use the
+         same mock REST state without Playwright `page.route`. A new
+         SSR/mock-REST E2E invokes `ah browser run-script` against the live
+         `/tasks/:id` route, waits for Solid hydration, returns DOM
+         text/attributes, and asserts the selected starting-point id, selected
+         Layer-4 artifact, fallback reason, branch-maintenance
+         state/commit/artifact/message, image-GC state/count/intents/provider
+         group/message, successful reconciliation tooltip, observed
+         branch-maintenance/image-GC network URLs, and captured mock REST
+         requests. This does not exercise live AH-session creation, real
+         credentials, real `ah review`, TUI, VM, or provider launch.
        - Completed bounded live session-monitoring slice: a deterministic
          review-like ACP scenario now runs through a production local REST
          server with an owned SQLite DB and recordings directory, keeps the
@@ -4918,8 +4933,8 @@
          `ah session` CLI `list/show/logs/files/file/diff/timeline/recording`
          and local AHR `export` paths against that same running session. This
          validates the monitoring/API/CLI surfaces without real `ah review`
-         credentials or external agent cost. Full live `ah review`, `ah
-         browser` WebUI inspection, and TUI inspection remain outstanding.
+         credentials or external agent cost. Full live `ah review` and TUI
+         inspection remain outstanding.
 
 *** Verification
      - test_name: e2e_image_backed_starting_points_devcontainer
@@ -5080,7 +5095,21 @@
        description: Browser-rendered Task Details route requests branch-maintenance and image-GC starting-point REST status endpoints, then renders selected image-backed starting-point metadata, Layer-4 build artifact/commit status, image-cleanup observability badges, and successful startup reconciliation metadata from those responses
        test_type: Playwright browser E2E
        mocks: SSR/mock-REST harness with task-scoped session graph, focused running session, mocked starting-point status endpoints, and supporting Task Details REST surfaces; no live `ah browser`, TUI, VM, or cloud provider launch
-       command: timeout 600s yarn workspace ah-webui-e2e-tests test:e2e --project=browser-tests tests/complete-rest-m66-task-details-starting-points.spec.ts
+       command: just webui-test --project=browser-tests tests/complete-rest-m66-task-details-starting-points.spec.ts
+       status: passed
+
+     - test_name: complete-rest-m66-task-details-ah-browser.spec.ts
+       description: `ah browser run-script` drives the live Task Details route through the SSR/mock-REST harness, waits for hydration, returns DOM text/attributes, and proves selected starting-point metadata, branch-maintenance observability, image-GC/reconciliation observability, starting-point REST network requests, and captured mock REST requests through the command surface
+       test_type: `ah browser` CLI + Playwright-backed browser E2E
+       mocks: SSR/mock-REST harness with mock-control expectations for Task Details REST endpoints; no real credentials, live `ah review`, TUI, VM, or provider launch
+       command: just webui-test --project=browser-tests tests/complete-rest-m66-task-details-ah-browser.spec.ts
+       status: passed
+
+     - test_name: expectation_overlay_serves_registered_api_response_and_captures_request
+       description: Mock-control expectations overlay regular `/api/v1/*` mock REST routes, preserve JSON and raw SSE-style responses, and capture requests so CLI-driven browser tests can assert API usage without Playwright `page.route`
+       test_type: Rust mock server middleware regression
+       mocks: in-memory MockControlState
+       command: just test-rust-single expectation_overlay_serves_registered_api_response_and_captures_request
        status: passed
 
      - test_name: rest-client types.test.ts
@@ -5107,7 +5136,12 @@
      - tests/integration/starting_points_vm.rs
      - crates/ah-cli/tests/gc_starting_points.rs
      - tests/mock-cloud/
+     - crates/ah-cli/src/browser.rs
+     - crates/ah-cli/src/browser_playwright_runtime.js
+     - crates/ah-rest-server/src/mock_control.rs
      - webui/e2e-tests/tests/complete-rest-m66-task-details-starting-points.spec.ts
+     - webui/e2e-tests/tests/complete-rest-m66-task-details-ah-browser.spec.ts
+     - webui/e2e-tests/test-helpers/m66-task-details-starting-points.ts
      - webui/e2e-tests/test-helpers/mock-server.ts
      - webui/e2e-tests/playwright.config.ts
      - webui/
@@ -5139,10 +5173,13 @@
        metadata from `/starting-points/branch-maintenance/status`, plus
        read-only starting-point image cleanup risk and persisted startup
        reconciliation status from `/starting-points/gc/status`. A
-       browser-rendered Playwright Task Details test now verifies those REST
-       calls and rendered badges through the SSR/mock-REST harness. The
-       complete live AH-session WebUI/`ah browser`/TUI inspection flow during a
-       running session remains outstanding.
+       browser-rendered Playwright Task Details test verifies those REST calls
+       and rendered badges through the SSR/mock-REST harness. A second
+       browser-rendered E2E now invokes `ah browser run-script` with the
+       opt-in Playwright backend against the same route and asserts the
+       hydrated DOM and starting-point API traffic through the CLI command
+       surface. Full live AH-session WebUI inspection during a real `ah review`
+       and TUI inspection remain outstanding.
      - Crash/fault coverage now includes deterministic image-GC route
        regressions for interrupted local and cloud image builds. These use
        fake provider surfaces plus SQLite stores, so they verify reconciliation
