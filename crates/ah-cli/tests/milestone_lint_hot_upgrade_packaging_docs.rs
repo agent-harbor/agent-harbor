@@ -859,9 +859,6 @@ fn stateless_or_out_of_scope_reason(component: &str, _source: &str) -> Option<&'
         "writetext" => {
             "Nix text-file builder helper; generated service config is not an executable payload"
         }
-        "formats.toml" => {
-            "Nix module TOML formatter helper; generated service config is covered by the owning service component"
-        }
         "cacert" => {
             "third-party certificate authority bundle is data-only container support, not an Agent Harbor process or hook"
         }

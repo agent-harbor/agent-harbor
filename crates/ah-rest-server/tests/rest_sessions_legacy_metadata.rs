@@ -351,6 +351,9 @@ async fn rest_show_and_list_reconcile_stale_sql_session_with_running_recording()
             agentfs_branch_id: None,
             base_snapshot_id: None,
             head_snapshot_id: None,
+            starting_point_selection_kind: None,
+            starting_point_artifact_identity: None,
+            starting_point_fallback_reason: None,
         })
         .await
         .expect("insert stale SQL session row");
@@ -500,6 +503,9 @@ async fn rest_task_detail_and_sessions_reconcile_stale_sql_session_with_running_
             agentfs_branch_id: None,
             base_snapshot_id: None,
             head_snapshot_id: None,
+            starting_point_selection_kind: None,
+            starting_point_artifact_identity: None,
+            starting_point_fallback_reason: None,
         })
         .await
         .expect("insert stale SQL session row");

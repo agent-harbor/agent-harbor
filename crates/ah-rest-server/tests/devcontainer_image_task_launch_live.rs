@@ -715,6 +715,7 @@ fn create_live_task_request(
         delivery: None,
         output: OutputConfig::default(),
         task_executor: None,
+        manager: None,
         labels: HashMap::new(),
         webhooks: Vec::new(),
         from_snapshot,

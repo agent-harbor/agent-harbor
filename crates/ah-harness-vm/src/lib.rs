@@ -1236,6 +1236,7 @@ fn owned_qemu_pids_from_ps(ps_output: &str, vm_result_paths: &[&str], ssh_port: 
         .collect()
 }
 
+#[cfg(test)]
 fn owned_qemu_pids_from_ps_for_paths(
     ps_output: &str,
     vm_result_paths: &[&str],

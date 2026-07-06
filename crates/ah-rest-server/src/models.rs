@@ -2525,6 +2525,8 @@ mod tests {
         let fallback_reason = "task session list preserved starting-point fallback metadata";
         let info = TaskSessionInfo {
             id: "session-with-starting-point-selection".to_string(),
+            task_id: Some("task-with-starting-point-selection".to_string()),
+            agent: Some("codex".to_string()),
             role: Some("implementation".to_string()),
             iteration: Some(1),
             status: "running".to_string(),
