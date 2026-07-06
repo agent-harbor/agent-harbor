@@ -67,6 +67,7 @@ APPLE_CODE_SIGN_IDENTITY := env('APPLE_CODE_SIGN_IDENTITY', 'Apple Development')
 
 # Provisioning profile specifier for manual signing
 APPLE_PROVISIONING_PROFILE := env('APPLE_PROVISIONING_PROFILE', 'Agent_Harbor_Development')
+APPLE_FSKIT_PROVISIONING_PROFILE := env('APPLE_FSKIT_PROVISIONING_PROFILE', 'AgentHarborFS_Provisioning_Profile')
 
 # Cargo Build Variables
 #
@@ -2946,6 +2947,8 @@ build-fskit-test-host-release-dev:
         "apps/macos/AgentHarbor/AgentHarbor/Info.plist" > "apps/macos/AgentHarbor/.build/arm64-apple-macosx/release/AgentHarborFSKitTestHost.app/Contents/Info.plist"
     @echo "📦 Embedding provisioning profile..."
     @./scripts/find-provisioning-profile.sh --copy-to "apps/macos/AgentHarbor/.build/arm64-apple-macosx/release/AgentHarborFSKitTestHost.app/Contents/embedded.provisionprofile" {{ APPLE_PROVISIONING_PROFILE }}
+    @echo "📦 Embedding FSKit extension provisioning profile..."
+    @./scripts/find-provisioning-profile.sh --copy-to "apps/macos/AgentHarbor/.build/arm64-apple-macosx/release/AgentHarborFSKitTestHost.app/Contents/Extensions/AgentFSKitExtension.appex/Contents/embedded.provisionprofile" {{ APPLE_FSKIT_PROVISIONING_PROFILE }}
     @echo "🧹 Removing existing signature from extension..."
     @codesign --remove-signature "apps/macos/AgentHarbor/.build/arm64-apple-macosx/release/AgentHarborFSKitTestHost.app/Contents/Extensions/AgentFSKitExtension.appex" || true
     @echo "🔐 Signing extension binary (inside-out)..."
@@ -2966,6 +2969,7 @@ build-fskit-test-host-release-dev:
     @echo "📱 App bundle location: apps/macos/AgentHarbor/.build/arm64-apple-macosx/release/AgentHarborFSKitTestHost.app"
     @echo "🔐 Signed with: {{ CODESIGN_IDENTITY }} (Apple Development)"
     @echo "📋 Provisioning profile: {{ APPLE_PROVISIONING_PROFILE }}"
+    @echo "📋 FSKit provisioning profile: {{ APPLE_FSKIT_PROVISIONING_PROFILE }}"
 
 # Sign a DMG file using the configured codesign identity.
 # Uses the same keychain unlock + codesign pattern as the app signing recipe,

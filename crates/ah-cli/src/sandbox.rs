@@ -1154,26 +1154,36 @@ impl SandboxRunArgs {
             let mut daemon_chroot_root: Option<PathBuf> = None;
             let mut launcher_chroot_root: Option<PathBuf> = None;
             let mut extra_rw: Vec<PathBuf> = Vec::new();
+            let sandbox_tmp_dir = if is_agentfs_interpose {
+                exec_dir.join(format!(".ah-tmp-{}", std::process::id()))
+            } else {
+                process_workdir.join(format!(".ah-tmp-{}", std::process::id()))
+            };
+            if let Err(err) = std::fs::create_dir_all(&sandbox_tmp_dir) {
+                tracing::warn!(
+                    path = %sandbox_tmp_dir.display(),
+                    error = %err,
+                    "failed to create macOS sandbox temp directory"
+                );
+            } else {
+                extra_rw.push(sandbox_tmp_dir.clone());
+                if let Ok(canonical_tmp_dir) = sandbox_tmp_dir.canonicalize() {
+                    if canonical_tmp_dir != sandbox_tmp_dir {
+                        extra_rw.push(canonical_tmp_dir);
+                    }
+                }
+                let sandbox_tmp_value = sandbox_tmp_dir.to_string_lossy().into_owned();
+                for key in ["TMPDIR", "TEMP", "TMP"] {
+                    env_vars.retain(|(k, _)| k != key);
+                    env_vars.push((key.to_string(), sandbox_tmp_value.clone()));
+                    std::env::set_var(key, &sandbox_tmp_value);
+                }
+            }
             if is_agentfs_interpose {
                 extra_rw.push(exec_dir.clone());
                 if let Ok(canonical_exec_dir) = exec_dir.canonicalize() {
                     if canonical_exec_dir != exec_dir {
                         extra_rw.push(canonical_exec_dir);
-                    }
-                }
-                let sandbox_tmp_dir = exec_dir.join(format!(".ah-tmp-{}", std::process::id()));
-                if let Err(err) = std::fs::create_dir_all(&sandbox_tmp_dir) {
-                    tracing::warn!(
-                        path = %sandbox_tmp_dir.display(),
-                        error = %err,
-                        "failed to create AgentFS interpose sandbox temp directory"
-                    );
-                } else {
-                    let sandbox_tmp_value = sandbox_tmp_dir.to_string_lossy().into_owned();
-                    for key in ["TMPDIR", "TEMP", "TMP"] {
-                        env_vars.retain(|(k, _)| k != key);
-                        env_vars.push((key.to_string(), sandbox_tmp_value.clone()));
-                        std::env::set_var(key, &sandbox_tmp_value);
                     }
                 }
             }

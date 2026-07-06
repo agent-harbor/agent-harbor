@@ -67,7 +67,7 @@
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
+use std::process::{ExitStatus, Stdio};
 
 use ah_domain_types::{AgentSoftware, NodejsInterpreter, TaskExecutorEngine};
 use ah_rest_api_contract::types::LlmProviderConfig;
@@ -92,6 +92,76 @@ use crate::server_lifecycle::{ServerLifecycle, ensure_server_running};
 const PACKAGED_LOOP_DRIVER_SCRIPT: &str = "lib/loop-driver/cli.js";
 const DEVELOPMENT_LOOP_DRIVER_SCRIPT: &str = "packages/loop-driver/dist/cli.js";
 const LOOP_DRIVER_AUTO_STRATEGY: &str = "auto";
+
+struct ExecutorTreeKillGuard {
+    pid: Option<u32>,
+    armed: bool,
+}
+
+impl ExecutorTreeKillGuard {
+    fn arm(pid: Option<u32>) -> Self {
+        Self { pid, armed: true }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for ExecutorTreeKillGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+
+        #[cfg(windows)]
+        if let Some(pid) = self.pid {
+            let _ = std::process::Command::new("taskkill")
+                .args(["/T", "/F", "/PID", &pid.to_string()])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+        }
+
+        #[cfg(unix)]
+        if let Some(pid) = self.pid.and_then(|pid| i32::try_from(pid).ok()) {
+            // SAFETY: `kill` is used with a negative process id to target the
+            // process group created for this executor child. It does not touch
+            // Rust memory.
+            unsafe {
+                libc::kill(-pid, libc::SIGKILL);
+            }
+        }
+    }
+}
+
+async fn wait_for_executor_command(
+    cmd: &mut Command,
+    executable_label: &str,
+    interpreter_label: &str,
+) -> ExecutorResult<ExitStatus> {
+    cmd.kill_on_drop(true);
+
+    #[cfg(unix)]
+    {
+        cmd.process_group(0);
+    }
+
+    let mut child = cmd.spawn().map_err(|e| {
+        TaskExecutorError::SpawnError(format!(
+            "Failed to spawn {executable_label} with interpreter '{interpreter_label}': {e}"
+        ))
+    })?;
+    let mut guard = ExecutorTreeKillGuard::arm(child.id());
+    let status = child.wait().await.map_err(|e| {
+        TaskExecutorError::SpawnError(format!(
+            "Failed to wait for {executable_label} with interpreter '{interpreter_label}': {e}"
+        ))
+    })?;
+    guard.disarm();
+    Ok(status)
+}
 
 // =============================================================================
 // Error Types
@@ -894,15 +964,16 @@ impl TaskExecutor for AgentHarborExecutor {
             loop_driver_path.display()
         );
 
-        // Step 4: Spawn and wait for the process
-        let status = cmd.status().await.map_err(|e| {
-            TaskExecutorError::SpawnError(format!(
-                "Failed to spawn loop driver '{}' with interpreter '{}': {}",
-                loop_driver_path.display(),
-                self.nodejs_command.path.display(),
-                e
-            ))
-        })?;
+        // Step 4: Spawn and wait for the process. The loop driver can outlive
+        // cancelled executor futures unless it has its own process group and a
+        // drop guard; IDE scenario tests exercise this through concurrent daemon
+        // consumers.
+        let status = wait_for_executor_command(
+            &mut cmd,
+            &format!("loop driver '{}'", loop_driver_path.display()),
+            &self.nodejs_command.path.display().to_string(),
+        )
+        .await?;
 
         let exit_code = status.code().unwrap_or(-1);
 
@@ -1115,15 +1186,14 @@ impl TaskExecutor for ManagerHarnessExecutor {
             harness_script_path.display()
         );
 
-        // Step 4: Spawn and wait for the process
-        let status = cmd.status().await.map_err(|e| {
-            TaskExecutorError::SpawnError(format!(
-                "Failed to spawn manager harness '{}' with interpreter '{}': {}",
-                harness_script_path.display(),
-                self.nodejs_command.path.display(),
-                e
-            ))
-        })?;
+        // Step 4: Spawn and wait for the process with the same cancellation
+        // cleanup as the loop driver.
+        let status = wait_for_executor_command(
+            &mut cmd,
+            &format!("manager harness '{}'", harness_script_path.display()),
+            &self.nodejs_command.path.display().to_string(),
+        )
+        .await?;
 
         let exit_code = status.code().unwrap_or(-1);
 
@@ -1465,6 +1535,56 @@ mod tests {
             err.to_string().contains(missing.to_string_lossy().as_ref()),
             "error should include missing override path: {err}"
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn wait_for_executor_command_kills_process_group_when_cancelled() {
+        use tokio::time::{Duration, sleep};
+
+        let temp = tempfile::TempDir::new().expect("tempdir");
+        let child_pid_file = temp.path().join("grandchild.pid");
+        let script = temp.path().join("spawn-grandchild.sh");
+        fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\n(sleep 600) &\necho $! > '{}'\nwait\n",
+                child_pid_file.display()
+            ),
+        )
+        .expect("write script");
+
+        let mut cmd = Command::new("/bin/sh");
+        cmd.arg(&script);
+        let handle = tokio::spawn(async move {
+            let _ = wait_for_executor_command(&mut cmd, "test executor", "/bin/sh").await;
+        });
+
+        for _ in 0..100 {
+            if child_pid_file.exists() {
+                break;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+        let grandchild_pid: i32 = fs::read_to_string(&child_pid_file)
+            .expect("grandchild pid file")
+            .trim()
+            .parse()
+            .expect("grandchild pid");
+
+        handle.abort();
+        let _ = handle.await;
+
+        for _ in 0..100 {
+            // SAFETY: `kill(pid, 0)` only probes process existence.
+            let exists = unsafe { libc::kill(grandchild_pid, 0) } == 0;
+            if !exists {
+                return;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+
+        panic!("cancelled executor left grandchild process {grandchild_pid} running");
     }
 
     /// Test ExecutorConfigBuilder with required fields.

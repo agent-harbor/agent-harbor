@@ -18,7 +18,7 @@ use url::Url;
 
 use crate::config::Config;
 
-const LOCAL_DAEMON_SESSION_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+const LOCAL_DAEMON_HEALTH_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 const LOCAL_DAEMON_RESTART_GRACE: Duration = Duration::from_secs(5);
 const LOCAL_DAEMON_RESTART_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
@@ -383,7 +383,7 @@ async fn ensure_local_daemon_rest_base_url(
 
     let pid_file_path = crate::daemon::resolve_active_pid_file_path();
     let base_url = local_daemon_rest_base_url_from_pid_file(&pid_file_path)?;
-    match probe_local_daemon_sessions_ready(&base_url, auth).await {
+    match probe_local_daemon_ready(&base_url, auth).await {
         Ok(()) => Ok(base_url),
         Err(first_error)
             if mode.restart_unhealthy()
@@ -392,7 +392,7 @@ async fn ensure_local_daemon_rest_base_url(
             warn!(
                 error = %first_error,
                 pid_file = %pid_file_path.display(),
-                "local daemon REST session readiness probe failed; restarting local daemon once"
+                "local daemon REST health readiness probe failed; restarting local daemon once"
             );
             restart_local_daemon_from_pid_file(&pid_file_path)
                 .await
@@ -405,7 +405,7 @@ async fn ensure_local_daemon_rest_base_url(
             drop(stream);
 
             let restarted_base_url = local_daemon_rest_base_url_from_pid_file(&pid_file_path)?;
-            probe_local_daemon_sessions_ready(&restarted_base_url, auth)
+            probe_local_daemon_ready(&restarted_base_url, auth)
                 .await
                 .with_context(|| {
                     format!(
@@ -416,7 +416,7 @@ async fn ensure_local_daemon_rest_base_url(
         }
         Err(first_error) => Err(first_error).with_context(|| {
             format!(
-                "local daemon REST session readiness probe failed for observer command; \
+                "local daemon REST health readiness probe failed for observer command; \
                  not restarting active daemon recorded in {}",
                 pid_file_path.display()
             )
@@ -424,15 +424,15 @@ async fn ensure_local_daemon_rest_base_url(
     }
 }
 
-async fn probe_local_daemon_sessions_ready(base_url: &str, auth: &AuthConfig) -> Result<()> {
+async fn probe_local_daemon_ready(base_url: &str, auth: &AuthConfig) -> Result<()> {
     let base =
         Url::parse(base_url).with_context(|| format!("invalid local daemon URL: {base_url}"))?;
     let url = base
-        .join("/api/v1/sessions?perPage=1")
-        .context("building local daemon session readiness URL")?;
+        .join("/api/v1/healthz")
+        .context("building local daemon health readiness URL")?;
     let client = reqwest::Client::builder()
         .no_proxy()
-        .timeout(LOCAL_DAEMON_SESSION_PROBE_TIMEOUT)
+        .timeout(LOCAL_DAEMON_HEALTH_PROBE_TIMEOUT)
         .build()
         .context("building local daemon readiness HTTP client")?;
     let response = client
@@ -440,7 +440,7 @@ async fn probe_local_daemon_sessions_ready(base_url: &str, auth: &AuthConfig) ->
         .headers(auth.headers().map_err(|e| anyhow::anyhow!("{e}"))?)
         .send()
         .await
-        .with_context(|| format!("probing local daemon session readiness at {url}"))?;
+        .with_context(|| format!("probing local daemon health readiness at {url}"))?;
     let status = response.status();
     if status.is_success() || status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN
     {
@@ -448,7 +448,7 @@ async fn probe_local_daemon_sessions_ready(base_url: &str, auth: &AuthConfig) ->
     }
 
     let body = response.text().await.unwrap_or_default();
-    bail!("local daemon session readiness probe failed with HTTP {status}: {body}");
+    bail!("local daemon health readiness probe failed with HTTP {status}: {body}");
 }
 
 fn local_daemon_session_probe_failure_is_restartable(error: &anyhow::Error) -> bool {
@@ -733,16 +733,16 @@ mod tests {
         serde_json::from_value(serde_json::json!({})).expect("empty CLI config should deserialize")
     }
 
-    async fn spawn_session_probe_server(status: axum::http::StatusCode) -> String {
+    async fn spawn_health_probe_server(status: axum::http::StatusCode) -> String {
         let app = axum::Router::new().route(
-            "/api/v1/sessions",
+            "/api/v1/healthz",
             axum::routing::get(move || async move {
-                (status, axum::Json(serde_json::json!({ "items": [] })))
+                (status, axum::Json(serde_json::json!({ "status": "ok" })))
             }),
         );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
-            .expect("bind session probe test server");
+            .expect("bind health probe test server");
         let addr = listener.local_addr().expect("probe server local_addr");
         tokio::spawn(async move {
             let _ = axum::serve(listener, app).await;
@@ -751,20 +751,20 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn local_daemon_session_probe_accepts_auth_denial_as_reachable() {
-        let base_url = spawn_session_probe_server(axum::http::StatusCode::UNAUTHORIZED).await;
+    async fn local_daemon_health_probe_accepts_auth_denial_as_reachable() {
+        let base_url = spawn_health_probe_server(axum::http::StatusCode::UNAUTHORIZED).await;
 
-        probe_local_daemon_sessions_ready(&base_url, &AuthConfig::default())
+        probe_local_daemon_ready(&base_url, &AuthConfig::default())
             .await
             .expect("401 means the local daemon is reachable and schema probe is auth-gated");
     }
 
     #[tokio::test]
-    async fn local_daemon_session_probe_reports_server_error() {
+    async fn local_daemon_health_probe_reports_server_error() {
         let base_url =
-            spawn_session_probe_server(axum::http::StatusCode::INTERNAL_SERVER_ERROR).await;
+            spawn_health_probe_server(axum::http::StatusCode::INTERNAL_SERVER_ERROR).await;
 
-        let err = probe_local_daemon_sessions_ready(&base_url, &AuthConfig::default())
+        let err = probe_local_daemon_ready(&base_url, &AuthConfig::default())
             .await
             .expect_err("500 must mark the local daemon unhealthy");
         let msg = format!("{err:#}");
