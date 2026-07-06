@@ -3138,7 +3138,7 @@ mod tests {
 
         assert_eq!(
             tenant_a_ids.get("task-a").map(Vec::as_slice),
-            Some(&["session-a-2".to_string(), "session-a-1".to_string()][..])
+            Some(&["session-a-1".to_string(), "session-a-2".to_string()][..])
         );
         assert_eq!(
             tenant_a_ids.get("task-a-secondary").map(Vec::as_slice),

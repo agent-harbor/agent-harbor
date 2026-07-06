@@ -1464,6 +1464,8 @@ async fn task_response_from_record(
             reconcile_task_status_with_session_statuses(response.status, &session_statuses);
     }
     reconcile_task_loop_state_with_session_statuses(&mut response, &session_statuses_by_id);
+    response.status =
+        reconcile_task_status_with_loop_phase(response.status, response.phase.as_deref());
     response
 }
 
@@ -3597,6 +3599,8 @@ mod tests {
         let session_statuses_by_id =
             BTreeMap::from([("startup-session".to_string(), SessionStatus::Running)]);
         reconcile_task_loop_state_with_session_statuses(&mut response, &session_statuses_by_id);
+        response.status =
+            reconcile_task_status_with_loop_phase(response.status, response.phase.as_deref());
 
         assert_eq!(response.status, ah_rest_api_contract::TaskStatus::Completed);
         assert_eq!(response.phase.as_deref(), Some("completed"));
@@ -3606,6 +3610,58 @@ mod tests {
             serde_json::Value::Null
         );
         assert_eq!(response.loop_state["endedAt"], "2026-07-04T02:16:54.788Z");
+    }
+
+    #[test]
+    fn completed_loop_phase_wins_after_active_session_reconciliation() {
+        let temp = tempfile::tempdir().expect("temp workspace");
+        let run_dir = temp
+            .path()
+            .join(".ah")
+            .join("loop-state")
+            .join("2026-07-04T02-16-54Z_issue-fixing");
+        std::fs::create_dir_all(&run_dir).expect("loop-state dump dir");
+        write_matching_task_config(&run_dir, "task-test", None);
+        std::fs::write(
+            run_dir.join("loop-state.json"),
+            serde_json::json!({
+                "loopId": "loop-test",
+                "strategy": "CUSTOM",
+                "iteration": 0,
+                "phase": "completed",
+                "activeSessionId": null,
+                "endedAt": "2026-07-04T02:16:54.788Z",
+                "sessionIds": ["startup-session"]
+            })
+            .to_string(),
+        )
+        .expect("loop-state file");
+
+        let task = ah_local_db::TaskRecord {
+            id: TaskId("task-test".to_string()),
+            prompt: "run issue-fixing campaign".to_string(),
+            workspace_path: Some(temp.path().to_string_lossy().to_string()),
+            status: "running".to_string(),
+            created_at: chrono::Utc::now().to_rfc3339(),
+            updated_at: chrono::Utc::now().to_rfc3339(),
+            created_by_user_id: None,
+        };
+
+        let mut response = task_response_from_parts(task, 0, Vec::new());
+        response.status =
+            reconcile_task_status_with_session_statuses(response.status, &[SessionStatus::Running]);
+        let session_statuses_by_id =
+            BTreeMap::from([("startup-session".to_string(), SessionStatus::Running)]);
+        reconcile_task_loop_state_with_session_statuses(&mut response, &session_statuses_by_id);
+        response.status =
+            reconcile_task_status_with_loop_phase(response.status, response.phase.as_deref());
+
+        assert_eq!(response.phase.as_deref(), Some("completed"));
+        assert_eq!(
+            response.status,
+            ah_rest_api_contract::TaskStatus::Completed,
+            "a completed loop-state phase must not be overwritten by a stale active session row"
+        );
     }
 
     #[test]

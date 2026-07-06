@@ -10,7 +10,7 @@
 use std::path::{Path, PathBuf};
 use std::process::Stdio as StdStdio;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use ide_e2e_harness::ScenarioHarness;
@@ -20,7 +20,9 @@ use tokio::process::Command;
 
 const JSON_BEGIN: &str = "AH_JSON_BEGIN\n";
 const JSON_END: &str = "\nAH_JSON_END";
-const PROMPT: &str = "Editor M2 manager kickoff: cross task preview";
+const FOCUSED_PROMPT: &str = "You are an Implementation Agent. Write the focused task README.";
+const SOURCE_PROMPT: &str =
+    "You are a Review Agent. Preview agentfs://branches/branch-preview-task/config.txt.";
 const FOCUSED_ASSERTION_ID: &str = "ide-task-preview-focused";
 const SOURCE_ASSERTION_ID: &str = "ide-task-preview-source";
 const PREVIEW_BRANCH_NAME: &str = "branch-preview-task";
@@ -47,6 +49,7 @@ async fn scenario_emacs_cross_task_preview() -> Result<()> {
     let focused = post_task(
         &harness,
         "m23-emacs-focused",
+        FOCUSED_PROMPT,
         FOCUSED_ASSERTION_ID,
         "Focused implementation",
     )
@@ -54,6 +57,7 @@ async fn scenario_emacs_cross_task_preview() -> Result<()> {
     let source = post_task(
         &harness,
         "m23-emacs-source",
+        SOURCE_PROMPT,
         SOURCE_ASSERTION_ID,
         "Preview source",
     )
@@ -83,6 +87,12 @@ async fn scenario_emacs_cross_task_preview() -> Result<()> {
     let requested_uri = format!("agentfs://{}/{PREVIEW_PATH}", branch.id);
     let daemon_bytes = read_branch_file(&harness, &branch.id, PREVIEW_PATH).await?;
     assert_eq!(sha256_hex(&daemon_bytes), EXPECTED_SHA256);
+    wait_for_task_history_text(
+        &harness,
+        &source.task_id,
+        &[PREVIEW_PATH, "without switching the focused task"],
+    )
+    .await?;
 
     for mode in ["preview", "switch", "new-frame"] {
         let open_form = format!(
@@ -404,6 +414,7 @@ struct CreatedBranch {
 async fn post_task(
     harness: &ScenarioHarness,
     evidence_name: &str,
+    prompt: &str,
     assertion_id: &str,
     title: &str,
 ) -> Result<PostedTask> {
@@ -414,7 +425,7 @@ async fn post_task(
     let evidence_dir = harness.evidence_dir().join(evidence_name);
     std::fs::create_dir_all(&evidence_dir)?;
     let body = json!({
-        "prompt": PROMPT,
+        "prompt": prompt,
         "repo": { "mode": "none" },
         "runtime": { "type": "local" },
         "output": { "format": "stream-json", "flavor": "ah", "nonInteractive": true },
@@ -439,7 +450,6 @@ async fn post_task(
             "apiKey": "test-key-manager_agent",
             "model": "test-model"
         },
-        "taskExecutor": { "engine": "agent-harbor" },
         "labels": {
             "agentHarborTaskId": assertion_id,
             "agentHarborTaskTitle": title,
@@ -527,6 +537,57 @@ async fn read_branch_file(
         );
     }
     Ok(bytes)
+}
+
+async fn wait_for_task_history_text(
+    harness: &ScenarioHarness,
+    task_id: &str,
+    required_snippets: &[&str],
+) -> Result<String> {
+    let deadline = Instant::now() + Duration::from_secs(120);
+    loop {
+        let text = read_task_history_text(harness, task_id).await?;
+        if required_snippets.iter().all(|snippet| text.contains(snippet)) {
+            return Ok(text);
+        }
+        if Instant::now() >= deadline {
+            bail!("timed out waiting for task history snippets {required_snippets:?}; last={text}");
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+}
+
+async fn read_task_history_text(harness: &ScenarioHarness, task_id: &str) -> Result<String> {
+    let sessions = get_json(harness, &format!("/api/v1/tasks/{task_id}/sessions")).await?;
+    let mut text = serde_json::to_string(&sessions)?;
+    let session_items = sessions["sessions"].as_array().cloned().unwrap_or_default();
+    for session in session_items {
+        if let Some(session_id) = session["id"].as_str() {
+            let history = get_json(
+                harness,
+                &format!("/api/v1/sessions/{session_id}/events/history?limit=300"),
+            )
+            .await?;
+            text.push('\n');
+            text.push_str(&serde_json::to_string(&history)?);
+        }
+    }
+    Ok(text)
+}
+
+async fn get_json(harness: &ScenarioHarness, path: &str) -> Result<Value> {
+    let client = http_client()?;
+    let response = client
+        .get(format!("{}{}", harness.daemon_base_url(), path))
+        .send()
+        .await
+        .with_context(|| format!("GET {path}"))?;
+    let status = response.status();
+    let text = response.text().await?;
+    if !status.is_success() {
+        bail!("GET {path} failed with {status}: {text}");
+    }
+    serde_json::from_str(&text).with_context(|| format!("parsing JSON: {text}"))
 }
 
 async fn post_json(harness: &ScenarioHarness, path: &str, body: &Value) -> Result<Value> {

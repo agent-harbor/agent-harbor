@@ -880,7 +880,8 @@ mod tests {
             "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
             body.len()
         )
-        .map_err(|err| format!("write response: {err}"))
+        .map_err(|err| format!("write response: {err}"))?;
+        stream.flush().map_err(|err| format!("flush response: {err}"))
     }
 
     fn accept_request(
