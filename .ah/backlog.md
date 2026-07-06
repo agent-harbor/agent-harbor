@@ -1643,10 +1643,27 @@ STATUS: Preserve unrelated user or generated working-tree changes.
    - New issues uncovered: none added to Section 5.
    - Remaining failures: expected unresolved is 0 failed JUnit entries before focused fixes, plus the 1 passing leak marker.
 
+1.120 completed - Task info clipboard leak marker:
+   - Commit SHA(s): `21029909a8b5a96a7599eff33f52088c22a9f0d0`.
+   - Closed: Section 5 item 1. `crates/ah-tui/src/view_model/agents_selector_model.rs` now lets tests inject a deterministic clipboard writer while production defaults to the existing system clipboard implementation; `crates/ah-tui/tests/task_info_tests.rs` asserts the copied working directory without starting host clipboard owner processes.
+   - Root cause: `pressing_c_in_task_info_sets_status_message` exercised the real Linux clipboard fallback; `xclip -selection clipboard` can daemonize under the user systemd instance to own the X11 clipboard selection after stdin closes, so the test assertions passed while nextest reported `1 leaky`.
+   - Before/after counts: expected unresolved drops from 0 failed JUnit entries plus 1 passing leak marker to 0 failed JUnit entries and 0 leak markers before a fresh `just test-rust`; Section 5 open items drop from 1 to 0. No fresh full baseline was run.
+   - Tests run:
+     - `env -u LD_PRELOAD -u DYLD_INSERT_LIBRARIES -u AH_CMDTRACE_SOCKET -u AH_CMDTRACE_LOG just test-rust-package ah-tui pressing_c_in_task_info_sets_status_message` reproduced the archived leak marker before the fix: 1 run, 1 passed, 1 leaky, 1877 skipped.
+     - Same command after `21029909a8b5a96a7599eff33f52088c22a9f0d0` passed without a leaky marker: 1 run, 1 passed, 1877 skipped.
+     - `env -u LD_PRELOAD -u DYLD_INSERT_LIBRARIES -u AH_CMDTRACE_SOCKET -u AH_CMDTRACE_LOG just test-rust-package ah-tui task_info_tests` was an invalid breadth filter and exited with `no tests to run`; `task_info_tests` is the module name, not a test-name substring.
+     - `env -u LD_PRELOAD -u DYLD_INSERT_LIBRARIES -u AH_CMDTRACE_SOCKET -u AH_CMDTRACE_LOG just test-rust-package ah-tui task_info_modal` passed: 10 run, 10 passed, 1868 skipped.
+     - `cargo fmt --package ah-tui --check` passed.
+     - `git diff --check -- crates/ah-tui/src/view_model/agents_selector_model.rs crates/ah-tui/tests/task_info_tests.rs` passed.
+   - New issues uncovered: none added to Section 5.
+   - Remaining failures: expected unresolved is 0 failed JUnit entries and 0 leak markers before a fresh `just test-rust`.
+
 # Active Passes
 
-- No active focused pass is claimed at launch. The next inner-agent pass should
-  pick the highest-leverage current open item and update this section.
+- No active focused pass is claimed at launch. No open focused items remain for
+  the accepted post-`0c217c502` baseline; the next campaign boundary should run
+  a fresh `just test-rust` baseline or follow the outer-supervisor upstream
+  reconciliation note.
 
 # Test Status
 
@@ -1668,8 +1685,8 @@ STATUS: Preserve unrelated user or generated working-tree changes.
   `collect-skipped-tests` reported 143 skipped tests.
 - Current failed tests: 23 failed JUnit entries from
   `.ah/failed-tests-2026-07-05-2207-post-0c217c502.txt`.
-- Expected unresolved tests after completed passes: 0 failed JUnit entries
-  before focused fixes, plus 1 passing leak marker to audit later.
+- Expected unresolved tests after completed passes: 0 failed JUnit entries and
+  0 leak markers before a fresh `just test-rust`.
 - Last accepted failure summary:
   `.ah/test-results-2026-07-05-2207-post-0c217c502.txt`.
 - Last accepted failed test list:
@@ -1721,11 +1738,10 @@ STATUS: Preserve unrelated user or generated working-tree changes.
 
 # Open Items
 
-1. medium - Leak marker in otherwise passing test:
-   - Affected tests observed in the fresh run:
-     - `ah-tui::task_info_tests::pressing_c_in_task_info_sets_status_message`
-   - Evidence: the 2026-07-05T22:07 `just test-rust` console summary reported 1 leaky test while its assertions counted as passed.
-   - Next pass: after failed entries are handled, rerun the affected filters and fix leaked process/thread/resource cleanup if the leak markers reproduce.
+- No open items remain from the accepted post-`0c217c502` baseline. The next
+  campaign boundary should run a fresh `just test-rust` baseline or follow the
+  outer-supervisor upstream reconciliation note in
+  `.ah/issue-fixing-campaign-context.md`.
 
 # Campaign Conventions
 
