@@ -356,9 +356,7 @@ pub fn question_available_in_mode(
     }
     // No mode model at all → fall back to the flat capability facet so behavior
     // is never LESS permissive than before CM1.
-    capability_for(agent, version)
-        .map(|c| !c.plan_mode_only)
-        .unwrap_or(false)
+    capability_for(agent, version).map(|c| !c.plan_mode_only).unwrap_or(false)
 }
 
 /// The result of resolving a session feature/command (CM2) against the

@@ -8,13 +8,13 @@
 //! @tag agent-question
 //! @spec specs/Public/Agent-Capability-Model.md
 
+use ah_scenario_format::agent_question::QuestionAgent;
 use ah_scenario_format::agent_question::capabilities::{
     AgentMode, QuestionTransport, capability_for, classify_question,
 };
 use ah_scenario_format::agent_question::modes::{
     DEFAULT_MODE, PLAN_MODE, mode_offers_tool, question_available_in_mode,
 };
-use ah_scenario_format::agent_question::QuestionAgent;
 use ah_scenario_format::{ExpectedAnswer, QuestionKind, QuestionOption, QuestionSpec};
 
 fn q(kind: QuestionKind) -> QuestionSpec {
@@ -103,7 +103,11 @@ fn test_capability_model_keys_on_agent_version_mode() {
         "ask_user"
     ));
     for mode in [AgentMode::Default, AgentMode::Plan] {
-        assert!(question_available_in_mode(QuestionAgent::Gemini, None, mode));
+        assert!(question_available_in_mode(
+            QuestionAgent::Gemini,
+            None,
+            mode
+        ));
     }
 }
 
@@ -134,9 +138,14 @@ fn test_question_classify_preserved_over_mode_axis() {
         for &version in versions {
             for &kind in &kinds {
                 for &mode in &modes {
-                    let got =
-                        classify_question(&q(kind), agent, version, mode, QuestionTransport::Native)
-                            .is_supported();
+                    let got = classify_question(
+                        &q(kind),
+                        agent,
+                        version,
+                        mode,
+                        QuestionTransport::Native,
+                    )
+                    .is_supported();
                     let want = reference_supported(agent, version, kind, mode);
                     assert_eq!(
                         got,

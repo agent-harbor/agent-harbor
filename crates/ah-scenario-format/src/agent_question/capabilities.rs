@@ -1213,7 +1213,10 @@ mod tests {
                 QuestionTransport::Native,
             );
             assert!(
-                matches!(v.invalid_reason(), Some(InvalidReason::ApprovalGateOnly { .. })),
+                matches!(
+                    v.invalid_reason(),
+                    Some(InvalidReason::ApprovalGateOnly { .. })
+                ),
                 "{} structured question should be ApprovalGateOnly, got {v:?}",
                 agent.label()
             );

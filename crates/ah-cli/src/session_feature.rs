@@ -152,10 +152,9 @@ pub fn resolve_session_feature(
                 ),
             },
             // A transport-driveable native mode-switch.
-            Some(mechanism) => SessionFeatureOutcome::Drive(FeatureAction::EnterMode {
-                mode_id,
-                mechanism,
-            }),
+            Some(mechanism) => {
+                SessionFeatureOutcome::Drive(FeatureAction::EnterMode { mode_id, mechanism })
+            }
             // No entry needed. An AH loop-driver feature drives via the session
             // prompt seam; the plain default mode is a no-op "already there".
             None => {

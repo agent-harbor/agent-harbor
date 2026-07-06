@@ -419,7 +419,10 @@ impl RecorderHandle {
     ///
     /// [`inject_input`]: RecorderHandle::inject_input
     pub async fn deliver_question_answer(&mut self, answer: &str) -> Result<()> {
-        debug!("Delivering human question answer via session socket: {:?}", answer);
+        debug!(
+            "Delivering human question answer via session socket: {:?}",
+            answer
+        );
         let mut socket = ah_ipc::connect(&self.session_socket)
             .await
             .context("Failed to connect to session socket")?;

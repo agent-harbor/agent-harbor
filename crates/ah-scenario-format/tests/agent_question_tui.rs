@@ -272,8 +272,9 @@ fn no_native_tui_surface_agents_have_no_recognizer() {
         QuestionAgent::Cursor,
         QuestionAgent::Amp,
     ] {
-        let got = recognize(agent, cparser.screen())
-            .unwrap_or_else(|| panic!("{} should recognize its y/n approval prompt", agent.label()));
+        let got = recognize(agent, cparser.screen()).unwrap_or_else(|| {
+            panic!("{} should recognize its y/n approval prompt", agent.label())
+        });
         assert_eq!(got.kind, RecognizedKind::Confirmation, "{}", agent.label());
     }
 }
@@ -561,7 +562,10 @@ fn test_native_tui_recognizer_per_supported_agent() {
         let on_choice = recognize(*agent, choice.screen());
         match verdict {
             StructuredChoice => assert!(
-                matches!(on_choice.as_ref().map(|r| &r.kind), Some(RecognizedKind::Choice { .. })),
+                matches!(
+                    on_choice.as_ref().map(|r| &r.kind),
+                    Some(RecognizedKind::Choice { .. })
+                ),
                 "{} is StructuredChoice but did not detect a choice: {on_choice:?}",
                 agent.label()
             ),

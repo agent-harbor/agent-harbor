@@ -272,7 +272,10 @@ mod tests {
         let decision = landing_gate(&proposal, &report, true, true);
         match decision {
             GateDecision::Block { reason } => {
-                assert!(reason.contains("fixture"), "block cites fixture drift: {reason}")
+                assert!(
+                    reason.contains("fixture"),
+                    "block cites fixture drift: {reason}"
+                )
             }
             GateDecision::Land => panic!("must NOT land while the fixture-validation test fails"),
         }

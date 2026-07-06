@@ -342,9 +342,8 @@ fn test_capability_model_consistent_with_captured_fixtures() {
                     "precondition: registry tool must be in the fixture ({}, {version})",
                     agent.label()
                 );
-                let listed_and_available = modes::modes_for(agent, Some(&version)).any(|d| {
-                    d.facets.tools.contains(&tool) && d.facets.question_available
-                });
+                let listed_and_available = modes::modes_for(agent, Some(&version))
+                    .any(|d| d.facets.tools.contains(&tool) && d.facets.question_available);
                 assert!(
                     listed_and_available,
                     "MODE-MODEL DRIFT ({}, {version}): fixture declares `{tool}` but no mode \

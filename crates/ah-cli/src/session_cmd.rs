@@ -812,7 +812,15 @@ pub async fn handle_session_command(
             .await
         }
         SessionCommands::Mode(args) => {
-            run_session_feature(config, json, &args.rest, &args.session_id, &args.mode_id, "").await
+            run_session_feature(
+                config,
+                json,
+                &args.rest,
+                &args.session_id,
+                &args.mode_id,
+                "",
+            )
+            .await
         }
     }
 }
@@ -860,7 +868,11 @@ async fn run_session_feature(
                             "driving `{feature}` on {} ({}) via the AH loop driver: {}",
                             software,
                             version,
-                            if response.accepted { "accepted" } else { "rejected" }
+                            if response.accepted {
+                                "accepted"
+                            } else {
+                                "rejected"
+                            }
                         ))
                     }
                 }

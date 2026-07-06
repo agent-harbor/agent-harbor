@@ -291,7 +291,9 @@ async fn confirmation_approval_prompt() {
     let (pty, mut reader, sink) = make_pipe(QuestionAgent::Cursor).await;
 
     pty.feed_output(APPROVAL_CONFIRM_Q).await;
-    pty.park_question("approval-cf-1").await.expect("confirmation prompt recognized");
+    pty.park_question("approval-cf-1")
+        .await
+        .expect("confirmation prompt recognized");
     let q = sink
         .events()
         .into_iter()

@@ -1906,13 +1906,9 @@ impl NativeTuiHarness {
         )
         .to_length_prefixed_bytes();
 
-        let mut socket = ah_ipc::connect(&socket_path)
-            .await
-            .context("connect recorder session socket")?;
-        socket
-            .write_all(&frame)
-            .await
-            .context("write DeliverQuestionAnswer frame")?;
+        let mut socket =
+            ah_ipc::connect(&socket_path).await.context("connect recorder session socket")?;
+        socket.write_all(&frame).await.context("write DeliverQuestionAnswer frame")?;
         socket.flush().await.context("flush DeliverQuestionAnswer frame")?;
         // Drain the backlog for a grace period so the recorder's writer completes
         // and its read loop consumes our frame (see inject_bytes_via_recorder).

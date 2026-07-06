@@ -954,7 +954,9 @@ async fn drive_native_tui_question_roundtrip(
 }
 
 /// The committed native-TUI Manager-decision golden for an agent.
-fn native_tui_manager_golden_path(agent: ah_scenario_format::agent_question::QuestionAgent) -> PathBuf {
+fn native_tui_manager_golden_path(
+    agent: ah_scenario_format::agent_question::QuestionAgent,
+) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("fixtures")
         .join("native_tui_manager_golden")
@@ -1040,10 +1042,7 @@ fn native_tui_recommended_answer(
     scenario_path: &std::path::Path,
 ) -> String {
     let decision = native_tui_manager_decision(agent, scenario_path);
-    decision["decisions"][0]["chosen"]
-        .as_str()
-        .unwrap_or_default()
-        .to_string()
+    decision["decisions"][0]["chosen"].as_str().unwrap_or_default().to_string()
 }
 
 /// Assert the native-TUI Manager-decision golden for a scenario, self-bootstrapping
@@ -1103,7 +1102,12 @@ async fn run_native_tui_question_matrix(human: bool, mode_label: &str) -> usize 
             continue;
         };
         verdicts += 1;
-        info!(?agent, ?verdict, mode = mode_label, "M14 native-TUI question verdict");
+        info!(
+            ?agent,
+            ?verdict,
+            mode = mode_label,
+            "M14 native-TUI question verdict"
+        );
 
         match verdict {
             NativeTuiQuestionVerdict::NoNativeTuiSurface
@@ -1139,7 +1143,11 @@ async fn run_native_tui_question_matrix(human: bool, mode_label: &str) -> usize 
                         &format!(
                             "{agent:?} has a structured native-TUI question surface but its binary \
                              is unavailable on this host — tracked skip{}.",
-                            if human { "" } else { " (Manager-decision golden still asserted above)" }
+                            if human {
+                                ""
+                            } else {
+                                " (Manager-decision golden still asserted above)"
+                            }
                         ),
                     );
                     continue;
@@ -1169,7 +1177,10 @@ async fn run_native_tui_question_matrix(human: bool, mode_label: &str) -> usize 
                 // Human path: deliver the recommended option label (the answer the
                 // scenario's post-answer step keys on); Manager path: auto-answer.
                 let human_answer = if human {
-                    Some(native_tui_recommended_answer(question_agent, &scenario_path))
+                    Some(native_tui_recommended_answer(
+                        question_agent,
+                        &scenario_path,
+                    ))
                 } else {
                     None
                 };
@@ -1187,7 +1198,8 @@ async fn run_native_tui_question_matrix(human: bool, mode_label: &str) -> usize 
                 // the whole matrix test.
                 let (done_tx, done_rx) = std::sync::mpsc::channel();
                 std::thread::spawn(move || {
-                    let rt = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
+                    let rt = match tokio::runtime::Builder::new_multi_thread().enable_all().build()
+                    {
                         Ok(rt) => rt,
                         Err(e) => {
                             let _ = done_tx.send(Err(anyhow::anyhow!("build drive runtime: {e}")));
