@@ -3099,10 +3099,15 @@ fn enrollment_daemon_packaging_grants_daemon_supplementary_groups() {
         "NixOS enrollment daemon must permit ah-enroll to run the internal drop-privs helper via sudo"
     );
     assert!(
-        nix_module.contains(
-            "PATH = \"/usr/local/bin:/home/agent/.nix-profile/bin:/home/agent/.local/bin:/nix/var/nix/profiles/default/bin:/run/wrappers/bin:/run/current-system/sw/bin:/bin:/usr/bin\""
-        ),
-        "NixOS enrollment daemon must pin a runtime PATH that lets /usr/bin/env resolve bash before the cached devshell wrapper runs"
+        nix_module.contains("path = lib.mkBefore [")
+            && nix_module.contains("\"/usr/local\"")
+            && nix_module.contains("\"/home/agent/.nix-profile\"")
+            && nix_module.contains("\"/home/agent/.local\"")
+            && nix_module.contains("\"/nix/var/nix/profiles/default\"")
+            && nix_module.contains("\"/run/wrappers\"")
+            && nix_module.contains("\"/run/current-system/sw\""),
+        "NixOS enrollment daemon must prepend runtime PATH roots through the service path \
+         option so /usr/bin/env can resolve bash before the cached devshell wrapper runs"
     );
     assert!(
         nix_module.contains("ProtectHome = \"tmpfs\"")
@@ -3507,6 +3512,56 @@ fn enrollment_daemon_packaging_grants_daemon_supplementary_groups() {
              /var/lib/ah/bootstrap.json before the registry is seeded"
         );
     }
+}
+
+#[test]
+fn nixos_qemu_base_evaluates_enrollment_daemon_runtime_path() {
+    let repo = repo_root();
+    let output = Command::new("nix")
+        .arg("eval")
+        .arg("--raw")
+        .arg(".#nixosConfigurations.ah-linux-nixos-base-qemu-x86_64-linux.config.systemd.services.ah-enrollment-daemon.environment.PATH")
+        .current_dir(&repo)
+        .output()
+        .expect("run nix eval for ah-linux-nixos-base-qemu-x86_64-linux service PATH");
+
+    if !output.status.success() {
+        let log = write_test_log(
+            "nixos_qemu_base_evaluates_enrollment_daemon_runtime_path",
+            &output,
+        );
+        panic!(
+            "QEMU NixOS base enrollment-daemon PATH failed to evaluate; full output written to {}",
+            log.display()
+        );
+    }
+
+    let path =
+        String::from_utf8(output.stdout).expect("nix eval enrollment-daemon PATH output is utf-8");
+    let entries: Vec<&str> = path.split(':').collect();
+    let expected_prefix = [
+        "/usr/local/bin",
+        "/home/agent/.nix-profile/bin",
+        "/home/agent/.local/bin",
+        "/nix/var/nix/profiles/default/bin",
+        "/run/wrappers/bin",
+        "/run/current-system/sw/bin",
+    ];
+    for (index, expected) in expected_prefix.iter().enumerate() {
+        assert!(
+            entries.get(index) == Some(expected),
+            "enrollment-daemon PATH must prepend {expected} at position {index}; evaluated PATH={path:?}"
+        );
+    }
+    let root_bin = entries.get(expected_prefix.len()).copied();
+    assert!(
+        matches!(root_bin, Some("/bin" | "//bin")),
+        "enrollment-daemon PATH must retain the root bin fallback; evaluated PATH={path:?}"
+    );
+    assert!(
+        entries.get(expected_prefix.len() + 1) == Some(&"/usr/bin"),
+        "enrollment-daemon PATH must retain /usr/bin after the root bin fallback; evaluated PATH={path:?}"
+    );
 }
 
 #[test]

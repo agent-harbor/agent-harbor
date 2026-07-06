@@ -198,6 +198,20 @@ in
       after = [ "network.target" ];
       wants = [ "network-online.target" ];
 
+      # Prepend runtime user/profile locations to the NixOS-generated service
+      # PATH. Defining `environment.PATH` directly conflicts with the systemd
+      # module's derived PATH when the default service path is enabled.
+      path = lib.mkBefore [
+        "/usr/local"
+        "/home/agent/.nix-profile"
+        "/home/agent/.local"
+        "/nix/var/nix/profiles/default"
+        "/run/wrappers"
+        "/run/current-system/sw"
+        "/"
+        "/usr"
+      ];
+
       serviceConfig = {
         Type = "simple";
         ExecStart = ''
@@ -305,7 +319,6 @@ in
 
       environment = {
         RUST_LOG = lib.mkDefault "info,ah_cli=debug";
-        PATH = "/usr/local/bin:/home/agent/.nix-profile/bin:/home/agent/.local/bin:/nix/var/nix/profiles/default/bin:/run/wrappers/bin:/run/current-system/sw/bin:/bin:/usr/bin";
         # Pin the runtime directory so the daemon's path resolver picks
         # the systemd-managed `/run/agent-harbor` instead of the
         # per-user `$XDG_RUNTIME_DIR` fallback. The daemon honors

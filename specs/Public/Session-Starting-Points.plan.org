@@ -4809,6 +4809,9 @@
          configured path. Live QEMU/KVM task launch, real target REST
          access-point discovery/tunneling, and provider cleanup after a real
          VM task completes remain unproven.
+       - Partial: the AH-bearing NixOS QEMU base image now evaluates through the
+         enrollment-daemon/AgentFS service composition; live QCOW2 build and
+         launch validation remain outstanding.
      - [-] E2E test: cloud mock adapter Layer-4 image build, task launch, and cleanup
        - Partial: the package test covers cloud-image GC/reconcile behavior
          against mock cloud APIs. Live cloud task launch from a Layer-4 image
