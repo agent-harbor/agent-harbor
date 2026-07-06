@@ -362,7 +362,7 @@ makeTest {
     ports_seen = []
 
     for i in range(10):
-        response = basicLB.succeed(f"curl -s http://localhost/")
+        response = basicLB.succeed("curl -s http://localhost/")
         data = json.loads(response)
         port = data.get("port")
         ports_seen.append(port)
@@ -411,15 +411,14 @@ makeTest {
 
     successful_requests = 0
     for i in range(10):
-        result = withUnhealthyBackend.succeed("curl -s -o /dev/null -w '%{http_code}' http://localhost/")
-        status_code = result.strip()
+        result = withUnhealthyBackend.succeed("curl -s -w '\\n%{http_code}' http://localhost/")
+        body, status_code = result.rsplit("\n", 1)
+        status_code = status_code.strip()
         print(f"Request {i+1}: HTTP {status_code}")
 
         if status_code == "200":
             successful_requests += 1
-            # Verify it's from healthy backend
-            response = withUnhealthyBackend.succeed("curl -s http://localhost/")
-            data = json.loads(response)
+            data = json.loads(body)
             assert data["port"] == 8080, "Healthy requests should come from port 8080"
 
         time.sleep(0.5)  # Brief delay between requests
@@ -488,7 +487,7 @@ makeTest {
     tls11_result = withTLS.fail(
         "curl -k -s --tlsv1.1 --tls-max 1.1 https://localhost/ 2>&1"
     ) or "connection failed"
-    print(f"TLS 1.1 rejection test: Connection properly rejected")
+    print("TLS 1.1 rejection test: Connection properly rejected")
 
     # Test security headers
     print("\nTesting security headers...")
@@ -496,15 +495,16 @@ makeTest {
         "curl -k -s -I https://localhost/"
     )
     print(f"Response headers:\n{headers}")
+    headers_lower = headers.lower()
 
     # Check for security headers
-    assert "X-Frame-Options: DENY" in headers, "Should have X-Frame-Options header"
-    assert "X-Content-Type-Options: nosniff" in headers or "X-Content-Type-Options" in headers.lower(), "Should have X-Content-Type-Options header"
-    assert "Strict-Transport-Security" in headers, "Should have HSTS header"
+    assert "x-frame-options: deny" in headers_lower, "Should have X-Frame-Options header"
+    assert "x-content-type-options: nosniff" in headers_lower, "Should have X-Content-Type-Options header"
+    assert "strict-transport-security" in headers_lower, "Should have HSTS header"
 
     # Parse HSTS header
-    for line in headers.split('\n'):
-        if 'Strict-Transport-Security' in line:
+    for line in headers_lower.split('\n'):
+        if 'strict-transport-security' in line:
             print(f"HSTS header: {line}")
             assert "max-age=" in line, "HSTS should have max-age"
             assert "31536000" in line or int(line.split('max-age=')[1].split(';')[0]) > 0, "HSTS max-age should be set"
@@ -562,7 +562,7 @@ makeTest {
     assert "up" in metrics.lower() or "nginx_up" in metrics, "Should have up/health metric"
 
     # Verify nginx stub_status endpoint works (used by exporter)
-    nginx_status = basicLB.succeed("curl -s http://localhost/nginx_status")
+    nginx_status = basicLB.succeed("curl -s http://127.0.0.1/nginx_status")
     print(f"\nNginx status:\n{nginx_status}")
     assert "Active connections" in nginx_status or "server" in nginx_status.lower(), "Should show nginx status"
 
@@ -575,6 +575,8 @@ makeTest {
 
     # basicLB has sticky sessions enabled
     print("\nTesting sticky session behavior...")
+    print("Waiting for rate-limit bucket to drain before sticky-session requests...")
+    time.sleep(3)
 
     # Make multiple requests from same client
     # With ip_hash, they should all go to the same backend
@@ -600,12 +602,17 @@ makeTest {
     print("Test 7: Configuration Verification")
     print("=" * 60)
 
+    nginx_config_path = basicLB.succeed(
+        "systemctl cat nginx.service | awk '{ for (i = 1; i <= NF; i++) if ($i == \"-c\") { print $(i + 1); exit } }'"
+    ).strip()
+    assert nginx_config_path, "Should find active nginx configuration path in nginx.service"
+
     # Verify nginx configuration is valid
-    basicLB.succeed("nginx -t")
+    basicLB.succeed(f"nginx -t -c {nginx_config_path}")
     print("✓ Nginx configuration is valid")
 
     # Check nginx upstream configuration
-    nginx_config = basicLB.succeed("cat /etc/nginx/nginx.conf")
+    nginx_config = basicLB.succeed(f"cat {nginx_config_path}")
 
     # Verify upstream block exists
     assert "upstream agent_harbor_backend" in nginx_config, "Should have upstream configuration"
@@ -621,6 +628,14 @@ makeTest {
 
     # Verify keepalive configuration
     assert "keepalive" in nginx_config, "Should have keepalive configuration"
+
+    # Regression: nginx rejects duplicate proxy_http_version directives in a
+    # single location. The load balancer owns its explicit proxy snippet and
+    # must not also inherit NixOS recommended proxy directives.
+    assert nginx_config.count("proxy_http_version 1.1;") == 1, "Should emit proxy_http_version exactly once"
+    assert nginx_config.count("proxy_set_header Connection") == 1, "Should emit Connection proxy header exactly once"
+    assert "default_type text/plain;" in nginx_config, "Health check should use default_type for text/plain"
+    assert "add_header Content-Type text/plain;" not in nginx_config, "Health check must not drop parent security headers"
 
     print("✓ Configuration verification passed")
 
