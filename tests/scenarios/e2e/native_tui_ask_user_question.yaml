@@ -1,0 +1,79 @@
+name: Native TUI AskUserQuestion Question E2E
+description: Real Claude Code (native TUI) renders a genuine single_choice AskUserQuestion question; the M12 pipe detects, parks, answers via injected keystrokes, and the same real agent continues. AskUserQuestion is available in Claude's default mode (no Plan-mode entry needed), unlike Codex request_user_input.
+tags: [e2e, live, agent-question, aqa, m14, native-tui]
+
+acp:
+  capabilities:
+    loadSession: true
+
+repo:
+  files:
+    - path: notes.md
+      contents: "project notes\n"
+
+timeline:
+  # User asks the agent to make a decision that requires a genuine question.
+  - userInputs:
+      - relativeTime: 0
+        input: 'Add authentication to the API — pick the approach you think is best and ask me if unsure'
+        expectedResponse:
+          sessionId: 'aqa-m14-native-askuser-001'
+          stopReason: end_turn
+
+  - sessionStart:
+      sessionId: 'aqa-m14-native-askuser-001'
+
+  # Genuine agent-initiated question: Claude AskUserQuestion, single_choice, 2
+  # options each with a description; the client auto-adds a free-form "Other".
+  # No enterPlanMode: AskUserQuestion is available in Claude's default mode.
+  - agentQuestion:
+      answeredBy: human
+      timeoutMs: 30000
+      questions:
+        - id: auth_method
+          prompt: 'Which authentication method should I implement?'
+          header: 'Auth'
+          kind: single_choice
+          options:
+            - id: jwt
+              label: 'JWT'
+              description: 'Stateless bearer tokens'
+              recommended: true
+            - id: session
+              label: 'Sessions'
+              description: 'Server-side session store'
+          expectedAnswer:
+            optionIds: [jwt]
+
+  # After the question is answered, the agent proceeds using the selected option.
+  - llmResponse:
+      - assistant:
+          - relativeTime: 100
+            content: 'Thanks — implementing JWT authentication.'
+
+  # Evidence the agent received the answer and continued.
+  - agentToolUse:
+      toolName: runCmd
+      toolCallId: aqa-m14-followup-1
+      args:
+        command: 'echo "Implementing JWT authentication" >> notes.md && cat notes.md'
+        description: 'Record the chosen approach'
+      toolExecution:
+        startTimeMs: 0
+        events:
+          - type: stdout
+            timeMs: 100
+            content: "project notes\nImplementing JWT authentication\n"
+          - type: completion
+            timeMs: 200
+            exitCode: 0
+      result: "project notes\nImplementing JWT authentication\n"
+      status: ok
+
+  - llmResponse:
+      - assistant:
+          - relativeTime: 200
+            content: 'Done. I implemented JWT authentication as chosen.'
+
+expect:
+  stopReason: end_turn

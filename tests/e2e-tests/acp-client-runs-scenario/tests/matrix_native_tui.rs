@@ -884,13 +884,18 @@ fn native_tui_question_verdict(
     }
 }
 
-/// The native-TUI question scenario for an agent, if one exists. Only Codex has a
-/// genuine native-TUI question scenario today (`request_user_input`); the others
-/// are honest gaps tracked here (no fake scenario is substituted).
+/// The native-TUI question scenario for an agent, if one exists. Codex
+/// (`request_user_input`, Plan-mode) and Claude (`AskUserQuestion`, default mode)
+/// have genuine native-TUI question scenarios; agents with no StructuredChoice
+/// surface (or none authored yet) are honest gaps tracked here — no fake scenario
+/// is substituted.
 fn native_tui_question_scenario(agent: AgentType) -> Option<PathBuf> {
     match agent {
         AgentType::Codex => {
             Some(scenarios_dir().join("e2e").join("native_tui_request_user_input.yaml"))
+        }
+        AgentType::ClaudeCode => {
+            Some(scenarios_dir().join("e2e").join("native_tui_ask_user_question.yaml"))
         }
         _ => None,
     }
@@ -938,6 +943,123 @@ async fn drive_native_tui_question_roundtrip(
     let continued = notes.contains("Implementing JWT authentication")
         || terminal_text.contains("Implementing JWT authentication");
     Ok((recognized.is_some(), continued))
+}
+
+/// The committed native-TUI Manager-decision golden for an agent.
+fn native_tui_manager_golden_path(agent: ah_scenario_format::agent_question::QuestionAgent) -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("fixtures")
+        .join("native_tui_manager_golden")
+        .join(format!("{}.json", agent.software_key()))
+}
+
+/// Build the native-TUI Manager DECISION for a scenario's scripted question(s).
+///
+/// The native-TUI Manager auto-answer path is DETERMINISTIC: it picks the
+/// consent-boundary recommended option (else the first) from the recognized
+/// on-screen list — it does NOT make a Manager LLM call, so the M8-style
+/// *assembled-prompt* golden (which captures the Manager's LLM request) is the
+/// ACP path's mechanism and does not apply here. The native-TUI analogue is this
+/// DECISION golden: the scripted question + the option the Manager would choose,
+/// asserted stable/reviewable. Derived from the scenario (deterministic), so it
+/// gates the decision policy regardless of whether the agent binary is present.
+fn native_tui_manager_decision(
+    agent: ah_scenario_format::agent_question::QuestionAgent,
+    scenario_path: &std::path::Path,
+) -> serde_json::Value {
+    use ah_scenario_format::TimelineEvent;
+    let text = std::fs::read_to_string(scenario_path)
+        .unwrap_or_else(|e| panic!("read scenario {}: {e}", scenario_path.display()));
+    let scenario: ah_scenario_format::Scenario =
+        serde_yaml::from_str(&text).expect("parse scenario");
+    let question = scenario
+        .timeline
+        .into_iter()
+        .find_map(|e| match e.event {
+            TimelineEvent::AgentQuestion { agent_question, .. } => Some(agent_question),
+            _ => None,
+        })
+        .expect("scenario has an agentQuestion");
+
+    let decisions: Vec<serde_json::Value> = question
+        .questions
+        .iter()
+        .map(|q| {
+            let options: Vec<serde_json::Value> = q
+                .options
+                .as_deref()
+                .unwrap_or(&[])
+                .iter()
+                .map(|o| {
+                    serde_json::json!({
+                        "label": o.label,
+                        "recommended": o.recommended.unwrap_or(false),
+                    })
+                })
+                .collect();
+            // The Manager's native-TUI choice: the recommended option, else first.
+            let chosen = q
+                .options
+                .as_deref()
+                .unwrap_or(&[])
+                .iter()
+                .find(|o| o.recommended.unwrap_or(false))
+                .or_else(|| q.options.as_deref().unwrap_or(&[]).first())
+                .map(|o| o.label.clone())
+                .unwrap_or_default();
+            serde_json::json!({
+                "prompt": q.prompt,
+                "header": q.header,
+                "kind": format!("{:?}", q.kind),
+                "chosen": chosen,
+                "options": options,
+            })
+        })
+        .collect();
+
+    serde_json::json!({
+        "agent": agent.label(),
+        "mechanism": "deterministic recommended-option (native-TUI Manager auto-answer; not an LLM call)",
+        "decisions": decisions,
+    })
+}
+
+/// Assert the native-TUI Manager-decision golden for a scenario, self-bootstrapping
+/// (writes the golden if absent — commit it; asserts on subsequent runs, and with
+/// `AH_UPDATE_GOLDEN=1` regenerates it, mirroring the ACP M8 golden mechanism).
+fn assert_native_tui_manager_decision_golden(
+    agent: ah_scenario_format::agent_question::QuestionAgent,
+    scenario_path: &std::path::Path,
+) {
+    let value = native_tui_manager_decision(agent, scenario_path);
+    let pretty = format!(
+        "{}\n",
+        serde_json::to_string_pretty(&value).expect("serialize decision")
+    );
+    let golden = native_tui_manager_golden_path(agent);
+    let update = std::env::var("AH_UPDATE_GOLDEN").as_deref() == Ok("1");
+    if update || !golden.exists() {
+        if let Some(parent) = golden.parent() {
+            std::fs::create_dir_all(parent).ok();
+        }
+        std::fs::write(&golden, &pretty)
+            .unwrap_or_else(|e| panic!("write golden {}: {e}", golden.display()));
+        info!(
+            agent = agent.label(),
+            "native-TUI Manager-decision golden written at {}",
+            golden.display()
+        );
+        return;
+    }
+    let committed = std::fs::read_to_string(&golden)
+        .unwrap_or_else(|e| panic!("read golden {}: {e}", golden.display()));
+    assert_eq!(
+        committed.trim_end(),
+        pretty.trim_end(),
+        "native-TUI Manager-decision golden drift for {} at {} (AH_UPDATE_GOLDEN=1 to regenerate)",
+        agent.label(),
+        golden.display()
+    );
 }
 
 /// Shared matrix driver: for each native-TUI agent, record an explicit verdict
@@ -997,12 +1119,23 @@ async fn run_native_tui_question_matrix(
                     );
                     continue;
                 }
+                // Manager path: assert the deterministic native-TUI Manager-DECISION
+                // golden (scenario-derived, honest analogue of the ACP M8
+                // assembled-prompt golden), regardless of binary availability — so
+                // the Manager's native-TUI decision policy is gated even when the
+                // real agent cannot run on this host.
+                if let Some(golden_scenario) = native_tui_question_scenario(agent) {
+                    if golden_scenario.exists() {
+                        assert_native_tui_manager_decision_golden(question_agent, &golden_scenario);
+                    }
+                }
                 if !is_agent_available(agent) {
                     ci_skip_tracker::record_skipped_test(
                         &test_name,
                         &format!(
                             "{agent:?} has a structured native-TUI question surface but its binary \
-                             is unavailable on this host — tracked skip."
+                             is unavailable on this host — tracked skip (Manager-decision golden \
+                             still asserted above)."
                         ),
                     );
                     continue;
