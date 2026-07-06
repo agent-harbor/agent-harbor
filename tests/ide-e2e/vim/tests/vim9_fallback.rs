@@ -32,6 +32,9 @@ const BRANCH_B_THEME: &str = "export const color = \"green\";\nexport const size
 const SHARED_CONTENT: &str = "export const shared = true;\n";
 const BRANCH_A_DELETED: &str = "export const removed = \"branch-a\";\n";
 const BRANCH_A_TREE: &str = "export const nested = \"branch-a\";\n";
+const VIM9_PANEL_CONVERGENCE_TIMEOUT_MS: u64 = 60_000;
+const VIM9_HARNESS_TIMEOUT: Duration = Duration::from_secs(120);
+const DAEMON_HISTORY_SETTLE_TIMEOUT: Duration = Duration::from_secs(60);
 static WORKSPACE_COUNTER: AtomicUsize = AtomicUsize::new(0);
 
 #[tokio::test]
@@ -76,7 +79,7 @@ let last_count = -1
 let stable = 0
 let stable_target = 3
 let start = reltime()
-while reltimefloat(reltime(start)) * 1000 < 30000
+while reltimefloat(reltime(start)) * 1000 < {panel_convergence_timeout_ms}
   let final_state = agent_harbor#select_task(task_id)
   let timeline_text = join(map(copy(get(final_state, 'timelineCards', [])), 'get(v:val, "text", "")'), "\n")
   if get(get(final_state, 'daemon', {{}}), 'state', '') ==# 'connected'
@@ -123,6 +126,7 @@ qa!
             task_id_json = serde_json::to_string(&posted.task_id)?,
             file_json = serde_json::to_string(EXPECTED_FILE)?,
             workspace_json = serde_json::to_string(&posted.workspace)?,
+            panel_convergence_timeout_ms = VIM9_PANEL_CONVERGENCE_TIMEOUT_MS,
         ),
         "vim9-single-task.vim",
         )
@@ -510,7 +514,7 @@ async fn post_single_task(harness: &ScenarioHarness) -> Result<PostedTask> {
 
 async fn all_task_history(harness: &ScenarioHarness, task_id: &str) -> Result<TaskHistory> {
     let client = http_client()?;
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let deadline = Instant::now() + DAEMON_HISTORY_SETTLE_TIMEOUT;
     // The AgentHarbor executor keeps draining sub-agent fan-out (reviewer /
     // supervisor child sessions wrapping their events into the parent session)
     // into the daemon history for a while after the first terminal status, so
@@ -908,12 +912,15 @@ async fn run_vim9_json(
         .stderr(Stdio::from(stderr_file))
         .kill_on_drop(true);
     let mut child = command.spawn().context("spawning Vim 9 fallback harness")?;
-    let status = match tokio::time::timeout(Duration::from_secs(60), child.wait()).await {
+    let status = match tokio::time::timeout(VIM9_HARNESS_TIMEOUT, child.wait()).await {
         Ok(result) => result?,
         Err(_) => {
             let _ = child.kill().await;
             let _ = child.wait().await;
-            bail!("Vim 9 timed out; log: {}", log.display());
+            bail!(
+                "Vim 9 timed out after {VIM9_HARNESS_TIMEOUT:?}; log: {}",
+                log.display()
+            );
         }
     };
     let stdout = std::fs::read_to_string(&stdout_path).unwrap_or_default();

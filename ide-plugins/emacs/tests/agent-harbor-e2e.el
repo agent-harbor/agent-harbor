@@ -231,6 +231,15 @@ caller's `selectedTaskId'/`timelineEventCount' assertions."
                      (or (alist-get 'text card) "")))
    (append (alist-get 'timelineCards state) nil)))
 
+(defun agent-harbor-e2e--state-timeline-session-only-p (state session-id)
+  "Return non-nil when STATE timeline cards all belong to SESSION-ID."
+  (let ((cards (append (alist-get 'timelineCards state) nil)))
+    (and cards
+         (cl-every
+          (lambda (card)
+            (equal (alist-get 'sessionId card) session-id))
+          cards))))
+
 (defun agent-harbor-e2e--wait-state (timeout predicate)
   "Refresh until PREDICATE accepts sidebar state or TIMEOUT expires."
   (let ((deadline (+ (float-time) timeout))
@@ -306,6 +315,7 @@ sampling the side-panel state."
         (if (and (equal (alist-get 'selectedTaskId state) task-id)
                  (equal (alist-get 'selectedSessionId state) session-id)
                  (> count 0)
+                 (agent-harbor-e2e--state-timeline-session-only-p state session-id)
                  (= count last-count))
             (setq stable (1+ stable))
           (setq stable 0))

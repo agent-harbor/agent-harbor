@@ -9,6 +9,8 @@
 
 mod page_object_support;
 
+use std::collections::{HashMap, HashSet};
+
 use anyhow::{Context, Result, ensure};
 use ide_e2e_harness::ScenarioHarness;
 use ide_e2e_harness::page_objects::SidePanel;
@@ -232,6 +234,46 @@ fn session_for_role_and_text(
                 history.roles_by_session
             )
         })
+}
+
+#[test]
+fn stream_switching_session_selector_prefers_role_specific_streams() -> Result<()> {
+    let mut text_by_session = HashMap::new();
+    text_by_session.insert(
+        "parent".to_string(),
+        format!("{IMPLEMENTER_TEXT}\n{REVIEWER_TEXT}"),
+    );
+    text_by_session.insert("implementer".to_string(), IMPLEMENTER_TEXT.to_string());
+    text_by_session.insert("reviewer".to_string(), REVIEWER_TEXT.to_string());
+    let mut roles_by_session = HashMap::new();
+    roles_by_session.insert("parent".to_string(), "coordinator".to_string());
+    roles_by_session.insert("implementer".to_string(), "implementation".to_string());
+    roles_by_session.insert("reviewer".to_string(), "reviewer".to_string());
+
+    let history = TaskHistoryBySession {
+        session_ids: vec![
+            "parent".to_string(),
+            "implementer".to_string(),
+            "reviewer".to_string(),
+        ],
+        total_events: 3,
+        statuses: Vec::new(),
+        decoded_text: String::new(),
+        event_count_by_session: HashMap::new(),
+        text_by_session,
+        roles_by_session,
+        branch_ids: HashSet::new(),
+    };
+
+    assert_eq!(
+        session_for_role_and_text(&history, "implementation", IMPLEMENTER_TEXT)?,
+        "implementer"
+    );
+    assert_eq!(
+        session_for_role_and_text(&history, "reviewer", REVIEWER_TEXT)?,
+        "reviewer"
+    );
+    Ok(())
 }
 
 fn vscode_contract_state(

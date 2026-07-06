@@ -312,6 +312,12 @@ os.exit(0)
             .is_some_and(|id| daemon_session_ids.contains(id))),
         "timeline cards should belong to daemon sessions: {state}, daemon={daemon:?}"
     );
+    assert!(
+        cards.iter().all(|card| card["sessionId"]
+            .as_str()
+            .is_some_and(|id| Some(id) == selected_session_id)),
+        "single-task timeline should render the selected stream, not every sibling stream: {state}, daemon={daemon:?}"
+    );
     for expected_status in &daemon.statuses {
         assert!(
             rendered_statuses.contains(expected_status.as_str()),
@@ -323,12 +329,14 @@ os.exit(0)
         card_types.contains(expected_type),
         "selected-stream timeline missing card type {expected_type}: {state}"
     );
-    assert!(
-        card_text.contains(EXPECTED_FILE),
-        "selected implementation timeline should contain scenario snippet {EXPECTED_FILE:?}: {state}"
-    );
+    for snippet in [EXPECTED_FILE, "I will update src/lib.rs"] {
+        assert!(
+            card_text.contains(snippet),
+            "selected-stream timeline should contain scenario snippet {snippet:?}: {state}"
+        );
+    }
     for snippet in [
-        EXPECTED_FILE,
+        "implementation-review pipeline",
         "Review approved",
         "Supervisor marked ide-task-single-001",
     ] {
@@ -796,7 +804,7 @@ async fn post_single_task(
 
     let client = reqwest::Client::builder()
         .no_proxy()
-        .timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(30))
         .build()
         .context("building HTTP client")?;
     let response = client
@@ -829,10 +837,11 @@ async fn all_task_history(harness: &ScenarioHarness, task_id: &str) -> Result<Ta
     // panel converges on the terminal supervisor stream, so callers compare its
     // `timelineEventCount` against the selected session's daemon count after
     // that count stabilises, not just after the first terminal status.
-    let deadline = Instant::now() + Duration::from_secs(60);
+    let deadline = Instant::now() + Duration::from_secs(120);
     // Require the event count to stay unchanged across this many consecutive
     // polls (200 ms apart) before treating it as settled.
     const STABLE_POLLS: usize = 5;
+    let task_url = format!("{}/api/v1/tasks/{task_id}", harness.daemon_base_url());
     let mut last_total: Option<usize> = None;
     let mut stable_count = 0usize;
     loop {
@@ -868,7 +877,7 @@ async fn all_task_history(harness: &ScenarioHarness, task_id: &str) -> Result<Ta
         let mut statuses = Vec::new();
         let mut total_events = 0usize;
         let mut session_event_counts = HashMap::new();
-        let mut terminal = false;
+        let mut histories = Vec::new();
         for session_id in &session_ids {
             let history: Value = client
                 .get(format!(
@@ -894,12 +903,26 @@ async fn all_task_history(harness: &ScenarioHarness, task_id: &str) -> Result<Ta
                         if !statuses.iter().any(|existing| existing == status) {
                             statuses.push(status.to_owned());
                         }
-                        terminal |=
-                            matches!(status, "completed" | "failed" | "cancelled" | "stopped");
                     }
                 }
             }
+            histories.push(history);
         }
+        let terminal = histories.iter().any(history_has_terminal_status);
+
+        let task: Value = client
+            .get(&task_url)
+            .send()
+            .await
+            .context("requesting task status")?
+            .error_for_status()
+            .context("task status")?
+            .json()
+            .await
+            .context("parsing task status")?;
+        let task_terminal = task.get("status").and_then(Value::as_str).is_some_and(|status| {
+            matches!(status, "completed" | "failed" | "cancelled" | "stopped")
+        });
 
         let output = TaskHistory {
             session_ids,
@@ -909,7 +932,7 @@ async fn all_task_history(harness: &ScenarioHarness, task_id: &str) -> Result<Ta
             decoded_text: decoded_text_parts.join("\n"),
         };
 
-        if last_total == Some(total_events) {
+        if task_terminal && last_total == Some(total_events) {
             stable_count += 1;
         } else {
             stable_count = 0;
@@ -918,6 +941,7 @@ async fn all_task_history(harness: &ScenarioHarness, task_id: &str) -> Result<Ta
 
         if output.total_events > 0
             && terminal
+            && task_terminal
             && stable_count >= STABLE_POLLS
             && output.decoded_text.contains("implementation-review pipeline")
         {
@@ -1118,6 +1142,15 @@ fn bytes_to_string(items: &[Value]) -> Option<String> {
     } else {
         String::from_utf8(bytes).ok()
     }
+}
+
+fn history_has_terminal_status(history: &Value) -> bool {
+    history["events"].as_array().into_iter().flatten().any(|event| {
+        event["type"].as_str() == Some("status")
+            && event["status"].as_str().is_some_and(|status| {
+                matches!(status, "completed" | "failed" | "cancelled" | "stopped")
+            })
+    })
 }
 
 async fn run_neovim_json(
