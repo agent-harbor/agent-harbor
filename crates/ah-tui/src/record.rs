@@ -4480,6 +4480,12 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
         Arc::new(Mutex::new(VecDeque::new()));
     let (llm_request_event_tx, mut llm_request_event_rx) =
         mpsc::unbounded_channel::<SessionEvent>();
+    // Authoritative question content the proxy extracted upfront (the earliest
+    // signal): the notification listener forwards `QuestionAsked` notifications
+    // here, and the main loop hands them to the native-TUI question pipe so it
+    // parks with the proxy's exact prompt/options instead of screen-scraping.
+    let (question_content_tx, mut question_content_rx) =
+        mpsc::unbounded_channel::<ah_core::expected_events_client::QuestionEventData>();
     let mut notification_listener_task: Option<tokio::task::JoinHandle<()>> = None;
     // Set when the proxy reports a runtime shielding degrade (`on`-mode
     // unscannable forward) or a strict-mode block, so the session-end capability
@@ -4493,6 +4499,7 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
         let pending_codex_tui_snapshots = pending_codex_tui_tool_result_snapshots.clone();
         let tool_result_snapshot_tx = cmdtrace_snapshot_tx.clone();
         let llm_request_event_tx = llm_request_event_tx.clone();
+        let question_content_tx = question_content_tx.clone();
         let secret_shielding_degraded = secret_shielding_degraded.clone();
         let tool_result_snapshot_delay = Duration::from_millis(tool_result_snapshot_delay_ms);
         let defer_tool_results_to_codex_tui_boundaries = codex_tui_tool_boundary_snapshots_enabled;
@@ -4604,6 +4611,25 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                         Ok(ah_core::expected_events_client::ExpectedEventRequest::SessionEnd(_)) => {
                             write_trace(trace_idx, "SESSION_END");
                             debug!("Received SessionEnd from LLM proxy");
+                        }
+                        Ok(ah_core::expected_events_client::ExpectedEventRequest::QuestionAsked(data)) => {
+                            // Authoritative question content from the proxy's
+                            // upfront tool-call signal. Forward to the main loop
+                            // so the native-TUI question pipe parks with the exact
+                            // prompt/options rather than screen-scraping them.
+                            let tool_name = data.tool_name_str().unwrap_or("unknown").to_string();
+                            let tool_use_id = data.tool_use_id_str().unwrap_or("?").to_string();
+                            trace_idx += 1;
+                            write_trace(
+                                trace_idx,
+                                &format!("QUESTION tool={tool_name} id={tool_use_id}"),
+                            );
+                            debug!(
+                                tool_name,
+                                tool_use_id,
+                                "Received authoritative question content from LLM proxy"
+                            );
+                            let _ = question_content_tx.send(data);
                         }
                         Ok(ah_core::expected_events_client::ExpectedEventRequest::ToolResult(data)) => {
                             let tool_name = data.tool_name_str().unwrap_or("unknown");
@@ -5187,6 +5213,10 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                     session.pty_writer.clone(),
                     args.native_tui_auto_answer,
                     session_id,
+                    // Emulate at the recorder's ACTUAL PTY geometry (M13
+                    // screen-size-adaptive) — no fixed 80x24. Re-sized below on
+                    // PtyEvent::Resize.
+                    ah_agents::native_tui_question::ScreenSize::new(pty_cols, pty_rows),
                 )
             });
     // Whether a fresh settle boundary is pending (PTY output arrived and has not
@@ -6056,6 +6086,21 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                     }
                 }
             }
+            // Authoritative question content from the proxy's upfront tool-call
+            // signal (the earliest signal). Hand it to the native-TUI question
+            // pipe so the NEXT park uses the proxy's exact prompt/options; the
+            // recognizer is left to signal readiness + confirmation.
+            Some(question_data) = question_content_rx.recv() => {
+                if let Some(pipe) = question_pipe.as_mut() {
+                    let proxy_question =
+                        crate::native_tui_question_pipe::ProxyQuestion::from_question_event(
+                            &question_data,
+                        );
+                    pipe.set_proxy_question(proxy_question);
+                } else {
+                    debug!("received proxy question content but no question pipe is active");
+                }
+            }
             // Process PTY events directly from the session
             pty_event = session.next_event() => {
                 match pty_event {
@@ -6410,6 +6455,18 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                             }
                         } else if let Err(e) = session.process_pty_event(pty_event.clone()) {
                             error!(error = %e, "Failed to process PTY event");
+                        }
+
+                        // Keep the native-TUI question emulator matched to the
+                        // agent's current geometry (M13 screen-size-adaptive): a
+                        // resized agent repaints its question at the new
+                        // width/height, so the recognizer's vt100 emulation must
+                        // follow — otherwise a question below the old row count
+                        // would scroll off the emulated screen.
+                        if let PtyEvent::Resize { cols, rows } = &pty_event {
+                            if let Some(pipe) = question_pipe.as_mut() {
+                                pipe.resize(*cols, *rows);
+                            }
                         }
 
                         // Forward PTY data over task manager socket for followers

@@ -322,3 +322,173 @@ fn aider_free_form() {
         vec![Keystroke::Type("billing-api".into()), Keystroke::Enter]
     );
 }
+
+// ---------------------------------------------------------------------------
+// Screen-size adaptivity (Agent-Question-Automation M13).
+//
+// The recognizer operates on a `vt100::Screen`, so the SAME question rendered
+// at different terminal geometries must recognize identically. The golden
+// fixtures above are fixed 24x80 captures; here we RE-RENDER each agent's
+// option list at several sizes (wide, tall, narrow, square) and assert the
+// recognizer detects the question and the driver computes the same answer
+// keystrokes at every size — proving detection is size-adaptive, not pinned to
+// 80x24. Where a real capture at a size isn't available, the frame is
+// synthesized faithfully to the agent's on-screen format (spec §Robustness).
+// ---------------------------------------------------------------------------
+
+/// The screen geometries every per-agent recognizer must handle. Chosen wide
+/// enough that the short synthesized labels never reflow, so a genuine
+/// recognition failure (not an artificial wrap) is what a broken recognizer
+/// would surface.
+const ADAPTIVE_SIZES: &[(u16, u16)] = &[(80, 24), (120, 40), (100, 30), (60, 20), (80, 50)];
+
+/// Render `text` (LF line endings) into a settled vt100 screen at `cols`x`rows`.
+/// A tall geometry pushes short content to the top; content that would sit below
+/// `rows` in a real capture is exercised by the pipe-level tests — here the goal
+/// is to prove the recognizer itself is geometry-agnostic.
+fn render_sized(text: &str, cols: u16, rows: u16) -> Parser {
+    let mut parser = Parser::new(rows, cols, 0);
+    let crlf: Vec<u8> = text
+        .bytes()
+        .flat_map(|b| {
+            if b == b'\n' {
+                vec![b'\r', b'\n']
+            } else {
+                vec![b]
+            }
+        })
+        .collect();
+    parser.process(&crlf);
+    parser
+}
+
+#[test]
+fn test_recognizer_adapts_across_screen_sizes() {
+    codex_adapts_across_sizes();
+    claude_adapts_across_sizes();
+    gemini_adapts_across_sizes();
+    cline_adapts_across_sizes();
+}
+
+/// Codex `request_user_input`: numbered list, `›` cursor on option 2.
+fn codex_adapts_across_sizes() {
+    // `›` is U+203A.
+    let frame = "Which auth method?\n\n  1. JWT (Recommended)\n\u{203a} 2. Session cookies\n\nPress arrows to move\n";
+    let question = parse_question(
+        r#"  - agentQuestion:
+      questions:
+        - id: auth_method
+          prompt: "Which auth method?"
+          kind: single_choice
+          options:
+            - id: jwt
+              label: "JWT (Recommended)"
+            - id: session
+              label: "Session cookies"
+          expectedAnswer:
+            optionIds: [jwt]"#,
+    );
+    for &(cols, rows) in ADAPTIVE_SIZES {
+        let parser = render_sized(frame, cols, rows);
+        let recognized = recognize(QuestionAgent::Codex, parser.screen())
+            .unwrap_or_else(|| panic!("codex not recognized at {cols}x{rows}"));
+        assert_eq!(recognized.prompt, "Which auth method?", "{cols}x{rows}");
+        assert_eq!(recognized.focused_index(), Some(1), "{cols}x{rows}");
+        // Answer JWT (option 1) from the cursor on option 2 -> Up + Enter.
+        let keystrokes = drive(&recognized, &question.questions[0]);
+        assert_eq!(
+            keystrokes,
+            vec![Keystroke::Up, Keystroke::Enter],
+            "codex keystrokes at {cols}x{rows}"
+        );
+    }
+}
+
+/// Claude `AskUserQuestion`: `❯` cursor on the first option, indented siblings.
+fn claude_adapts_across_sizes() {
+    let frame = "Which auth method?\n\n\u{276f} JWT (Recommended)\n  Session cookies\n  Other\n";
+    let question = parse_question(
+        r#"  - agentQuestion:
+      questions:
+        - prompt: "Which auth method?"
+          kind: single_choice
+          options:
+            - label: "JWT (Recommended)"
+            - label: "Session cookies"
+          expectedAnswer:
+            optionLabels: ["Session cookies"]"#,
+    );
+    for &(cols, rows) in ADAPTIVE_SIZES {
+        let parser = render_sized(frame, cols, rows);
+        let recognized = recognize(QuestionAgent::Claude, parser.screen())
+            .unwrap_or_else(|| panic!("claude not recognized at {cols}x{rows}"));
+        assert_eq!(recognized.prompt, "Which auth method?", "{cols}x{rows}");
+        assert_eq!(recognized.focused_index(), Some(0), "{cols}x{rows}");
+        // Answer "Session cookies" (option 2) from cursor on option 1 -> Down + Enter.
+        let keystrokes = drive(&recognized, &question.questions[0]);
+        assert_eq!(
+            keystrokes,
+            vec![Keystroke::Down, Keystroke::Enter],
+            "claude keystrokes at {cols}x{rows}"
+        );
+    }
+}
+
+/// Gemini `ask_user`: `●`/`○` radio list.
+fn gemini_adapts_across_sizes() {
+    let frame = "Which auth method?\n\u{25cf} JWT\n\u{25cb} Session cookies\n";
+    let question = parse_question(
+        r#"  - agentQuestion:
+      questions:
+        - prompt: "Which auth method?"
+          kind: single_choice
+          options:
+            - label: "JWT"
+            - label: "Session cookies"
+          expectedAnswer:
+            optionLabels: ["Session cookies"]"#,
+    );
+    for &(cols, rows) in ADAPTIVE_SIZES {
+        let parser = render_sized(frame, cols, rows);
+        let recognized = recognize(QuestionAgent::Gemini, parser.screen())
+            .unwrap_or_else(|| panic!("gemini not recognized at {cols}x{rows}"));
+        assert_eq!(recognized.prompt, "Which auth method?", "{cols}x{rows}");
+        // The selected radio (JWT) is the focus; answering the 2nd option -> Down + Enter.
+        assert_eq!(recognized.focused_index(), Some(0), "{cols}x{rows}");
+        let keystrokes = drive(&recognized, &question.questions[0]);
+        assert_eq!(
+            keystrokes,
+            vec![Keystroke::Down, Keystroke::Enter],
+            "gemini keystrokes at {cols}x{rows}"
+        );
+    }
+}
+
+/// Cline `ask_followup_question`: numbered list, `❯` cursor on option 1.
+fn cline_adapts_across_sizes() {
+    let frame = "Which auth method?\n\u{276f} 1. JWT\n  2. Session cookies\n";
+    let question = parse_question(
+        r#"  - agentQuestion:
+      questions:
+        - prompt: "Which auth method?"
+          kind: single_choice
+          options:
+            - label: "JWT"
+            - label: "Session cookies"
+          expectedAnswer:
+            optionLabels: ["Session cookies"]"#,
+    );
+    for &(cols, rows) in ADAPTIVE_SIZES {
+        let parser = render_sized(frame, cols, rows);
+        let recognized = recognize(QuestionAgent::Cline, parser.screen())
+            .unwrap_or_else(|| panic!("cline not recognized at {cols}x{rows}"));
+        assert_eq!(recognized.prompt, "Which auth method?", "{cols}x{rows}");
+        assert_eq!(recognized.focused_index(), Some(0), "{cols}x{rows}");
+        let keystrokes = drive(&recognized, &question.questions[0]);
+        assert_eq!(
+            keystrokes,
+            vec![Keystroke::Down, Keystroke::Enter],
+            "cline keystrokes at {cols}x{rows}"
+        );
+    }
+}

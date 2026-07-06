@@ -17,6 +17,7 @@ use futures::stream;
 use llm_api_proxy::mitm::{
     MitmCapture, MitmRoute, TlsMitmConfig, TlsMitmProxy, generate_ca, write_ca_to_dir,
 };
+use llm_api_proxy::notification_socket::QuestionEventData;
 use llm_api_proxy::notification_socket::{
     ExpectedEventRequest, NotificationSocketServer, SubAgentBoundaryData,
 };
@@ -5238,6 +5239,7 @@ fn extract_and_broadcast_openai_responses_sse_events(
             serde_json::from_str(args_str).unwrap_or(serde_json::json!({"input": args_str}));
 
         let event = ExpectedEvent::new(id, event_index as usize, name, args, ApiFormat::OpenAi);
+        maybe_broadcast_question_event(tx, session_id, &event.tool_name, &event.id, &event.args);
         let event_data = ExpectedEventData::from_expected_event(&event, session_id);
 
         if let Err(e) = llm_api_proxy::notification_socket::send_expected_event(tx, event_data) {
@@ -5285,6 +5287,13 @@ fn extract_and_broadcast_openai_responses_events(
                 serde_json::from_str(args_str).unwrap_or(serde_json::json!({}));
 
             let event = ExpectedEvent::new(id, event_index as usize, name, args, ApiFormat::OpenAi);
+            maybe_broadcast_question_event(
+                tx,
+                session_id,
+                &event.tool_name,
+                &event.id,
+                &event.args,
+            );
             let event_data = ExpectedEventData::from_expected_event(&event, session_id);
 
             if let Err(e) = llm_api_proxy::notification_socket::send_expected_event(tx, event_data)
@@ -5319,6 +5328,13 @@ fn extract_and_broadcast_openai_responses_events(
                             args,
                             ApiFormat::OpenAi,
                         );
+                        maybe_broadcast_question_event(
+                            tx,
+                            session_id,
+                            &event.tool_name,
+                            &event.id,
+                            &event.args,
+                        );
                         let event_data = ExpectedEventData::from_expected_event(&event, session_id);
 
                         if let Err(e) =
@@ -5330,6 +5346,141 @@ fn extract_and_broadcast_openai_responses_events(
                     }
                 }
             }
+        }
+    }
+}
+
+/// Whether `tool_name` is a genuine agent-initiated question tool whose call the
+/// proxy should surface upfront (the earliest signal) to the native-TUI question
+/// pipe. Mirrors the registry's genuine question tools.
+fn is_question_tool(tool_name: &str) -> bool {
+    matches!(
+        tool_name,
+        "request_user_input"
+            | "AskUserQuestion"
+            | "ask_user"
+            | "ask_followup_question"
+            | "ask_question"
+            | "ask_user_question"
+            | "question"
+    )
+}
+
+/// Parse a genuine question tool call (`name` + input `args`) into a
+/// [`QuestionEventData`] carrying the authoritative question content the native-
+/// TUI pipe parks on. Returns `None` when the tool is not a question tool or no
+/// prompt can be extracted.
+///
+/// The supported tools share a `{ "questions": [ { prompt/question, options }, … ] }`
+/// shape (Codex `request_user_input`, Claude `AskUserQuestion`, Gemini
+/// `ask_user`, …); Cline's `ask_followup_question` places the fields at the top
+/// level. The first question is surfaced (the native TUI renders one park at a
+/// time). Options may be objects (`{ id?, label, description? }`) or bare strings
+/// (Cline); both normalize to `{ id?, label, description? }`.
+fn question_event_from_tool_call(
+    session_id: &str,
+    tool_name: &str,
+    tool_use_id: &str,
+    args: &serde_json::Value,
+) -> Option<QuestionEventData> {
+    use llm_api_proxy::notification_socket::question_kinds;
+
+    if !is_question_tool(tool_name) {
+        return None;
+    }
+
+    // The first question (top-level fields for Cline; `questions[0]` otherwise).
+    let question = args
+        .get("questions")
+        .and_then(|q| q.as_array())
+        .and_then(|a| a.first())
+        .unwrap_or(args);
+
+    let prompt = question
+        .get("prompt")
+        .or_else(|| question.get("question"))
+        .or_else(|| question.get("header"))
+        .and_then(|v| v.as_str())?
+        .to_string();
+
+    let multi_select = question
+        .get("multiSelect")
+        .or_else(|| question.get("multi_select"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+
+    let options_in = question.get("options").and_then(|o| o.as_array());
+
+    let kind = match &options_in {
+        Some(opts) if !opts.is_empty() => {
+            if multi_select {
+                question_kinds::MULTI_CHOICE
+            } else {
+                question_kinds::SINGLE_CHOICE
+            }
+        }
+        _ => question_kinds::FREE_FORM,
+    };
+
+    let options: Vec<serde_json::Value> = options_in
+        .map(|opts| {
+            opts.iter()
+                .filter_map(|opt| {
+                    if let Some(label) = opt.as_str() {
+                        // Cline-style bare-string option.
+                        Some(serde_json::json!({ "label": label }))
+                    } else {
+                        let label = opt.get("label").and_then(|v| v.as_str())?;
+                        let mut obj = serde_json::Map::new();
+                        obj.insert("label".to_string(), serde_json::json!(label));
+                        if let Some(id) = opt.get("id").and_then(|v| v.as_str()) {
+                            obj.insert("id".to_string(), serde_json::json!(id));
+                        }
+                        if let Some(desc) = opt.get("description").and_then(|v| v.as_str()) {
+                            obj.insert("description".to_string(), serde_json::json!(desc));
+                        }
+                        Some(serde_json::Value::Object(obj))
+                    }
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let options_json = serde_json::to_vec(&serde_json::Value::Array(options)).unwrap_or_default();
+
+    Some(QuestionEventData {
+        session_id: session_id.as_bytes().to_vec(),
+        tool_name: tool_name.as_bytes().to_vec(),
+        tool_use_id: tool_use_id.as_bytes().to_vec(),
+        kind,
+        prompt: prompt.into_bytes(),
+        options_json,
+        received_at_ns: std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0),
+    })
+}
+
+/// Emit the authoritative question notification for a tool call, if it is a
+/// genuine question tool. Called at every response-tool-use broadcast site so
+/// the native-TUI pipe learns the question content from the proxy upfront.
+fn maybe_broadcast_question_event(
+    tx: &Arc<broadcast::Sender<ExpectedEventRequest>>,
+    session_id: &str,
+    tool_name: &str,
+    tool_use_id: &str,
+    args: &serde_json::Value,
+) {
+    if let Some(question) = question_event_from_tool_call(session_id, tool_name, tool_use_id, args)
+    {
+        tracing::debug!(
+            tool_name,
+            tool_use_id,
+            "Broadcasting authoritative question content from proxy upfront signal"
+        );
+        if let Err(e) = llm_api_proxy::notification_socket::send_question_event(tx, question) {
+            tracing::warn!("Failed to broadcast question event: {:?}", e);
         }
     }
 }
@@ -5361,6 +5512,7 @@ fn extract_and_broadcast_anthropic_events(
         let args = block.get("input").cloned().unwrap_or(serde_json::json!({}));
 
         let event = ExpectedEvent::new(id, event_index as usize, name, args, ApiFormat::Anthropic);
+        maybe_broadcast_question_event(tx, session_id, &event.tool_name, &event.id, &event.args);
         let event_data = ExpectedEventData::from_expected_event(&event, session_id);
 
         if let Err(e) = llm_api_proxy::notification_socket::send_expected_event(tx, event_data) {
@@ -5644,6 +5796,53 @@ mod tests {
     use std::sync::Arc;
     use tokio::sync::broadcast;
     use tokio_tungstenite::tungstenite::Message as WsMessage;
+
+    #[test]
+    fn question_event_from_codex_request_user_input() {
+        use llm_api_proxy::notification_socket::question_kinds;
+        let args = serde_json::json!({
+            "questions": [{
+                "prompt": "Which auth method?",
+                "options": [
+                    { "id": "jwt", "label": "JWT (Recommended)", "description": "Stateless" },
+                    { "id": "cookies", "label": "Session cookies" }
+                ]
+            }]
+        });
+        let q = question_event_from_tool_call("sess", "request_user_input", "auth_method", &args)
+            .expect("question extracted");
+        assert_eq!(q.prompt_str().unwrap(), "Which auth method?");
+        assert_eq!(q.kind, question_kinds::SINGLE_CHOICE);
+        assert_eq!(q.tool_use_id_str().unwrap(), "auth_method");
+        let options: Vec<serde_json::Value> = serde_json::from_slice(&q.options_json).unwrap();
+        assert_eq!(options.len(), 2);
+        assert_eq!(options[0]["label"], "JWT (Recommended)");
+        assert_eq!(options[0]["description"], "Stateless");
+        assert_eq!(options[0]["id"], "jwt");
+    }
+
+    #[test]
+    fn question_event_ignores_non_question_tools() {
+        let args = serde_json::json!({ "command": "ls" });
+        assert!(question_event_from_tool_call("s", "exec_command", "id", &args).is_none());
+    }
+
+    #[test]
+    fn question_event_bare_string_options_and_multi_select() {
+        use llm_api_proxy::notification_socket::question_kinds;
+        // Cline-style top-level fields with bare-string options.
+        let args = serde_json::json!({
+            "question": "Pick languages",
+            "multiSelect": true,
+            "options": ["Rust", "TypeScript"]
+        });
+        let q = question_event_from_tool_call("s", "ask_followup_question", "q1", &args)
+            .expect("question extracted");
+        assert_eq!(q.kind, question_kinds::MULTI_CHOICE);
+        let options: Vec<serde_json::Value> = serde_json::from_slice(&q.options_json).unwrap();
+        assert_eq!(options[0]["label"], "Rust");
+        assert_eq!(options[1]["label"], "TypeScript");
+    }
 
     #[test]
     fn parse_mitm_routes_accepts_optional_custom_backend() {
