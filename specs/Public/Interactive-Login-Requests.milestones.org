@@ -5,7 +5,7 @@
   :next_steps: Implement M0 — the LoginRequest record, REST resource, and Pending→Completed|Expired|Withdrawn status lifecycle mirroring FeedbackStatus.
   :last_updated: 2026-07-06
   :current_milestone: M0
-  :executive_summary: Turn missing/expired provider logins into durable, resumable Inbox tasks reusing the feedback/agent-question request substrate; retire the ad-hoc timeout-bound login window and global remote-view state.
+  :executive_summary: Turn missing/expired provider logins into durable, resumable Inbox tasks reusing the feedback/agent-question request substrate; retire the ad-hoc timeout-bound login window and global remote-view state. Every login runs in a real system Chromium (never Electron), and the session is carried into and re-verified against the Electron automation profile before the requester resumes.
   :END:
 
 * Introduction
@@ -86,11 +86,14 @@
     - [ ] Surface created when a request enters =Pending=, torn down on any terminal transition — no clock-based teardown
     - [ ] Remove =login_timeout_from_env= / =AH_LOGIN_TIMEOUT_SECS= child-exit race from =login_session_cmd.rs=; window lifetime is the request lifetime
     - [ ] Own the nested-Sway =DisplaySession= and =wayvnc= endpoint per request (kept transports, moved ownership)
-    - [ ] =LoginSurface= descriptor (=LocalDesktop= vs =RemoteView=; real-Chromium vs Electron by provider class) attached to the request
+    - [ ] =LoginSurface= descriptor (=LocalDesktop= vs =RemoteView=; engine pinned to a real system Chromium for **every** provider — never Electron) attached to the request
 
 *** Verification
     - test_name: test_surface_registry_keyed_by_request_id
       description: Concurrent LoginRequests each own an isolated surface entry keyed by request id with no global collision
+      status: pending
+    - test_name: test_login_surface_engine_is_real_chromium_for_all_providers
+      description: Every LoginSurface, regardless of provider class, is hosted in a real system Chromium and never in Electron
       status: pending
     - test_name: test_surface_torn_down_on_terminal_transition
       description: The owned surface is alive while Pending and torn down exactly on Completed/Expired/Withdrawn, with no timeout-driven teardown
@@ -131,14 +134,21 @@
    :END:
 
 *** Deliverables
-    - [ ] =handleAwaitLogin= =verifyLogin= poll becomes the request's completion detector; first =authenticated= observation transitions =Pending → Completed=
+    - [ ] =handleAwaitLogin= =verifyLogin= poll becomes the request's completion detector; the first =authenticated= observation against the *login* profile triggers the credential carry (below) rather than completing directly
+    - [ ] Credential carry: re-encode the system-Chromium login profile's cookies/credentialed origin state into the Electron automation profile store layout (=primeLinuxChromiumCookiesIntoSession= on Linux)
+    - [ ] Carry verification gate: re-run =verifyLogin= against the *automation* profile after the carry; transition =Pending → Completed= and fire the resume seam only once the automation profile reports authenticated, otherwise keep =Pending= with a surfaced carry error
     - [ ] Completion fires the resume seam: deliver a synthetic authenticated message via =deliver_to_session= (task-backed) or satisfy the long-poll (task-less)
-    - [ ] Confirmed session imported into the managed profile per the existing same-store / re-encoding rules
     - [ ] Requester retries the provider call after resume; Prevented-Halts accounting reuses the =SessionResumed= deliverer field
 
 *** Verification
-    - test_name: test_verify_login_detected_completes_request
-      description: The first authenticated verifyLogin observation transitions the LoginRequest Pending→Completed
+    - test_name: test_verify_login_detected_triggers_credential_carry
+      description: The first authenticated verifyLogin observation against the login profile triggers the credential carry rather than completing the request directly
+      status: pending
+    - test_name: test_credential_carry_reencodes_into_automation_profile
+      description: The carry re-encodes the system-Chromium login profile cookies into the Electron automation profile store layout
+      status: pending
+    - test_name: test_completion_gated_on_automation_profile_verifylogin
+      description: The request transitions to Completed only after verifyLogin against the automation profile reports authenticated; a failed carry keeps it Pending with a surfaced error
       status: pending
     - test_name: e2e_login_completion_resumes_parked_session
       description: Completion delivers through Session::deliver, resuming the parked session which retries the provider call successfully

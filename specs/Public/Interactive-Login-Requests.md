@@ -13,7 +13,7 @@ When any Agent Harbor process needs an authenticated provider session
 expired**, it does not fail, spin up an ad-hoc login window on a private clock,
 or return an error the caller must interpret. Instead it raises a **durable
 `LoginRequest`** — a first-class, top-level resource that appears in the user's
-**Inbox** through the *same* mechanism as agent feedback-requests,
+**Inbox** through the _same_ mechanism as agent feedback-requests,
 `request_user_input`, and blocking agent-questions. The requester **pauses
 durably** and **resumes** the instant the request completes. The user opens the
 Inbox, interacts with the login task, and completes the OAuth login in a **live
@@ -22,11 +22,11 @@ long as the request is open. When the existing `verifyLogin` detector observes
 an authenticated session, the request resolves to `Completed` and the paused
 process is unblocked.
 
-A `LoginRequest` is therefore **not a parallel subsystem**. It is a new *kind*
+A `LoginRequest` is therefore **not a parallel subsystem**. It is a new _kind_
 of durable request layered on the exact substrate that already carries agent
 feedback: the [`Session`](Session-Lifecycle.md) park/resume seam
 (`Session::deliver`), a REST request record that mirrors `FeedbackStatus`, and
-the WebUI Inbox's blocked-bucket card. What is *new* is that the Inbox card
+the WebUI Inbox's blocked-bucket card. What is _new_ is that the Inbox card
 embeds a **live, interactive login surface** (rather than a static
 `content_dir` iframe), and that the surface's lifetime is tied to the request's
 lifetime rather than to an arbitrary timeout.
@@ -64,10 +64,11 @@ user — is redefined here as a durable Inbox task.
   [Session-Acquisition](Browser-Automation/Session-Acquisition.milestones.org)
   and [Agent-Browser-Profiles](Agent-Browsers/Agent-Browser-Profiles.md);
   a `LoginRequest` is raised only when they do not restore a session.
-- Redefining the surface **transports**. The real-Chromium vs. Electron choice,
-  the nested-Sway `DisplaySession`, the `wayvnc → noVNC` remote-view pipeline,
-  and the same-origin `/novnc/` WebUI proxy are all kept. Only their
-  **ownership and lifetime** move to the request.
+- Redefining the surface **transports**. The nested-Sway `DisplaySession`, the
+  `wayvnc → noVNC` remote-view pipeline, and the same-origin `/novnc/` WebUI
+  proxy are all kept. Only their **ownership and lifetime** move to the request.
+  (The login **engine** is pinned to a real, system Chromium for every provider —
+  see §Surface Provider Model — not left as a per-provider Electron/real choice.)
 - Introducing a new notification/inbox delivery layer. `LoginRequest` events
   route through the existing [Notification-Routing](Notification-Routing.md)
   `webui_inbox` sink and its inbox state machine.
@@ -89,7 +90,7 @@ first-class: `Session::await_input` parks a session on a feedback request
 (emitting `SessionEvent::SessionAwaitingInput`), and `Session::await_question`
 parks on a synchronous blocking agent-question (emitting **both**
 `SessionAwaitingInput` and the first-class `SessionEvent::AgentQuestion`). In
-every case release is the *same* path — a `deliver` clears `awaiting_input` and
+every case release is the _same_ path — a `deliver` clears `awaiting_input` and
 emits `SessionResumed{deliverer}`; there is no parallel release primitive. The
 server-side entry is
 `crates/ah-rest-server/src/session_delivery.rs::deliver_to_session`.
@@ -160,28 +161,28 @@ login surface instead of a static iframe.
 A `LoginRequest` is a **top-level durable resource**, optionally linked to a
 task and/or a session. Its status enum mirrors `FeedbackStatus`:
 
-| State       | Meaning |
-| ----------- | ------- |
-| `Pending`   | Login is needed and not yet completed. **The browser surface is alive.** The requester is blocked. |
+| State       | Meaning                                                                                                                                                                                   |
+| ----------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `Pending`   | Login is needed and not yet completed. **The browser surface is alive.** The requester is blocked.                                                                                        |
 | `Completed` | `verifyLogin` observed an authenticated session (or the user confirmed completion). The surface is torn down and the requester resumes. This is the analog of `FeedbackStatus::Answered`. |
-| `Expired`   | A generous keep-alive elapsed with the requester still absent, or an explicit outer bound was reached. Surface torn down. |
-| `Withdrawn` | The requester died, or the user cancelled from the card. Surface torn down; the requester (if alive) observes withdrawal and fails cleanly. |
+| `Expired`   | A generous keep-alive elapsed with the requester still absent, or an explicit outer bound was reached. Surface torn down.                                                                 |
+| `Withdrawn` | The requester died, or the user cancelled from the card. Surface torn down; the requester (if alive) observes withdrawal and fails cleanly.                                               |
 
 Fields (mirroring `CreateFeedbackRequest` where possible, adding the
 login-specific ones):
 
-| Field | Purpose |
-| ----- | ------- |
-| `id` | Stable request id; the **registry key** for the owned surface. |
-| `provider` | Target chat service (`chatgpt` / `gemini` / `claude` / …). |
-| `status` | `Pending → Completed | Expired | Withdrawn`. |
-| `task_id` | Optional owning task (absent for a bare `ah ask`). |
-| `session_id` | Optional parked session to resume through `Session::deliver`. |
-| `owner` | Identity permitted to drive the surface (the WebUI session/user that owns the request). |
-| `surface` | The surface descriptor (see §Surface Provider Model): kind (`LocalDesktop` \| `RemoteView`), engine (real-Chromium \| Electron), and the viewer-reachable handle (top-level window ref, or the `/novnc/` proxy path scoped to `id`). |
-| `profile_path` | The managed browser profile the login writes into. |
-| `created_at` / `completed_at` | Audit timestamps, mirroring the feedback record. |
-| `expires_at` | Optional generous outer bound. Absent = "alive while the requester waits". |
+| Field                         | Purpose                                                                                                                                                                                                                                    |
+| ----------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `id`                          | Stable request id; the **registry key** for the owned surface.                                                                                                                                                                             |
+| `provider`                    | Target chat service (`chatgpt` / `gemini` / `claude` / …).                                                                                                                                                                                 |
+| `status`                      | `Pending → Completed \| Expired \| Withdrawn`.                                                                                                                                                                                             |
+| `task_id`                     | Optional owning task (absent for a bare `ah ask`).                                                                                                                                                                                         |
+| `session_id`                  | Optional parked session to resume through `Session::deliver`.                                                                                                                                                                              |
+| `owner`                       | Identity permitted to drive the surface (the WebUI session/user that owns the request).                                                                                                                                                    |
+| `surface`                     | The surface descriptor (see §Surface Provider Model): kind (`LocalDesktop` \| `RemoteView`), always a **real system-Chromium** engine, and the viewer-reachable handle (top-level window ref, or the `/novnc/` proxy path scoped to `id`). |
+| `profile_path`                | The managed **automation** profile the login must land in. The system-Chromium login writes its own login profile, which is carried into this profile on completion (see §Credential carry).                                               |
+| `created_at` / `completed_at` | Audit timestamps, mirroring the feedback record.                                                                                                                                                                                           |
+| `expires_at`                  | Optional generous outer bound. Absent = "alive while the requester waits".                                                                                                                                                                 |
 
 **Normative decision 1 — top-level resource.** A `LoginRequest` is addressable
 without a task or session so a task-less `ah ask` can raise and wait on one.
@@ -241,9 +242,16 @@ The transports are the ones already in the tree; what this spec changes is
 - **`LoginSurface::RemoteView`** — Agent Harbor runs remote/headless: the login
   window runs inside AH's hidden nested-Sway `DisplaySession` and is surfaced
   through `wayvnc → noVNC`, reached via the same-origin WebUI `/novnc/` proxy.
-- **Engine selection is unchanged:** OAuth-gated providers (e.g. Gemini) route
-  to a **real, non-Electron Chromium**; other providers may use the Electron
-  host. This is the existing provider-class registry.
+- **Engine — always a real, system Chromium.** Every interactive login surface,
+  for every provider, runs a **real, non-Electron Chromium** — the same browser
+  binary the user's own desktop would use. Electron is **never** the login host.
+  This is deliberate and provider-independent: OAuth-gated providers reject the
+  Electron user agent outright, and Electron's cookie/credential store diverges
+  from the system-Chromium layout, so a login completed in Electron would not be
+  usable by the automation without a fragile bridge. The login window is the one
+  place the engine is not a per-provider choice. (Electron remains the host for
+  the _automation_ that later consumes the session; bridging the two is the
+  Credential carry, below.)
 
 **Normative decision 5 — viewer-centric surface.** The surface is reachable by
 **whoever opens the Inbox item**, not by whoever raised the request. A headless
@@ -287,17 +295,46 @@ against the request `owner`. A surface is never globally reachable.
 **Normative decision 6 — auto-detect completion.** Completion is detected by the
 **existing `verifyLogin` detector** — the poll loop in
 `electron-app/src/main/automation-rpc.ts` (`handleAwaitLogin`). On the first
-`authenticated` observation the request transitions `Pending → Completed` and
-fires the resume seam (deliver to the parked session, or satisfy the long-poll).
-The user may also `cancel` (→ `Withdrawn`) from the card. The confirmed session
-is then imported into the managed profile exactly as
-[Agent-Browser-Profiles](Agent-Browsers/Agent-Browser-Profiles.md) specifies
-(same-store or re-encoding rules); for the real-Chromium-into-managed-profile
-Linux case this is already a no-op.
+`authenticated` observation against the login profile, the request runs the
+Credential carry (below) and only then transitions `Pending → Completed`, firing
+the resume seam (deliver to the parked session, or satisfy the long-poll). The
+user may also `cancel` (→ `Withdrawn`) from the card.
+
+### Credential carry — login profile → automation profile
+
+**Normative decision 7 — the login-to-automation carry is an explicit, verified
+step.** The login always runs in a real, system Chromium (§engine, above), while
+the automation that consumes the session — the Electron-hosted `ah ask` provider
+queries — reads a **different** managed profile with a **different** cookie-store
+layout. The confirmed session is therefore not automatically visible to the
+automation; it must be **carried** into the automation profile. This carry is a
+first-class part of completion, never an assumed no-op:
+
+- **On the first `authenticated` observation,** the request runs the profile
+  carry defined in
+  [Agent-Browser-Profiles](Agent-Browsers/Agent-Browser-Profiles.md): the
+  system-Chromium login profile's authenticated cookies and credentialed origin
+  state are **re-encoded** from the Chrome/system store layout into the layout
+  the Electron automation profile reads. On Linux this re-encodes the
+  `--password-store=basic` Chrome-layout `Cookies` (nested `Default/`) into the
+  flat store the Electron host consumes; the primitive is
+  `primeLinuxChromiumCookiesIntoSession`.
+- **The carry is verified before resume.** After the carry the request re-runs
+  `verifyLogin` **against the automation profile** (not the login profile). The
+  request transitions to `Completed` and fires the resume seam **only** once the
+  automation profile itself reports `authenticated`. A login that renders and
+  succeeds in the surface but does not survive the carry keeps the request
+  `Pending` with a surfaced carry error, rather than resuming a session the
+  automation still sees as logged-out.
+
+This closes the failure mode where a user is visibly signed in inside the login
+surface yet the provider query still reports `not_authenticated`: the session is
+not considered acquired until the profile the automation actually reads confirms
+it.
 
 ### Lifetime and expiry
 
-**Normative decision 7 — stay open while the requester waits.** A `LoginRequest`
+**Normative decision 8 — stay open while the requester waits.** A `LoginRequest`
 stays `Pending` (surface alive) while the requester is waiting. It transitions
 to `Withdrawn` on requester death (the long-poll/heartbeat lapses) or explicit
 user cancel, and to `Expired` only after a **generous** keep-alive — never an
@@ -354,6 +391,11 @@ current failure mode:
 4. **Durable, resumable wait.** The requester parks on the same substrate as
    feedback; process death does not lose the login — the request persists and
    the session resumes on completion.
+5. **System browser for every login, verified carry into automation.** No login
+   is ever hosted in Electron; each runs in a real system Chromium. The session
+   is re-encoded into the Electron automation profile and re-verified there
+   before resume, so a login that succeeds in the surface can never resume a
+   session the automation still sees as logged-out.
 
 ## Refactor Targets
 
@@ -377,8 +419,15 @@ surface **transports** are kept; their ownership/lifetime moves to the request.
 - **Kept transports:** `wayvnc_provider`, the nested-Sway `DisplaySession`, and
   the WebUI `/novnc/` proxy — their ownership and lifetime move to the request.
 - `electron-app/src/main/automation-rpc.ts::handleAwaitLogin` — the
-  `verifyLogin` poll becomes the request's completion detector, transitioning
-  the record and firing the resume seam.
+  `verifyLogin` poll becomes the request's completion detector; on the first
+  `authenticated` observation it runs the Credential carry and re-verifies before
+  transitioning the record and firing the resume seam.
+- `electron-app/src/main/automation-rpc.ts::primeLinuxChromiumCookiesIntoSession`
+  — the system-Chromium login profile → Electron automation profile cookie
+  re-encode; runs as the credential carry on completion, followed by a
+  `verifyLogin` recheck against the automation profile before resume. The
+  login-surface engine is pinned to a real system Chromium, so this is always a
+  cross-store carry, never an in-place read.
 
 ## Cross-References
 
