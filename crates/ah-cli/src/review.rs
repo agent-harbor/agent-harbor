@@ -6040,9 +6040,10 @@ enum SubmodulePathStatus {
 /// If `claimed` is `<sub>/<rest>` for some `<sub>` that appears in the
 /// superproject's changed-path set as a submodule pointer bump, recurse into
 /// `<workspace>/<sub>` with `git ls-tree <superbase>` to recover the
-/// submodule's base SHA and `git ls-tree HEAD` to recover its current SHA,
-/// then verify `<rest>` shows up in the submodule's `<subbase>..<subhead>`
-/// diff. This is the submodule-aware branch of the hallucination guard.
+/// submodule's base SHA, confirms the current superproject gitlink moved, and
+/// then verifies `<rest>` shows up in the checked-out submodule's
+/// `<subbase>..HEAD` diff. This is the submodule-aware branch of the
+/// hallucination guard.
 fn claimed_path_inside_changed_submodule(
     workspace: &Path,
     superbase: &str,
@@ -6088,15 +6089,26 @@ fn claimed_path_inside_changed_submodule(
         // is nudged.
         return Ok(SubmodulePathStatus::MissingFromSubmoduleDiff);
     }
-    let sub_range = format!("{subbase}..{subhead}");
+    let checked_out_subhead = match read_git_head(&sub_root)? {
+        Some(sha) => sha,
+        None => return Ok(SubmodulePathStatus::MissingFromSubmoduleDiff),
+    };
+    if checked_out_subhead != subhead {
+        // The committed superproject gitlink and the checked-out submodule
+        // disagree. Keep the guard strict: validate only the exact submodule
+        // commit the superproject records.
+        return Ok(SubmodulePathStatus::MissingFromSubmoduleDiff);
+    }
+
+    let sub_range = format!("{subbase}..HEAD");
     let output = std::process::Command::new("git")
         .arg("-C")
         .arg(&sub_root)
-        .args(["log", "--pretty=", "--name-only", &sub_range])
+        .args(["diff", "--name-only", &sub_range])
         .output()
         .with_context(|| {
             format!(
-                "failed to run `git log --name-only {sub_range}` inside submodule {}",
+                "failed to run `git diff --name-only {sub_range}` inside submodule {}",
                 sub_root.display()
             )
         })?;
@@ -6113,6 +6125,24 @@ fn claimed_path_inside_changed_submodule(
         Ok(SubmodulePathStatus::PresentInSubmoduleDiff)
     } else {
         Ok(SubmodulePathStatus::MissingFromSubmoduleDiff)
+    }
+}
+
+fn read_git_head(repo: &Path) -> anyhow::Result<Option<String>> {
+    let output = std::process::Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .with_context(|| format!("failed to run `git rev-parse HEAD` in {}", repo.display()))?;
+    if !output.status.success() {
+        return Ok(None);
+    }
+    let sha = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if sha.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(sha))
     }
 }
 
@@ -11270,7 +11300,14 @@ mod tests {
     /// The setup is deliberately self-contained: a bare repo serves as the
     /// submodule's "remote" so `git submodule add <path>` works without
     /// network.
-    fn init_repo_with_submodule_fix(workdir: &Path) -> Option<(PathBuf, String, String)> {
+    fn init_repo_with_submodule_fix(workdir: &Path) -> (PathBuf, String, String) {
+        init_repo_with_named_submodule(workdir, "sub")
+    }
+
+    fn init_repo_with_named_submodule(
+        workdir: &Path,
+        submodule_dir: &str,
+    ) -> (PathBuf, String, String) {
         let sub_remote = workdir.join("sub-remote.git");
         fs::create_dir_all(&sub_remote).expect("sub remote dir");
         // Try to create a bare-ish source repo by initializing a regular
@@ -11299,20 +11336,24 @@ mod tests {
         run_git_sync(&parent, &["add", "README.md"]);
         run_git_sync(&parent, &["commit", "-qm", "parent initial"]);
 
-        // Add the submodule. If this fails (e.g. git refuses file:// URLs
-        // even with protocol.file.allow), bail and let the test treat the
-        // submodule case as skipped.
+        // Add the submodule. Fail loudly if this environment cannot create
+        // file-backed submodules; these tests must exercise the guard instead
+        // of silently skipping the submodule case.
         let sub_url = sub_source.display().to_string();
         let add = std::process::Command::new("git")
             .args(["-c", "protocol.file.allow=always"])
-            .args(["submodule", "add", "--", &sub_url, "sub"])
+            .args(["submodule", "add", "--", &sub_url, submodule_dir])
             .current_dir(&parent)
             .output()
             .expect("run git submodule add");
-        if !add.status.success() {
-            return None;
-        }
-        let sub_checkout = parent.join("sub");
+        assert!(
+            add.status.success(),
+            "git submodule add for {submodule_dir} in {} failed\nstdout:\n{}\nstderr:\n{}",
+            parent.display(),
+            String::from_utf8_lossy(&add.stdout),
+            String::from_utf8_lossy(&add.stderr)
+        );
+        let sub_checkout = parent.join(submodule_dir);
         run_git_sync(
             &sub_checkout,
             &["config", "user.email", "sub@example.invalid"],
@@ -11328,19 +11369,13 @@ mod tests {
 
         // Drop the leftover sub-remote dir; we don't actually need it.
         drop(sub_remote);
-        Some((parent, base, "sub".to_string()))
+        (parent, base, submodule_dir.to_string())
     }
 
     #[test]
     fn hallucination_guard_handles_submodule_pointer_changes() {
         let temp = tempfile::tempdir().expect("temp dir");
-        let Some((parent, base, sub)) = init_repo_with_submodule_fix(temp.path()) else {
-            eprintln!(
-                "skipping hallucination_guard_handles_submodule_pointer_changes: \
-                 `git submodule add` not permitted in this test env"
-            );
-            return;
-        };
+        let (parent, base, sub) = init_repo_with_submodule_fix(temp.path());
 
         // Reviewer makes an edit INSIDE the submodule and commits there,
         // then bumps the parent's submodule pointer.
@@ -11379,13 +11414,7 @@ mod tests {
     #[test]
     fn hallucination_guard_rejects_submodule_claim_when_submodule_pointer_unchanged() {
         let temp = tempfile::tempdir().expect("temp dir");
-        let Some((parent, base, sub)) = init_repo_with_submodule_fix(temp.path()) else {
-            eprintln!(
-                "skipping hallucination_guard_rejects_submodule_claim_when_submodule_pointer_unchanged: \
-                 `git submodule add` not permitted in this test env"
-            );
-            return;
-        };
+        let (parent, base, sub) = init_repo_with_submodule_fix(temp.path());
 
         // Reviewer makes some other commit in the parent (no submodule
         // bump) — e.g. edits README.md. The claim that
@@ -11410,6 +11439,109 @@ mod tests {
         assert!(
             message.contains(&claimed),
             "error must name the missing submodule-internal path: {message}"
+        );
+    }
+
+    fn commit_platform_device_handler_fix(parent: &Path, sub: &str) -> String {
+        let sub_root = parent.join(sub);
+        let relative =
+            Path::new("crates").join("ah-vault-sync").join("src").join("device_handlers.rs");
+        let relative_parent = relative.parent().expect("nested test path has parent");
+        fs::create_dir_all(sub_root.join(relative_parent))
+            .expect("create nested platform crate dir");
+        fs::write(sub_root.join(&relative), "// reviewed device handler\n")
+            .expect("write nested platform file");
+        let relative_str = relative.to_str().expect("test path is utf-8").to_string();
+        run_git_sync(&sub_root, &["add", relative_str.as_str()]);
+        run_git_sync(
+            &sub_root,
+            &[
+                "commit",
+                "-qm",
+                "review(security-access-control): harden device handlers",
+            ],
+        );
+        run_git_sync(parent, &["add", sub]);
+        run_git_sync(
+            parent,
+            &[
+                "commit",
+                "-qm",
+                "review(security-access-control): bump platform pointer",
+            ],
+        );
+        relative_str
+    }
+
+    #[test]
+    fn hallucination_guard_accepts_platform_submodule_internal_path_when_gitlink_changed() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let (parent, base, sub) = init_repo_with_named_submodule(temp.path(), "platform");
+
+        let relative_str = commit_platform_device_handler_fix(&parent, &sub);
+        let claimed = format!("{sub}/{relative_str}");
+        let report = make_report_with_paths(&[&claimed]);
+        validate_workspace_changed_paths_for_fixes(
+            "security-access-control",
+            &parent,
+            Some(&base),
+            &report,
+        )
+        .expect("platform submodule-internal claim must pass when the gitlink moved and the file is in the submodule diff");
+    }
+
+    #[test]
+    fn hallucination_guard_rejects_unrelated_platform_submodule_internal_path() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let (parent, base, sub) = init_repo_with_named_submodule(temp.path(), "platform");
+
+        let _changed_relative = commit_platform_device_handler_fix(&parent, &sub);
+
+        let claimed = format!("{sub}/crates/ah-vault-sync/src/unrelated_device_handlers.rs");
+        let report = make_report_with_paths(&[&claimed]);
+        let error = validate_workspace_changed_paths_for_fixes(
+            "security-access-control",
+            &parent,
+            Some(&base),
+            &report,
+        )
+        .expect_err(
+            "unrelated platform submodule-internal claim must be rejected even when the gitlink moved",
+        );
+        let message = error.to_string();
+        assert!(
+            message.contains(&claimed),
+            "error must name the unrelated submodule-internal path: {message}"
+        );
+    }
+
+    #[test]
+    fn hallucination_guard_rejects_platform_submodule_internal_path_when_checkout_lags_gitlink() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let (parent, base, sub) = init_repo_with_named_submodule(temp.path(), "platform");
+        let subbase = read_submodule_sha(&parent, &base, &sub)
+            .expect("read base platform gitlink")
+            .expect("base platform entry is a gitlink");
+
+        let relative_str = commit_platform_device_handler_fix(&parent, &sub);
+        let sub_root = parent.join(&sub);
+        run_git_sync(&sub_root, &["checkout", "-q", &subbase]);
+
+        let claimed = format!("{sub}/{relative_str}");
+        let report = make_report_with_paths(&[&claimed]);
+        let error = validate_workspace_changed_paths_for_fixes(
+            "security-access-control",
+            &parent,
+            Some(&base),
+            &report,
+        )
+        .expect_err(
+            "platform submodule-internal claim must be rejected when checkout lags the gitlink",
+        );
+        let message = error.to_string();
+        assert!(
+            message.contains(&claimed),
+            "error must name the unverified submodule-internal path: {message}"
         );
     }
 
