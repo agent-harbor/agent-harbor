@@ -71,6 +71,7 @@ pub struct TaskHistoryBySession {
     pub decoded_text: String,
     pub event_count_by_session: HashMap<String, usize>,
     pub text_by_session: HashMap<String, String>,
+    pub roles_by_session: HashMap<String, String>,
     pub branch_ids: HashSet<String>,
 }
 
@@ -949,12 +950,16 @@ pub async fn task_history_observing(
 
         let mut session_ids = Vec::new();
         let mut branch_ids = HashSet::new();
+        let mut roles_by_session = HashMap::new();
         for session in sessions["sessions"]
             .as_array()
             .context("task sessions did not contain sessions[]")?
         {
             if let Some(id) = session["id"].as_str() {
                 session_ids.push(id.to_owned());
+                if let Some(role) = session["role"].as_str().filter(|role| !role.is_empty()) {
+                    roles_by_session.insert(id.to_owned(), role.to_owned());
+                }
             }
             if let Some(branch) = session["agentfsBranchId"]
                 .as_str()
@@ -1017,6 +1022,7 @@ pub async fn task_history_observing(
             decoded_text: decoded_text_parts.join("\n"),
             event_count_by_session,
             text_by_session,
+            roles_by_session,
             branch_ids,
         };
         let has_sessions = output.session_ids.len() >= min_sessions;

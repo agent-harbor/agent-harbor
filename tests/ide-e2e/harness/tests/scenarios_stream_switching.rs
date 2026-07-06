@@ -64,8 +64,9 @@ async fn scenario_all_editors_stream_switching() -> Result<()> {
     )
     .await?;
 
-    let implementer_session = session_for_text(&history, IMPLEMENTER_TEXT)?;
-    let reviewer_session = session_for_text(&history, REVIEWER_TEXT)?;
+    let implementer_session =
+        session_for_role_and_text(&history, "implementation", IMPLEMENTER_TEXT)?;
+    let reviewer_session = session_for_role_and_text(&history, "reviewer", REVIEWER_TEXT)?;
     ensure!(
         implementer_session != reviewer_session,
         "implementer and reviewer histories should belong to distinct sessions"
@@ -208,12 +209,28 @@ fn assert_selected_stream_text(
     Ok(())
 }
 
-fn session_for_text(history: &TaskHistoryBySession, needle: &str) -> Result<String> {
+fn session_for_role_and_text(
+    history: &TaskHistoryBySession,
+    role: &str,
+    needle: &str,
+) -> Result<String> {
     history
-        .text_by_session
+        .roles_by_session
         .iter()
-        .find_map(|(session_id, text)| text.contains(needle).then(|| session_id.clone()))
-        .with_context(|| format!("finding session containing {needle:?}"))
+        .find_map(|(session_id, session_role)| {
+            (session_role == role
+                && history
+                    .text_by_session
+                    .get(session_id)
+                    .is_some_and(|text| text.contains(needle)))
+            .then(|| session_id.clone())
+        })
+        .with_context(|| {
+            format!(
+                "finding {role:?} session containing {needle:?}; roles={:?}",
+                history.roles_by_session
+            )
+        })
 }
 
 fn vscode_contract_state(
