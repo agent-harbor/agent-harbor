@@ -36,7 +36,10 @@ use ah_domain_types::starting_point::{
     StartingPointKind,
 };
 use ah_local_db::starting_point_selection::provider_native_artifact_ref;
-use ah_local_db::{StartingPointRecord, StartingPointStore, TenantContext};
+use ah_local_db::{
+    ImageGcReconciliationRun, ImageGcReconciliationStatus, StartingPointRecord, StartingPointStore,
+    TenantContext,
+};
 use ah_starting_point::branch_maintenance::{
     BranchMaintenanceRefresh, BranchMaintenanceService, BranchMaintenanceStatus, RefreshTrigger,
 };
@@ -197,6 +200,30 @@ pub struct StartingPointImageArtifactStatus {
 pub struct StartingPointGcAvailability {
     pub status: String,
     pub message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub finished_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dry_run: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub adopted_in_flight_builds: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub deleted_orphaned_cloud_images: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stale_locks_removed: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub partial_finalizations_removed: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stale_create_intents_removed: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reclaimed_cloud_storage_cost_micros: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error_message: Option<String>,
 }
 
 /// Read-only cloud image intent visibility.
@@ -594,12 +621,91 @@ async fn cloud_image_intent_tracking_status(
     build_intent_tracking_status(intents, malformed_count)
 }
 
-fn last_reconciliation_availability() -> StartingPointGcAvailability {
+async fn last_reconciliation_availability(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+) -> StartingPointGcAvailability {
+    let store = ah_local_db::ImageGcReconciliationStore::new(state.db.pool(), tenant_ctx);
+    match store.latest().await {
+        Ok(Some(run)) => reconciliation_run_availability(run),
+        Ok(None) => StartingPointGcAvailability {
+            status: "not-run".to_string(),
+            message: "startup image reconciliation has not run for this tenant yet".to_string(),
+            run_id: None,
+            source: None,
+            started_at: None,
+            finished_at: None,
+            dry_run: None,
+            adopted_in_flight_builds: None,
+            deleted_orphaned_cloud_images: None,
+            stale_locks_removed: None,
+            partial_finalizations_removed: None,
+            stale_create_intents_removed: None,
+            reclaimed_cloud_storage_cost_micros: None,
+            error_message: None,
+        },
+        Err(error) => {
+            tracing::warn!(
+                error = %error,
+                "failed to read image artifact startup reconciliation status"
+            );
+            StartingPointGcAvailability {
+                status: "unavailable".to_string(),
+                message: format!(
+                    "last startup image reconciliation status is unavailable: {error}"
+                ),
+                run_id: None,
+                source: None,
+                started_at: None,
+                finished_at: None,
+                dry_run: None,
+                adopted_in_flight_builds: None,
+                deleted_orphaned_cloud_images: None,
+                stale_locks_removed: None,
+                partial_finalizations_removed: None,
+                stale_create_intents_removed: None,
+                reclaimed_cloud_storage_cost_micros: None,
+                error_message: Some(error.to_string()),
+            }
+        }
+    }
+}
+
+fn reconciliation_run_availability(run: ImageGcReconciliationRun) -> StartingPointGcAvailability {
+    let status = run.status.as_db_str().to_string();
+    let message = match run.status {
+        ImageGcReconciliationStatus::Succeeded => {
+            "startup image reconciliation completed successfully".to_string()
+        }
+        ImageGcReconciliationStatus::Failed => match run.error_message.as_deref() {
+            Some(error) if !error.trim().is_empty() => {
+                format!("startup image reconciliation failed: {error}")
+            }
+            _ => "startup image reconciliation failed".to_string(),
+        },
+        ImageGcReconciliationStatus::Unavailable => match run.error_message.as_deref() {
+            Some(error) if !error.trim().is_empty() => {
+                format!("startup image reconciliation was unavailable: {error}")
+            }
+            _ => "startup image reconciliation was unavailable".to_string(),
+        },
+    };
+
     StartingPointGcAvailability {
-        status: "not-exposed".to_string(),
-        message:
-            "last startup image reconciliation outcome is logged by ah-cli but not persisted in REST-owned state yet"
-                .to_string(),
+        status,
+        message,
+        run_id: Some(run.run_id),
+        source: Some(run.source.as_db_str().to_string()),
+        started_at: Some(run.started_at.to_rfc3339()),
+        finished_at: Some(run.finished_at.to_rfc3339()),
+        dry_run: Some(run.dry_run),
+        adopted_in_flight_builds: Some(run.counters.adopted_in_flight_builds),
+        deleted_orphaned_cloud_images: Some(run.counters.deleted_orphaned_cloud_images),
+        stale_locks_removed: Some(run.counters.stale_locks_removed),
+        partial_finalizations_removed: Some(run.counters.partial_finalizations_removed),
+        stale_create_intents_removed: Some(run.counters.stale_create_intents_removed),
+        reclaimed_cloud_storage_cost_micros: run.counters.reclaimed_cloud_storage_cost_micros,
+        error_message: run.error_message,
     }
 }
 
@@ -953,6 +1059,7 @@ pub async fn image_gc_status(
     let missing_provider_native_reference_count =
         groups.iter().map(|group| group.missing_provider_native_reference_count).sum();
     let intent_tracking = cloud_image_intent_tracking_status(&state, &tenant_ctx).await;
+    let last_reconciliation = last_reconciliation_availability(&state, &tenant_ctx).await;
 
     Ok(Json(StartingPointImageGcStatusResponse {
         active_image_artifact_count,
@@ -960,7 +1067,7 @@ pub async fn image_gc_status(
         missing_provider_native_reference_count,
         groups,
         intent_tracking,
-        last_reconciliation: last_reconciliation_availability(),
+        last_reconciliation,
     }))
 }
 
@@ -1036,7 +1143,8 @@ mod tests {
         StartingPointExecutionEnvironmentKind,
     };
     use ah_local_db::{
-        CreateStartingPointParams, RecordLayer4BranchStartingPointArtifactParams,
+        CreateStartingPointParams, ImageGcReconciliationCounters, ImageGcReconciliationSource,
+        ImageGcReconciliationStore, RecordLayer4BranchStartingPointArtifactParams,
         StartingPointStore,
     };
     use ah_starting_point::branch_maintenance::{
@@ -1367,7 +1475,7 @@ mod tests {
             response.intent_tracking.unfinished_by_provider[0].provider,
             "aws-ec2"
         );
-        assert_eq!(response.last_reconciliation.status, "not-exposed");
+        assert_eq!(response.last_reconciliation.status, "not-run");
 
         let active_after = store
             .get(&layer4.id)
@@ -1381,6 +1489,135 @@ mod tests {
             .expect("read tombstoned after status")
             .expect("tombstoned artifact remains present");
         assert_eq!(tombstoned_after.status, "tombstone");
+    }
+
+    #[tokio::test]
+    async fn image_gc_status_exposes_persisted_startup_reconciliation() {
+        let config = ServerConfig::default();
+        let deps = MockServerDependencies::new(config.clone()).await.expect("mock dependencies");
+        let mut state = deps.into_state();
+        state.starting_point_provider = None;
+        let tenant = ah_local_db::TenantContext::default();
+        let reconciliation_store = ImageGcReconciliationStore::new(state.db.pool(), &tenant);
+        let started_at = DateTime::parse_from_rfc3339("2026-07-05T11:00:00Z").expect("started");
+        let finished_at = DateTime::parse_from_rfc3339("2026-07-05T11:00:03Z").expect("finished");
+        reconciliation_store
+            .record_success(
+                ImageGcReconciliationSource::DaemonStartup,
+                started_at.with_timezone(&Utc),
+                finished_at.with_timezone(&Utc),
+                false,
+                ImageGcReconciliationCounters {
+                    adopted_in_flight_builds: 1,
+                    deleted_orphaned_cloud_images: 2,
+                    stale_locks_removed: 3,
+                    partial_finalizations_removed: 4,
+                    stale_create_intents_removed: 5,
+                    reclaimed_cloud_storage_cost_micros: Some(6),
+                },
+            )
+            .await
+            .expect("record reconciliation success");
+
+        let Json(response) = image_gc_status(State(state), Extension(tenant))
+            .await
+            .expect("image gc status should read reconciliation status");
+
+        assert_eq!(response.last_reconciliation.status, "succeeded");
+        assert_eq!(
+            response.last_reconciliation.message,
+            "startup image reconciliation completed successfully"
+        );
+        assert_eq!(
+            response.last_reconciliation.source.as_deref(),
+            Some("daemon-startup")
+        );
+        assert_eq!(
+            response.last_reconciliation.started_at.as_deref(),
+            Some("2026-07-05T11:00:00+00:00")
+        );
+        assert_eq!(
+            response.last_reconciliation.adopted_in_flight_builds,
+            Some(1)
+        );
+        assert_eq!(
+            response.last_reconciliation.deleted_orphaned_cloud_images,
+            Some(2)
+        );
+        assert_eq!(response.last_reconciliation.stale_locks_removed, Some(3));
+        assert_eq!(
+            response.last_reconciliation.partial_finalizations_removed,
+            Some(4)
+        );
+        assert_eq!(
+            response.last_reconciliation.stale_create_intents_removed,
+            Some(5)
+        );
+        assert_eq!(
+            response.last_reconciliation.reclaimed_cloud_storage_cost_micros,
+            Some(6)
+        );
+    }
+
+    #[tokio::test]
+    async fn image_gc_status_reports_unavailable_when_reconciliation_lookup_fails() {
+        let config = ServerConfig::default();
+        let deps = MockServerDependencies::new(config.clone()).await.expect("mock dependencies");
+        let mut state = deps.into_state();
+        state.starting_point_provider = None;
+        let tenant = ah_local_db::TenantContext::default();
+        sqlx::query(
+            r#"
+            INSERT INTO image_gc_reconciliation_runs (
+                tenant_id, run_id, source, status, started_at, finished_at, dry_run,
+                adopted_in_flight_builds, deleted_orphaned_cloud_images,
+                stale_locks_removed, partial_finalizations_removed,
+                stale_create_intents_removed, reclaimed_cloud_storage_cost_micros,
+                error_message
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            "#,
+        )
+        .bind(tenant.tenant_id().as_str())
+        .bind("malformed-reconciliation-source")
+        .bind("manual-cli")
+        .bind("succeeded")
+        .bind("2026-07-05T11:00:00Z")
+        .bind("2026-07-05T11:00:03Z")
+        .bind(0_i64)
+        .bind(0_i64)
+        .bind(0_i64)
+        .bind(0_i64)
+        .bind(0_i64)
+        .bind(0_i64)
+        .bind(Option::<i64>::None)
+        .bind(Option::<String>::None)
+        .execute(state.db.pool())
+        .await
+        .expect("seed malformed reconciliation source");
+
+        let Json(response) = image_gc_status(State(state), Extension(tenant))
+            .await
+            .expect("image gc status should degrade reconciliation lookup failures");
+
+        assert_eq!(response.last_reconciliation.status, "unavailable");
+        assert!(
+            response
+                .last_reconciliation
+                .message
+                .contains("last startup image reconciliation status is unavailable"),
+            "unexpected message: {}",
+            response.last_reconciliation.message
+        );
+        assert!(
+            response
+                .last_reconciliation
+                .error_message
+                .as_deref()
+                .unwrap_or_default()
+                .contains("unknown image GC reconciliation source 'manual-cli'"),
+            "unexpected lookup error: {:?}",
+            response.last_reconciliation.error_message
+        );
     }
 
     async fn branch_maintenance_state(

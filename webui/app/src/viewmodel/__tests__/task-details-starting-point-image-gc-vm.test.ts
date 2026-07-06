@@ -49,9 +49,8 @@ function status(
       message: null,
     },
     lastReconciliation: {
-      status: 'not-exposed',
-      message:
-        'last startup image reconciliation outcome is logged by ah-cli but not persisted in REST-owned state yet',
+      status: 'not-run',
+      message: 'startup image reconciliation has not run for this tenant yet',
     },
     ...overrides,
   };
@@ -65,7 +64,7 @@ describe('Task Details starting-point image GC VM', () => {
     expect(vm?.stateLabel, `log: ${logPath}`).toBe('tracked');
     expect(vm?.tone, `log: ${logPath}`).toBe('success');
     expect(vm?.groupLabels, `log: ${logPath}`).toEqual(['oci-image/oci: 1']);
-    expect(vm?.lastReconciliationStatus, `log: ${logPath}`).toBe('not-exposed');
+    expect(vm?.lastReconciliationStatus, `log: ${logPath}`).toBe('not-run');
   });
 
   it('prioritizes missing provider-native references as cleanup risk', () => {

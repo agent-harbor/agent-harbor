@@ -37,6 +37,20 @@ function stateFor(
       message: status.intentTracking.message ?? 'cloud image intent tracking unavailable',
     };
   }
+  if (status.lastReconciliation.status === 'failed') {
+    return {
+      stateLabel: 'reconcile failed',
+      tone: 'error',
+      message: status.lastReconciliation.message,
+    };
+  }
+  if (status.lastReconciliation.status === 'unavailable') {
+    return {
+      stateLabel: 'reconcile unavailable',
+      tone: 'warning',
+      message: status.lastReconciliation.message,
+    };
+  }
   if (status.missingProviderNativeReferenceCount > 0) {
     return {
       stateLabel: 'missing refs',

@@ -200,9 +200,8 @@ export const mockStartingPointImageGcStatus: StartingPointImageGcStatusResponse 
     message: null,
   },
   lastReconciliation: {
-    status: 'not-exposed',
-    message:
-      'last startup image reconciliation outcome is logged by ah-cli but not persisted in REST-owned state yet',
+    status: 'not-run',
+    message: 'startup image reconciliation has not run for this tenant yet',
   },
 };
 

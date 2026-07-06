@@ -18,6 +18,7 @@ pub mod event_spool;
 pub mod executor_epoch;
 pub mod executor_features;
 pub mod executor_gateways;
+pub mod image_gc_reconciliation;
 pub mod instance_leases;
 pub mod migrations;
 pub mod models;
@@ -210,6 +211,12 @@ pub use executor_epoch::{EpochCheck, ExecutorEpochError, ExecutorEpochResult, Ex
 /// `executor_id` and independent of the teams it serves.
 pub use executor_gateways::{
     ExecutorGateway, ExecutorGatewayStore, GatewayClaim, GatewayError, GatewayResult,
+};
+
+/// Durable startup image-GC reconciliation status.
+pub use image_gc_reconciliation::{
+    ImageGcReconciliationCounters, ImageGcReconciliationRun, ImageGcReconciliationSource,
+    ImageGcReconciliationStatus, ImageGcReconciliationStore,
 };
 
 /// Durable command queue (Durable-Execution-State-and-HA M5 §4): the work queue

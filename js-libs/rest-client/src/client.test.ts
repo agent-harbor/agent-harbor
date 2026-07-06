@@ -310,9 +310,19 @@ describe('ApiClient', () => {
         message: null,
       },
       lastReconciliation: {
-        status: 'not-exposed',
-        message:
-          'last startup image reconciliation outcome is logged by ah-cli but not persisted in REST-owned state yet',
+        status: 'succeeded',
+        message: 'startup image reconciliation completed successfully',
+        runId: 'reconcile-run-1',
+        source: 'daemon-startup',
+        startedAt: '2026-07-05T10:00:00Z',
+        finishedAt: '2026-07-05T10:00:01Z',
+        dryRun: false,
+        adoptedInFlightBuilds: 1,
+        deletedOrphanedCloudImages: 2,
+        staleLocksRemoved: 3,
+        partialFinalizationsRemoved: 4,
+        staleCreateIntentsRemoved: 5,
+        reclaimedCloudStorageCostMicros: 6,
       },
     } satisfies StartingPointImageGcStatusResponse;
     const fetchMock = vi.fn().mockResolvedValue({
@@ -334,7 +344,8 @@ describe('ApiClient', () => {
     expect(response).toEqual(body);
     expect(response.groups[0]?.artifacts[0]?.providerReference).toBe('registry.example/core:main');
     expect(response.intentTracking.unfinishedByProvider[0]?.provider).toBe('aws-ec2');
-    expect(response.lastReconciliation.status).toBe('not-exposed');
+    expect(response.lastReconciliation.status).toBe('succeeded');
+    expect(response.lastReconciliation.staleLocksRemoved).toBe(3);
   });
 
   it('logs retryable EventSource errors as warnings', () => {

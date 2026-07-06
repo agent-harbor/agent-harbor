@@ -903,6 +903,14 @@ Periodic garbage collection removes:
 - Corrupted or incomplete starting points
 - Tombstoned records past their retention period
 
+Daemon startup also runs provider-native image artifact reconciliation before
+publishing REST. The latest startup reconciliation outcome is persisted in the
+tenant-scoped `image_gc_reconciliation_runs` table and exposed read-only via
+`GET /api/v1/starting-points/gc/status` as `lastReconciliation`, including the
+run status, timing, dry-run flag, cleanup counters, and any error message. If no
+startup run has been recorded for the tenant, REST reports `status = "not-run"`;
+if the status lookup itself fails, REST reports `status = "unavailable"`.
+
 ```bash
 # Manual garbage collection
 ah gc --starting-points

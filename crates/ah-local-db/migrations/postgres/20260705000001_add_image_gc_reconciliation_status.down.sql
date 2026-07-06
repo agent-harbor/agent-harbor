@@ -1,0 +1,2 @@
+DROP INDEX IF EXISTS idx_image_gc_reconciliation_runs_tenant_finished;
+DROP TABLE IF EXISTS image_gc_reconciliation_runs;

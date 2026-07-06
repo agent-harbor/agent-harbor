@@ -35,7 +35,7 @@ function baseStatus(
     unfinishedIntentCount: 1,
     groupLabels: ['oci-image/oci: 2'],
     intentStatus: 'available',
-    lastReconciliationStatus: 'not-exposed',
+    lastReconciliationStatus: 'not-run',
     message: '1 unfinished cloud image intent',
     ...overrides,
   };

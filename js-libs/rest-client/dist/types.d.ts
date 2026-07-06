@@ -577,8 +577,20 @@ export interface StartingPointImageArtifactGroup {
     artifacts: StartingPointImageArtifactStatus[];
 }
 export interface StartingPointGcAvailability {
-    status: 'not-exposed' | string;
+    status: 'succeeded' | 'failed' | 'unavailable' | 'not-run' | string;
     message: string;
+    runId?: string;
+    source?: string;
+    startedAt?: string;
+    finishedAt?: string;
+    dryRun?: boolean;
+    adoptedInFlightBuilds?: number;
+    deletedOrphanedCloudImages?: number;
+    staleLocksRemoved?: number;
+    partialFinalizationsRemoved?: number;
+    staleCreateIntentsRemoved?: number;
+    reclaimedCloudStorageCostMicros?: number;
+    errorMessage?: string;
 }
 export interface StartingPointImageIntentStatusCount {
     status: string;

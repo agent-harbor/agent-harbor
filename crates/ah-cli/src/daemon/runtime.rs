@@ -173,6 +173,19 @@ impl ShutdownSignals {
     }
 }
 
+fn image_gc_reconciliation_counters(
+    outcome: &crate::gc::ImageGcReconcileOutcome,
+) -> ah_local_db::ImageGcReconciliationCounters {
+    ah_local_db::ImageGcReconciliationCounters {
+        adopted_in_flight_builds: outcome.adopted_in_flight_builds,
+        deleted_orphaned_cloud_images: outcome.deleted_orphaned_cloud_images,
+        stale_locks_removed: outcome.stale_locks_removed,
+        partial_finalizations_removed: outcome.partial_finalizations_removed,
+        stale_create_intents_removed: outcome.stale_create_intents_removed,
+        reclaimed_cloud_storage_cost_micros: outcome.reclaimed_cloud_storage_cost_micros,
+    }
+}
+
 pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
     // Install signal handlers FIRST, before any other work. The B5
     // `sigterm_triggers_graceful_shutdown` integration test can send
@@ -430,6 +443,9 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
             {
                 let tenant = ah_local_db::TenantContext::default();
                 let starting_point_store = ah_local_db::StartingPointStore::new(db.pool(), &tenant);
+                let image_gc_reconciliation_store =
+                    ah_local_db::ImageGcReconciliationStore::new(db.pool(), &tenant);
+                let image_gc_started_at = Utc::now();
                 match crate::gc::ProductionImageGcBackend::with_default_backends(&db, &tenant) {
                     Ok(backend) => {
                         match crate::gc::reconcile_image_artifacts(
@@ -440,6 +456,22 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
                         .await
                         {
                             Ok(outcome) => {
+                                let image_gc_finished_at = Utc::now();
+                                if let Err(err) = image_gc_reconciliation_store
+                                    .record_success(
+                                        ah_local_db::ImageGcReconciliationSource::DaemonStartup,
+                                        image_gc_started_at,
+                                        image_gc_finished_at,
+                                        false,
+                                        image_gc_reconciliation_counters(&outcome),
+                                    )
+                                    .await
+                                {
+                                    warn!(
+                                        error = %err,
+                                        "failed to persist image artifact startup reconciliation success"
+                                    );
+                                }
                                 if outcome.stale_locks_removed > 0
                                     || outcome.partial_finalizations_removed > 0
                                     || outcome.stale_create_intents_removed > 0
@@ -455,6 +487,23 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
                                 }
                             }
                             Err(err) => {
+                                let image_gc_finished_at = Utc::now();
+                                if let Err(record_err) = image_gc_reconciliation_store
+                                    .record_failure(
+                                        ah_local_db::ImageGcReconciliationSource::DaemonStartup,
+                                        image_gc_started_at,
+                                        image_gc_finished_at,
+                                        false,
+                                        ah_local_db::ImageGcReconciliationCounters::default(),
+                                        err.to_string(),
+                                    )
+                                    .await
+                                {
+                                    warn!(
+                                        error = %record_err,
+                                        "failed to persist image artifact startup reconciliation failure"
+                                    );
+                                }
                                 warn!(
                                     error = %err,
                                     "image artifact startup reconciliation failed; continuing with fail-closed GC"
@@ -463,6 +512,22 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
                         }
                     }
                     Err(err) => {
+                        let image_gc_finished_at = Utc::now();
+                        if let Err(record_err) = image_gc_reconciliation_store
+                            .record_unavailable(
+                                ah_local_db::ImageGcReconciliationSource::DaemonStartup,
+                                image_gc_started_at,
+                                image_gc_finished_at,
+                                false,
+                                err.to_string(),
+                            )
+                            .await
+                        {
+                            warn!(
+                                error = %record_err,
+                                "failed to persist image artifact startup reconciliation unavailable status"
+                            );
+                        }
                         warn!(
                             error = %err,
                             "image artifact startup reconciliation failed; continuing with fail-closed GC"
