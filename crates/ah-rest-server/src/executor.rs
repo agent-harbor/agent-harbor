@@ -2822,6 +2822,26 @@ pub struct RecorderSpoolPolicy {
     pub pause_hook: Option<Arc<dyn RecorderPauseHook>>,
 }
 
+fn task_manager_message_debug_name(msg: &TaskManagerMessage) -> &'static str {
+    match msg {
+        TaskManagerMessage::SessionEvent(_) => "SessionEvent",
+        TaskManagerMessage::InjectInput(_) => "InjectInput",
+        TaskManagerMessage::PtyData(_) => "PtyData",
+        TaskManagerMessage::PtyResize(_) => "PtyResize",
+        TaskManagerMessage::CommandChunk(_) => "CommandChunk",
+        TaskManagerMessage::PtyExit(_) => "PtyExit",
+        TaskManagerMessage::Signal(_) => "Signal",
+        TaskManagerMessage::ExitStatus(_) => "ExitStatus",
+        TaskManagerMessage::SessionFileEvent(_) => "SessionFileEvent",
+        TaskManagerMessage::RegisterSession(_) => "RegisterSession",
+        TaskManagerMessage::SessionEventSeq(_) => "SessionEventSeq",
+        TaskManagerMessage::SendPrompt(_) => "SendPrompt",
+        TaskManagerMessage::PassthroughPing(_) => "PassthroughPing",
+        TaskManagerMessage::PassthroughPong(_) => "PassthroughPong",
+        TaskManagerMessage::RegisterRunner(_) => "RegisterRunner",
+    }
+}
+
 /// Handle a single recorder connection for the task manager socket.
 // (consumer side — see M7's RecordingAggregator for the symmetric
 // implementation in `crates/ah-daemon/src/recorder.rs`.) This function is
@@ -2839,13 +2859,23 @@ async fn handle_recorder_connection(
     spool_policy: Option<RecorderSpoolPolicy>,
 ) -> anyhow::Result<()> {
     let mut stream = stream;
-    // Read session id (length prefixed)
+    // Read the opening registration frame. Older in-process task managers used
+    // a raw length-prefixed UTF-8 session id; daemon-mediated recorders now use
+    // a length-prefixed `TaskManagerMessage::{RegisterSession, RegisterRunner}`.
     let mut len_buf = [0u8; 4];
     stream.read_exact(&mut len_buf).await?;
     let len = u32::from_le_bytes(len_buf) as usize;
-    let mut id_buf = vec![0u8; len];
-    stream.read_exact(&mut id_buf).await?;
-    let session_id = String::from_utf8(id_buf)?;
+    let mut open_buf = vec![0u8; len];
+    stream.read_exact(&mut open_buf).await?;
+    let session_id = match <TaskManagerMessage as ssz::Decode>::from_ssz_bytes(&open_buf) {
+        Ok(TaskManagerMessage::RegisterSession(payload)) => String::from_utf8(payload.session_id)?,
+        Ok(TaskManagerMessage::RegisterRunner(payload)) => String::from_utf8(payload.session_id)?,
+        Ok(other) => anyhow::bail!(
+            "task manager socket opening frame must register a session, got {}",
+            task_manager_message_debug_name(&other)
+        ),
+        Err(_) => String::from_utf8(open_buf)?,
+    };
 
     // M8c: this recorder connection is one session-runner generation. Open at
     // `max_producer_epoch + 1` so a recreated runner never reuses a prior
@@ -4414,6 +4444,108 @@ mod tests {
                 |e| matches!(e, SessionEvent::Log(ev) if ev.message == b"recorder says hi".to_vec())
             ),
             "log event from recorder should be stored and broadcast"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn recorder_register_runner_session_events_are_persisted() -> anyhow::Result<()> {
+        let store = Arc::new(InMemorySessionStore::new());
+        let request = CreateTaskRequest {
+            tenant_id: None,
+            project_id: None,
+            prompt: "verify runner registration".into(),
+            repo: RepoConfig {
+                mode: RepoMode::None,
+                url: None,
+                branch: None,
+                commit: None,
+            },
+            runtime: RuntimeConfig {
+                runtime_type: RuntimeType::Local,
+                devcontainer_path: None,
+                resources: None,
+            },
+            workspace: None,
+            workspace_path: None,
+            working_copy_mode: None,
+            sandbox: None,
+            secret_shielding: None,
+            sudo: None,
+            agents: vec![AgentChoice {
+                agent: AgentSoftwareBuild {
+                    software: AgentSoftware::Claude,
+                    version: "latest".into(),
+                },
+                model: "sonnet".into(),
+                count: 1,
+                settings: HashMap::new(),
+                display_name: None,
+                acp_stdio_launch_command: None,
+            }],
+            llm_provider: None,
+            statistics: None,
+            delivery: None,
+            output: ah_rest_api_contract::OutputConfig::default(),
+            task_executor: None,
+            manager: None,
+            labels: HashMap::new(),
+            webhooks: vec![],
+            fleet: None,
+            from_snapshot: None,
+            context_files: None,
+            task_context_files: None,
+            with_desktop: None,
+            allow_desktop_sharing: false,
+            parent_session_id: None,
+        };
+        let session_id = store.create_session(&request).await?.pop().unwrap();
+
+        let recorder_senders: Arc<
+            Mutex<HashMap<String, mpsc::UnboundedSender<TaskManagerMessage>>>,
+        > = Arc::new(Mutex::new(HashMap::new()));
+        let hub = Arc::new(crate::task_socket::TaskSocketHub::new());
+
+        let (client, server) = tokio::io::duplex(64 * 1024);
+        let mut client = client;
+        let store_clone = Arc::clone(&store) as Arc<dyn SessionStore>;
+        let handle = tokio::spawn(handle_recorder_connection(
+            Box::new(server),
+            Arc::clone(&recorder_senders),
+            hub,
+            store_clone,
+            None,
+            None,
+        ));
+
+        TaskManagerMessage::RegisterRunner(ah_core::task_manager_wire::RegisterRunnerPayload {
+            session_id: session_id.as_bytes().to_vec(),
+            runner_protocol_version: ah_core::task_manager_wire::RUNNER_PROTOCOL_VERSION_CURRENT,
+            last_event_seq: 0,
+        })
+        .write_to(&mut client)
+        .await?;
+
+        let log = SessionEvent::log(
+            ah_rest_api_contract::SessionLogLevel::Info,
+            "runner registered".into(),
+            None,
+            chrono::Utc::now().timestamp_millis() as u64,
+        );
+        TaskManagerMessage::SessionEvent(log.clone()).write_to(&mut client).await?;
+        client.shutdown().await?;
+        drop(client);
+
+        let _ = tokio::time::timeout(Duration::from_secs(2), handle)
+            .await
+            .expect("recorder handler should exit");
+
+        let events = store.get_session_events(&session_id).await?;
+        assert!(
+            events.iter().any(
+                |e| matches!(e, SessionEvent::Log(ev) if ev.message == b"runner registered".to_vec())
+            ),
+            "log event after RegisterRunner should be stored"
         );
         Ok(())
     }

@@ -391,11 +391,11 @@ impl AgentExecutor {
         {
             agent_args.push("--from-snapshot".to_string());
             agent_args.push(snapshot_id.clone());
-        } else if has_launcher || is_acp_type {
-            // Launcher and acp client commands take prompt as a positional argument
+        } else if has_launcher {
+            // Direct launcher commands take prompt as a positional argument.
             agent_args.push(prompt.to_string());
         } else {
-            // ah agent start takes --prompt as a named flag
+            // `ah agent start` and `ah acp client` take --prompt as a named flag.
             agent_args.push("--prompt".to_string());
             agent_args.push(prompt.to_string());
         }
@@ -1219,6 +1219,106 @@ mod tests {
         assert!(
             args.windows(2).any(|window| window == ["--working-copy", "in-place"]),
             "in-place launch must pass --working-copy in-place; args={args:?}"
+        );
+    }
+
+    #[test]
+    fn acp_launch_passes_prompt_as_flag_before_bridge_command() {
+        use crate::task_manager::TaskLaunchParams;
+        use ah_domain_types::{
+            AcpLaunchCommand, AgentChoice, AgentOutputConfig, AgentSoftware, AgentSoftwareBuild,
+            AgentUiStyle, OutputFormat,
+        };
+
+        let _env_guard = ENV_LOCK.blocking_lock();
+        let temp = tempfile::TempDir::new().expect("tempdir");
+        let ah_path = create_fake_ah(&temp);
+        let _restore_ah_bin = RestoreEnv::set_path("AH_BIN", &ah_path);
+
+        let executor = AgentExecutor::new(AgentExecutionConfig {
+            config_file: None,
+            mcp_config_path: None,
+            recording_disabled: false,
+        });
+
+        let params = TaskLaunchParams::builder()
+            .repository("https://github.com/test/repo".to_string())
+            .branch("main".to_string())
+            .working_copy_mode(WorkingCopyMode::InPlace)
+            .description("implement the task".to_string())
+            .agents(vec![AgentChoice {
+                agent: AgentSoftwareBuild {
+                    software: AgentSoftware::Codex,
+                    version: "latest".to_string(),
+                },
+                model: "test-model".to_string(),
+                count: 1,
+                settings: std::collections::HashMap::new(),
+                display_name: None,
+                acp_stdio_launch_command: Some(AcpLaunchCommand {
+                    binary: "mock-agent".into(),
+                    args: vec!["--scenario".to_string(), "scenario.yaml".to_string()],
+                }),
+            }])
+            .agent_type(AgentSoftware::Codex)
+            .task_id("test-task-id".to_string())
+            .record(true)
+            .output_config(AgentOutputConfig {
+                output_format: OutputFormat::Text,
+                agent_ui_style: AgentUiStyle::Ah,
+                non_interactive: false,
+            })
+            .build()
+            .expect("params build");
+
+        let model = params.models()[0].clone();
+        let session_socket = temp.path().join("session.sock");
+        let args = executor
+            .get_agent_command_with_options(
+                &params,
+                &model,
+                AgentCommandContext {
+                    session_id: "sess",
+                    cwd: Some(temp.path()),
+                    snapshot_id: None,
+                    task_manager_socket_path: Some("/tmp/task-manager.sock"),
+                    session_socket_path: Some(&session_socket),
+                },
+            )
+            .expect("command args");
+
+        let separator = args.iter().position(|arg| arg == "--").expect("record command separator");
+        let inner = &args[separator + 1..];
+
+        assert!(
+            inner.len() >= 4
+                && Path::new(&inner[0]).file_stem().and_then(|s| s.to_str()) == Some("ah")
+                && inner[1] == "acp"
+                && inner[2] == "client"
+                && inner[3] == "--no-sandbox",
+            "expected recorded ACP bridge command, got args={args:?}"
+        );
+
+        let prompt_flag = inner
+            .iter()
+            .position(|arg| arg == "--prompt")
+            .expect("ACP command should pass prompt as a named flag");
+        assert_eq!(
+            inner.get(prompt_flag + 1).map(String::as_str),
+            Some("implement the task")
+        );
+
+        let bridge_flag = inner
+            .iter()
+            .position(|arg| arg == "--acp-agent-cmd")
+            .expect("ACP command should include bridge launch command");
+        assert!(
+            prompt_flag < bridge_flag,
+            "prompt flag should precede --acp-agent-cmd so the task text cannot be parsed as the bridge command; inner={inner:?}"
+        );
+        assert_eq!(
+            inner.get(bridge_flag + 1).map(String::as_str),
+            Some("mock-agent --scenario scenario.yaml")
         );
     }
 

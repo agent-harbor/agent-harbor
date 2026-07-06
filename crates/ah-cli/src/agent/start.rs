@@ -172,6 +172,14 @@ fn remote_session_prompt<'a>(
     config.prompt.as_deref().or(args.prompt.as_deref())
 }
 
+fn should_use_acp_socket_forwarding(
+    agent_software: AgentSoftware,
+    has_task_manager_socket: bool,
+    sandbox_enabled: bool,
+) -> bool {
+    agent_software == AgentSoftware::Acp && has_task_manager_socket && !sandbox_enabled
+}
+
 async fn resolve_devcontainer_starting_point_image_with<F, Fut>(
     from_snapshot: Option<&str>,
     starting_point: Option<&StartingPointMode>,
@@ -2343,17 +2351,18 @@ impl AgentStartArgs {
         // When a task manager socket is provided, we cannot use exec() because we need
         // to forward ACP events to the socket. Instead, we spawn an AcpAgentSession.
         //
-        // IMPORTANT: When sandbox mode is enabled, or when running inside `ah agent
-        // record` (which sets AH_TASK_MANAGER_SOCKET as an env var), we should NOT use
-        // the socket forwarding path.  In both cases the outer recorder already owns a
-        // connection to the task manager socket, and the ACP-client forwarder
-        // (spawn_task_event_forwarder) will create the second connection for detailed
-        // events.  Using the direct path here would create a redundant third connection
-        // that interferes with event flow and can exhaust Windows named-pipe instances.
-        let is_acp_with_socket = agent_software == AgentSoftware::Acp
-            && self.task_manager_socket.is_some()
-            && !self.sandbox
-            && !socket_from_recorder_env;
+        // This applies even when the socket came from the outer recorder's
+        // AH_TASK_MANAGER_SOCKET environment. The direct AcpAgentSession path is the
+        // structured-event connection for the ACP child; the recorder keeps its own
+        // connection for terminal lifecycle. Falling back to `ah tui acp-client` here
+        // adds nested PTY behavior and extra side-channel sockets before the ACP agent
+        // is spawned, which can leave recorded ACP sessions running without delivering
+        // any scenario events.
+        let is_acp_with_socket = should_use_acp_socket_forwarding(
+            agent_software,
+            self.task_manager_socket.is_some(),
+            self.sandbox,
+        );
 
         let phase_clock = std::time::Instant::now();
         tracing::info!(
@@ -5612,7 +5621,9 @@ impl AgentStartArgs {
         use ah_agents::AcpSessionConfig;
         use ah_core::task_manager::SessionEvent;
         use ah_core::task_manager_ipc::connect as ipc_connect;
-        use ah_core::task_manager_wire::TaskManagerMessage;
+        use ah_core::task_manager_wire::{
+            RUNNER_PROTOCOL_VERSION_CURRENT, RegisterRunnerPayload, TaskManagerMessage,
+        };
         use ah_domain_types::{AgentActivitySink, AgentActivitySource};
 
         let socket_path = self.task_manager_socket.as_ref().unwrap();
@@ -5633,15 +5644,17 @@ impl AgentStartArgs {
             .await
             .context("Failed to connect to task manager socket")?;
 
-        // Send session ID (length-prefixed) as expected by LocalTaskManager
-        use tokio::io::AsyncWriteExt;
-        let session_id_bytes = session_id.as_bytes();
-        let session_id_len = (session_id_bytes.len() as u32).to_le_bytes();
-        socket
-            .write_all(&session_id_len)
-            .await
-            .context("Failed to write session ID length")?;
-        socket.write_all(session_id_bytes).await.context("Failed to write session ID")?;
+        // Register this ACP runner before sending events. Consumers still accept
+        // the legacy raw session-id opener, but the versioned frame is the
+        // durable daemon/runner protocol and preserves resume metadata.
+        TaskManagerMessage::RegisterRunner(RegisterRunnerPayload {
+            session_id: session_id.as_bytes().to_vec(),
+            runner_protocol_version: RUNNER_PROTOCOL_VERSION_CURRENT,
+            last_event_seq: 0,
+        })
+        .write_to(&mut socket)
+        .await
+        .context("Failed to write task-manager runner registration")?;
 
         let (mut socket_reader, writer) = tokio::io::split(socket);
 
@@ -11848,6 +11861,26 @@ trust_level = "trusted"
         } else {
             std::env::remove_var(preserved_var);
         }
+    }
+
+    #[test]
+    fn acp_recorder_env_socket_still_uses_direct_forwarding() {
+        assert!(
+            should_use_acp_socket_forwarding(AgentSoftware::Acp, true, false),
+            "recorded ACP launches inherit AH_TASK_MANAGER_SOCKET and must still use the direct AcpAgentSession forwarder"
+        );
+        assert!(
+            !should_use_acp_socket_forwarding(AgentSoftware::Acp, true, true),
+            "sandboxed ACP launches keep the sandbox-managed path"
+        );
+        assert!(
+            !should_use_acp_socket_forwarding(AgentSoftware::Codex, true, false),
+            "native launchers must not be routed through the ACP forwarder"
+        );
+        assert!(
+            !should_use_acp_socket_forwarding(AgentSoftware::Acp, false, false),
+            "ACP launches without a task-manager socket can use the normal exec path"
+        );
     }
 
     // =========================================================================

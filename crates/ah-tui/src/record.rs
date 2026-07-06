@@ -2258,6 +2258,18 @@ fn open_daemon_session_client(session_id: &str) -> ah_daemon::recorder::DaemonSe
     )
 }
 
+async fn send_daemon_session_event_best_effort(
+    client: &mut ah_daemon::recorder::DaemonSessionClient,
+    event: SessionEvent,
+    description: &str,
+) {
+    match tokio::time::timeout(std::time::Duration::from_secs(2), client.send(event)).await {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => warn!("Failed to send {description}: {error}"),
+        Err(_) => warn!("Timed out sending {description}; continuing recorder startup"),
+    }
+}
+
 #[derive(Debug, Clone)]
 enum RuntimeRootPinStatus {
     NotConfigured,
@@ -3427,9 +3439,7 @@ pub async fn execute_with_passthrough_api(args: RecordArgs) -> Result<()> {
 
     if let Some(ref mut client) = daemon_client {
         if let Some(event) = session_metadata_event(&args) {
-            if let Err(e) = client.send(event).await {
-                warn!("Failed to send session metadata event: {}", e);
-            }
+            send_daemon_session_event_best_effort(client, event, "session metadata event").await;
         }
     }
 
@@ -3439,9 +3449,7 @@ pub async fn execute_with_passthrough_api(args: RecordArgs) -> Result<()> {
             ah_rest_api_contract::types::SessionStatus::Running,
             chrono::Utc::now().timestamp_millis() as u64,
         );
-        if let Err(e) = client.send(event).await {
-            warn!("Failed to send running status event: {}", e);
-        }
+        send_daemon_session_event_best_effort(client, event, "running status event").await;
     }
 
     // Use the PassthroughRecorder API on every platform. On Unix the
@@ -3547,9 +3555,7 @@ pub async fn execute_with_passthrough_api(args: RecordArgs) -> Result<()> {
             terminal_status_for_exit_success(result.exit_status.success()),
             chrono::Utc::now().timestamp_millis() as u64,
         );
-        if let Err(e) = client.send(event).await {
-            warn!("Failed to send terminal status event: {}", e);
-        }
+        send_daemon_session_event_best_effort(client, event, "terminal status event").await;
     }
     if let Some(client) = daemon_client.take() {
         let _ = client.close().await;

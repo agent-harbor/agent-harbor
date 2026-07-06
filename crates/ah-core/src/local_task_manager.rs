@@ -30,6 +30,26 @@ use std::sync::{Arc, Mutex};
 use tokio::io::AsyncReadExt;
 use tokio::sync::{Mutex as TokioMutex, broadcast, mpsc};
 
+fn task_manager_message_debug_name(msg: &TaskManagerMessage) -> &'static str {
+    match msg {
+        TaskManagerMessage::SessionEvent(_) => "SessionEvent",
+        TaskManagerMessage::InjectInput(_) => "InjectInput",
+        TaskManagerMessage::PtyData(_) => "PtyData",
+        TaskManagerMessage::PtyResize(_) => "PtyResize",
+        TaskManagerMessage::CommandChunk(_) => "CommandChunk",
+        TaskManagerMessage::PtyExit(_) => "PtyExit",
+        TaskManagerMessage::Signal(_) => "Signal",
+        TaskManagerMessage::ExitStatus(_) => "ExitStatus",
+        TaskManagerMessage::SessionFileEvent(_) => "SessionFileEvent",
+        TaskManagerMessage::RegisterSession(_) => "RegisterSession",
+        TaskManagerMessage::SessionEventSeq(_) => "SessionEventSeq",
+        TaskManagerMessage::SendPrompt(_) => "SendPrompt",
+        TaskManagerMessage::PassthroughPing(_) => "PassthroughPing",
+        TaskManagerMessage::PassthroughPong(_) => "PassthroughPong",
+        TaskManagerMessage::RegisterRunner(_) => "RegisterRunner",
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AnsiParseState {
     Ground,
@@ -2743,17 +2763,35 @@ impl GenericLocalTaskManager {
         tracing::debug!("Recorder connection closed for session: {}", session_id);
     }
 
-    /// Read the session ID from the recorder connection
+    /// Read the session ID from the recorder connection.
+    ///
+    /// Accept both the legacy raw UTF-8 session id payload and the current
+    /// task-manager registration messages. This keeps old producers compatible
+    /// while allowing new runners to declare protocol version and resume state.
     async fn read_session_id(stream: &mut BoxedIpcStream) -> anyhow::Result<String> {
-        // Read length-prefixed session ID
         let mut len_buf = [0u8; 4];
         stream.read_exact(&mut len_buf).await?;
         let len = u32::from_le_bytes(len_buf) as usize;
 
-        let mut id_buf = vec![0u8; len];
-        stream.read_exact(&mut id_buf).await?;
+        let mut open_buf = vec![0u8; len];
+        stream.read_exact(&mut open_buf).await?;
 
-        String::from_utf8(id_buf).map_err(|e| anyhow::anyhow!("Invalid UTF-8 in session ID: {}", e))
+        match <TaskManagerMessage as ssz::Decode>::from_ssz_bytes(&open_buf) {
+            Ok(TaskManagerMessage::RegisterSession(payload)) => {
+                String::from_utf8(payload.session_id)
+                    .map_err(|e| anyhow::anyhow!("Invalid UTF-8 in session ID: {}", e))
+            }
+            Ok(TaskManagerMessage::RegisterRunner(payload)) => {
+                String::from_utf8(payload.session_id)
+                    .map_err(|e| anyhow::anyhow!("Invalid UTF-8 in session ID: {}", e))
+            }
+            Ok(other) => anyhow::bail!(
+                "recorder opening frame must register a session, got {}",
+                task_manager_message_debug_name(&other)
+            ),
+            Err(_) => String::from_utf8(open_buf)
+                .map_err(|e| anyhow::anyhow!("Invalid UTF-8 in session ID: {}", e)),
+        }
     }
 }
 
@@ -4011,6 +4049,66 @@ mod tests {
         client.write_all(session_id.as_bytes()).await.expect("write id");
         client
             .write_all(&TaskManagerMessage::ExitStatus(0).to_length_prefixed_bytes())
+            .await
+            .expect("write exit status");
+        drop(client);
+
+        let mut final_state = None;
+        for _ in 0..4 {
+            let event = tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv())
+                .await
+                .expect("timeout waiting for event")
+                .expect("recv event");
+            let _ = writeln!(log.file, "event: {event:?}");
+            if let crate::task_manager::SessionEvent::Status { status, .. } = event {
+                final_state = Some(status);
+                break;
+            }
+        }
+
+        assert_eq!(final_state, Some(ah_domain_types::TaskState::Completed));
+
+        handler.await.expect("handler join");
+    }
+
+    #[tokio::test]
+    async fn recorder_register_runner_marks_session_completed() {
+        let mut log = TestLog::new("recorder_register_runner_marks_session_completed");
+
+        let (server, mut client) = tokio::io::duplex(4096);
+
+        let session_id = "test-session-register-runner".to_string();
+        let (tx, mut rx) = tokio::sync::broadcast::channel::<crate::task_manager::SessionEvent>(16);
+        let event_senders = std::sync::Arc::new(std::sync::Mutex::new(
+            std::collections::HashMap::from([(session_id.clone(), tx)]),
+        ));
+        let recorder_senders =
+            std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+        let stop_requested = std::sync::Arc::new(std::sync::Mutex::new(
+            std::collections::HashSet::<String>::new(),
+        ));
+
+        let handler = tokio::spawn(super::GenericLocalTaskManager::handle_recorder_connection(
+            Box::new(server),
+            std::sync::Arc::clone(&event_senders),
+            std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            std::sync::Arc::clone(&recorder_senders),
+            std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            std::sync::Arc::clone(&stop_requested),
+        ));
+
+        crate::task_manager_wire::TaskManagerMessage::RegisterRunner(
+            crate::task_manager_wire::RegisterRunnerPayload {
+                session_id: session_id.as_bytes().to_vec(),
+                runner_protocol_version: crate::task_manager_wire::RUNNER_PROTOCOL_VERSION_CURRENT,
+                last_event_seq: 0,
+            },
+        )
+        .write_to(&mut client)
+        .await
+        .expect("write RegisterRunner");
+        crate::task_manager_wire::TaskManagerMessage::ExitStatus(0)
+            .write_to(&mut client)
             .await
             .expect("write exit status");
         drop(client);
