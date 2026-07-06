@@ -774,9 +774,17 @@ fn find_node_connect_shim() -> Option<PathBuf> {
 }
 
 fn request_capture_node_connect_shim(agent: AgentSoftware) -> Option<PathBuf> {
-    matches!(agent, AgentSoftware::CursorCli | AgentSoftware::Gemini)
-        .then(find_node_connect_shim)
-        .flatten()
+    // Node.js-based clients need the Node connect-redirection shim (the native
+    // LD_PRELOAD connect hook does not reliably intercept Node's libuv TLS path).
+    // qwen-code is a fork of gemini-cli (same Node stack) and defaults to Alibaba's
+    // Qwen Coding Plan endpoint (coding[-intl].dashscope.aliyuncs.com); without the
+    // Node shim its connect escapes to the real provider.
+    matches!(
+        agent,
+        AgentSoftware::CursorCli | AgentSoftware::Gemini | AgentSoftware::Qwen
+    )
+    .then(find_node_connect_shim)
+    .flatten()
 }
 
 fn scan_for_command_trace_shim(dir: &std::path::Path) -> Option<PathBuf> {
@@ -919,6 +927,18 @@ pub(crate) fn wrap_command_with_transparent_request_capture(
         notification_socket.to_string_lossy().to_string(),
         "--inherit-child-stdio".to_string(),
     ];
+    // NATIVE-TUI single-wrapper-hop (this proxy launches the AGENT directly, NO
+    // intermediate `ah tui acp-client`): strip the command-trace passthrough
+    // skip-guard from the agent child so the agent's OWN tool commands are still
+    // rewritten to the remote command-exec service, while the proxy's launch of
+    // the agent itself is NOT re-routed (the agent runs locally under the MITM
+    // connect-redirect). For the ACP two-hop chain (`--agent acp`) the guard must
+    // SURVIVE to the acp-client and `spawn_and_initialize` strips it at the final
+    // hop, so this is NOT emitted for Acp.
+    // @spec specs/Public/SSH-Remote-Sessions.md §4.5
+    if !matches!(agent, AgentSoftware::Acp) {
+        wrapper_args.push("--strip-cmdtrace-skip-guard".to_string());
+    }
     if inject_node_ca {
         wrapper_args.push("--inject-node-extra-ca".to_string());
     }

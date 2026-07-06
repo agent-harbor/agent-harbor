@@ -1145,6 +1145,113 @@
       status: blocked-on-load
       file: crates/ah-cli/tests/remote_agent_matrix.rs
 
+** M19: Migrate the SSH real-agent matrix to the production connect-redirect + CA-injection provider path
+   :PROPERTIES:
+   :status: in-progress
+   :END:
+
+   The SSH real-agent matrix (~crates/ah-cli/tests/remote_agent_matrix.rs~)
+   previously routed every provider by overriding the agent's base URL to the
+   loopback scripted proxy (~OPENAI_BASE_URL~/~ANTHROPIC_BASE_URL~/~GROK_*_BASE_URL~/
+   ~GOOGLE_GEMINI_BASE_URL~/~COPILOT_PROVIDER_BASE_URL~/~CURSOR_API_ENDPOINT~ and
+   ~ah agent start --llm-api~). Agents that HONOR the override (codex/claude/qwen/
+   goose) passed; agents that IGNORE it (grok 0.2.82, cursor) dialed their REAL
+   endpoint (grok was caught with an ESTABLISHED socket to the real ~api.x.ai~) and
+   then HUNG forever waiting on a response that never came — a mis-wired cell + a
+   hermeticity breach masquerading as a "600s timeout".
+
+   M19 removes ALL base-URL overrides from the matrix and routes every agent
+   through the PRODUCTION transparent-capture path instead (per
+   ~specs/Public/AHR-Event-Fusion.md~ "Provider routing policy" and
+   ~specs/Public/LLM-Request-Capture.md~ "Transparent interpose/MITM path" +
+   "Process-Scoped Trust Injection"): each agent keeps targeting its REAL provider
+   host and the ~ah agent start~ launcher — engaged via ~AH_REQUEST_CAPTURE=1~
+   (+ routes/backend/proxy-bin, see
+   ~ah_cli::agent_launchers::wrap_command_with_transparent_request_capture~) —
+   wraps the agent in ~llm-api-proxy raw-tls-mitm-launch~. That wrapper starts a
+   loopback TLS MITM, engages the command-trace shim's connect-redirect for the
+   agent's resolved provider origins (or, for the static-pie grok, injects
+   HTTP(S)_PROXY), injects the per-session MITM CA (belt-and-suspenders: the matrix
+   also sets ~NODE_EXTRA_CA_CERTS~/~SSL_CERT_FILE~/~CURL_CA_BUNDLE~/
+   ~CODEX_CA_CERTIFICATE~ via ~--agent-flags~), and routes recognized inference
+   endpoints to the SAME scripted scenario ~test-server~ backend the matrix already
+   serves. Both the MITM upstream and backend are the loopback scenario server, so
+   the sandbox is hermetic — nothing escapes to the real internet even for
+   non-inference requests. This mirrors the proven real-agent transparent-capture
+   path in ~crates/ah-tui/tests/snapshot_indicator_integration.rs~ and the
+   ~transparent_capture_ahr~ matrix.
+
+   OUTCOME (on this host): the codex ACP cell
+   (~remote_agent_matrix_codex_native_exec_lands_on_real_remote_fs~) is VERIFIED
+   GREEN through the new path (57s) — codex dials the REAL ~api.openai.com~, is
+   connect-redirected to the loopback MITM, trusts the MITM leaf via CA injection,
+   receives the scripted Responses scenario, self-execs its marker command through
+   the remote command-exec daemon, and lands the marker + daemon nonce on the real
+   remote FS with no local leak. Because the scenario backend serves a SPECIFIC
+   scripted response that codex can only obtain via the loopback MITM (the real
+   provider would reject the mock key with 401 and the cell would fail), the green
+   is also positive evidence the LLM traffic was redirected to loopback, not
+   escaped. grok (native + ACP) and cursor (native) are migrated to the same
+   connect-redirect routing but remain ~#[ignore]~d for reasons UNRELATED to
+   routing: grok is ABSENT on this host (~which grok~ -> not found) so its cells
+   which-skip; cursor's residual is a precisely-scoped shell-tool wire gap (its
+   built Cursor-protobuf wire drives only an in-process ~write_file~, so the marker
+   never self-execs a shell subprocess the command-trace shim can route) — the
+   connect-redirect + CA routing it needs is now wired.
+
+   NATIVE-TUI PATH FIX + qwen ENABLED. The native-TUI path (~ah agent start --agent
+   <agent>~, no ~--acp-agent-cmd~) initially still escaped for Node agents: the
+   request-capture wrapper engaged, but the passthrough command-trace shim re-routed
+   the proxy's launch of the AGENT PROCESS ITSELF to the remote command-exec service,
+   stripping the Node connect-redirect env (~NODE_OPTIONS~/~AH_NODE_CONNECT_REDIRECTS~)
+   so qwen dialed real DashScope (401 aliyun). The ACP path avoids this via
+   ~AH_CMDTRACE_SKIP_REWRITE=1~ on the intermediate wrapper (gated on
+   ~acp_agent_cmd.is_some()~); the native arm never armed it. FIX (production code):
+   arm the skip-guard for native request-capture launches too
+   (~agent/start.rs::request_capture_should_wrap_agent()~), and thread a new
+   ~--strip-cmdtrace-skip-guard~ flag (~agent_launchers.rs~ → ~llm-api-proxy
+   raw-tls-mitm-launch~) that ~env_remove~s the guard on the agent child so its OWN
+   tool commands still route to the remote (exact analog of the ACP path's
+   ~env_remove~), scoped native-only so the ACP two-hop chain is unaffected. Also
+   added the ~/compatible-mode/v1/chat/completions~ route (qwen-code 0.14.5's
+   OpenAI-compatible DashScope endpoint) to the scripted ~test-server~. RESULT:
+   ~remote_agent_matrix_qwen_native_tui_lands_on_real_remote_fs~ is VERIFIED GREEN —
+   escape gone, hermeticity confirmed by ~ss~ (DashScope IPs redirected to the
+   loopback MITM; zero external qwen sockets); codex-native re-verified green (the
+   native-only scoping keeps the ACP two-hop chain intact). qwen-ACP now routes
+   correctly (no escape/404) but stays ~#[ignore]~d on a distinct, non-routing
+   blocker (it runs its shell tool internally to a LOCAL path rather than delegating
+   via ACP ~terminal/create~ — same class as claude/goose).
+
+*** Deliverables
+    - [X] Remove every base-URL override from the matrix provider wiring (ACP arm
+      ~real_agent_acp_cmd~ + native arm ~native_agent_provider_env~; drop
+      ~native_llm_api~ / ~--llm-api~).
+    - [X] Route every agent via the production ~AH_REQUEST_CAPTURE~ transparent
+      request-capture wrapper (connect-redirect + per-session CA generation),
+      pointing the MITM backend at the scripted scenario ~test-server~; add
+      process-scoped CA-injection env (~NODE_EXTRA_CA_CERTS~/~SSL_CERT_FILE~/
+      ~CURL_CA_BUNDLE~/~CODEX_CA_CERTIFICATE~).
+    - [X] Keep the currently-green cells green through the new path (codex, claude,
+      goose, qwen-native + mock cells re-verified 6/6 serially; no base-URL override;
+      no regression in llm-api-proxy 550 / ah-agents 918 / transparent_capture 3).
+    - [X] Arm connect-redirect on the native-TUI launch path (skip-guard +
+      ~--strip-cmdtrace-skip-guard~) so Node agents (qwen) no longer escape;
+      qwen-native VERIFIED GREEN, hermeticity proven via ~ss~.
+    - [ ] Verify grok loopback-only + cursor marker on a host that provides grok
+      and the cursor shell-tool wire (both currently ~#[ignore]~d for
+      non-routing reasons).
+
+*** Verification
+    - test_name: remote_agent_matrix_codex_native_exec_lands_on_real_remote_fs
+      description: Real codex over ACP dials its REAL provider host, is connect-redirected to the loopback MITM (CA-injected), receives the scripted scenario, and lands its marker + daemon nonce on the real remote FS with no local leak — NO base-URL override
+      status: passing
+      file: crates/ah-cli/tests/remote_agent_matrix.rs
+    - test_name: remote_agent_matrix_qwen_native_tui_lands_on_real_remote_fs
+      description: Real qwen (Node) on the native-TUI path dials its REAL DashScope coding endpoint, is connect-redirected (Node shim) to the loopback MITM (CA-injected), and lands its marker on the real remote FS — no escape to aliyun (hermeticity proven via ss), NO base-URL override
+      status: passing
+      file: crates/ah-cli/tests/remote_agent_matrix.rs
+
 * Appendix A: RemoteMode matrix-cell sketch (illustrative)
 
   Illustrative only — the exact harness wiring is confirmed against

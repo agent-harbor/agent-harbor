@@ -593,6 +593,18 @@ enum Commands {
         #[arg(long = "inherit-child-stdio")]
         inherit_child_stdio: bool,
 
+        /// Strip `AH_CMDTRACE_SKIP_REWRITE` from the launched child's environment.
+        /// Emitted by `ah agent start` ONLY for the native-TUI single-wrapper-hop
+        /// case (this proxy launches the agent directly): the skip-guard keeps the
+        /// proxy's launch of the agent from being re-routed to the remote
+        /// command-exec service, while the agent's OWN tool commands must still be
+        /// rewritten — so the guard is stripped from the agent child here. NOT set
+        /// for the ACP two-hop chain (proxy → acp-client → agent), where the guard
+        /// must survive to the acp-client and `spawn_and_initialize` strips it at
+        /// the final hop. @spec specs/Public/SSH-Remote-Sessions.md §4.5
+        #[arg(long = "strip-cmdtrace-skip-guard")]
+        strip_cmdtrace_skip_guard: bool,
+
         /// Outbound Secret Shielding mode (off|on|strict). When not `off`, the
         /// MITM tokenizes known secret values on the request path and rehydrates
         /// placeholders on the response path. Defaults to `off`.
@@ -761,6 +773,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             inject_curl_ca,
             inject_codex_ca,
             inherit_child_stdio,
+            strip_cmdtrace_skip_guard,
             secret_shield_mode,
             shield_secret,
             shield_from,
@@ -784,6 +797,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 inject_curl_ca,
                 inject_codex_ca,
                 inherit_child_stdio,
+                strip_cmdtrace_skip_guard,
                 SecretShieldingCliArgs {
                     mode: secret_shield_mode,
                     secrets: shield_secret,
@@ -953,6 +967,7 @@ async fn run_raw_tls_mitm_launch(
     inject_curl_ca: bool,
     inject_codex_ca: bool,
     inherit_child_stdio: bool,
+    strip_cmdtrace_skip_guard: bool,
     secret_shielding: SecretShieldingCliArgs,
     command: Vec<String>,
 ) -> Result<i32, Box<dyn std::error::Error>> {
@@ -1174,6 +1189,30 @@ async fn run_raw_tls_mitm_launch(
         .stderr(stderr)
         .env("AH_RAW_TLS_MITM_CA_CERT", &ca_cert_path)
         .env("AH_RAW_TLS_MITM_OUT_DIR", &out_dir);
+    if strip_cmdtrace_skip_guard {
+        // NATIVE-TUI request capture (single wrapper hop: this proxy launches the
+        // AGENT directly, NO intermediate `ah tui acp-client`). The command-trace
+        // passthrough skip-guard (`AH_CMDTRACE_SKIP_REWRITE`) is set on THIS proxy
+        // process so the shim does not rewrite/re-route the proxy's launch of the
+        // agent — the agent must run LOCALLY here (under the MITM connect-redirect)
+        // rather than being routed to the remote command-exec service (which would
+        // strip the redirect env and let a Node agent's connect escape to the real
+        // provider, e.g. qwen → aliyun). It must NOT be inherited by the agent:
+        // the agent's OWN launched tool commands DO need to be rewritten so they
+        // forward to the remote over SSH-Remote-Sessions. Strip it from the agent
+        // child here — the exact analog of
+        // `ah_agents::agent_init::spawn_and_initialize`'s env_remove on the ACP
+        // wrapper's launch of the agent.
+        //
+        // NOT done for the ACP two-hop chain (proxy → acp-client → agent): there
+        // the skip-guard must SURVIVE to the acp-client (so the proxy's launch of
+        // the acp-client is not re-routed) and `spawn_and_initialize` strips it at
+        // the final hop. So this is opt-in via `--strip-cmdtrace-skip-guard`,
+        // emitted only for native (non-Acp) agents by
+        // `wrap_command_with_transparent_request_capture`.
+        // @spec specs/Public/SSH-Remote-Sessions.md §4.5
+        child.env_remove("AH_CMDTRACE_SKIP_REWRITE");
+    }
     for assignment in expand_child_env_templates(&child_env_templates, mitm_addr)? {
         child.env(assignment.0, assignment.1);
     }
@@ -2256,6 +2295,7 @@ async fn run_test_server(
 
     // Create Axum router for HTTP endpoints
     let proxy_for_chat = proxy.clone();
+    let proxy_for_chat_compat = proxy.clone();
     let proxy_for_responses = proxy.clone();
     let proxy_for_responses_ws = proxy.clone();
     let proxy_for_responses_ws_alias = proxy.clone();
@@ -2264,6 +2304,7 @@ async fn run_test_server(
     let proxy_for_gemini = proxy.clone();
     let proxy_for_models = proxy.clone();
     let event_tx_chat = notification_event_tx.clone();
+    let event_tx_chat_compat = notification_event_tx.clone();
     let event_tx_responses = notification_event_tx.clone();
     let event_tx_messages = notification_event_tx.clone();
     let event_tx_gemini = notification_event_tx.clone();
@@ -2279,6 +2320,25 @@ async fn run_test_server(
                         headers,
                         body,
                         event_tx_chat.clone(),
+                        false,
+                        None,
+                    )
+                }),
+            )
+            // Alibaba DashScope's OpenAI-compatible endpoint (used by qwen-code's
+            // default `coding[-intl].dashscope.aliyuncs.com/compatible-mode/v1`
+            // base) posts chat completions to `/compatible-mode/v1/chat/completions`
+            // rather than the bare `/v1/chat/completions`. Alias it to the same
+            // handler so a connect-redirected qwen agent that keeps dialing its
+            // REAL provider host reaches the scripted scenario backend.
+            .route(
+                "/compatible-mode/v1/chat/completions",
+                post(move |headers: HeaderMap, body| {
+                    handle_chat_completion(
+                        proxy_for_chat_compat.clone(),
+                        headers,
+                        body,
+                        event_tx_chat_compat.clone(),
                         false,
                         None,
                     )

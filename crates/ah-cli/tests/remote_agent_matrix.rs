@@ -1250,12 +1250,228 @@ impl Drop for ScriptedProxy {
     }
 }
 
-/// Build the `--acp-agent-cmd` string that launches the REAL agent with its
-/// provider base URL pointed at the scripted proxy on `port`. Mirrors the
-/// per-agent provider env the `acp-client-runs-scenario` launchers set
-/// (`agent_launcher.rs`), wrapped as `env KEY=VAL … <bin> <acp-args…>` so the
-/// env reaches only the agent subprocess — exactly the
-/// `config_gen::opencode_acp_launch_command` pattern.
+// ════════════════════════════════════════════════════════════════════════════
+// M19 — transparent connect-redirect + CA-injection provider routing
+// ════════════════════════════════════════════════════════════════════════════
+//
+// The PRODUCTION monitoring path is transparent capture: the command-trace shim
+// redirects the agent's outbound `connect(2)` for its REAL provider host to
+// Agent Harbor's loopback TLS MITM, and the agent trusts the MITM leaf via
+// process-scoped CA injection (`NODE_EXTRA_CA_CERTS`/`SSL_CERT_FILE`/
+// `CURL_CA_BUNDLE`/`CODEX_CA_CERTIFICATE`). The agent keeps targeting its REAL
+// provider host and runs normal auth/bootstrap; base-URL overrides
+// (`OPENAI_BASE_URL=<localhost>`, etc.) are NOT used.
+//
+// This matrix engages that path through the SAME production plumbing that
+// `crates/ah-tui/tests/snapshot_indicator_integration.rs` drives for a real
+// agent over `ah agent start`: setting `AH_REQUEST_CAPTURE=1` (+ routes/backend/
+// proxy-bin) on the `ah agent start` process makes its launcher wrap the agent
+// in `llm-api-proxy raw-tls-mitm-launch` (see
+// `ah_cli::agent_launchers::wrap_command_with_transparent_request_capture` and
+// `ah_cli::agent::start`), which starts the loopback MITM, engages the shim's
+// connect-redirect for the resolved provider origins, and injects the per-session
+// MITM CA into the child. The MITM routes recognized inference endpoints to the
+// scripted scenario backend (the same `test-server` scenario this matrix already
+// serves) and everything else to the loopback upstream — so nothing escapes to
+// the real internet even if a request is not an inference call. See
+// specs/Public/LLM-Request-Capture.md ("Transparent interpose/MITM path",
+// "Process-Scoped Trust Injection") and AHR-Event-Fusion.md ("Provider routing
+// policy").
+
+/// The REAL provider host(s) each agent dials. Mirrors production
+/// `ah_cli::agent_launchers::request_capture_default_routes` /
+/// `snapshot_indicator_integration::transparent_capture_route_hosts`. The agent
+/// keeps targeting these hosts; the shim redirects the connect to the loopback
+/// MITM. `auth.*` hosts are forward-only (no scripted inference backend).
+fn capture_route_hosts(agent: AgentType) -> &'static [&'static str] {
+    match agent {
+        AgentType::ClaudeCode => &["api.anthropic.com"],
+        AgentType::Codex => &["api.openai.com", "chatgpt.com"],
+        AgentType::CursorCli => &["api2.cursor.sh"],
+        AgentType::Gemini => &[
+            "cloudcode-pa.googleapis.com",
+            "generativelanguage.googleapis.com",
+        ],
+        AgentType::OpenCode => &["opencode.ai", "api.openai.com", "api.anthropic.com"],
+        AgentType::Grok => &["cli-chat-proxy.grok.com", "api.x.ai", "auth.x.ai"],
+        // qwen-code's production host is Alibaba's Qwen Coding Plan (Model Studio /
+        // DashScope): it DEFAULTS to the dedicated *coding* subdomain
+        // `coding[-intl].dashscope.aliyuncs.com/v1` (qwen-code hardcodes the
+        // coding-intl endpoint), NOT the plain `dashscope.aliyuncs.com`
+        // OpenAI-compatible host. We connect-redirect all of these to the loopback
+        // MITM so qwen never escapes to the real provider (which 401s the mock key).
+        AgentType::Qwen => &[
+            "coding.dashscope.aliyuncs.com",
+            "coding-intl.dashscope.aliyuncs.com",
+            "dashscope.aliyuncs.com",
+            "dashscope-intl.aliyuncs.com",
+            "api.openai.com",
+        ],
+        // goose dials the OpenAI-compatible host.
+        AgentType::Goose => &["api.openai.com"],
+        // amp speaks its own Rivet wire (no OpenAI/Anthropic host); copilot is
+        // BYOK. Both are `#[ignore]`d; route their nominal host anyway so no
+        // traffic escapes if the cell is un-gated.
+        AgentType::Amp => &["ampcode.com"],
+        AgentType::Copilot => &["api.githubcopilot.com", "api.openai.com"],
+        AgentType::MockAgent => &[],
+    }
+}
+
+/// Whether an `auth.*`/bootstrap-only host should be routed forward-only (no
+/// scripted inference backend), matching production
+/// `transparent_capture_routes`.
+fn capture_host_is_forward_only(host: &str) -> bool {
+    host.starts_with("auth.")
+}
+
+/// Build the `AH_REQUEST_CAPTURE_ROUTES` value for `agent`: each REAL provider
+/// host mapped to the loopback MITM upstream + the scripted scenario backend.
+/// BOTH the upstream and the backend are the loopback scenario `test-server`, so
+/// the sandbox stays fully hermetic — recognized inference endpoints hit the
+/// scenario engine and any other request also stays on loopback (never the real
+/// provider). Semicolon-separated, whitespace-free (safe as an `--env` value).
+fn capture_routes(agent: AgentType, scenario_port: u16) -> String {
+    let backend = format!("http://127.0.0.1:{scenario_port}");
+    capture_route_hosts(agent)
+        .iter()
+        .map(|host| {
+            if capture_host_is_forward_only(host) {
+                format!("{host}={backend}")
+            } else {
+                format!("{host}={backend},backend={backend}")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(";")
+}
+
+/// The per-session request-capture out-dir where `raw-tls-mitm-launch` writes its
+/// CA material (`ca.pem`, `ca-bundle.pem`) and captures. Whitespace-free.
+fn capture_out_dir(session_id: &str) -> PathBuf {
+    let short: String = session_id.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
+    let dir = std::env::temp_dir().join(format!("ahrc-{}-{}", short, std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    dir
+}
+
+/// The MITM CA cert path `raw-tls-mitm-launch` writes under the out-dir
+/// (`mitm::write_ca_to_dir` → `ca.pem`). Deterministic, so it can be injected
+/// into the agent's process-scoped trust store (`CODEX_CA_CERTIFICATE`,
+/// `NODE_EXTRA_CA_CERTS`, …) BEFORE the wrapper generates it — the file exists by
+/// the time the agent makes its first TLS call.
+fn capture_ca_pem(out_dir: &Path) -> PathBuf {
+    out_dir.join("ca.pem")
+}
+
+/// The augmented CA bundle path (`raw-tls-mitm-launch` under `--inject-curl-ca`
+/// writes `ca-bundle.pem` = system roots + the MITM CA).
+fn capture_ca_bundle(out_dir: &Path) -> PathBuf {
+    out_dir.join("ca-bundle.pem")
+}
+
+/// Process-env vars set on the `ah agent start` process (forwarded via the
+/// recorder's `--env`) that make its launcher engage the PRODUCTION transparent
+/// request-capture wrapper (`raw-tls-mitm-launch`): connect-redirect for the
+/// agent's real provider origins → loopback MITM + per-session CA generation,
+/// with recognized inference endpoints routed to the scripted scenario backend.
+///
+/// This REPLACES the old base-URL-override wiring: no `*_BASE_URL=<localhost>` is
+/// set anywhere; the agent keeps dialing its real provider host and the shim
+/// redirects the connect. All values are whitespace-free (safe as `--env`).
+fn request_capture_process_env(
+    agent: AgentType,
+    scenario_port: u16,
+    out_dir: &Path,
+    session_id: &str,
+) -> Vec<(String, String)> {
+    let routes = capture_routes(agent, scenario_port);
+    let mut env: Vec<(String, String)> = vec![
+        ("AH_REQUEST_CAPTURE".into(), "1".into()),
+        (
+            "AH_REQUEST_CAPTURE_BACKEND".into(),
+            format!("http://127.0.0.1:{scenario_port}"),
+        ),
+        ("AH_REQUEST_CAPTURE_ROUTES".into(), routes),
+        (
+            "AH_REQUEST_CAPTURE_OUT_DIR".into(),
+            out_dir.to_string_lossy().into_owned(),
+        ),
+    ];
+    // Prefer the freshly-built workspace proxy so the cell exercises the
+    // source-under-test wrapper, not a stale packaged binary.
+    if let Some(proxy) = require_llm_api_proxy() {
+        env.push((
+            "AH_LLM_API_PROXY_BIN".into(),
+            proxy.to_string_lossy().into_owned(),
+        ));
+    }
+    // Node-redirector agents (cursor, gemini, qwen) redirect connect(2) in JS via
+    // the Node connect shim; point the launcher at it (mirrors production
+    // `find_node_connect_shim` / snapshot_indicator).
+    if matches!(
+        agent,
+        AgentType::CursorCli | AgentType::Gemini | AgentType::Qwen
+    ) {
+        let shim = workspace_root().join("scripts").join("ah_node_connect_redirect.cjs");
+        if shim.is_file() {
+            env.push((
+                "AH_NODE_CONNECT_SHIM_PATH".into(),
+                shim.to_string_lossy().into_owned(),
+            ));
+        }
+    }
+    // Opt-in Node connect-redirect debug: when the parent test env sets
+    // `AH_NODE_CONNECT_REDIRECT_DEBUG`, forward it to the agent so the shim writes
+    // its per-connect decisions under `<out_dir>/node-connect-redirect.log`.
+    if std::env::var("AH_NODE_CONNECT_REDIRECT_DEBUG").is_ok() {
+        env.push(("AH_NODE_CONNECT_REDIRECT_DEBUG".into(), "1".into()));
+    }
+    // Codex: the launcher points codex at its REAL provider origin and uses a
+    // non-secret mock key so a broken redirect fails closed (the real provider
+    // rejects the key) instead of leaking a token. The scenario key matches the
+    // per-session api key the agent env carries.
+    if matches!(agent, AgentType::Codex) {
+        env.push((
+            "AH_REQUEST_CAPTURE_CODEX_API_KEY".into(),
+            format!("test-session-{session_id}"),
+        ));
+    }
+    env
+}
+
+/// Process-scoped CA injection for the agent (forwarded via
+/// `ah agent start --agent-flags`): points the agent's TLS trust at the
+/// per-session MITM CA so it accepts the loopback MITM leaf while dialing its
+/// REAL provider host. Belt-and-suspenders alongside the `raw-tls-mitm-launch`
+/// `--inject-*-ca` the launcher performs (which the generic ACP launch does not
+/// specialize per agent). All values are whitespace-free (safe as `--agent-flags`
+/// tokens).
+fn agent_ca_injection_env(agent: AgentType, out_dir: &Path) -> Vec<(String, String)> {
+    let ca = capture_ca_pem(out_dir).to_string_lossy().into_owned();
+    let bundle = capture_ca_bundle(out_dir).to_string_lossy().into_owned();
+    let mut env: Vec<(String, String)> = Vec::new();
+    // Node clients (opencode, qwen, gemini, copilot, claude-code CLI) read
+    // NODE_EXTRA_CA_CERTS.
+    env.push(("NODE_EXTRA_CA_CERTS".into(), ca.clone()));
+    // Rust/Go/curl clients read SSL_CERT_FILE / CURL_CA_BUNDLE. Use the augmented
+    // bundle so system roots remain trusted too.
+    env.push(("SSL_CERT_FILE".into(), bundle.clone()));
+    env.push(("CURL_CA_BUNDLE".into(), bundle));
+    // Codex additionally honors CODEX_CA_CERTIFICATE.
+    if matches!(agent, AgentType::Codex) {
+        env.push(("CODEX_CA_CERTIFICATE".into(), ca));
+    }
+    env
+}
+
+/// Build the `--acp-agent-cmd` string that launches the REAL agent targeting its
+/// REAL provider host (M19: NO base-URL override), plus the agent's HOME/auth +
+/// process-scoped CA-injection env. The command-trace shim's connect-redirect
+/// (engaged by the production `raw-tls-mitm-launch` wrapper) redirects the
+/// agent's outbound connect for that host to the loopback MITM, which routes its
+/// inference endpoints to the scripted scenario backend. `out_dir` is where the
+/// wrapper writes the per-session MITM CA the injection env points at.
 ///
 /// IMPORTANT (M12 full-path fix): the `env` wrapper carries ONLY the agent's
 /// provider/HOME env — it must NOT set `LD_PRELOAD`, and it must NOT wrap the
@@ -1278,7 +1494,7 @@ impl Drop for ScriptedProxy {
 fn real_agent_acp_cmd(
     agent: AgentType,
     bin: &Path,
-    port: u16,
+    out_dir: &Path,
     session_home: &Path,
     session_id: &str,
 ) -> (String, Vec<(String, String)>) {
@@ -1288,28 +1504,32 @@ fn real_agent_acp_cmd(
     #[allow(unused_mut)]
     let mut extra_args: Vec<String> = Vec::new();
 
+    // M19: the agent targets its REAL provider host; the command-trace shim's
+    // connect-redirect (engaged by the production `raw-tls-mitm-launch` wrapper
+    // that `ah agent start` runs when `AH_REQUEST_CAPTURE=1`) rewrites the
+    // outbound connect to the loopback MITM, and process-scoped CA injection
+    // (below) makes the agent trust the MITM leaf. NO `*_BASE_URL=<localhost>`
+    // override is set anywhere.
     match agent {
         AgentType::OpenCode => {
-            // OpenCode reads its provider from a generated config file; point it
-            // at the proxy and keep it hermetic.
+            // OpenCode reads its provider from a generated config file. Point it
+            // at the REAL OpenAI host (the shim redirects the connect); keep the
+            // rest hermetic (no model fetch, no plugins).
             let cfg = session_home.join("opencode.jsonc");
-            let base = format!("http://localhost:{port}/v1");
+            let base = "https://api.openai.com/v1";
             let config = serde_json::json!({
                 "$schema": "https://opencode.ai/config.json",
                 "provider": {
-                    "test-proxy": {
-                        "name": "Test LLM Proxy",
-                        "npm": "@ai-sdk/openai-compatible",
+                    "openai": {
                         "options": { "baseURL": base, "apiKey": api_key },
                         "models": { "test-model": {
                             "id": "gpt-4", "tool_call": true,
                             "limit": { "context": 128000, "output": 4096 } } }
                     }
                 },
-                "model": "test-proxy/test-model",
-                "small_model": "test-proxy/test-model",
-                "lsp": false,
-                "disabled_providers": ["anthropic", "openai", "google"]
+                "model": "openai/test-model",
+                "small_model": "openai/test-model",
+                "lsp": false
             });
             std::fs::write(&cfg, serde_json::to_string_pretty(&config).unwrap())
                 .expect("write opencode config");
@@ -1320,12 +1540,12 @@ fn real_agent_acp_cmd(
             env.push(("HOME".into(), session_home.to_string_lossy().into_owned()));
         }
         AgentType::Codex => {
-            let base = format!("http://localhost:{port}/v1");
+            // codex keeps dialing its REAL provider host (api.openai.com). The
+            // shim redirects the connect to the loopback MITM, which routes the
+            // Responses API to the scripted scenario backend.
+            let base = "https://api.openai.com/v1";
             let codex_home = session_home.join(".codex");
             std::fs::create_dir_all(&codex_home).expect("create CODEX_HOME");
-            env.push(("OPENAI_BASE_URL".into(), base.clone()));
-            env.push(("OPENAI_API_BASE".into(), base.clone()));
-            env.push(("CODEX_API_BASE".into(), base.clone()));
             env.push(("OPENAI_API_KEY".into(), api_key.clone()));
             env.push(("CODEX_API_KEY".into(), api_key));
             env.push(("HOME".into(), session_home.to_string_lossy().into_owned()));
@@ -1333,15 +1553,16 @@ fn real_agent_acp_cmd(
                 "CODEX_HOME".into(),
                 codex_home.to_string_lossy().into_owned(),
             ));
-            // Provider override written to `CODEX_HOME/config.toml` rather than
+            // Provider config written to `CODEX_HOME/config.toml` rather than
             // `-c` inline flags. The production launch path
             // (`ah agent start --agent acp`) re-serializes `--acp-agent-cmd` via
             // `AcpLaunchCommand::to_command_string()`, a NAIVE space-join with no
             // re-quoting — so a `-c "{ name = … }"` value (which contains spaces)
             // would be split into separate argv tokens and codex would reject a
             // bare `name`. A config file carries identical semantics with no
-            // whitespace-bearing argv. `wire_api = "responses"` selects the
-            // Responses API the proxy serves; `sandbox_mode` /`approval_policy`
+            // whitespace-bearing argv. `base_url` is the REAL provider origin (NOT
+            // a localhost override); `wire_api = "responses"` selects the Responses
+            // API the scenario backend serves; `sandbox_mode`/`approval_policy`
             // keep codex from sandboxing/denying its own `exec_command` (AH's
             // remote command-exec routing is the only enforcement we want).
             let config_toml = format!(
@@ -1360,9 +1581,8 @@ fn real_agent_acp_cmd(
                 .expect("write codex config.toml");
         }
         AgentType::ClaudeCode => {
-            // Anthropic style: no /v1 suffix.
-            let base = format!("http://localhost:{port}");
-            env.push(("ANTHROPIC_BASE_URL".into(), base));
+            // claude keeps dialing its REAL provider host (api.anthropic.com); no
+            // ANTHROPIC_BASE_URL override — the shim redirects the connect.
             env.push(("ANTHROPIC_API_KEY".into(), api_key));
             env.push((
                 "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC".into(),
@@ -1388,25 +1608,18 @@ fn real_agent_acp_cmd(
             env.push(("HOME".into(), session_home.to_string_lossy().into_owned()));
         }
         AgentType::Goose => {
-            // Goose uses OPENAI_HOST (no /v1 suffix; path defaults to
-            // v1/chat/completions).
-            let host = format!("http://localhost:{port}");
+            // Goose dials its REAL OpenAI host (OPENAI_HOST defaults to
+            // https://api.openai.com); the shim redirects the connect.
             env.push(("GOOSE_PROVIDER".into(), "openai".into()));
             env.push(("GOOSE_MODEL".into(), "gpt-4o".into()));
-            env.push(("OPENAI_HOST".into(), host));
+            env.push(("OPENAI_HOST".into(), "https://api.openai.com".into()));
             env.push(("OPENAI_API_KEY".into(), api_key));
             env.push(("HOME".into(), session_home.to_string_lossy().into_owned()));
         }
         AgentType::Qwen => {
             // qwen-code speaks the OpenAI wire when launched with
-            // `--auth-type openai` (set in `acp_args`) + `OPENAI_BASE_URL`. The
-            // proxy serves `/v1/chat/completions`, so the base URL carries `/v1`.
-            // All values are whitespace-free (URLs/keys), so they are safe in the
-            // agent's `config.env` (forwarded via `--agent-flags`); no argv value
-            // carries whitespace (the launch re-serialization constraint).
-            let base = format!("http://localhost:{port}/v1");
-            env.push(("OPENAI_BASE_URL".into(), base.clone()));
-            env.push(("OPENAI_API_BASE".into(), base));
+            // `--auth-type openai` (set in `acp_args`). It dials the REAL OpenAI
+            // host (no OPENAI_BASE_URL override); the shim redirects the connect.
             env.push(("OPENAI_API_KEY".into(), api_key));
             env.push(("QWEN_DEFAULT_AUTH_TYPE".into(), "openai".into()));
             // Keep qwen from relaunching itself under a wrapper (mirrors the
@@ -1415,35 +1628,21 @@ fn real_agent_acp_cmd(
             env.push(("HOME".into(), session_home.to_string_lossy().into_owned()));
         }
         AgentType::Gemini => {
-            // gemini-cli's `--acp` server talks the NATIVE Gemini API protocol
-            // (v1beta streamGenerateContent), pointed via `GOOGLE_GEMINI_BASE_URL`.
-            // The scripted proxy serves OpenAI/Anthropic wire formats only (no
-            // native Gemini format — see crates/llm-api-proxy/src/proxy.rs
-            // `ApiFormat`), so this override does NOT actually let gemini reach the
-            // proxy; the cell is `#[ignore]`d. The wiring is present so the cell
-            // becomes live if the proxy ever grows a Gemini wire format.
-            let base = format!("http://localhost:{port}");
-            env.push(("GOOGLE_GEMINI_BASE_URL".into(), base));
+            // gemini-cli dials its REAL Google host
+            // (generativelanguage.googleapis.com); the Node connect shim redirects
+            // the connect to the loopback MITM. No GOOGLE_GEMINI_BASE_URL override.
             env.push(("GEMINI_API_KEY".into(), api_key));
             env.push(("GEMINI_CLI_TRUST_WORKSPACE".into(), "true".into()));
             env.push(("HOME".into(), session_home.to_string_lossy().into_owned()));
         }
         AgentType::Copilot => {
-            // github-copilot-cli BYOK mode: `COPILOT_PROVIDER_BASE_URL` +
-            // `COPILOT_PROVIDER_TYPE=openai` route all LLM traffic to an
-            // OpenAI-compatible endpoint (the proxy's `/v1/chat/completions`).
+            // github-copilot-cli dials its REAL host (api.githubcopilot.com); the
+            // shim redirects the connect. No COPILOT_PROVIDER_BASE_URL override.
             // `COPILOT_ALLOW_ALL` skips the interactive approval prompts.
-            let base = format!("http://localhost:{port}/v1");
-            env.push(("COPILOT_PROVIDER_BASE_URL".into(), base));
-            env.push(("COPILOT_PROVIDER_TYPE".into(), "openai".into()));
-            env.push(("COPILOT_PROVIDER_API_KEY".into(), api_key.clone()));
             env.push(("COPILOT_API_KEY".into(), api_key.clone()));
             env.push(("GH_TOKEN".into(), api_key.clone()));
             env.push(("GITHUB_TOKEN".into(), api_key));
             env.push(("COPILOT_ALLOW_ALL".into(), "true".into()));
-            // BYOK ACP mode REQUIRES an explicit model or copilot aborts at ACP
-            // init with "BYOK providers require an explicit model" (verified in
-            // the devshell). The proxy ignores the model id, so any value works.
             env.push(("COPILOT_MODEL".into(), "gpt-4".into()));
             // Copilot honors XDG dirs for its config/state; point them at the
             // hermetic session HOME so nothing touches the real user config.
@@ -1458,45 +1657,37 @@ fn real_agent_acp_cmd(
             env.push(("HOME".into(), session_home.to_string_lossy().into_owned()));
         }
         AgentType::Amp => {
-            // amp (Sourcegraph) is a native TUI with NO ACP server and a native
-            // provider protocol pointed via `AMP_URL`; it cannot be driven over
-            // the ACP `--acp-agent-cmd` path against the OpenAI/Anthropic proxy.
-            // The cell is `#[ignore]`d. Env is set best-effort for hermeticity.
-            let base = format!("http://localhost:{port}");
-            env.push(("AMP_URL".into(), base));
+            // amp (Sourcegraph) is a native TUI with NO ACP server and its own
+            // Rivet wire; it cannot be driven over the ACP `--acp-agent-cmd` path.
+            // The cell is `#[ignore]`d. Set only the hermetic HOME/key.
             env.push(("AMP_API_KEY".into(), api_key));
             env.push(("HOME".into(), session_home.to_string_lossy().into_owned()));
         }
         AgentType::CursorCli => {
-            // cursor-agent has no ACP server flag and authenticates only against
-            // Cursor's cloud (no provider base-URL override), so it cannot be
-            // pointed at the local proxy. The cell is `#[ignore]`d. Env is set
-            // best-effort for hermeticity.
+            // cursor-agent dials its REAL host (api2.cursor.sh); the Node connect
+            // shim redirects the connect to the loopback MITM. No endpoint
+            // override (CURSOR_API_ENDPOINT is ignored by cursor anyway).
             env.push(("CURSOR_API_KEY".into(), api_key));
             env.push(("HOME".into(), session_home.to_string_lossy().into_owned()));
         }
         AgentType::Grok => {
             // grok (xAI Grok Build) speaks ACP over stdio via
-            // `grok agent … stdio`. Mirror `ah_agents::grok`'s ACP launch: the
-            // `agent --no-leader --always-approve` prefix comes from `acp_args`;
-            // append the proxy overrides + the trailing `stdio` subcommand here
-            // (they need the dynamic port, and `stdio` must be LAST). grok also
-            // reads the proxy base + key from env, so set both (belt and
-            // suspenders, matching grok.rs `apply_common_env`).
-            let base = format!("http://localhost:{port}/v1");
-            extra_args.push("--cli-chat-proxy-base-url".to_string());
-            extra_args.push(base.clone());
-            extra_args.push("--xai-api-base-url".to_string());
-            extra_args.push(base.clone());
+            // `grok agent … stdio`. The `agent --no-leader --always-approve`
+            // prefix comes from `acp_args`; append the trailing `stdio` subcommand
+            // here (it must be LAST). grok keeps dialing its REAL provider hosts
+            // (cli-chat-proxy.grok.com / api.x.ai) — NO `*_BASE_URL` override; the
+            // static-pie grok honors the HTTP(S)_PROXY env the raw MITM wrapper
+            // injects so its outbound traffic reaches the loopback MITM.
             extra_args.push("stdio".to_string());
-            env.push(("GROK_CLI_CHAT_PROXY_BASE_URL".into(), base.clone()));
-            env.push(("GROK_API_BASE_URL".into(), base.clone()));
-            env.push(("GROK_MODELS_BASE_URL".into(), base));
             env.push(("XAI_API_KEY".into(), api_key));
             env.push(("HOME".into(), session_home.to_string_lossy().into_owned()));
         }
         AgentType::MockAgent => unreachable!("mock-agent is not proxy-driven"),
     }
+
+    // Process-scoped CA injection so the agent trusts the loopback MITM leaf
+    // while dialing its REAL provider host (see `agent_ca_injection_env`).
+    env.extend(agent_ca_injection_env(agent, out_dir));
 
     // Bare `<bin> <acp-args…> <extra-args…>` — NO `env` wrapper (see the doc
     // comment). The provider env is returned separately for `--agent-flags`.
@@ -1701,8 +1892,11 @@ fn run_real_agent_recorded(
     disable_shim: bool,
 ) -> anyhow::Result<(String, String)> {
     let ah = ah_bin();
+    // Per-session request-capture out-dir where `raw-tls-mitm-launch` writes its
+    // CA material; the agent's CA-injection env points at `<out_dir>/ca.pem`.
+    let out_dir = capture_out_dir(session_id);
     let (acp_cmd, provider_env) =
-        real_agent_acp_cmd(agent, bin, proxy_port, session_home, session_id);
+        real_agent_acp_cmd(agent, bin, &out_dir, session_home, session_id);
 
     // Pre-create the isolated ACP HOME the production launch will spawn the agent
     // with. `ah agent start --agent acp --home-isolation isolated` computes the
@@ -1773,6 +1967,14 @@ fn run_real_agent_recorded(
     if disable_shim {
         child_env.push(("AH_CMDTRACE_DISABLE_SHIM".into(), "1".into()));
     }
+    // M19: engage the PRODUCTION transparent request-capture path on the inner
+    // `ah agent start` process. `AH_REQUEST_CAPTURE=1` (+ routes/backend/proxy)
+    // makes its launcher wrap the agent in `llm-api-proxy raw-tls-mitm-launch`,
+    // which starts the loopback MITM, engages the shim's connect-redirect for the
+    // agent's REAL provider origins, injects the per-session CA, and routes the
+    // agent's inference endpoints to the scripted scenario backend on
+    // `proxy_port`. This REPLACES the old base-URL-override wiring.
+    child_env.extend(request_capture_process_env(agent, proxy_port, &out_dir, session_id));
     child_env.extend(interpose_env.iter().cloned());
 
     // A task-manager socket path. Setting it (CLI + `AH_TASK_MANAGER_SOCKET`
@@ -2260,31 +2462,32 @@ async fn remote_agent_matrix_opencode_real_agent_over_ssh() {
 
 /// `remote_agent_matrix_qwen_real_agent_over_ssh` (M12 / Layer 3, ssh-commands):
 /// the REAL qwen-code agent, launched over its native `--acp` server with
-/// `--auth-type openai` + `OPENAI_BASE_URL` pointed at the scripted LLM API Proxy
-/// under the canonical edit+command scenario, runs via `ah ssh` in default
-/// in-place mode over local SSH. Its tool-command marker must persist on the
-/// **real remote FS** with the daemon-injected nonce. Genuine `which`-based skip
-/// when `qwen`/`llm-api-proxy` are absent (silent early return in the shared
-/// helper).
+/// `--auth-type openai`, runs via `ah ssh` in default in-place mode over local
+/// SSH. Its tool-command marker must persist on the **real remote FS** with the
+/// daemon-injected nonce. Genuine `which`-based skip when `qwen`/`llm-api-proxy`
+/// are absent (silent early return in the shared helper).
 ///
-/// ACP mode: `qwen --acp --auth-type openai` (OpenAI-compatible wire); provider
-/// override via `OPENAI_BASE_URL` env (no whitespace-bearing argv).
+/// M19 provider routing: `qwen --acp --auth-type openai` (OpenAI-compatible wire)
+/// keeps dialing its REAL provider host (Alibaba DashScope
+/// `coding.dashscope.aliyuncs.com/compatible-mode/v1`); the production
+/// `raw-tls-mitm-launch` connect-redirect (engaged via `AH_REQUEST_CAPTURE`) plus
+/// the Node connect shim redirect its outbound connect to the loopback MITM, and
+/// process-scoped CA injection makes it trust the MITM leaf. NO `OPENAI_BASE_URL`
+/// (or any `*_BASE_URL`) localhost override is set. The scripted scenario backend
+/// serves qwen's `/compatible-mode/v1/chat/completions` wire (aliased to the same
+/// chat-completions handler in `llm-api-proxy test-server`).
 ///
-/// VERIFIED green through the full ACP turn (qwen-code 0.14.5 + scripted proxy):
-/// with the isolated-HOME fixture fix (see `run_real_agent_recorded`, which
-/// pre-creates `$AH_HOME/agents/acp` — qwen `realpathSync(os.homedir())` at
-/// startup and ENOENT-crashes otherwise), qwen initializes ACP, accepts the
-/// OpenAI-wire prompt from the proxy, and RUNS its marker shell command to
-/// completion. The blocker is downstream: qwen's tool command executes on a LOCAL
-/// path (observed: the marker landed at `<recorder-workdir>/ws/m12_marker.txt`),
-/// NOT on the remote FS — so the no-local-leak assertion fires. qwen does not
-/// route its shell tool through AH's remote command-exec service in this setup:
-/// its `run_shell_command` tool is executed internally rather than delegated over
-/// ACP `terminal/create`, and the command-trace shim's passthrough rewrite (the
-/// self-exec routing path proven for codex) did not re-route it to the remote
-/// daemon here. Same *class* of routing gap as claude/goose (agent runs the
-/// command but AH's remote routing does not engage), not an AH proxy bug and not
-/// a qwen startup bug. The always-on mock cell
+/// M19 status: qwen no longer escapes to the real provider (connect redirected to
+/// loopback; verified via `ss` — no public provider IP) and no longer 404s (the
+/// compatible-mode route serves its wire). qwen initializes ACP and accepts the
+/// OpenAI-wire prompt from the proxy. The remaining blocker is DOWNSTREAM and
+/// agent-specific: qwen executes its `run_shell_command` tool INTERNALLY rather
+/// than delegating via ACP `terminal/create`, so the marker command runs on a
+/// LOCAL path instead of routing through AH's remote command-exec service (and in
+/// some runs qwen surfaces only `assistant` events and never emits the tool call
+/// at all). Same *class* of routing gap as claude/goose (agent runs the command
+/// but AH's remote routing does not engage) — NOT a connect-redirect/provider
+/// routing bug and NOT a qwen startup bug. The always-on mock cell
 /// `remote_agent_matrix_acp_terminal_command_lands_on_real_remote_fs` proves the
 /// delegated-terminal routing path itself works; wiring qwen's specific tool-exec
 /// mechanism into that path is the concrete follow-up (owned by the shim /
@@ -2293,19 +2496,20 @@ async fn remote_agent_matrix_opencode_real_agent_over_ssh() {
 /// @tag ah-cli ssh-remote-sessions m12 test-a loopback layer3
 /// @spec specs/Public/SSH-Remote-Sessions.md
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "qwen-code 0.14.5 completes its ACP turn and RUNS the marker command (the \
-            isolated-HOME realpathSync crash is fixed by the fixture that pre-creates \
-            $AH_HOME/agents/acp), but the command executes on a LOCAL path — observed the marker \
-            landing at <recorder-workdir>/ws/m12_marker.txt, tripping the no-local-leak assertion \
-            — instead of routing to AH's remote command-exec service. qwen runs its \
-            run_shell_command tool internally rather than delegating via ACP terminal/create, and \
-            the command-trace shim's passthrough rewrite (the codex self-exec routing path) did \
-            not re-route it to the remote daemon in this setup. Same class of gap as \
-            claude/goose (agent runs the command; AH remote routing does not engage), NOT an AH \
-            proxy bug and NOT a qwen startup bug — the delegated-terminal routing itself is proven \
-            by the always-on mock cell remote_agent_matrix_acp_terminal_command_lands_on_real_remote_fs. \
-            Un-gate once qwen's tool-exec mechanism is wired into the remote command-exec path \
-            (shim/terminal-executor follow-up)."]
+#[ignore = "M19 provider routing is FIXED for qwen: it keeps dialing its REAL DashScope host \
+            (coding.dashscope.aliyuncs.com/compatible-mode/v1) and the raw-tls-mitm-launch \
+            connect-redirect + Node connect shim redirect the connect to the loopback MITM (no \
+            escape — verified via ss; no 404 — the /compatible-mode/v1/chat/completions route \
+            serves its wire), with NO base-URL override. The remaining blocker is DOWNSTREAM and \
+            agent-specific: qwen executes its run_shell_command tool INTERNALLY (marker lands on a \
+            LOCAL path, tripping the no-local-leak assertion) rather than delegating via ACP \
+            terminal/create to AH's remote command-exec service — and in some runs surfaces only \
+            assistant events without emitting the tool call. Same class of gap as claude/goose \
+            (agent runs the command; AH remote routing does not engage), NOT a connect-redirect / \
+            provider routing bug — the delegated-terminal routing itself is proven by the always-on \
+            mock cell remote_agent_matrix_acp_terminal_command_lands_on_real_remote_fs. Un-gate once \
+            qwen's tool-exec mechanism is wired into the remote command-exec path (shim/terminal-executor \
+            follow-up)."]
 async fn remote_agent_matrix_qwen_real_agent_over_ssh() {
     assert_real_agent_lands_marker_on_remote(AgentType::Qwen).await;
 }
@@ -2454,24 +2658,22 @@ async fn remote_agent_matrix_cursor_real_agent_over_ssh() {
 /// @tag ah-cli ssh-remote-sessions m12 test-a loopback layer3
 /// @spec specs/Public/SSH-Remote-Sessions.md
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "M18: the shared code blocker is FIXED and verified via the sibling goose ACP cell \
-            (now green 5/5), which drives the identical routing path. grok-build 0.2.82 speaks ACP \
-            over stdio via `grok agent … stdio` (see ah_agents::grok) and delegates the marker \
-            command exactly like goose; the earlier 'nested command-exec daemon exited during init' \
-            note was a symptom, not the cause. Real root cause (found + fixed on ssh-commands): an \
-            ACP agent puts the whole POSIX shell line in `terminal/create`'s `command` with EMPTY \
-            `args`, and the remote command-exec daemon exec()'d it as a single binary -> \
-            deterministic 'Failed to spawn command in PTY'. `terminal_executor` now wraps an \
-            argv-less ACP terminal command in `sh -c` (+ bounded daemon-init respawn and PTY-spawn \
-            retry), which greened goose. STILL IGNORED because it cannot be VERIFIED under this \
-            host's extreme load: the `grok` binary IS present (`which grok` -> grok-0.2.82 in the \
-            nix devshell via inputs.llm-agents; `resolve_binary()` finds it and the cell RUNS — it \
-            does NOT which-skip), but the real-agent SSH setup fails at `FileCopyFailed { message: \
-            \"Copy timed out after 60s\" }` copying `ah-remote-session-daemon` over loopback ssh \
-            under load ~80-160 (observed: 68s fail) — an infrastructure/load flake in test setup, \
-            hit BEFORE grok runs, NOT a grok or AH bug. Un-ignore once verified on an unloaded host \
-            (expected green via the goose-proven path; `grok` runs ACP over stdio exactly like \
-            goose)."]
+#[ignore = "M19: grok's provider routing is now the PRODUCTION connect-redirect + CA-injection \
+            path (NO base-URL override). grok keeps dialing its REAL hosts (cli-chat-proxy.grok.com \
+            / api.x.ai); the `raw-tls-mitm-launch` wrapper engaged via AH_REQUEST_CAPTURE injects \
+            HTTP(S)_PROXY at the loopback MITM (grok's static-pie binary can't be LD_PRELOAD \
+            connect-redirected) so its traffic reaches the MITM, which routes /v1/responses to the \
+            scripted scenario backend — this is what fixes the old base-URL-override hang (grok \
+            IGNORED the override and dialed real api.x.ai, then hung forever). The shell-tool \
+            command path is the goose-proven routing (green 5/5): grok speaks ACP over stdio via \
+            `grok agent … stdio` and delegates the marker command exactly like goose, and \
+            `terminal_executor` wraps the argv-less ACP terminal command in `sh -c`. STILL IGNORED \
+            because it cannot be VERIFIED on THIS host: `grok` is ABSENT here (`which grok` -> not \
+            found; the binary ships via the nix devshell's inputs.llm-agents, which is not present \
+            in this checkout), so the cell which-skips; and on hosts where grok IS present the \
+            real-agent SSH setup has separately hit a load-induced `FileCopyFailed` copying the \
+            daemon over loopback ssh. Un-ignore + verify loopback-only sockets on an unloaded host \
+            that provides grok."]
 async fn remote_agent_matrix_grok_real_agent_over_ssh() {
     assert_real_agent_lands_marker_on_remote(AgentType::Grok).await;
 }
@@ -3456,128 +3658,75 @@ async fn remote_agent_matrix_native_tui_routing_is_decisive() {
 // remote FS under `--workdir`, carries the daemon-injected `AH_REMOTE_EXEC_NONCE`
 // (decisive), does NOT leak to a local path, and a `.ahr` recording is produced.
 
-/// Per-agent provider env for the NATIVE launch — the SAME base-URL/key env the
-/// ACP arm (`real_agent_acp_cmd`) sets, minus the ACP args and any
-/// whitespace-bearing config-file paths. All values are whitespace-free so they
-/// are safe in the agent's `config.env` (forwarded via `--agent-flags`, which
-/// splits on whitespace). The agent's native `prepare_launch` reads these (e.g.
-/// grok `apply_common_env` reads `GROK_CLI_CHAT_PROXY_BASE_URL` from
-/// `config.env_vars`; qwen reads `OPENAI_BASE_URL`) and points the agent at the
-/// local proxy.
-///
-/// Returns `None` for an agent whose native launch cannot be pointed at the
-/// scripted proxy (amp/gemini/cursor — see the per-cell `#[ignore]` reasons);
-/// those cells are `#[ignore]`d rather than run.
+/// Per-agent auth/HOME + process-scoped CA-injection env for the NATIVE launch
+/// (M19: NO base-URL override). The agent keeps dialing its REAL provider host;
+/// the production `raw-tls-mitm-launch` wrapper — engaged for the native launch
+/// via the `AH_REQUEST_CAPTURE` env — redirects its connect (or injects
+/// HTTP(S)_PROXY for the static-pie grok) to the loopback MITM and injects the
+/// per-session CA. All values are whitespace-free so they are safe in the agent's
+/// `config.env` (forwarded via `--agent-flags`, which splits on whitespace).
+/// `out_dir` is where the wrapper writes the MITM CA the injection env points at.
 fn native_agent_provider_env(
     agent: AgentType,
-    port: u16,
+    out_dir: &Path,
     session_home: &Path,
     session_id: &str,
 ) -> Vec<(String, String)> {
     let api_key = format!("test-session-{session_id}");
     let mut env: Vec<(String, String)> = Vec::new();
+    // M19: NO `*_BASE_URL=<localhost>` override. Each native agent keeps dialing
+    // its REAL provider host; the production `raw-tls-mitm-launch` wrapper (which
+    // `ah agent start --agent <native-token>` runs when `AH_REQUEST_CAPTURE=1`)
+    // engages the shim's connect-redirect (or, for the static-pie grok, injects
+    // HTTP(S)_PROXY) so the agent's outbound traffic reaches the loopback MITM,
+    // and injects the per-session CA. Only auth/HOME/hermeticity env is set here.
     match agent {
         AgentType::Grok => {
-            // grok's native TUI reads its OpenAI-compatible proxy base URL from
-            // `GROK_CLI_CHAT_PROXY_BASE_URL`/`GROK_API_BASE_URL`/
-            // `GROK_MODELS_BASE_URL` in `config.env_vars` (grok.rs
-            // `apply_common_env` → `proxy_base_url`), even on the non-ACP TUI
-            // path. `/v1` selects the OpenAI-compatible endpoint the scripted
-            // proxy serves.
-            let base = format!("http://localhost:{port}/v1");
-            env.push(("GROK_CLI_CHAT_PROXY_BASE_URL".into(), base.clone()));
-            env.push(("GROK_API_BASE_URL".into(), base.clone()));
-            env.push(("GROK_MODELS_BASE_URL".into(), base));
+            // grok keeps dialing cli-chat-proxy.grok.com / api.x.ai; the wrapper
+            // injects HTTP(S)_PROXY at the loopback MITM (static-pie: LD_PRELOAD
+            // connect-redirect cannot interpose it). No `GROK_*_BASE_URL` override.
             env.push(("XAI_API_KEY".into(), api_key));
             env.push(("HOME".into(), session_home.to_string_lossy().into_owned()));
         }
         AgentType::Qwen => {
-            // qwen-code's native TUI reads `OPENAI_BASE_URL`/`OPENAI_API_KEY` and,
-            // when set, adds `--auth-type openai` + `--openai-base-url`
-            // (qwen.rs `prepare_launch`), so it speaks the OpenAI-compatible wire
-            // the proxy serves at `/v1`.
-            let base = format!("http://localhost:{port}/v1");
-            env.push(("OPENAI_BASE_URL".into(), base.clone()));
-            env.push(("OPENAI_API_BASE".into(), base));
+            // qwen native dials the REAL OpenAI host; the shim redirects the
+            // connect. `--auth-type openai` is selected via QWEN_DEFAULT_AUTH_TYPE
+            // (no OPENAI_BASE_URL override).
             env.push(("OPENAI_API_KEY".into(), api_key));
             env.push(("QWEN_DEFAULT_AUTH_TYPE".into(), "openai".into()));
             env.push(("QWEN_CODE_NO_RELAUNCH".into(), "true".into()));
             env.push(("HOME".into(), session_home.to_string_lossy().into_owned()));
         }
         AgentType::Amp => {
-            // amp (the REAL Sourcegraph amp-cli, now shipped by tools.nix as
-            // `pkgs.amp-cli`) speaks its OWN proprietary Amp-Server protocol, NOT
-            // the OpenAI/Anthropic wire the scripted proxy serves. Two provider
-            // endpoints must BOTH point at our server so no traffic escapes to
-            // ampcode.com:
-            //   * `AMP_URL`  — the HTTP handshake host (`/api/internal?getUserInfo`
-            //     & `?loadPlugins`, then `POST /api/thread-actors`).
-            //   * `RIVET_PUBLIC_ENDPOINT` — the Rivet thread-actor gateway host the
-            //     agent loop's WebSocket connects to (`GET /metadata`, then WS
-            //     `/gateway/threadActor/websocket/?rvt-...`). Without this the
-            //     client resolves the gateway from the real deployment and the WS
-            //     leaves the sandbox. (Empirically confirmed by driving the real
-            //     amp-cli against a local capture — see M16.)
-            // `AMP_EXECUTOR=1` unlocks headless `-x` executor mode without needing
-            // an `@ampcode.com` account. The cell remains `#[ignore]`d because the
-            // scripted proxy does not yet serve the Rivet thread-actor WebSocket
-            // JSON-RPC agent-turn stream (M16 BLOCKER 2); the env below is correct
-            // and hermetic for when that wire lands.
-            let base = format!("http://localhost:{port}");
-            env.push(("AMP_URL".into(), base.clone()));
-            env.push(("RIVET_PUBLIC_ENDPOINT".into(), base));
+            // amp speaks its own Rivet thread-actor wire (no OpenAI/Anthropic
+            // host); the scripted backend does not serve it, so the cell is
+            // `#[ignore]`d. Set only the hermetic HOME/key.
             env.push(("AMP_API_KEY".into(), api_key));
             env.push(("AMP_EXECUTOR".into(), "1".into()));
             env.push(("HOME".into(), session_home.to_string_lossy().into_owned()));
         }
         AgentType::Gemini => {
-            // gemini-cli's native TUI talks the NATIVE Gemini API
-            // (`v1beta/models/*:generateContent`) via `GOOGLE_GEMINI_BASE_URL`,
-            // which the scripted proxy now serves (M15:
-            // `handle_gemini_generate_content`). `GEMINI_API_KEY` selects the
-            // gemini-api-key auth flow (no OAuth / Code Assist handshake). This
-            // env is correct and hermetic; the native cell is nonetheless
-            // `#[ignore]`d — its blocker is the native command-routing path (no
-            // runtime allowlist), NOT the proxy wire. See the cell's `#[ignore]`.
-            let base = format!("http://localhost:{port}");
-            env.push(("GOOGLE_GEMINI_BASE_URL".into(), base));
+            // gemini-cli native dials generativelanguage.googleapis.com; the Node
+            // connect shim redirects the connect. No GOOGLE_GEMINI_BASE_URL
+            // override. `GEMINI_API_KEY` selects the gemini-api-key auth flow.
             env.push(("GEMINI_API_KEY".into(), api_key));
             env.push(("GEMINI_CLI_TRUST_WORKSPACE".into(), "true".into()));
             env.push(("HOME".into(), session_home.to_string_lossy().into_owned()));
         }
         AgentType::CursorCli => {
-            // cursor-agent speaks Cursor's Connect/protobuf wire
-            // (api2.cursor.sh `/aiserver.v1.AiService/StreamChat`) over TLS to a
-            // hardcoded origin. `CURSOR_API_ENDPOINT`/`--endpoint` are IGNORED by
-            // cursor 2026.04.08 (verified: with the env set, cursor still dialed
-            // api2.cursor.sh:443 directly), so there is no env that points cursor
-            // at the local proxy — it needs TLS-MITM + connect-redirect (not
-            // wired here). Set env for hermeticity; the cell is `#[ignore]`d (M17).
+            // cursor-agent dials api2.cursor.sh; the Node connect shim redirects
+            // the connect to the loopback MITM (CURSOR_API_ENDPOINT is ignored by
+            // cursor, so there is no base-URL override anyway). Cell `#[ignore]`d
+            // pending the cursor protobuf shell-tool wire (M17).
             env.push(("CURSOR_API_KEY".into(), api_key));
             env.push(("HOME".into(), session_home.to_string_lossy().into_owned()));
         }
         _ => {}
     }
+    // Process-scoped CA injection so the native agent trusts the loopback MITM
+    // leaf while dialing its REAL provider host.
+    env.extend(agent_ca_injection_env(agent, out_dir));
     env
-}
-
-/// The `(base_url, api_key)` pair to pass to `ah agent start --llm-api /
-/// --llm-api-key` for a native launch. `--llm-api` sets `config.api_server` and
-/// `--llm-api-key` sets `config.api_key` (build_agent_config,
-/// crates/ah-cli/src/agent/start.rs) — the values each agent's native
-/// `prepare_launch` reads FIRST (e.g. qwen `env_or_config(&config.api_server, …)`
-/// only consults `config.api_server` + the `ah` PROCESS env, NOT the
-/// `--agent-flags` `config.env_vars`, so a provider base URL forwarded ONLY via
-/// `--agent-flags` is invisible to qwen and it aborts non-interactive with "No
-/// auth type is selected"). Returns `None` for agents whose native launch cannot
-/// reach the scripted proxy (amp/gemini/cursor — `#[ignore]`d).
-fn native_llm_api(agent: AgentType, port: u16, session_id: &str) -> Option<(String, String)> {
-    let api_key = format!("test-session-{session_id}");
-    match agent {
-        // OpenAI-compatible endpoints served by the scripted proxy at `/v1`.
-        AgentType::Grok | AgentType::Qwen => Some((format!("http://localhost:{port}/v1"), api_key)),
-        _ => None,
-    }
 }
 
 /// Drive a REAL third-party agent through the **full production NATIVE `ah ssh`
@@ -3611,12 +3760,13 @@ fn native_llm_api(agent: AgentType, port: u16, session_id: &str) -> Option<(Stri
 #[allow(clippy::too_many_arguments)]
 fn run_native_real_agent_recorded(
     agent: AgentType,
+    proxy_port: u16,
+    out_dir: &Path,
     workdir: &Path,
     ahr: &Path,
     session_id: &str,
     interpose_env: &[(String, String)],
     provider_env: &[(String, String)],
-    llm_api: Option<(String, String)>,
     disable_shim: bool,
 ) -> anyhow::Result<usize> {
     let ah = ah_bin();
@@ -3654,6 +3804,12 @@ fn run_native_real_agent_recorded(
     if disable_shim {
         child_env.push(("AH_CMDTRACE_DISABLE_SHIM".into(), "1".into()));
     }
+    // M19: engage the PRODUCTION transparent request-capture path on the native
+    // `ah agent start --agent <token>` process. Because agent_software is the
+    // REAL agent here, its launcher applies the per-agent routes/CA/proxy-env
+    // (e.g. grok's HTTP(S)_PROXY, the Node connect shim for cursor/gemini) and
+    // wraps the agent in `raw-tls-mitm-launch`. No base-URL override is used.
+    child_env.extend(request_capture_process_env(agent, proxy_port, out_dir, session_id));
     child_env.extend(interpose_env.iter().cloned());
 
     let mut cmd = Command::new(&ah);
@@ -3704,14 +3860,17 @@ fn run_native_real_agent_recorded(
         .arg("Create the marker file and read it back")
         .arg("--agent-flags")
         .arg(agent_flags);
-    // Point the agent's provider at the scripted proxy via the GENERIC
-    // `--llm-api`/`--llm-api-key` path (sets `config.api_server`/`config.api_key`),
-    // which the native launchers read FIRST — qwen in particular only consults
-    // `config.api_server` (not the `--agent-flags` env), and without it aborts
-    // non-interactive with "No auth type is selected".
-    if let Some((base, key)) = &llm_api {
-        cmd.arg("--llm-api").arg(base).arg("--llm-api-key").arg(key);
-    }
+    // M19: pass ONLY `--llm-api-key` (the API key), NEVER `--llm-api` (which sets
+    // `config.api_server` — a base-URL override). The key sets `config.api_key`,
+    // which some native launchers require to SELECT their provider auth type
+    // WITHOUT pinning an endpoint: qwen's `prepare_launch` gates `--auth-type
+    // openai` on `config.api_key.is_some() || config.api_server.is_some()` and
+    // aborts "No auth type is selected" in non-interactive mode otherwise (its
+    // `config.env_vars` OPENAI_API_KEY is not consulted for this gate). With the
+    // key but no base URL, the agent keeps dialing its REAL provider host and the
+    // transparent request-capture wrapper redirects the connect to the loopback
+    // MITM.
+    cmd.arg("--llm-api-key").arg(format!("test-session-{session_id}"));
     cmd.env("AH_ACP_CLIENT_TEST_WATCHDOG_MS", "120000");
 
     let output = cmd.output().map_err(|e| anyhow::anyhow!("run ah agent record: {e}"))?;
@@ -3806,8 +3965,10 @@ async fn run_native_real_agent_cell_inner(
         "remote_agent_env must wire AH_REMOTE_COMMAND_EXEC_SOCKET"
     );
 
-    let provider_env = native_agent_provider_env(agent, proxy.port(), &session_home, &session_id);
-    let llm_api = native_llm_api(agent, proxy.port(), &session_id);
+    // Per-session request-capture out-dir (CA material lands here).
+    let out_dir = capture_out_dir(&session_id);
+    let provider_env = native_agent_provider_env(agent, &out_dir, &session_home, &session_id);
+    let proxy_port = proxy.port();
 
     let workdir_local = tmp.path().join("ws");
     std::fs::create_dir_all(&workdir_local).unwrap();
@@ -3822,17 +3983,18 @@ async fn run_native_real_agent_cell_inner(
     let sid_c = session_id.clone();
     let env_c = interpose_env.clone();
     let prov_c = provider_env.clone();
-    let llm_api_c = llm_api.clone();
+    let out_dir_c = out_dir.clone();
     let workdir_local_c = workdir_local.clone();
     let recorded_bytes = tokio::task::spawn_blocking(move || {
         run_native_real_agent_recorded(
             agent,
+            proxy_port,
+            &out_dir_c,
             &workdir_local_c,
             &ahr_c,
             &sid_c,
             &env_c,
             &prov_c,
-            llm_api_c,
             !expect_routing,
         )
     })
@@ -3931,36 +4093,29 @@ async fn assert_native_real_agent_lands_marker_on_remote(agent: AgentType) {
 
 /// `remote_agent_matrix_grok_native_tui_lands_on_real_remote_fs` (M12 / native
 /// path): the REAL grok (xAI Grok Build) agent driven through its OWN native TUI
-/// (`ah agent start --agent grok`, NO `--acp-agent-cmd`), with its
-/// OpenAI-compatible proxy base URL pointed at the scripted LLM API Proxy. Its
-/// self-exec'd marker command must persist on the **real remote FS** with the
-/// daemon-injected nonce. Genuine `which`/proxy/daemon skip when absent.
+/// (`ah agent start --agent grok`, NO `--acp-agent-cmd`). M19: grok keeps dialing
+/// its REAL provider hosts and the production connect-redirect + CA-injection path
+/// routes its traffic to the loopback MITM (NO base-URL override). Its self-exec'd
+/// marker command must persist on the **real remote FS** with the daemon-injected
+/// nonce. Genuine `which`/proxy/daemon skip when absent.
 ///
-/// @tag ah-cli ssh-remote-sessions m12 native-tui loopback layer3
+/// @tag ah-cli ssh-remote-sessions m12 m19 native-tui loopback layer3
 /// @spec specs/Public/SSH-Remote-Sessions.md
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "grok-build 0.2.82 IS driven natively here (`ah agent start --agent grok`, NO \
-            --acp-agent-cmd; provider pointed at the scripted proxy via --llm-api/--llm-api-key \
-            plus GROK_CLI_CHAT_PROXY_BASE_URL/GROK_API_BASE_URL/GROK_MODELS_BASE_URL + XAI_API_KEY \
-            in --agent-flags), and the native path deliberately does NOT arm the ACP-only \
-            AH_CMDTRACE_SKIP_REWRITE guard, so grok's self-exec'd shell tool IS eligible for the \
-            passthrough rewrite — the SAME routing mechanism the sibling qwen native cell \
-            (remote_agent_matrix_qwen_native_tui_lands_on_real_remote_fs) is VERIFIED GREEN on. \
-            The blocker here is host load, observed directly: like grok's ACP cell \
-            (remote_agent_matrix_grok_real_agent_over_ssh), the ENTIRE grok process is run \
-            remote-local through the daemon's command-exec PTY (trace: 'Routing passthrough \
-            recording to remote command-exec service' → bwrap-wrapped grok-launcher), and under \
-            this host's extreme concurrent load (load avg ~115-125 during the run) grok's turn \
-            does not complete before nextest's slow-timeout terminates it — OBSERVED: the cell \
-            timed out at 240s (0 passed, 1 timed out) whereas qwen (which self-execs faster, \
-            in-process, not the whole binary remoted) completed in ~149s. Not a grok or \
-            AH-routing bug; re-run isolated on an idle host to confirm green (the qwen native \
-            cell proves the native routing path end-to-end on the same harness). NOTE (M18): this \
-            is the NATIVE passthrough path, NOT the ACP `terminal/create` path fixed for goose, so \
-            the M18 `sh -c` terminal-command fix does not apply here. `grok` IS present (`which \
-            grok` -> grok-0.2.82 in the devshell via inputs.llm-agents); the sole blocker is host \
-            load (240s slow-timeout above, plus the same `FileCopyFailed \"Copy timed out after \
-            60s\"` remote-session-setup flake seen on the ACP cell) — verify on an unloaded host."]
+#[ignore = "M19: grok's provider routing is now the PRODUCTION connect-redirect + CA-injection \
+            path (NO base-URL override). Native launch: `ah agent start --agent grok` engages the \
+            `raw-tls-mitm-launch` wrapper via AH_REQUEST_CAPTURE, which — because grok's static-pie \
+            binary can't be LD_PRELOAD connect-redirected — injects HTTP(S)_PROXY at the loopback \
+            MITM so grok's outbound traffic reaches the MITM (routing /v1/responses to the scripted \
+            scenario backend). This is what fixes the old base-URL-override hang (grok IGNORED the \
+            override, dialed real api.x.ai, and hung forever). The self-exec'd shell tool travels \
+            the same native passthrough-rewrite routing the sibling qwen native cell is verified \
+            green on. STILL IGNORED because it cannot be VERIFIED on THIS host: `grok` is ABSENT \
+            here (`which grok` -> not found; grok ships via the nix devshell's inputs.llm-agents, \
+            absent in this checkout), so the cell which-skips; on hosts where grok IS present the \
+            run has separately hit a load-induced 240s slow-timeout and a `FileCopyFailed \"Copy \
+            timed out after 60s\"` remote-session-setup flake. Verify loopback-only sockets on an \
+            unloaded host that provides grok."]
 async fn remote_agent_matrix_grok_native_tui_lands_on_real_remote_fs() {
     assert_native_real_agent_lands_marker_on_remote(AgentType::Grok).await;
 }
@@ -4094,42 +4249,40 @@ async fn remote_agent_matrix_gemini_native_tui_lands_on_real_remote_fs() {
 /// `remote_agent_matrix_cursor_native_tui_lands_on_real_remote_fs` (M12 / native
 /// path): the REAL cursor-cli (`cursor-agent`) agent's native TUI. cursor speaks
 /// Cursor's Connect/protobuf wire (api2.cursor.sh `StreamChat`) over TLS to a
-/// hardcoded origin (CURSOR_API_ENDPOINT is ignored — verified empirically), so
-/// re-pointing it at the local proxy requires TLS-MITM + connect-redirection.
-/// Native-path viability IS met (M17: cursor does NOT re-exec its runtime, unlike
-/// gemini), and the Cursor protobuf wire IS servable (llm-api-proxy cursor_proto
-/// + the proven MITM transport), but the built wire only drives cursor's
+/// hardcoded origin (CURSOR_API_ENDPOINT is ignored — verified empirically).
+/// M19: the provider routing is now the PRODUCTION connect-redirect + CA-injection
+/// path — the Node connect shim redirects cursor's connect for api2.cursor.sh to
+/// the loopback MITM (NO base-URL override), so cursor reaches the local backend
+/// instead of the real endpoint. Native-path viability IS met (M17: cursor does
+/// NOT re-exec its runtime), but the built cursor wire only drives cursor's
 /// in-process `write_file` tool, so the marker cannot route to the remote FS via
-/// the command-trace shim. See the `#[ignore]` reason and M17 for the details.
+/// the command-trace shim — a separate, precisely-scoped shell-tool wire gap.
 ///
-/// @tag ah-cli ssh-remote-sessions m12 native-tui loopback layer3
+/// @tag ah-cli ssh-remote-sessions m12 m19 native-tui loopback layer3
 /// @spec specs/Public/SSH-Remote-Sessions.md
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "M17 (empirically verified, cursor-agent unstable-2026-04-08). Native-path viability \
-            PASSES: cursor-agent is a bash wrapper that `exec`s `node index.js` EXACTLY ONCE \
-            (strace -f -e execve) and does NOT re-exec its own runtime (unlike gemini-cli's fatal \
-            Node self-relaunch); its only startup self-execs are benign, remote-safe reads (git, \
-            rg). So cursor is route-everything-viable like qwen/amp, NOT blocked by gemini's \
-            no-runtime-allowlist root cause. The Cursor Connect/protobuf provider wire is also \
-            SERVABLE (unlike amp's un-built Rivet wire): llm-api-proxy already speaks it \
-            (crates/llm-api-proxy/src/cursor_proto.rs + add_cursor_routes: GetMe / GetUsableModels \
-            / RunSSE / BidiAppend) and the TLS-MITM + connect-redirect transport that drives REAL \
-            cursor-agent is proven (crates/ah-tui/tests/snapshot_indicator_integration.rs). \
-            REMAINING BLOCKER: the built cursor wire drives ONLY cursor's in-process `write_file` \
-            tool (drive_cursor_run_sse -> cursor_write_from_openai_tool_call, tool_name \
-            'write_file'); cursor performs that write via Node's own fs API in-process (acked via \
-            BidiAppend WriteResult) and NEVER self-execs a shell subprocess. The native \
-            remote-FS cell lands the marker ONLY when the agent self-execs a shell COMMAND that \
-            the libc command-trace shim rewrites to the remote command-exec daemon (which injects \
-            AH_REMOTE_EXEC_NONCE). An in-process Node write bypasses the shim entirely -> the \
-            marker would land LOCALLY, never on the real remote FS, never with the nonce. Also, \
-            cursor 2026.04.08 IGNORES CURSOR_API_ENDPOINT/--endpoint (verified: with the env set, \
-            cursor still dialed api2.cursor.sh:443 and the local listener received 0 bytes), so \
-            the provider MUST be redirected via TLS-MITM + connect-redirect, which is NOT wired \
-            into this native matrix cell. Un-gate once (1) cursor_proto is extended to drive \
-            cursor's SHELL/terminal tool (new protobuf RE beyond write_file) so cursor self-execs \
-            `sh -c '<marker>'`, AND (2) the MITM + connect-redirect transport is wired into this \
-            cell alongside the command-trace shim."]
+#[ignore = "M19 + M17 (empirically verified, cursor-agent unstable-2026-04-08). ROUTING is now the \
+            PRODUCTION connect-redirect path: `ah agent start --agent cursor-cli` engages the \
+            `raw-tls-mitm-launch` wrapper via AH_REQUEST_CAPTURE, which uses the Node connect shim \
+            (ah_node_connect_redirect.cjs) to redirect cursor's connect for api2.cursor.sh to the \
+            loopback MITM + injects the per-session CA — NO base-URL override (cursor 2026.04.08 \
+            IGNORES CURSOR_API_ENDPOINT/--endpoint anyway). So cursor now reaches the local MITM, \
+            not the real endpoint. Native-path viability PASSES: cursor-agent `exec`s `node \
+            index.js` EXACTLY ONCE and does not re-exec its runtime; its startup self-execs are \
+            benign remote-safe reads (git, rg). The Cursor Connect/protobuf provider wire is \
+            SERVABLE and the MITM+connect-redirect transport that drives REAL cursor-agent is \
+            proven (crates/ah-tui/tests/snapshot_indicator_integration.rs). REMAINING (precisely \
+            scoped) BLOCKER — a shell-tool wire gap, NOT a routing gap: the built cursor wire drives \
+            ONLY cursor's in-process `write_file` tool (drive_cursor_run_sse -> \
+            cursor_write_from_openai_tool_call, tool_name 'write_file'); cursor performs that write \
+            via Node's own fs API in-process (acked via BidiAppend WriteResult) and NEVER self-execs \
+            a shell subprocess. The native remote-FS cell lands the marker ONLY when the agent \
+            self-execs a shell COMMAND that the libc command-trace shim rewrites to the remote \
+            command-exec daemon (which injects AH_REMOTE_EXEC_NONCE). An in-process Node write \
+            bypasses the shim -> the marker lands LOCALLY without the nonce. Un-gate once \
+            cursor_proto is extended to drive cursor's SHELL/terminal tool (protobuf RE beyond \
+            write_file) so cursor self-execs `sh -c '<marker>'`; the connect-redirect + CA routing \
+            it needs is already wired here."]
 async fn remote_agent_matrix_cursor_native_tui_lands_on_real_remote_fs() {
     assert_native_real_agent_lands_marker_on_remote(AgentType::CursorCli).await;
 }

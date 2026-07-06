@@ -4407,7 +4407,28 @@ impl AgentStartArgs {
             // agent launch; `spawn_and_initialize` strips the guard from the
             // agent's env so the agent's command children ARE rewritten.
             // @spec specs/Public/SSH-Remote-Sessions.md §4.5
-            if shim_found && self.acp_agent_cmd.is_some() {
+            //
+            // NATIVE-TUI request capture (`ah agent start --agent <native>`,
+            // NO `--acp-agent-cmd`) has the SAME wrapper hazard: when
+            // transparent request capture is armed, the agent command is
+            // launched INSIDE the `llm-api-proxy raw-tls-mitm-launch` wrapper
+            // (`exec_agent_with_optional_request_capture`), which sets up the
+            // loopback MITM + connect-redirect (native LD_PRELOAD rule for Rust
+            // agents; NODE_OPTIONS + `AH_NODE_CONNECT_REDIRECTS` for Node agents
+            // like qwen) and THEN launches the agent. Without the skip-guard the
+            // command-trace shim (still LD_PRELOAD-active inside the proxy)
+            // rewrites the proxy's launch of the AGENT ITSELF to `ah agent record
+            // --passthrough` and routes it to the remote command-exec service —
+            // which strips the proxy's connect-redirect env, so a Node agent's
+            // connect escapes to the real provider (qwen → aliyun 401). Arm the
+            // skip-guard so the proxy's launch of the agent is NOT re-routed (the
+            // agent runs LOCALLY under the MITM redirect); `raw-tls-mitm-launch`
+            // strips the guard from the agent child env so the agent's OWN tool
+            // commands ARE still rewritten and forwarded to the remote.
+            // @spec specs/Public/SSH-Remote-Sessions.md §4.5
+            if shim_found
+                && (self.acp_agent_cmd.is_some() || self.request_capture_should_wrap_agent())
+            {
                 config = config.env("AH_CMDTRACE_SKIP_REWRITE", "1");
             }
         }
