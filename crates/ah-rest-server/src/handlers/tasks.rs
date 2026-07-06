@@ -1457,8 +1457,10 @@ async fn task_response_from_record(
         }
     }
     let session_statuses = session_statuses_by_id.values().cloned().collect::<Vec<_>>();
-    response.status =
-        reconcile_task_status_with_session_statuses(response.status, &session_statuses);
+    if !task_status_is_terminal(response.status) {
+        response.status =
+            reconcile_task_status_with_session_statuses(response.status, &session_statuses);
+    }
     reconcile_task_loop_state_with_session_statuses(&mut response, &session_statuses_by_id);
     response
 }
@@ -1667,6 +1669,15 @@ fn reconcile_task_status_with_loop_phase(
     }
 }
 
+fn task_status_is_terminal(status: ah_rest_api_contract::TaskStatus) -> bool {
+    matches!(
+        status,
+        ah_rest_api_contract::TaskStatus::Completed
+            | ah_rest_api_contract::TaskStatus::Failed
+            | ah_rest_api_contract::TaskStatus::Cancelled
+    )
+}
+
 fn session_status_keeps_task_active(status: &SessionStatus) -> bool {
     matches!(
         status,
@@ -1691,26 +1702,21 @@ fn reconcile_task_loop_state_with_session_statuses(
     response: &mut LongHorizonTaskResponse,
     session_statuses_by_id: &BTreeMap<String, SessionStatus>,
 ) {
+    if task_status_is_terminal(response.status) || loop_phase_is_terminal(response.phase.as_deref())
+    {
+        clear_active_session(response);
+        return;
+    }
+
     let active_session_id = active_task_session_id(session_statuses_by_id);
     let Some(active_session_id) = active_session_id else {
         clear_terminal_active_session(response, session_statuses_by_id);
         return;
     };
 
-    if loop_phase_is_terminal(response.phase.as_deref()) {
-        response.phase = Some("implementation".to_string());
-    }
-
     let Some(object) = response.loop_state.as_object_mut() else {
         return;
     };
-
-    if loop_phase_is_terminal(object.get("phase").and_then(serde_json::Value::as_str)) {
-        object.insert(
-            "phase".to_string(),
-            serde_json::Value::String("implementation".to_string()),
-        );
-    }
 
     let current_active_session = object.get("activeSessionId").and_then(serde_json::Value::as_str);
     if current_active_session.is_none_or(str::is_empty) {
@@ -1743,6 +1749,15 @@ fn clear_terminal_active_session(
         return;
     };
     if is_terminal_session_status(status) {
+        object.insert("activeSessionId".to_string(), serde_json::Value::Null);
+    }
+}
+
+fn clear_active_session(response: &mut LongHorizonTaskResponse) {
+    let Some(object) = response.loop_state.as_object_mut() else {
+        return;
+    };
+    if object.contains_key("activeSessionId") {
         object.insert("activeSessionId".to_string(), serde_json::Value::Null);
     }
 }
@@ -2523,7 +2538,11 @@ async fn append_loop_state_sessions_to_task_sessions(
             continue;
         }
         match require_tenant_session(state, tenant_ctx, &session_id).await {
-            Ok(session) => sessions.push(session.session),
+            Ok(session) => {
+                let mut session = session.session;
+                reconcile_task_session_status_from_events(state, &mut session).await;
+                sessions.push(session);
+            }
             Err(ServerError::SessionNotFound(_)) => {}
             Err(err) => return Err(err),
         }
@@ -2537,15 +2556,49 @@ async fn reconcile_task_sessions(
     sessions: &mut Vec<Session>,
 ) -> ServerResult<()> {
     let mut reconciled = Vec::with_capacity(sessions.len());
-    for session in sessions.drain(..) {
+    for mut session in sessions.drain(..) {
         match require_tenant_session(state, tenant_ctx, &session.id).await {
-            Ok(internal) => reconciled.push(internal.session),
-            Err(ServerError::SessionNotFound(_)) => reconciled.push(session),
+            Ok(internal) => {
+                session = internal.session;
+                reconcile_task_session_status_from_events(state, &mut session).await;
+                reconciled.push(session);
+            }
+            Err(ServerError::SessionNotFound(_)) => {
+                reconcile_task_session_status_from_events(state, &mut session).await;
+                reconciled.push(session);
+            }
             Err(err) => return Err(err),
         }
     }
     *sessions = reconciled;
     Ok(())
+}
+
+async fn reconcile_task_session_status_from_events(state: &AppState, session: &mut Session) {
+    let Ok(events) = state.session_store.get_session_events(&session.id).await else {
+        return;
+    };
+    let Some((status, timestamp_ms)) = latest_session_status_event(&events) else {
+        return;
+    };
+    session.status = status;
+    if is_terminal_session_status(&session.status) {
+        session.ended_at = chrono::DateTime::from_timestamp_millis(timestamp_ms as i64)
+            .or(session.ended_at)
+            .or(session.started_at);
+    } else {
+        session.ended_at = None;
+    }
+}
+
+fn latest_session_status_event(events: &[SessionEvent]) -> Option<(SessionStatus, u64)> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            SessionEvent::Status(status) => Some((status.status.clone(), event.timestamp())),
+            _ => None,
+        })
+        .max_by_key(|(_, timestamp)| *timestamp)
 }
 
 fn loop_state_session_ids(
@@ -3498,7 +3551,7 @@ mod tests {
     }
 
     #[test]
-    fn task_loop_state_reopens_terminal_phase_while_session_is_active() {
+    fn terminal_loop_state_stays_completed_with_stale_running_session() {
         let temp = tempfile::tempdir().expect("temp workspace");
         let run_dir = temp
             .path()
@@ -3533,17 +3586,47 @@ mod tests {
         };
 
         let mut response = task_response_from_parts(task, 0, Vec::new());
-        response.status =
-            reconcile_task_status_with_session_statuses(response.status, &[SessionStatus::Running]);
+        if !task_status_is_terminal(response.status) {
+            response.status = reconcile_task_status_with_session_statuses(
+                response.status,
+                &[SessionStatus::Running],
+            );
+        }
         let session_statuses_by_id =
             BTreeMap::from([("startup-session".to_string(), SessionStatus::Running)]);
         reconcile_task_loop_state_with_session_statuses(&mut response, &session_statuses_by_id);
 
-        assert_eq!(response.status, ah_rest_api_contract::TaskStatus::Running);
-        assert_eq!(response.phase.as_deref(), Some("implementation"));
-        assert_eq!(response.loop_state["phase"], "implementation");
-        assert_eq!(response.loop_state["activeSessionId"], "startup-session");
-        assert_eq!(response.loop_state["endedAt"], serde_json::Value::Null);
+        assert_eq!(response.status, ah_rest_api_contract::TaskStatus::Completed);
+        assert_eq!(response.phase.as_deref(), Some("completed"));
+        assert_eq!(response.loop_state["phase"], "completed");
+        assert_eq!(
+            response.loop_state["activeSessionId"],
+            serde_json::Value::Null
+        );
+        assert_eq!(response.loop_state["endedAt"], "2026-07-04T02:16:54.788Z");
+    }
+
+    #[test]
+    fn latest_session_status_event_prefers_terminal_history_over_stale_row_status() {
+        let log = TestLog::new("latest-session-status-event-terminal-history");
+        let events = vec![
+            SessionEvent::status(SessionStatus::Queued, 1_700_000_000_000),
+            SessionEvent::status(SessionStatus::Running, 1_700_000_001_000),
+            SessionEvent::log(
+                SessionLogLevel::Info,
+                "Review approved".to_string(),
+                None,
+                1_700_000_002_000,
+            ),
+            SessionEvent::status(SessionStatus::Completed, 1_700_000_003_000),
+        ];
+
+        assert_eq!(
+            latest_session_status_event(&events),
+            Some((SessionStatus::Completed, 1_700_000_003_000)),
+            "/tasks/:id/sessions must not let stale persisted running rows make completed histories look active; log={}",
+            log.path.display()
+        );
     }
 
     #[test]

@@ -4985,6 +4985,7 @@ mod tests {
             "client".to_string(),
             "--working-copy".to_string(),
             "isolated".to_string(),
+            "--prompt".to_string(),
             "verify launch parser boundary".to_string(),
             "--model".to_string(),
             "sonnet".to_string(),

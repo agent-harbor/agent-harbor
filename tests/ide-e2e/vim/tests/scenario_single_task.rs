@@ -323,15 +323,15 @@ os.exit(0)
         card_types.contains(expected_type),
         "selected-stream timeline missing card type {expected_type}: {state}"
     );
+    assert!(
+        card_text.contains(EXPECTED_FILE),
+        "selected implementation timeline should contain scenario snippet {EXPECTED_FILE:?}: {state}"
+    );
     for snippet in [
         EXPECTED_FILE,
         "Review approved",
         "Supervisor marked ide-task-single-001",
     ] {
-        assert!(
-            card_text.contains(snippet),
-            "timeline should contain scenario snippet {snippet:?}: {state}"
-        );
         assert!(
             daemon.decoded_text.contains(snippet),
             "daemon history should contain scenario snippet {snippet:?}: {daemon:?}"
