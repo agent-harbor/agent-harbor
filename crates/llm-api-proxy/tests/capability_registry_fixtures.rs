@@ -203,10 +203,101 @@ fn known_tool_names(agent: QuestionAgent) -> &'static [&'static str] {
     match agent {
         QuestionAgent::Claude => &["AskUserQuestion"],
         QuestionAgent::Codex => &["request_user_input"],
-        QuestionAgent::Gemini => &["ask_user"],
-        QuestionAgent::Cline => &["ask_followup_question"],
+        // Qwen Code is a Gemini-CLI fork; both surface `ask_user`.
+        QuestionAgent::Gemini | QuestionAgent::Qwen => &["ask_user"],
         QuestionAgent::Grok => &["ask_user_question"],
         QuestionAgent::OpenCode => &["question"],
-        QuestionAgent::Goose | QuestionAgent::Continue | QuestionAgent::Aider => &[],
+        // No genuine agent-initiated question tool (approval gates only).
+        QuestionAgent::Goose
+        | QuestionAgent::Copilot
+        | QuestionAgent::Cursor
+        | QuestionAgent::Amp => &[],
+    }
+}
+
+/// The M13 verification test
+/// `test_capability_registry_matches_captured_fixtures_full_supported_set`.
+///
+/// Two invariants over the REALIGNED supported set:
+/// 1. Every [`QuestionAgent`] maps to an authoritative [`AgentSoftware`] variant
+///    (via `software_key`) whose `has_direct_launcher()` is true — so the
+///    question model can never drift off the supported native-launcher agents
+///    (Cline/Continue/Aider are gone; Copilot/Qwen/Cursor/Amp are in).
+/// 2. The registry stays consistent with every captured fixture across the FULL
+///    supported set (the same drift check as M9, but now spanning every agent's
+///    `fixture_key`, so a newly-captured Copilot/Qwen/Cursor/Amp/Goose/Gemini
+///    fixture that contradicts the registry fails the build).
+///
+/// @tag agent-question
+/// @spec specs/Public/Agent-Question-Automation.md
+#[test]
+fn test_capability_registry_matches_captured_fixtures_full_supported_set() {
+    use ah_domain_types::AgentSoftware;
+
+    // (1) Every QuestionAgent maps to a native-launcher AgentSoftware variant.
+    for &agent in QuestionAgent::ALL {
+        let key = agent.software_key();
+        let software = AgentSoftware::from_str_flexible(key).unwrap_or_else(|| {
+            panic!(
+                "{} software_key {key:?} does not resolve to an AgentSoftware variant",
+                agent.label()
+            )
+        });
+        assert!(
+            software.has_direct_launcher(),
+            "{} maps to {software:?}, which has no direct `ah <agent>` launcher — the \
+             question model must only cover native-launcher agents",
+            agent.label()
+        );
+    }
+
+    // The realignment must have dropped the unsupported editor-extension agents.
+    for legacy in ["cline", "continue", "aider"] {
+        assert!(
+            QuestionAgent::from_name(legacy).is_none(),
+            "unsupported agent `{legacy}` must not resolve to a QuestionAgent after M13"
+        );
+    }
+    // ...and added the previously-omitted native agents.
+    for added in ["copilot", "qwen", "cursor", "amp"] {
+        assert!(
+            QuestionAgent::from_name(added).is_some(),
+            "realigned agent `{added}` must resolve to a QuestionAgent after M13"
+        );
+    }
+
+    // (2) Full-supported-set fixture drift check (same contract as M9, every
+    // agent's fixture_key). Reuses the shared survey used by the M9 test.
+    let root = fixtures_root();
+    assert!(
+        root.join("README.md").exists(),
+        "must run against the committed canonical fixture root"
+    );
+    for &agent in QuestionAgent::ALL {
+        for (version, dir) in captured_versions(agent) {
+            let Some(tools) = fixture_tool_definitions(&dir) else {
+                continue;
+            };
+            match registry_tool_for(agent, &version) {
+                Some(tool_name) => assert!(
+                    fixture_declares_question_tool(&tools, tool_name),
+                    "REGISTRY DRIFT ({}, {version}): registry claims `{tool_name}` but the \
+                     fixture at {} does not declare it",
+                    agent.label(),
+                    dir.display()
+                ),
+                None => {
+                    for candidate in known_tool_names(agent) {
+                        assert!(
+                            !fixture_declares_question_tool(&tools, candidate),
+                            "REGISTRY DRIFT ({}, {version}): registry claims NO tool but the \
+                             fixture at {} declares `{candidate}`",
+                            agent.label(),
+                            dir.display()
+                        );
+                    }
+                }
+            }
+        }
     }
 }

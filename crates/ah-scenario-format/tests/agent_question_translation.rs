@@ -242,37 +242,33 @@ fn test_unsupported_question_is_invalid_not_substituted() {
         .is_supported()
     );
 
-    // ---- Continue: no genuine tool → INVALID (approval gate only) ----
-    for kind_event in [&single, &multi, &free, &confirm] {
-        let v = classify(
-            kind_event,
-            QuestionAgent::Continue,
-            None,
-            AgentMode::Default,
-        );
-        assert!(
-            matches!(
-                v.invalid_reason(),
-                Some(InvalidReason::ApprovalGateOnly { .. })
-            ),
-            "any structured agentQuestion on Continue is invalid (approval gate only), got {v:?}"
-        );
+    // ---- Copilot/Cursor/Amp: no captured genuine tool → INVALID (approval gate
+    // only) for EVERY question kind; never mapped onto their approval gate. ----
+    for agent in [
+        QuestionAgent::Copilot,
+        QuestionAgent::Cursor,
+        QuestionAgent::Amp,
+    ] {
+        for kind_event in [&single, &multi, &free, &confirm] {
+            let v = classify(kind_event, agent, None, AgentMode::Default);
+            assert!(
+                matches!(
+                    v.invalid_reason(),
+                    Some(InvalidReason::ApprovalGateOnly { .. })
+                ),
+                "any structured agentQuestion on {} is invalid (approval gate only), got {v:?}",
+                agent.label()
+            );
+        }
     }
 
-    // ---- Aider: choice INVALID (no structured options); free/confirm Supported via TUI ----
-    let v = classify(&single, QuestionAgent::Aider, None, AgentMode::Default);
-    assert!(
-        matches!(
-            v.invalid_reason(),
-            Some(InvalidReason::UnsupportedKind {
-                kind: QuestionKind::SingleChoice,
-                ..
-            })
-        ),
-        "Aider has no structured options; a choice question is invalid, got {v:?}"
-    );
-    assert!(classify(&free, QuestionAgent::Aider, None, AgentMode::Default).is_supported());
-    assert!(classify(&confirm, QuestionAgent::Aider, None, AgentMode::Default).is_supported());
+    // ---- Qwen: Gemini-lineage `ask_user` → choice/free/confirm all Supported ----
+    for kind_event in [&single, &multi, &free, &confirm] {
+        assert!(
+            classify(kind_event, QuestionAgent::Qwen, None, AgentMode::Default).is_supported(),
+            "Qwen inherits Gemini's ask_user surface; {kind_event:?} should be supported"
+        );
+    }
 
     // ---- request_permission is NEVER a Supported question mechanism ----
     // For every agent/version, a Supported cell drives a genuine QuestionTool /

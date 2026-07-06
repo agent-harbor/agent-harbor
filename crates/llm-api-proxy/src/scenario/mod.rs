@@ -1452,7 +1452,11 @@ fn question_agent_for(
         AgentSoftware::Gemini => QuestionAgent::Gemini,
         AgentSoftware::Grok => QuestionAgent::Grok,
         AgentSoftware::Opencode => QuestionAgent::OpenCode,
-        // Copilot/Qwen have no captured genuine question tool in the registry.
+        // Qwen Code is a Gemini-CLI fork with the Gemini-lineage `ask_user`
+        // surface (tracked; fixtures pending) — it maps to a genuine question
+        // agent. Copilot/Cursor/Amp/Goose have no captured genuine question tool
+        // (approval gates only), so they resolve to None here.
+        AgentSoftware::Qwen => QuestionAgent::Qwen,
         _ => return None,
     })
 }

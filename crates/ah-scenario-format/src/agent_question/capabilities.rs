@@ -38,6 +38,15 @@ use crate::model::{AgentQuestionData, QuestionKind, QuestionSpec};
 ///
 /// Re-exported as [`super::QuestionAgent`] for backwards compatibility with the
 /// M0/M1 translation surface; the two are the same axis.
+///
+/// The variants are exactly the non-cloud, native-launcher agents in the
+/// authoritative [`AgentSoftware`](../../../ah_domain_types/enum.AgentSoftware.html)
+/// enum whose `has_direct_launcher()` is true — Codex, Claude, Copilot, Gemini,
+/// OpenCode, Qwen, Cursor (`CursorCli`), Goose, Grok, Amp. Editor-extension /
+/// unsupported agents (Cline, Continue, Aider) are deliberately NOT modeled: they
+/// have no `AgentSoftware` variant and no `ah <agent>` launcher. Every variant
+/// maps to an `AgentSoftware` variant via [`QuestionAgent::software_key`]
+/// (verified in `crates/llm-api-proxy/tests/capability_registry_fixtures.rs`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum QuestionAgent {
     /// Claude Code — `AskUserQuestion`.
@@ -46,18 +55,23 @@ pub enum QuestionAgent {
     Gemini,
     /// OpenAI Codex — `request_user_input` (Plan mode only).
     Codex,
-    /// Cline — `ask_followup_question`.
-    Cline,
     /// xAI Grok — `ask_user_question`.
     Grok,
     /// OpenCode — `question` (present only in specific versions).
     OpenCode,
     /// Goose — elicitation / tool-confirmation.
     Goose,
-    /// Continue — no agent-initiated question tool (policy gate only).
-    Continue,
-    /// Aider — no structured question tool (TUI `confirm_ask`/`prompt_ask` only).
-    Aider,
+    /// GitHub Copilot CLI — no captured agent-initiated structured question tool
+    /// (tool-approval / permission gate + TUI confirmations only).
+    Copilot,
+    /// Qwen Code — Gemini-CLI-derived `ask_user` (tracked; fixtures pending).
+    Qwen,
+    /// Cursor CLI (`cursor-agent`) — no captured structured question tool
+    /// (approval gate + TUI confirmations only).
+    Cursor,
+    /// Sourcegraph Amp — no captured structured question tool (permission
+    /// "delegate" + TUI confirmations only).
+    Amp,
 }
 
 impl QuestionAgent {
@@ -66,12 +80,13 @@ impl QuestionAgent {
         QuestionAgent::Claude,
         QuestionAgent::Gemini,
         QuestionAgent::Codex,
-        QuestionAgent::Cline,
         QuestionAgent::Grok,
         QuestionAgent::OpenCode,
         QuestionAgent::Goose,
-        QuestionAgent::Continue,
-        QuestionAgent::Aider,
+        QuestionAgent::Copilot,
+        QuestionAgent::Qwen,
+        QuestionAgent::Cursor,
+        QuestionAgent::Amp,
     ];
 
     /// The human-facing agent label used in diagnostics and reports.
@@ -80,12 +95,33 @@ impl QuestionAgent {
             QuestionAgent::Claude => "Claude Code",
             QuestionAgent::Gemini => "Gemini CLI",
             QuestionAgent::Codex => "OpenAI Codex",
-            QuestionAgent::Cline => "Cline",
             QuestionAgent::Grok => "Grok",
             QuestionAgent::OpenCode => "OpenCode",
             QuestionAgent::Goose => "Goose",
-            QuestionAgent::Continue => "Continue",
-            QuestionAgent::Aider => "Aider",
+            QuestionAgent::Copilot => "GitHub Copilot CLI",
+            QuestionAgent::Qwen => "Qwen Code",
+            QuestionAgent::Cursor => "Cursor CLI",
+            QuestionAgent::Amp => "Amp",
+        }
+    }
+
+    /// The canonical [`AgentSoftware`](../../../ah_domain_types/enum.AgentSoftware.html)
+    /// identifier this question-agent maps to. Every key parses via
+    /// `AgentSoftware::from_str_flexible` to a variant whose `has_direct_launcher()`
+    /// is true — asserted in `capability_registry_fixtures.rs` so the question
+    /// model can never drift off the authoritative supported-agent set.
+    pub fn software_key(self) -> &'static str {
+        match self {
+            QuestionAgent::Claude => "claude",
+            QuestionAgent::Gemini => "gemini",
+            QuestionAgent::Codex => "codex",
+            QuestionAgent::Grok => "grok",
+            QuestionAgent::OpenCode => "opencode",
+            QuestionAgent::Goose => "goose",
+            QuestionAgent::Copilot => "copilot",
+            QuestionAgent::Qwen => "qwen",
+            QuestionAgent::Cursor => "cursor",
+            QuestionAgent::Amp => "amp",
         }
     }
 
@@ -104,12 +140,13 @@ impl QuestionAgent {
             }
             "codex" | "codex-cli" | "codex-acp" => QuestionAgent::Codex,
             "gemini" | "gemini-cli" => QuestionAgent::Gemini,
-            "cline" => QuestionAgent::Cline,
-            "aider" => QuestionAgent::Aider,
-            "grok" => QuestionAgent::Grok,
+            "grok" | "grok-build" => QuestionAgent::Grok,
             "opencode" | "opencode-local" => QuestionAgent::OpenCode,
             "goose" | "goose-local" => QuestionAgent::Goose,
-            "continue" => QuestionAgent::Continue,
+            "copilot" | "github-copilot" | "copilot-cli" => QuestionAgent::Copilot,
+            "qwen" | "qwen-code" => QuestionAgent::Qwen,
+            "cursor" | "cursor-cli" | "cursor-agent" | "cursorcli" => QuestionAgent::Cursor,
+            "amp" | "amp-code" | "ampcode" => QuestionAgent::Amp,
             _ => return None,
         })
     }
@@ -122,11 +159,13 @@ impl QuestionAgent {
             QuestionAgent::Claude => Some("claude-code"),
             QuestionAgent::Gemini => Some("gemini-cli"),
             QuestionAgent::Codex => Some("codex"),
-            QuestionAgent::Cline => Some("cline"),
             QuestionAgent::Grok => Some("grok"),
             QuestionAgent::OpenCode => Some("opencode"),
-            // Goose/Continue/Aider have no captured question-tool fixtures.
-            QuestionAgent::Goose | QuestionAgent::Continue | QuestionAgent::Aider => None,
+            QuestionAgent::Goose => Some("goose"),
+            QuestionAgent::Copilot => Some("copilot"),
+            QuestionAgent::Qwen => Some("qwen"),
+            QuestionAgent::Cursor => Some("cursor"),
+            QuestionAgent::Amp => Some("amp"),
         }
     }
 }
@@ -456,19 +495,28 @@ pub const REGISTRY: &[AgentCapability] = &[
         surfaced_over: &[QuestionTransport::Acp, QuestionTransport::Native],
         request_permission_gate: false,
     },
-    // --- Cline: ask_followup_question. TRACKED but no fixtures captured yet.
-    // Single question, bare-string options (no id/description), no multi-select.
+    // --- Qwen Code: a fork of Gemini CLI. Its agent-initiated question surface is
+    // Gemini-derived (`ask_user`, same Ink TUI radio/checkbox rendering), but NO
+    // Qwen fixtures are captured yet — recorded honestly as tracked-but-uncaptured
+    // (the descriptor claims the Gemini-lineage tool; the fixture-validation test
+    // treats "no fixture" as consistent, and DRIFT against a future capture forces
+    // a deliberate registry update).
     AgentCapability {
-        agent: QuestionAgent::Cline,
+        agent: QuestionAgent::Qwen,
         versions: VersionScope::Any,
-        question_tool: Some("ask_followup_question"),
+        question_tool: Some("ask_user"),
         mechanism: Some(QuestionMechanism::QuestionTool {
-            tool_name: "ask_followup_question",
+            tool_name: "ask_user",
         }),
-        supported_kinds: &[QuestionKind::SingleChoice, QuestionKind::FreeForm],
+        supported_kinds: &[
+            QuestionKind::SingleChoice,
+            QuestionKind::MultiChoice,
+            QuestionKind::FreeForm,
+            QuestionKind::Confirmation,
+        ],
         plan_mode_only: false,
-        max_questions: 1,
-        option_descriptions: false,
+        max_questions: 4,
+        option_descriptions: true,
         header_char_limit: None,
         transport: Some(AnswerTransport::ToolResult),
         surfaced_over: &[QuestionTransport::Acp, QuestionTransport::Native],
@@ -494,10 +542,15 @@ pub const REGISTRY: &[AgentCapability] = &[
         surfaced_over: &[QuestionTransport::Acp, QuestionTransport::Native],
         request_permission_gate: true,
     },
-    // --- Continue: no agent-initiated question tool. A structured agentQuestion
-    // is invalid; request_permission is the only consent mechanism.
+    // --- GitHub Copilot CLI: no captured agent-initiated STRUCTURED question tool.
+    // The CLI's user-consent surface is a tool-approval / permission gate
+    // (`--allow-all-tools` auto-approves it; see specs/Public/3rd-Party-Agents/
+    // GitHub-Copilot-CLI.md), which is NEVER a question stand-in. A structured
+    // agentQuestion is INVALID (ApprovalGateOnly) until a real fixture proves a
+    // genuine question tool, at which point the drift-check forces a deliberate
+    // registry update.
     AgentCapability {
-        agent: QuestionAgent::Continue,
+        agent: QuestionAgent::Copilot,
         versions: VersionScope::Any,
         question_tool: None,
         mechanism: None,
@@ -507,26 +560,44 @@ pub const REGISTRY: &[AgentCapability] = &[
         option_descriptions: false,
         header_char_limit: None,
         transport: None,
-        // No genuine question tool → transport surfacing is irrelevant.
         surfaced_over: &[],
         request_permission_gate: true,
     },
-    // --- Aider: TUI confirm_ask / prompt_ask only. y/n + free-form via TUI; no
-    // structured options (choice is invalid). free_form via the TUI prompt.
+    // --- Cursor CLI (`cursor-agent`): no captured structured question tool. Its
+    // consent surface is a permission/approval gate configured in
+    // `~/.cursor/cli-config.json` (see Cursor-CLI.md). No genuine question
+    // capability recorded; ApprovalGateOnly until a fixture proves otherwise.
     AgentCapability {
-        agent: QuestionAgent::Aider,
+        agent: QuestionAgent::Cursor,
         versions: VersionScope::Any,
         question_tool: None,
-        mechanism: Some(QuestionMechanism::TuiPrompt),
-        supported_kinds: &[QuestionKind::FreeForm, QuestionKind::Confirmation],
+        mechanism: None,
+        supported_kinds: &[],
         plan_mode_only: false,
-        max_questions: 1,
+        max_questions: 0,
         option_descriptions: false,
         header_char_limit: None,
-        transport: Some(AnswerTransport::Tui),
-        // Aider's only surface is the native TUI prompt.
-        surfaced_over: &[QuestionTransport::Native],
-        request_permission_gate: false,
+        transport: None,
+        surfaced_over: &[],
+        request_permission_gate: true,
+    },
+    // --- Amp: no captured structured question tool. Amp confirms/revises actions
+    // through a permission "delegate" mechanism invoked before each tool use (see
+    // Amp.md §hooks), a tool-approval gate — never a question. ApprovalGateOnly
+    // until a fixture proves a genuine question tool.
+    AgentCapability {
+        agent: QuestionAgent::Amp,
+        versions: VersionScope::Any,
+        question_tool: None,
+        mechanism: None,
+        supported_kinds: &[],
+        plan_mode_only: false,
+        max_questions: 0,
+        option_descriptions: false,
+        header_char_limit: None,
+        transport: None,
+        surfaced_over: &[],
+        request_permission_gate: true,
     },
 ];
 
@@ -1121,10 +1192,61 @@ mod tests {
     }
 
     #[test]
-    fn continue_structured_question_is_invalid() {
+    fn copilot_cursor_amp_structured_question_is_invalid_not_substituted() {
+        // The newly-realigned no-genuine-tool agents: a structured agentQuestion is
+        // INVALID (ApprovalGateOnly), never mapped onto their approval gate.
+        for agent in [
+            QuestionAgent::Copilot,
+            QuestionAgent::Cursor,
+            QuestionAgent::Amp,
+        ] {
+            let v = classify_question(
+                &q(QuestionKind::SingleChoice),
+                agent,
+                None,
+                AgentMode::Default,
+                QuestionTransport::Native,
+            );
+            assert!(
+                matches!(v.invalid_reason(), Some(InvalidReason::ApprovalGateOnly { .. })),
+                "{} structured question should be ApprovalGateOnly, got {v:?}",
+                agent.label()
+            );
+        }
+    }
+
+    #[test]
+    fn qwen_gemini_lineage_single_choice_supported() {
+        // Qwen inherits Gemini's ask_user surface (tracked; fixtures pending).
         let v = classify_question(
             &q(QuestionKind::SingleChoice),
-            QuestionAgent::Continue,
+            QuestionAgent::Qwen,
+            None,
+            AgentMode::Default,
+            QuestionTransport::Native,
+        );
+        assert!(v.is_supported());
+    }
+
+    #[test]
+    fn every_question_agent_maps_to_supported_software_key() {
+        // Guards the realignment: no QuestionAgent may reference a software key
+        // that is not a native-launcher AgentSoftware identifier.
+        for agent in QuestionAgent::ALL {
+            let key = agent.software_key();
+            assert!(
+                !key.is_empty() && key.chars().all(|c| c.is_ascii_lowercase()),
+                "{} has a malformed software key {key:?}",
+                agent.label()
+            );
+        }
+    }
+
+    #[test]
+    fn approval_gate_only_agent_is_invalid() {
+        let v = classify_question(
+            &q(QuestionKind::SingleChoice),
+            QuestionAgent::Copilot,
             None,
             AgentMode::Default,
             QuestionTransport::Native,

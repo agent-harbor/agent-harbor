@@ -74,10 +74,9 @@ fn test_tui_question_recognizer_detects_and_drives() {
     codex_single_choice();
     claude_single_choice();
     claude_multi_choice();
-    cline_single_choice();
     gemini_multi_choice();
-    aider_confirmation();
-    aider_free_form();
+    qwen_single_choice();
+    no_native_tui_surface_agents_have_no_recognizer();
 }
 
 /// Codex numbered list: cursor starts on option 2 (`Session cookies`); the
@@ -211,12 +210,15 @@ fn claude_multi_choice() {
     );
 }
 
-/// Cline numbered list, cursor on option 1 (`JWT`); expected answer selects
-/// `Session cookies` (option 2) → one Down + Enter.
-fn cline_single_choice() {
-    let parser = golden_parser("cline_single_choice");
+/// Qwen Code is a fork of Gemini CLI, so it shares the Gemini radio recognizer.
+/// Radio list, focus on `JWT`; expected answer selects `Session cookies`
+/// (option 2) → one Down + Enter. (Real Qwen golden capture tracked/pending;
+/// this exercises the shared Gemini-lineage recognizer on the Qwen axis.)
+fn qwen_single_choice() {
+    let frame = "Which auth method?\n\u{25cf} JWT\n\u{25cb} Session cookies\n";
+    let parser = render_sized(frame, 80, 24);
     let recognized =
-        recognize(QuestionAgent::Cline, parser.screen()).expect("cline question detected");
+        recognize(QuestionAgent::Qwen, parser.screen()).expect("qwen question detected");
     assert_eq!(recognized.prompt, "Which auth method?");
     assert_eq!(recognized.focused_index(), Some(0));
     let question = parse_question(
@@ -232,6 +234,48 @@ fn cline_single_choice() {
     );
     let keystrokes = drive(&recognized, &question.questions[0]);
     assert_eq!(keystrokes, vec![Keystroke::Down, Keystroke::Enter]);
+}
+
+/// The honest verdict for agents with no structured multi-option question tool:
+/// NONE of them yields a structured choice list from a choice-style frame. The
+/// tool-result askers (Grok/OpenCode) and the schema-form elicitor (Goose) have
+/// no native-TUI layout at all; the approval-gate agents (Copilot/Cursor/Amp)
+/// have only an on-screen y/n approval prompt, which is NOT a structured choice —
+/// so all six return `None` on a choice frame. Never a faked structured
+/// recognizer.
+fn no_native_tui_surface_agents_have_no_recognizer() {
+    // A Codex-style CHOICE frame that WOULD be recognized for Codex — proving the
+    // None below is the agent verdict, not an empty screen.
+    let frame = "Which auth method?\n\n  1. JWT (Recommended)\n\u{203a} 2. Session cookies\n";
+    let parser = render_sized(frame, 80, 24);
+    for agent in [
+        QuestionAgent::Grok,
+        QuestionAgent::OpenCode,
+        QuestionAgent::Goose,
+        QuestionAgent::Copilot,
+        QuestionAgent::Cursor,
+        QuestionAgent::Amp,
+    ] {
+        assert!(
+            recognize(agent, parser.screen()).is_none(),
+            "{} must not recognize a structured choice list (no structured question tool)",
+            agent.label()
+        );
+    }
+
+    // The approval-gate agents DO recognize their genuine consent surface — an
+    // on-screen y/n approval prompt — via the documented fallback heuristic.
+    let confirm_frame = "Apply the changes? (Y)es/(N)o [Yes]:\n";
+    let cparser = render_sized(confirm_frame, 80, 24);
+    for agent in [
+        QuestionAgent::Copilot,
+        QuestionAgent::Cursor,
+        QuestionAgent::Amp,
+    ] {
+        let got = recognize(agent, cparser.screen())
+            .unwrap_or_else(|| panic!("{} should recognize its y/n approval prompt", agent.label()));
+        assert_eq!(got.kind, RecognizedKind::Confirmation, "{}", agent.label());
+    }
 }
 
 /// Gemini checkbox list, all unchecked, focus on Rust; expected answer selects
@@ -279,50 +323,6 @@ fn gemini_multi_choice() {
     );
 }
 
-/// Aider confirmation prompt, `confirm: false` → type `n` + Enter.
-fn aider_confirmation() {
-    let parser = golden_parser("aider_confirmation");
-    let driver = QuestionDriver::new(QuestionAgent::Aider);
-    let recognized = driver.detect(parser.screen()).expect("aider confirm detected");
-    assert_eq!(recognized.kind, RecognizedKind::Confirmation);
-    assert!(recognized.prompt.contains("Commit the changes"));
-    let question = parse_question(
-        r#"  - agentQuestion:
-      questions:
-        - prompt: "Commit the changes to git?"
-          kind: confirmation
-          expectedAnswer:
-            confirm: false"#,
-    );
-    let keystrokes = driver.keystrokes(&recognized, &question.questions[0]);
-    assert_eq!(
-        keystrokes,
-        vec![Keystroke::Type("n".into()), Keystroke::Enter]
-    );
-    assert_eq!(keystrokes_to_bytes(&keystrokes), b"n\r");
-}
-
-/// Aider free-form prompt → type the text + Enter.
-fn aider_free_form() {
-    let parser = golden_parser("aider_free_form");
-    let recognized =
-        recognize(QuestionAgent::Aider, parser.screen()).expect("aider free-form detected");
-    assert_eq!(recognized.kind, RecognizedKind::FreeForm);
-    let question = parse_question(
-        r#"  - agentQuestion:
-      questions:
-        - prompt: "What should the service be named?"
-          kind: free_form
-          expectedAnswer:
-            text: "billing-api""#,
-    );
-    let keystrokes = drive(&recognized, &question.questions[0]);
-    assert_eq!(
-        keystrokes,
-        vec![Keystroke::Type("billing-api".into()), Keystroke::Enter]
-    );
-}
-
 // ---------------------------------------------------------------------------
 // Screen-size adaptivity (Agent-Question-Automation M13).
 //
@@ -367,7 +367,7 @@ fn test_recognizer_adapts_across_screen_sizes() {
     codex_adapts_across_sizes();
     claude_adapts_across_sizes();
     gemini_adapts_across_sizes();
-    cline_adapts_across_sizes();
+    qwen_adapts_across_sizes();
 }
 
 /// Codex `request_user_input`: numbered list, `›` cursor on option 2.
@@ -464,9 +464,11 @@ fn gemini_adapts_across_sizes() {
     }
 }
 
-/// Cline `ask_followup_question`: numbered list, `❯` cursor on option 1.
-fn cline_adapts_across_sizes() {
-    let frame = "Which auth method?\n\u{276f} 1. JWT\n  2. Session cookies\n";
+/// Qwen Code (Gemini-CLI fork): `●`/`○` radio list, shared Gemini recognizer.
+/// The same question reflowed at every geometry recognizes identically —
+/// proving the Gemini-lineage recognizer is size-adaptive on the Qwen axis too.
+fn qwen_adapts_across_sizes() {
+    let frame = "Which auth method?\n\u{25cf} JWT\n\u{25cb} Session cookies\n";
     let question = parse_question(
         r#"  - agentQuestion:
       questions:
@@ -480,15 +482,109 @@ fn cline_adapts_across_sizes() {
     );
     for &(cols, rows) in ADAPTIVE_SIZES {
         let parser = render_sized(frame, cols, rows);
-        let recognized = recognize(QuestionAgent::Cline, parser.screen())
-            .unwrap_or_else(|| panic!("cline not recognized at {cols}x{rows}"));
+        let recognized = recognize(QuestionAgent::Qwen, parser.screen())
+            .unwrap_or_else(|| panic!("qwen not recognized at {cols}x{rows}"));
         assert_eq!(recognized.prompt, "Which auth method?", "{cols}x{rows}");
         assert_eq!(recognized.focused_index(), Some(0), "{cols}x{rows}");
         let keystrokes = drive(&recognized, &question.questions[0]);
         assert_eq!(
             keystrokes,
             vec![Keystroke::Down, Keystroke::Enter],
-            "cline keystrokes at {cols}x{rows}"
+            "qwen keystrokes at {cols}x{rows}"
         );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// M13 per-agent native-TUI recognizer verdict (full supported set).
+//
+// Every supported agent gets an EXPLICIT verdict: it either has a native-TUI
+// structured-question recognizer that detects a faithfully-rendered question
+// frame (Codex/Claude/Gemini, and the Gemini-lineage Qwen), OR it is honestly
+// marked as having NO native-TUI structured-question surface (Grok/OpenCode ask
+// over a tool result, Goose via a schema-form elicitation, Copilot/Cursor/Amp
+// via an approval gate only) — in which case `recognize` returns `None`. No
+// agent is silently skipped and none is faked.
+// ---------------------------------------------------------------------------
+
+/// The native-TUI recognizer verdict for one agent (M13, full supported set).
+#[derive(Debug, PartialEq, Eq)]
+enum RecognizerVerdict {
+    /// Has a structured native-TUI choice recognizer; the paired choice frame
+    /// must be detected as a `Choice`.
+    StructuredChoice,
+    /// No structured question tool; the genuine consent surface is an on-screen
+    /// y/n approval prompt, recognized via the documented fallback heuristic. The
+    /// paired confirmation frame is detected as `Confirmation`, but a structured
+    /// choice frame is NOT (returns `None`).
+    ApprovalPromptOnly,
+    /// No native-TUI question surface at all (asks over a tool result / schema
+    /// form). `recognize` returns `None` on every frame.
+    NoNativeTuiSurface,
+}
+
+#[test]
+fn test_native_tui_recognizer_per_supported_agent() {
+    use RecognizerVerdict::*;
+    // Faithfully-rendered frames per recognizer family.
+    let codex_frame = "Which auth method?\n\n  1. JWT (Recommended)\n\u{203a} 2. Session cookies\n";
+    let claude_frame = "Which auth method?\n\n\u{276f} JWT (Recommended)\n  Session cookies\n";
+    let radio_frame = "Which auth method?\n\u{25cf} JWT\n\u{25cb} Session cookies\n";
+    let confirm_frame = "Apply the changes? (Y)es/(N)o [Yes]:\n";
+
+    // Every supported agent gets EXACTLY ONE explicit verdict + the choice frame
+    // used to exercise it.
+    let table: &[(QuestionAgent, RecognizerVerdict, &str)] = &[
+        (QuestionAgent::Codex, StructuredChoice, codex_frame),
+        (QuestionAgent::Claude, StructuredChoice, claude_frame),
+        (QuestionAgent::Gemini, StructuredChoice, radio_frame),
+        (QuestionAgent::Qwen, StructuredChoice, radio_frame),
+        (QuestionAgent::Copilot, ApprovalPromptOnly, codex_frame),
+        (QuestionAgent::Cursor, ApprovalPromptOnly, codex_frame),
+        (QuestionAgent::Amp, ApprovalPromptOnly, codex_frame),
+        (QuestionAgent::Grok, NoNativeTuiSurface, codex_frame),
+        (QuestionAgent::OpenCode, NoNativeTuiSurface, codex_frame),
+        (QuestionAgent::Goose, NoNativeTuiSurface, codex_frame),
+    ];
+
+    // Every supported agent must have exactly one verdict row.
+    for agent in QuestionAgent::ALL {
+        assert!(
+            table.iter().filter(|(a, _, _)| a == agent).count() == 1,
+            "{} must have exactly one M13 native-TUI recognizer verdict",
+            agent.label()
+        );
+    }
+
+    for (agent, verdict, choice_frame) in table {
+        let choice = render_sized(choice_frame, 80, 24);
+        let on_choice = recognize(*agent, choice.screen());
+        match verdict {
+            StructuredChoice => assert!(
+                matches!(on_choice.as_ref().map(|r| &r.kind), Some(RecognizedKind::Choice { .. })),
+                "{} is StructuredChoice but did not detect a choice: {on_choice:?}",
+                agent.label()
+            ),
+            ApprovalPromptOnly => {
+                assert!(
+                    on_choice.is_none(),
+                    "{} is ApprovalPromptOnly but matched a structured choice: {on_choice:?}",
+                    agent.label()
+                );
+                let confirm = render_sized(confirm_frame, 80, 24);
+                let on_confirm = recognize(*agent, confirm.screen());
+                assert_eq!(
+                    on_confirm.as_ref().map(|r| &r.kind),
+                    Some(&RecognizedKind::Confirmation),
+                    "{} must recognize its y/n approval prompt",
+                    agent.label()
+                );
+            }
+            NoNativeTuiSurface => assert!(
+                on_choice.is_none(),
+                "{} is NoNativeTuiSurface but a recognizer fired: {on_choice:?}",
+                agent.label()
+            ),
+        }
     }
 }

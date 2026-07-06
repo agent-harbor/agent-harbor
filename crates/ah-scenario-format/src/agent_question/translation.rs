@@ -279,17 +279,6 @@ fn build_tool_input(
                 .collect();
             json!({ "questions": qs })
         }
-        // Cline `ask_followup_question` — single question, bare-string options.
-        QuestionAgent::Cline => {
-            let q = questions.first();
-            let options: Vec<JsonValue> = q
-                .map(|q| q.options.iter().map(|o| json!(o.label)).collect())
-                .unwrap_or_default();
-            json!({
-                "question": q.map(|q| q.prompt.clone()).unwrap_or_default(),
-                "options": options,
-            })
-        }
         // Grok `ask_user_question` — questions with choice options.
         QuestionAgent::Grok | QuestionAgent::OpenCode => {
             let qs: Vec<JsonValue> = questions
@@ -307,7 +296,8 @@ fn build_tool_input(
                 .collect();
             json!({ "questions": qs })
         }
-        // Goose/Continue/Aider have no QuestionTool mechanism (handled by classify).
+        // Goose (elicitation) + the no-genuine-tool agents (Copilot/Cursor/Amp)
+        // have no QuestionTool mechanism to shape here (gated earlier by classify).
         _ => JsonValue::Null,
     }
 }

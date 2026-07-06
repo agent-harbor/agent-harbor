@@ -49,11 +49,12 @@ const CODEX_Q_ON_JWT: &[u8] =
 const GEMINI_Q: &[u8] =
     b"Pick features?\r\n\xe2\x9d\xaf [ ] Auth\r\n  [ ] Logging\r\n  [x] Metrics\r\n";
 
-/// Aider free-form prompt (inline, ends with `:`).
-const AIDER_FREEFORM_Q: &[u8] = b"Enter your name:\r\n";
+/// Approval-gate free-form prompt (inline, ends with `:`) — the generic consent
+/// surface for the no-structured-tool agents (Copilot/Cursor/Amp).
+const APPROVAL_FREEFORM_Q: &[u8] = b"Enter your name:\r\n";
 
-/// Aider confirmation prompt (`(Y)es/(N)o`).
-const AIDER_CONFIRM_Q: &[u8] = b"Apply the changes? (Y)es/(N)o [Yes]:\r\n";
+/// Approval-gate confirmation prompt (`(Y)es/(N)o`).
+const APPROVAL_CONFIRM_Q: &[u8] = b"Apply the changes? (Y)es/(N)o [Yes]:\r\n";
 
 /// A settled post-answer screen with no question on it (the agent accepted the
 /// answer and advanced).
@@ -117,8 +118,8 @@ async fn read_injected(reader: &mut DuplexStream) -> Vec<u8> {
 async fn test_native_tui_recognize_park_answer_confirm_pipe() {
     single_choice_codex().await;
     multi_choice_gemini().await;
-    free_form_aider().await;
-    confirmation_aider().await;
+    free_form_approval_prompt().await;
+    confirmation_approval_prompt().await;
 }
 
 async fn single_choice_codex() {
@@ -253,11 +254,11 @@ async fn multi_choice_gemini() {
     );
 }
 
-async fn free_form_aider() {
-    let (pty, mut reader, sink) = make_pipe(QuestionAgent::Aider).await;
+async fn free_form_approval_prompt() {
+    let (pty, mut reader, sink) = make_pipe(QuestionAgent::Copilot).await;
 
-    pty.feed_output(AIDER_FREEFORM_Q).await;
-    pty.park_question("aider-ff-1").await.expect("aider free-form recognized");
+    pty.feed_output(APPROVAL_FREEFORM_Q).await;
+    pty.park_question("approval-ff-1").await.expect("free-form prompt recognized");
     let q = sink
         .events()
         .into_iter()
@@ -286,11 +287,11 @@ async fn free_form_aider() {
     );
 }
 
-async fn confirmation_aider() {
-    let (pty, mut reader, sink) = make_pipe(QuestionAgent::Aider).await;
+async fn confirmation_approval_prompt() {
+    let (pty, mut reader, sink) = make_pipe(QuestionAgent::Cursor).await;
 
-    pty.feed_output(AIDER_CONFIRM_Q).await;
-    pty.park_question("aider-cf-1").await.expect("aider confirmation recognized");
+    pty.feed_output(APPROVAL_CONFIRM_Q).await;
+    pty.park_question("approval-cf-1").await.expect("confirmation prompt recognized");
     let q = sink
         .events()
         .into_iter()
@@ -330,10 +331,10 @@ async fn test_pty_running_agent_respond_to_permission_wired() {
     let pty = Arc::new({
         let (writer_end, reader_end) = tokio::io::duplex(4096);
         let pty = PtyRunningAgent::new("perm", Box::new(writer_end))
-            .with_question_agent(QuestionAgent::Aider);
+            .with_question_agent(QuestionAgent::Copilot);
         (pty, TokioMutex::new(reader_end))
     });
-    pty.0.feed_output(AIDER_CONFIRM_Q).await;
+    pty.0.feed_output(APPROVAL_CONFIRM_Q).await;
     // Model the agent's async redraw: after a brief delay clear the prompt.
     let redraw = Arc::clone(&pty);
     let feeder = tokio::spawn(async move {
@@ -359,10 +360,10 @@ async fn test_pty_running_agent_respond_to_permission_wired() {
     let pty = Arc::new({
         let (writer_end, reader_end) = tokio::io::duplex(4096);
         let pty = PtyRunningAgent::new("perm2", Box::new(writer_end))
-            .with_question_agent(QuestionAgent::Aider);
+            .with_question_agent(QuestionAgent::Copilot);
         (pty, TokioMutex::new(reader_end))
     });
-    pty.0.feed_output(AIDER_CONFIRM_Q).await;
+    pty.0.feed_output(APPROVAL_CONFIRM_Q).await;
     let redraw = Arc::clone(&pty);
     let feeder = tokio::spawn(async move {
         tokio::time::sleep(Duration::from_millis(40)).await;

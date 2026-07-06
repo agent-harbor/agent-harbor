@@ -22,11 +22,16 @@ derived from a real, checkable source so detection is not faked:
 | `codex_single_choice`  | Codex  | `third-party/codex/codex-rs/tui/src/selection_list.rs::selection_option_row` — `› N. Label` selected, `N. Label` otherwise                         |
 | `claude_single_choice` | Claude | `AskUserQuestion` panel: header chip + `❯`-cursor option list (tool description in the captured fixture `agent-requests/claude-code/*/tools.json`) |
 | `claude_multi_choice`  | Claude | as above, with the `multiSelect` hint line                                                                                                         |
-| `cline_single_choice`  | Cline  | `ask_followup_question`: bare-string options, numbered, `❯` cursor                                                                                 |
-| `gemini_multi_choice`  | Gemini | `ask_user` `choice`/multi: `[x]`/`[ ]` checkbox list with a `❯` focus cursor                                                                       |
-| `aider_confirmation`   | Aider  | `third-party/aider/aider/io.py::confirm_ask` — `<question> (Y)es/(N)o [Yes]:`                                                                      |
-| `aider_free_form`      | Aider  | `third-party/aider/aider/io.py::prompt_ask` — `<question>:`                                                                                        |
+| `gemini_multi_choice`  | Gemini | `ask_user` `choice`/multi: `[x]`/`[ ]` checkbox list with a `❯` focus cursor (shared by the Gemini-fork Qwen recognizer)                          |
 
-When M2 records real agent output in the E2E matrix, these can be replaced
-with byte-for-byte captures; the recognizers are written against the layout,
-not against these exact strings, so a faithful recapture should still detect.
+The M13 realignment dropped the unsupported editor-extension agents
+(Cline/Aider), so their golden screens were removed. The Gemini golden also
+covers Qwen Code (a Gemini-CLI fork sharing the same Ink radio/checkbox
+layout). The approval-gate agents (Copilot/Cursor/Amp) have no structured
+choice layout — their on-screen y/n consent prompt is recognized by the
+generic `recognize_approval_prompt` heuristic (a documented fallback), so they
+need no structured golden here (a real per-agent capture is tracked/pending).
+
+When the E2E matrix records real agent output, these can be replaced with
+byte-for-byte captures; the recognizers are written against the layout, not
+against these exact strings, so a faithful recapture should still detect.

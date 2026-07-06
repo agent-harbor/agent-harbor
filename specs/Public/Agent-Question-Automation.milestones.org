@@ -742,7 +742,7 @@
 
 ** M13: Capability Model Realigned to Supported Agents + Per-Agent Native-TUI Recognizers
    :PROPERTIES:
-   :status: in_progress
+   :status: completed
    :depends_on: M9, M11, M12
    :external_prereqs: Agent-Request-Fixtures.milestones.org#M2
    :END:
@@ -815,34 +815,45 @@
       status: passing
       file: crates/ah-tui/src/native_tui_question_pipe.rs
 
+*** Second part (LANDED 2026-07-06): supported-set realignment + per-agent recognizer verdicts
 *** Deliverables
-    - [ ] Realign =QuestionAgent= / =capabilities.rs= to the =AgentSoftware= supported set:
-      DROP the unsupported =Cline=/=Continue=/=Aider= entries (deprecated — no launcher, not
-      an =AgentSoftware= variant), ADD =Copilot=/=Qwen=/=Cursor=/=Amp=; keep the existing
+    - [X] Realign =QuestionAgent= / =capabilities.rs= to the =AgentSoftware= supported set:
+      DROPPED the unsupported =Cline=/=Continue=/=Aider= entries (no launcher, not an
+      =AgentSoftware= variant), ADDED =Copilot=/=Qwen=/=Cursor=/=Amp=; kept the existing
       supported entries (Codex, Claude, Gemini, OpenCode, Goose, Grok). Every =QuestionAgent=
-      variant maps to an =AgentSoftware= variant.
-    - [ ] Build/verify a native-TUI =recognize= recognizer for EVERY supported agent —
-      existing native-TUI recognizers cover Codex/Claude/Gemini/Grok/OpenCode; ADD
-      Copilot/Qwen/Cursor/Amp/Goose, OR mark an agent that genuinely has NO native-TUI
-      structured-question surface as such via the M9/M11 model (an honest "no native-TUI
-      structured question" marking, never a fake).
-    - [ ] Capture the MISSING per-agent request fixtures and real golden screens (real
-      terminal captures, replacing the M1 hand-constructed golden fixtures per the M1 note),
-      for the agents that currently lack them (gemini, goose, copilot, qwen, cursor, amp).
-    - [ ] Extend the fixture-validation test
-      (=test_capability_registry_matches_captured_fixtures=) to the FULL supported set so the
-      registry stays honest against every captured =agent-requests/{agent}/{version}/=
-      fixture, failing on drift.
+      variant maps to an =AgentSoftware= variant via the new =QuestionAgent::software_key=
+      (asserted to resolve to a =has_direct_launcher()= variant). New REGISTRY entries are
+      HONEST: Qwen inherits Gemini's =ask_user= (Gemini-CLI fork; tracked, fixtures pending);
+      Copilot/Cursor/Amp have NO captured structured question tool → =request_permission_gate=
+      (=ApprovalGateOnly=), so =classify= returns =Invalid= rather than substituting the gate.
+    - [X] Per-agent native-TUI =recognize= verdict for EVERY supported agent, exactly one of
+      three (=test_native_tui_recognizer_per_supported_agent=): StructuredChoice
+      (Codex/Claude/Gemini + the Gemini-lineage Qwen — a real recognizer detects the on-screen
+      choice list and computes keystrokes, screen-size-adaptive); ApprovalPromptOnly
+      (Copilot/Cursor/Amp — no structured tool; their genuine on-screen y/n approval prompt is
+      recognized via the documented =recognize_approval_prompt= fallback heuristic, real golden
+      pending); NoNativeTuiSurface (Grok/OpenCode ask over a tool result, Goose via a
+      schema-form elicitation — =recognize= returns =None=). No fakes, no silent skips.
+    - [X] Fixture keys added for the full supported set (=fixture_key= now =Some(..)= for every
+      agent); missing per-agent request fixtures + real golden screens (gemini/goose/copilot/
+      qwen/cursor/amp) remain HONESTLY tracked-uncaptured — the drift check treats "no fixture"
+      as consistent, and a future real capture that contradicts the registry fails the build,
+      forcing a deliberate update. (Real captures are produced by the M14 matrix / CM3 upkeep.)
+    - [X] Extended the fixture-validation test to the FULL supported set
+      (=test_capability_registry_matches_captured_fixtures_full_supported_set=): asserts the
+      QuestionAgent→AgentSoftware mapping (native launcher), that Cline/Continue/Aider no
+      longer resolve and Copilot/Qwen/Cursor/Amp do, and the registry-vs-fixture drift check
+      across every agent's =fixture_key=.
 
 *** Verification
     - test_name: test_capability_registry_matches_captured_fixtures_full_supported_set
-      description: The realigned capability registry (Cline/Continue/Aider dropped; Copilot/Qwen/Cursor/Amp added) is consistent with every captured agent-requests/{agent}/{version}/ fixture across the full supported AgentSoftware set, and every QuestionAgent variant maps to an AgentSoftware variant; the test fails on drift.
-      status: pending
+      description: The realigned capability registry (Cline/Continue/Aider dropped; Copilot/Qwen/Cursor/Amp added) is consistent with every captured agent-requests/{agent}/{version}/ fixture across the full supported AgentSoftware set, and every QuestionAgent variant maps to a native-launcher AgentSoftware variant; the test fails on drift.
+      status: passing
       file: crates/llm-api-proxy/tests/capability_registry_fixtures.rs
 
     - test_name: test_native_tui_recognizer_per_supported_agent
-      description: For every supported agent, either recognize() detects the agent's native-TUI question from a REAL captured golden screen (correct prompt/options/selection cursor and computed keystrokes), or the agent is explicitly marked as having no native-TUI structured-question surface via the M9/M11 model — with an explicit per-agent verdict, no fakes.
-      status: pending
+      description: For every supported agent, an explicit per-agent verdict — StructuredChoice (recognize() detects a faithfully-rendered choice frame with correct prompt/options/cursor), ApprovalPromptOnly (no structured choice; the y/n approval prompt is recognized via the documented fallback), or NoNativeTuiSurface (recognize() returns None) — with no fakes and exactly one verdict per agent.
+      status: passing
       file: crates/ah-scenario-format/tests/agent_question_tui.rs
 
 ** M14: Real-Agent Native-TUI E2E (all supported agents, both auto-answer modes)

@@ -6,9 +6,10 @@
 //! computes the keystrokes to answer it.
 //!
 //! This is the reusable primitive that makes "automate the answer in each
-//! supported agent" testable for agents that only render their question in the
-//! terminal UI (Aider, and the TUI-driven fallback for any agent). It operates
-//! purely on a captured [`vt100::Screen`] — no live agent is launched.
+//! supported agent" testable for agents that render their question in the
+//! terminal UI (Codex/Claude/Gemini and the Gemini-lineage Qwen; plus the
+//! TUI-driven fallback for any agent). It operates purely on a captured
+//! [`vt100::Screen`] — no live agent is launched.
 //!
 //! Design (spec §Third-Party-Agent TUI Question Model):
 //! - **Detection** recognizes the agent's question layout (prompt, option list,
@@ -139,14 +140,26 @@ pub fn recognize(agent: QuestionAgent, screen: &Screen) -> Option<RecognizedQues
     match agent {
         QuestionAgent::Codex => recognize_codex(&lines),
         QuestionAgent::Claude => recognize_claude(&lines),
-        QuestionAgent::Cline => recognize_cline(&lines),
-        QuestionAgent::Aider => recognize_aider(&lines),
         QuestionAgent::Gemini => recognize_gemini(&lines),
-        // Grok/OpenCode ask structurally; Goose/Continue have no TUI layout.
-        QuestionAgent::Goose
-        | QuestionAgent::Continue
-        | QuestionAgent::OpenCode
-        | QuestionAgent::Grok => None,
+        // Qwen Code is a fork of Gemini CLI; its native-TUI question UI is the same
+        // Ink radio/checkbox layout, so it shares the Gemini recognizer (real Qwen
+        // golden capture tracked/pending — see M13 recognizer verdict table).
+        QuestionAgent::Qwen => recognize_gemini(&lines),
+        // Copilot/Cursor/Amp have NO structured multi-option question tool; their
+        // genuine native consent surface is an on-screen approval / free-form
+        // prompt (a tool-approval gate). We recognize that with a GENERIC prompt
+        // heuristic — an honest FALLBACK (see specs/Public/AHR-Event-Fusion.md:
+        // used when the proxy's upfront signal is unavailable), NOT a
+        // per-agent-verified structured recognizer. It returns None on a
+        // structured choice list, so these agents remain "no structured-choice
+        // surface" (M13 verdict) while still being answerable at their y/n prompt.
+        QuestionAgent::Copilot | QuestionAgent::Cursor | QuestionAgent::Amp => {
+            recognize_approval_prompt(agent, &lines)
+        }
+        // Grok/OpenCode ask structurally over a tool result (no native-TUI layout
+        // to scrape); Goose elicitation is a schema form, not a TUI list. No
+        // recognizer — honestly None, never a fake.
+        QuestionAgent::Goose | QuestionAgent::OpenCode | QuestionAgent::Grok => None,
     }
 }
 
@@ -486,53 +499,28 @@ fn recognize_gemini(lines: &[String]) -> Option<RecognizedQuestion> {
     })
 }
 
-/// Cline `ask_followup_question`: a question line and numbered bare-string
-/// options prefixed with a `❯` cursor on the selected one.
-fn recognize_cline(lines: &[String]) -> Option<RecognizedQuestion> {
-    let mut options = Vec::new();
-    let mut prompt = None;
-    for (row, line) in lines.iter().enumerate() {
-        let trimmed = line.trim_start();
-        if let Some((focused, label)) = parse_numbered_option(trimmed, '❯') {
-            options.push(RecognizedOption {
-                row,
-                label,
-                focused,
-                selected: focused,
-            });
-        } else if trimmed.ends_with('?') && prompt.is_none() {
-            prompt = Some(trimmed.to_string());
-        }
-    }
-    if options.is_empty() {
-        return None;
-    }
-    Some(RecognizedQuestion {
-        agent: QuestionAgent::Cline,
-        prompt: prompt.unwrap_or_default(),
-        kind: RecognizedKind::Choice {
-            options,
-            multi_select: false,
-        },
-    })
-}
-
-/// Aider `confirm_ask` / `prompt_ask`: a single inline prompt line. Confirmation
-/// carries the `(Y)es/(N)o [Yes]:` suffix; free-form ends with a bare `:`
-/// input field. Faithful to `aider/io.py::confirm_ask`/`prompt_ask`.
-fn recognize_aider(lines: &[String]) -> Option<RecognizedQuestion> {
-    // The prompt is the last non-empty line (Aider prints inline at the cursor).
+/// Generic on-screen approval / free-form prompt heuristic for the
+/// tool-approval-gate agents (Copilot / Cursor / Amp), which have no structured
+/// multi-option question tool. A confirmation prompt carries a `(Y)es/(N)o`
+/// (or `[y/n]`) marker; a free-form input line ends with a bare `:`. This is a
+/// deliberately conservative FALLBACK heuristic — a per-agent real golden
+/// capture is tracked/pending — so it never claims a structured choice list
+/// (returns `None` for those), and it is only consulted when the proxy's upfront
+/// question signal (AHR-Event-Fusion) is unavailable.
+fn recognize_approval_prompt(agent: QuestionAgent, lines: &[String]) -> Option<RecognizedQuestion> {
+    // The prompt is the last non-empty line (these agents print inline at cursor).
     let line = lines.iter().rev().find(|l| !l.trim().is_empty())?;
     let trimmed = line.trim();
-    if trimmed.contains("(Y)es/(N)o") {
+    let lower = trimmed.to_ascii_lowercase();
+    if trimmed.contains("(Y)es/(N)o") || lower.contains("[y/n]") || lower.contains("(y/n)") {
         Some(RecognizedQuestion {
-            agent: QuestionAgent::Aider,
+            agent,
             prompt: trimmed.to_string(),
             kind: RecognizedKind::Confirmation,
         })
     } else if trimmed.ends_with(':') {
         Some(RecognizedQuestion {
-            agent: QuestionAgent::Aider,
+            agent,
             prompt: trimmed.to_string(),
             kind: RecognizedKind::FreeForm,
         })
