@@ -88,5 +88,16 @@ class InterposeStatusTests(unittest.TestCase):
         )
 
 
+class NimBootstrapScriptTests(unittest.TestCase):
+    def test_nimble_vendor_submodules_are_preseeded(self) -> None:
+        script = (Path(__file__).parent / "scripts/builtin/bench-nim-bootstrap.sh").read_text()
+
+        self.assertIn("ah_preseed_git_submodules()", script)
+        self.assertIn("git -C \"$inspect_root\" config -f .gitmodules", script)
+        self.assertIn("git -C \"$inspect_root\" ls-tree HEAD \"$submodule_path\"", script)
+        self.assertIn("ah_preseed_git_submodules dist/nimble", script)
+        self.assertIn("ah_remove_nested_git_dirs_under dist/nimble", script)
+
+
 if __name__ == "__main__":
     unittest.main()

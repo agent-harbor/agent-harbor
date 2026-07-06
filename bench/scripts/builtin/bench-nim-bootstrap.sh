@@ -211,6 +211,55 @@ ah_remove_nested_git_dir() {
   fi
 }
 
+ah_remove_nested_git_dirs_under() {
+  local dest="$1"
+  if [ -d "$dest" ]; then
+    find "$dest" -type d -name .git -prune -exec rm -rf {} +
+  fi
+
+  if [ -n "${AGENTFS_INTERPOSE_BACKSTORE_ROOT:-}" ]; then
+    local backstore_dest="$AGENTFS_INTERPOSE_BACKSTORE_ROOT/$dest"
+    if [ -d "$backstore_dest" ]; then
+      env AGENTFS_INTERPOSE_ENABLED=0 AGENTFS_INTERPOSE_SOCKET= DYLD_INSERT_LIBRARIES= \
+        find "$backstore_dest" -type d -name .git -prune -exec rm -rf {} +
+    fi
+  fi
+}
+
+ah_preseed_git_submodules() {
+  local root="$1"
+  local inspect_root="$root"
+  if [ -n "${AGENTFS_INTERPOSE_BACKSTORE_ROOT:-}" ]; then
+    inspect_root="$AGENTFS_INTERPOSE_BACKSTORE_ROOT/$root"
+  fi
+
+  if [ ! -f "$inspect_root/.gitmodules" ]; then
+    return
+  fi
+
+  git -C "$inspect_root" config -f .gitmodules --get-regexp '^submodule\..*\.path$' |
+    while read -r key submodule_path; do
+      local name="${key#submodule.}"
+      name="${name%.path}"
+
+      local url
+      url=$(git -C "$inspect_root" config -f .gitmodules --get "submodule.${name}.url")
+      if [ -z "$url" ]; then
+        echo "FATAL: missing submodule URL for $name in $inspect_root/.gitmodules" >&2
+        exit 2
+      fi
+
+      local commit
+      commit=$(git -C "$inspect_root" ls-tree HEAD "$submodule_path" | awk '{print $3}')
+      if [ -z "$commit" ]; then
+        echo "FATAL: missing submodule commit for $submodule_path in $inspect_root" >&2
+        exit 2
+      fi
+
+      ah_git_init_fetch_checkout "$root/$submodule_path" "$url" "$commit"
+    done
+}
+
 ah_materialize_interpose_sources() {
   if [ -z "${AGENTFS_INTERPOSE_BACKSTORE_ROOT:-}" ]; then
     return
@@ -263,7 +312,8 @@ ah_preseed_koch_boot_dependencies() {
 ah_preseed_koch_tools_dependencies() {
   ah_git_init_fetch_checkout dist/c2nim https://github.com/nim-lang/c2nim.git HEAD
   ah_git_init_fetch_checkout dist/nimble https://github.com/nim-lang/nimble.git "$nimble_hash"
-  ah_remove_nested_git_dir dist/nimble
+  ah_preseed_git_submodules dist/nimble
+  ah_remove_nested_git_dirs_under dist/nimble
   ah_git_init_fetch_checkout dist/atlas https://github.com/nim-lang/atlas.git "$atlas_hash"
   ah_git_init_fetch_checkout dist/atlas/dist/sat https://github.com/nim-lang/sat.git "$sat_hash"
   ah_remove_nested_git_dir dist/atlas/dist/sat
