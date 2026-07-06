@@ -24,6 +24,7 @@ pub mod branch_maintenance_catalog;
 pub mod branch_maintenance_command_builder;
 pub mod channel_inbound;
 pub mod chat_rbac;
+pub mod cloud_vm_image_launcher;
 pub mod config;
 pub mod conversation_export;
 pub mod dependencies;

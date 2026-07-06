@@ -789,10 +789,12 @@ fn default_provider_native_image_launcher(
     let devcontainer_launcher: Arc<dyn ProviderNativeImageLauncher> =
         Arc::new(crate::devcontainer_image_launcher::DevcontainerOciImageLauncher::new());
     let local_vm_launcher = default_local_vm_image_launcher(starting_point);
+    let cloud_vm_launcher = default_cloud_vm_image_launcher();
     Arc::new(
-        RoutedProviderNativeImageLauncher::devcontainer_oci_and_local_vm_qemu(
+        RoutedProviderNativeImageLauncher::devcontainer_oci_local_vm_qemu_and_cloud_vm_image(
             devcontainer_launcher,
             local_vm_launcher,
+            cloud_vm_launcher,
         ),
     )
 }
@@ -844,6 +846,18 @@ fn unavailable_local_vm_image_launcher(
     reason: impl Into<String>,
 ) -> Arc<dyn ProviderNativeImageLauncher> {
     Arc::new(crate::local_vm_image_launcher::LocalVmImageLauncher::unavailable(reason))
+}
+
+fn default_cloud_vm_image_launcher() -> Arc<dyn ProviderNativeImageLauncher> {
+    unavailable_cloud_vm_image_launcher(
+        "no configured cloud VM image launcher; live cloud provider-native launch support is not wired",
+    )
+}
+
+fn unavailable_cloud_vm_image_launcher(
+    reason: impl Into<String>,
+) -> Arc<dyn ProviderNativeImageLauncher> {
+    Arc::new(crate::cloud_vm_image_launcher::CloudVmImageLauncher::unavailable(reason))
 }
 
 fn launch_layer4_build_service_for_config(
@@ -1580,7 +1594,7 @@ mod tests {
 
         assert!(
             executor.has_provider_native_image_launcher(),
-            "production default launch must wire the devcontainer/OCI provider-native image launcher"
+            "production default launch must wire routed provider-native image launchers"
         );
         let launcher = executor
             .provider_native_image_launcher_for_testing()
@@ -1678,6 +1692,43 @@ mod tests {
             log.context()
         );
         log.record(format!("local_vm_valid_metadata_error={message}"));
+
+        let error = launcher
+            .launch_image_starting_point(ProviderNativeImageLaunchRequest {
+                session_id: Some("session-cloud-vm".to_string()),
+                tenant: TenantContext::default(),
+                project_id: Some("project-1".to_string()),
+                runtime_type: RuntimeType::Local,
+                source_workspace_path: PathBuf::from("/workspace/source"),
+                working_copy_mode: WorkingCopyMode::Isolated,
+                selected_starting_point_id: "sp-cloud-vm".to_string(),
+                selected_artifact_id: "artifact-cloud-vm".to_string(),
+                artifact_kind: StartingPointArtifactKind::CloudVmImage,
+                provider_ref: ProviderNativeArtifactRef {
+                    provider: "aws-ec2".to_string(),
+                    reference: "ami-1234567890abcdef0".to_string(),
+                    metadata: BTreeMap::new(),
+                },
+            })
+            .await
+            .expect_err("default cloud VM route must fail closed as unavailable");
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("cloud VM provider-native image launcher is unavailable"),
+            "unexpected error: {message}; {}",
+            log.context()
+        );
+        assert!(
+            message.contains("no configured cloud VM image launcher"),
+            "unexpected error: {message}; {}",
+            log.context()
+        );
+        assert!(
+            !message.contains("no provider-native image launcher route registered"),
+            "default cloud VM route should be installed, got old no-route error: {message}; {}",
+            log.context()
+        );
+        log.record(format!("cloud_vm_error={message}"));
 
         Ok(())
     }

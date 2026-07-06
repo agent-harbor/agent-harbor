@@ -1011,10 +1011,11 @@ Current implementation notes:
   Current VM/devcontainer Layer 4 images are materialized on demand by
   explicit CLI/session paths, not continuously refreshed by the server for a
   project-configured branch set.
-- The cloud reusable-image adapter model is specified here as of 2026-06-30,
-  but implementation still needs to bridge the cloud VM adapters' native image
-  operations with starting-point artifact records, launch selection, size/cost
-  reporting, and crash-safe cleanup.
+- The cloud reusable-image adapter model is specified here as of 2026-06-30.
+  REST task launch now has a deterministic fail-closed `cloud-vm-image` route
+  for the supported cloud orchestrator ids, but implementation still needs to
+  bridge concrete cloud VM adapters' native image launch operations with
+  provider-native task handoff, size/cost reporting, and crash-safe cleanup.
 - The recipe driver already supports local VM and devcontainer project images,
   but the shared idempotent recipe IR described above has not yet been fully
   lowered across Dockerfile/BuildKit, local VM builders, and cloud image

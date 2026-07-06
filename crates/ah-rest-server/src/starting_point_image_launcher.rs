@@ -113,6 +113,21 @@ pub trait ProviderNativeImageLauncher: Send + Sync {
     }
 }
 
+/// Cloud VM orchestrator identifiers accepted by the provider-native cloud image route.
+pub const CLOUD_VM_IMAGE_PROVIDER_IDS: [&str; 11] = [
+    "aws-ec2",
+    "gcp-compute",
+    "azure-vm",
+    "oci-compute",
+    "hetzner-cloud",
+    "digitalocean",
+    "ovh-cloud",
+    "openstack",
+    "kube-pod",
+    "kubevirt",
+    "nomad-job",
+];
+
 /// Explicit route to a concrete provider-native image launcher.
 ///
 /// Routes are intentionally keyed by provider-neutral artifact metadata before
@@ -161,6 +176,16 @@ impl ProviderNativeImageLauncherRoute {
             launcher,
         )
         .with_provider_allowlist(["qemu", "qemu-linux", "qemu-kvm", "qemu-default"])
+    }
+
+    pub fn cloud_vm_image(launcher: Arc<dyn ProviderNativeImageLauncher>) -> Self {
+        Self::new(
+            "cloud-vm/image",
+            RuntimeType::Local,
+            StartingPointArtifactKind::CloudVmImage,
+            launcher,
+        )
+        .with_provider_allowlist(CLOUD_VM_IMAGE_PROVIDER_IDS)
     }
 
     pub fn with_provider_allowlist<I, S>(mut self, providers: I) -> Self
@@ -222,6 +247,18 @@ impl RoutedProviderNativeImageLauncher {
         Self::new(vec![
             ProviderNativeImageLauncherRoute::devcontainer_oci(devcontainer_launcher),
             ProviderNativeImageLauncherRoute::local_vm_qemu(local_vm_launcher),
+        ])
+    }
+
+    pub fn devcontainer_oci_local_vm_qemu_and_cloud_vm_image(
+        devcontainer_launcher: Arc<dyn ProviderNativeImageLauncher>,
+        local_vm_launcher: Arc<dyn ProviderNativeImageLauncher>,
+        cloud_vm_launcher: Arc<dyn ProviderNativeImageLauncher>,
+    ) -> Self {
+        Self::new(vec![
+            ProviderNativeImageLauncherRoute::devcontainer_oci(devcontainer_launcher),
+            ProviderNativeImageLauncherRoute::local_vm_qemu(local_vm_launcher),
+            ProviderNativeImageLauncherRoute::cloud_vm_image(cloud_vm_launcher),
         ])
     }
 
@@ -613,40 +650,142 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cleanup_after_successful_route_invokes_only_owner() {
-        let mut log = TestLog::create("cleanup_after_successful_route_invokes_only_owner");
-        let owner = Arc::new(FakeImageLauncher::new(
-            ProviderNativeImageLaunchOutcome::local_workspace("/tmp/owner"),
+    async fn cloud_vm_route_selects_cloud_launcher_without_devcontainer_or_local_fallback() {
+        let mut log = TestLog::create(
+            "cloud_vm_route_selects_cloud_launcher_without_devcontainer_or_local_fallback",
+        );
+        let devcontainer = Arc::new(FakeImageLauncher::new(
+            ProviderNativeImageLaunchOutcome::remote_rest_access_point(
+                "http://127.0.0.1:49152",
+                "/workspace",
+            ),
         ));
-        owner.cleanup_results.lock().expect("cleanup results mutex").push_back(false);
-        let unrelated = Arc::new(FakeImageLauncher::new(
-            ProviderNativeImageLaunchOutcome::local_workspace("/tmp/unrelated"),
+        let local_vm = Arc::new(FakeImageLauncher::new(
+            ProviderNativeImageLaunchOutcome::remote_rest_access_point(
+                "http://127.0.0.1:49160",
+                "/workspace",
+            ),
         ));
-        unrelated.cleanup_results.lock().expect("cleanup results mutex").push_back(true);
+        let cloud_vm = Arc::new(FakeImageLauncher::new(
+            ProviderNativeImageLaunchOutcome::remote_rest_access_point(
+                "http://127.0.0.1:49170",
+                "/workspace",
+            ),
+        ));
+        let router =
+            RoutedProviderNativeImageLauncher::devcontainer_oci_local_vm_qemu_and_cloud_vm_image(
+                devcontainer.clone(),
+                local_vm.clone(),
+                cloud_vm.clone(),
+            );
+
+        let outcome = router
+            .launch_image_starting_point(launch_request(
+                "session-cloud-vm",
+                RuntimeType::Local,
+                StartingPointArtifactKind::CloudVmImage,
+                "aws-ec2",
+                "ami-1234567890abcdef0",
+            ))
+            .await
+            .expect("cloud VM image should route to the cloud VM launcher");
+        log.record(format!("cloud_vm_outcome={outcome:?}"));
+
+        assert_eq!(
+            outcome.handoff,
+            ProviderNativeImageLaunchHandoff::RemoteRestAccessPoint {
+                target_rest_url: "http://127.0.0.1:49170".to_string(),
+                target_workspace_identity: "/workspace".to_string(),
+            },
+            "{}",
+            log.context()
+        );
+        assert_eq!(cloud_vm.launch_request_count(), 1, "{}", log.context());
+        assert_eq!(local_vm.launch_request_count(), 0, "{}", log.context());
+        assert_eq!(devcontainer.launch_request_count(), 0, "{}", log.context());
+
+        let unsupported_error = router
+            .launch_image_starting_point(launch_request(
+                "session-unsupported-cloud-vm",
+                RuntimeType::Local,
+                StartingPointArtifactKind::CloudVmImage,
+                "unsupported-cloud",
+                "image-1",
+            ))
+            .await
+            .expect_err("unsupported cloud provider must fail before any launcher is called");
+        log.record(format!("unsupported_error={unsupported_error:#}"));
+        let unsupported_message = unsupported_error.to_string();
+        assert!(
+            unsupported_message.contains("no provider-native image launcher route registered"),
+            "{}",
+            log.context()
+        );
+        assert!(
+            unsupported_message.contains("unsupported-cloud"),
+            "{}",
+            log.context()
+        );
+        assert_eq!(
+            cloud_vm.launch_request_count(),
+            1,
+            "unsupported provider must not call cloud launcher. {}",
+            log.context()
+        );
+        assert_eq!(local_vm.launch_request_count(), 0, "{}", log.context());
+        assert_eq!(devcontainer.launch_request_count(), 0, "{}", log.context());
+    }
+
+    #[tokio::test]
+    async fn cleanup_after_successful_cloud_route_invokes_only_owner() {
+        let mut log = TestLog::create("cleanup_after_successful_cloud_route_invokes_only_owner");
+        let devcontainer = Arc::new(FakeImageLauncher::new(
+            ProviderNativeImageLaunchOutcome::local_workspace("/tmp/devcontainer"),
+        ));
+        devcontainer
+            .cleanup_results
+            .lock()
+            .expect("cleanup results mutex")
+            .push_back(true);
+        let local_vm = Arc::new(FakeImageLauncher::new(
+            ProviderNativeImageLaunchOutcome::local_workspace("/tmp/local-vm"),
+        ));
+        local_vm.cleanup_results.lock().expect("cleanup results mutex").push_back(true);
+        let cloud_vm = Arc::new(FakeImageLauncher::new(
+            ProviderNativeImageLaunchOutcome::local_workspace("/tmp/cloud-vm"),
+        ));
+        cloud_vm.cleanup_results.lock().expect("cleanup results mutex").push_back(false);
         let router = RoutedProviderNativeImageLauncher::new(vec![
             fake_route(
                 "devcontainer/oci",
                 RuntimeType::Devcontainer,
                 StartingPointArtifactKind::OciImage,
                 ["oci"],
-                owner.clone(),
+                devcontainer.clone(),
             ),
             fake_route(
                 "local-vm/qemu",
                 RuntimeType::Local,
                 StartingPointArtifactKind::LocalVmImage,
                 ["qemu"],
-                unrelated.clone(),
+                local_vm.clone(),
+            ),
+            fake_route(
+                "cloud-vm/image",
+                RuntimeType::Local,
+                StartingPointArtifactKind::CloudVmImage,
+                ["aws-ec2"],
+                cloud_vm.clone(),
             ),
         ]);
 
         router
             .launch_image_starting_point(launch_request(
                 "session-owned",
-                RuntimeType::Devcontainer,
-                StartingPointArtifactKind::OciImage,
-                "oci",
-                "repo/app:tag",
+                RuntimeType::Local,
+                StartingPointArtifactKind::CloudVmImage,
+                "aws-ec2",
+                "ami-1234567890abcdef0",
             ))
             .await
             .expect("route launch should succeed");
@@ -658,12 +797,13 @@ mod tests {
 
         assert!(!cleaned, "{}", log.context());
         assert_eq!(
-            owner.cleanup_calls(),
+            cloud_vm.cleanup_calls(),
             vec!["session-owned".to_string()],
             "{}",
             log.context()
         );
-        assert!(unrelated.cleanup_calls().is_empty(), "{}", log.context());
+        assert!(devcontainer.cleanup_calls().is_empty(), "{}", log.context());
+        assert!(local_vm.cleanup_calls().is_empty(), "{}", log.context());
     }
 
     #[tokio::test]
@@ -676,7 +816,11 @@ mod tests {
         let second = Arc::new(FakeImageLauncher::new(
             ProviderNativeImageLaunchOutcome::local_workspace("/tmp/second"),
         ));
-        second.cleanup_results.lock().expect("cleanup results mutex").push_back(true);
+        second.cleanup_results.lock().expect("cleanup results mutex").push_back(false);
+        let third = Arc::new(FakeImageLauncher::new(
+            ProviderNativeImageLaunchOutcome::local_workspace("/tmp/third"),
+        ));
+        third.cleanup_results.lock().expect("cleanup results mutex").push_back(true);
         let router = RoutedProviderNativeImageLauncher::new(vec![
             fake_route(
                 "devcontainer/oci",
@@ -691,6 +835,13 @@ mod tests {
                 StartingPointArtifactKind::LocalVmImage,
                 ["qemu"],
                 second.clone(),
+            ),
+            fake_route(
+                "cloud-vm/image",
+                RuntimeType::Local,
+                StartingPointArtifactKind::CloudVmImage,
+                ["aws-ec2"],
+                third.clone(),
             ),
         ]);
 
@@ -713,12 +864,21 @@ mod tests {
             "{}",
             log.context()
         );
+        assert_eq!(
+            third.cleanup_calls(),
+            vec!["unknown-after-restart".to_string()],
+            "{}",
+            log.context()
+        );
 
         let no_removal_first = Arc::new(FakeImageLauncher::new(
             ProviderNativeImageLaunchOutcome::local_workspace("/tmp/first"),
         ));
         let no_removal_second = Arc::new(FakeImageLauncher::new(
             ProviderNativeImageLaunchOutcome::local_workspace("/tmp/second"),
+        ));
+        let no_removal_third = Arc::new(FakeImageLauncher::new(
+            ProviderNativeImageLaunchOutcome::local_workspace("/tmp/third"),
         ));
         let no_removal_router = RoutedProviderNativeImageLauncher::new(vec![
             fake_route(
@@ -734,6 +894,13 @@ mod tests {
                 StartingPointArtifactKind::LocalVmImage,
                 ["qemu"],
                 no_removal_second,
+            ),
+            fake_route(
+                "cloud-vm/image",
+                RuntimeType::Local,
+                StartingPointArtifactKind::CloudVmImage,
+                ["aws-ec2"],
+                no_removal_third,
             ),
         ]);
 
