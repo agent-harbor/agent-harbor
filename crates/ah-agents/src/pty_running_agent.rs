@@ -111,6 +111,12 @@ pub struct PtyRunningAgent {
     /// (no recognizer is run and `respond_to_permission` cannot drive keystrokes).
     /// Threaded in via [`PtyRunningAgent::with_question_agent`].
     question_agent: Option<QuestionAgent>,
+    /// The emulated terminal geometry the native-TUI recognizer runs against
+    /// (Agent-Question-Automation M13 screen-size-adaptive). Defaults to the
+    /// historical 80x24 fallback; set the agent's ACTUAL PTY size via
+    /// [`PtyRunningAgent::set_screen_size`] so recognition/confirmation follow the
+    /// real geometry instead of a fixed screen.
+    screen_size: TokioMutex<crate::native_tui_question::ScreenSize>,
     /// The question the session is currently parked on (recognized from the
     /// native-TUI screen), if any. Set by [`PtyRunningAgent::park_question`] and
     /// cleared once an answer is delivered + confirmed.
@@ -163,6 +169,7 @@ impl PtyRunningAgent {
             active_redirect: TokioMutex::new(CommandRedirect::Local),
             child: TokioMutex::new(None),
             question_agent: None,
+            screen_size: TokioMutex::new(crate::native_tui_question::ScreenSize::default()),
             parked_question: TokioMutex::new(None),
             session: TokioMutex::new(None),
         }
@@ -299,6 +306,7 @@ impl PtyRunningAgent {
                 reader_task: Some(reader_task),
             })),
             question_agent: None,
+            screen_size: TokioMutex::new(crate::native_tui_question::ScreenSize::default()),
             parked_question: TokioMutex::new(None),
             session: TokioMutex::new(None),
         })
@@ -401,6 +409,14 @@ impl PtyRunningAgent {
         self
     }
 
+    /// Update the emulated terminal geometry the native-TUI recognizer runs
+    /// against to the agent's ACTUAL PTY size (M13 screen-size-adaptive). Call on
+    /// spawn and whenever the PTY is resized so recognition/confirmation follow
+    /// the real geometry rather than the 80x24 fallback.
+    pub async fn set_screen_size(&self, cols: u16, rows: u16) {
+        *self.screen_size.lock().await = crate::native_tui_question::ScreenSize::new(cols, rows);
+    }
+
     /// The [`QuestionAgent`] identity threaded into this adapter, if any.
     pub fn question_agent(&self) -> Option<QuestionAgent> {
         self.question_agent
@@ -427,7 +443,8 @@ impl PtyRunningAgent {
     ) -> Option<ah_scenario_format::agent_question::tui::RecognizedQuestion> {
         let agent = self.question_agent?;
         let buffer = self.current_buffer().await;
-        recognize_from_bytes(agent, &buffer)
+        let size = *self.screen_size.lock().await;
+        recognize_from_bytes(agent, &buffer, size)
     }
 
     /// The question the session is currently parked on, if any.
@@ -563,7 +580,8 @@ impl PtyRunningAgent {
             return false;
         };
         let buffer = self.current_buffer().await;
-        let parser = crate::native_tui_question::screen_from_bytes(&buffer);
+        let size = *self.screen_size.lock().await;
+        let parser = crate::native_tui_question::screen_from_bytes(&buffer, size);
         let driver = QuestionDriver::new(agent);
         // The question advanced off-screen -> the answer was accepted.
         if driver.detect(parser.screen()).is_none() {

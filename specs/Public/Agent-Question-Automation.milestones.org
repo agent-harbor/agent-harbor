@@ -742,7 +742,7 @@
 
 ** M13: Capability Model Realigned to Supported Agents + Per-Agent Native-TUI Recognizers
    :PROPERTIES:
-   :status: planned
+   :status: in_progress
    :depends_on: M9, M11, M12
    :external_prereqs: Agent-Request-Fixtures.milestones.org#M2
    :END:
@@ -760,6 +760,60 @@
    (=agent-requests/{claude,claude-code,codex,grok,opencode}=), none for gemini, goose,
    copilot, qwen, cursor, or amp. M13 realigns the model to the real supported set and
    builds/validates a native-TUI recognizer for every supported agent.
+
+*** First part (LANDED 2026-07-06): screen-size-adaptive recognizer + proxy-driven question content
+    This hardens the native-TUI question automation proven in M12, which had to
+    HACK the recorder PTY to a fixed 80x24 so the recognizer's emulator geometry
+    matched (M12 blocker #5). Two changes remove that constraint and shift the
+    question CONTENT to the proxy's earliest signal (see
+    [[file:AHR-Event-Fusion.md][AHR Event Fusion]] — the proxy sees the tool call at
+    t0, BEFORE the agent renders it):
+
+    - [X] **Screen-size-adaptive recognizer + pipe (no fixed 80x24).**
+      =native_tui_question::screen_from_bytes= / =recognize_from_bytes= now take a
+      =ScreenSize {cols, rows}= threaded from the recorder's ACTUAL PTY geometry;
+      =RecorderQuestionPipe= stores the size, is constructed with it
+      (=pty_cols=×=pty_rows= in =record.rs=), and is RE-SIZED on =PtyEvent::Resize=
+      (=RecorderQuestionPipe::resize=). =PtyRunningAgent= gained the same
+      =set_screen_size= seam. The per-agent recognizers in =agent_question/tui.rs=
+      were audited and are geometry-agnostic (they read =screen.rows(0, cols)= and
+      strip chrome; no fixed column offsets / row limits). The M12 harness hack that
+      forced the wrapped agent's PTY to 80x24 whenever auto-answer was active is
+      REMOVED (=native_tui_harness.rs= runs at its natural =DEFAULT_COLS=×=DEFAULT_ROWS=);
+      the =.ahr= stream scan (=matrix_native_tui.rs=) tracks the recording's =Resize=
+      records and recognizes at the real geometry, keeping the transient-question catch.
+    - [X] **Proxy-driven question content → the pipe uses it as authoritative.** A
+      new =ExpectedEventRequest::QuestionAsked(QuestionEventData)= notification
+      (mirrored in =llm-api-proxy::notification_socket= and
+      =ah_core::expected_events_client=, SSZ union index aligned) carries the exact
+      prompt / kind / options / =tool_use_id= the proxy extracts from the genuine
+      question tool call (=request_user_input=/=AskUserQuestion=/=ask_user=/…) at every
+      response tool-use broadcast site (OpenAI Responses SSE + non-stream, Anthropic
+      Messages). The recorder's notification listener forwards it over an mpsc channel
+      to the recording loop, which calls =RecorderQuestionPipe::set_proxy_question=; the
+      pipe then PARKS with the proxy's authoritative content while the recognizer signals
+      only READINESS (question rendered + awaiting input) and CONFIRMATION (selection
+      landed). When no proxy signal is present (a real agent not behind our proxy) the
+      pipe FALLS BACK to the screen-recognized content — the deterministic behavior is
+      unchanged.
+
+**** Verification (first part)
+    - test_name: recognizer_adapts_across_screen_sizes
+      description: The SAME Codex question, emulated at 80x24 / 120x40 / 100x30 / 60x20 / a tall 80x50 (question painted below row 24), is recognized with the same prompt/options/focus and drives the same answer keystrokes — proving detection is screen-size-adaptive, not pinned to 80x24.
+      status: passing
+      file: crates/ah-agents/src/native_tui_question.rs
+    - test_name: test_recognizer_adapts_across_screen_sizes
+      description: Per-agent (codex/claude/gemini/cline) recognizers detect the question and compute the correct answer keystrokes across the full size matrix, re-rendering each agent's option list at each geometry.
+      status: passing
+      file: crates/ah-scenario-format/tests/agent_question_tui.rs
+    - test_name: resized_pipe_parks_and_confirms_on_tall_screen
+      description: After RecorderQuestionPipe::resize(120, 50), the pipe detects a question painted near the bottom of a 50-row terminal, parks, injects the answer, and confirms — the fixed-80x24 emulator would have scrolled it off.
+      status: passing
+      file: crates/ah-tui/src/native_tui_question_pipe.rs
+    - test_name: proxy_content_is_authoritative_for_park
+      description: When set_proxy_question supplies content, the parked AgentQuestion carries the PROXY's prompt/options (not the screen-scraped text) while the recognizer still provides readiness + drives the answer.
+      status: passing
+      file: crates/ah-tui/src/native_tui_question_pipe.rs
 
 *** Deliverables
     - [ ] Realign =QuestionAgent= / =capabilities.rs= to the =AgentSoftware= supported set:

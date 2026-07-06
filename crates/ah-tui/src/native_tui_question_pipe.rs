@@ -18,15 +18,25 @@
 //!
 //! 1. **Observe** — every `PtyEvent::Data` chunk is fed into [`RecorderQuestionPipe::observe`],
 //!    accumulating a rolling window of the agent's terminal output.
-//! 2. **Detect (on settle)** — once the terminal output settles (the recorder
-//!    debounces on `PtyEvent::Data`), [`RecorderQuestionPipe::on_settled`]
-//!    emulates the rolling bytes through vt100 and runs the agent's recognizer
-//!    ([`recognize_from_bytes`]).
-//! 3. **Park** — a recognized question is mapped to the contract
-//!    ([`recognized_to_contract`]) and surfaced as `SessionAwaitingInput` +
+//! 2. **Detect readiness (on settle)** — once the terminal output settles (the
+//!    recorder debounces on `PtyEvent::Data`), [`RecorderQuestionPipe::on_settled`]
+//!    emulates the rolling bytes through vt100 — sized to the recorder's ACTUAL
+//!    PTY geometry ([`RecorderQuestionPipe::resize`]), so detection is
+//!    **screen-size-adaptive** — and runs the agent's recognizer
+//!    ([`recognize_from_bytes`]). The recognizer's job is **readiness**: "a
+//!    question is now rendered and awaiting input", so we inject at the right
+//!    moment — and later **confirmation** that the selection landed.
+//! 3. **Park** — a rendered question is surfaced as `SessionAwaitingInput` +
 //!    `SessionEvent::AgentQuestion`, which the recorder forwards to the daemon so
 //!    the AH session UI (interactive) and the analytics see the blocking
-//!    question.
+//!    question. The question **content** (prompt / options / kind) is taken from
+//!    the **proxy's upfront tool-call signal** when available
+//!    ([`RecorderQuestionPipe::set_proxy_question`]) — the proxy sees the exact
+//!    `request_user_input` / `AskUserQuestion` tool call at t0, BEFORE the agent
+//!    renders it (see `specs/Public/AHR-Event-Fusion.md`) — and is therefore the
+//!    authoritative source. When no proxy signal is present (e.g. a real agent
+//!    not behind our proxy) the pipe FALLS BACK to the screen-recognized content
+//!    ([`recognized_to_contract`]).
 //! 4. **Answer** — in unattended `--auto-answer` mode the pipe resolves the
 //!    answer locally (the recommended / focused option — the Manager's
 //!    consent-boundary choice for the native path) and drives it; in interactive
@@ -45,10 +55,12 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use ah_agents::native_tui_question::{
-    answer_to_question_spec, recognize_from_bytes, recognized_to_contract, screen_from_bytes,
-    target_focus_index,
+    ScreenSize, answer_to_question_spec, recognize_from_bytes, recognized_to_contract,
+    screen_from_bytes, target_focus_index,
 };
-use ah_rest_api_contract::types::{SessionDeliverer, SessionEvent};
+use ah_rest_api_contract::types::{
+    SessionAgentQuestionKind, SessionAgentQuestionOption, SessionDeliverer, SessionEvent,
+};
 use ah_scenario_format::QuestionSpec;
 use ah_scenario_format::agent_question::QuestionAgent;
 use ah_scenario_format::agent_question::tui::{
@@ -73,6 +85,66 @@ const ROLLING_WINDOW_BYTES: usize = 32 * 1024;
 /// landed before it gives up on the current park (the real agent repaints
 /// asynchronously after receiving the keystrokes).
 const CONFIRM_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// The authoritative question content the LLM API proxy extracted from the
+/// tool call BEFORE the agent rendered it (the "earliest signal" in
+/// `specs/Public/AHR-Event-Fusion.md`).
+///
+/// The proxy sees the exact `request_user_input` / `AskUserQuestion` / … tool
+/// use (prompt, options, kind, `tool_use_id`) at t0 — so this, not the
+/// screen-scraper, is the source of truth for what the agent is asking. The
+/// recognizer is left to do only readiness + confirmation against the terminal.
+#[derive(Debug, Clone)]
+pub struct ProxyQuestion {
+    /// The tool-use id correlating this content with the rendered question.
+    pub tool_use_id: String,
+    /// The contract question kind the proxy extracted.
+    pub kind: SessionAgentQuestionKind,
+    /// The exact prompt text the proxy extracted from the tool call.
+    pub prompt: String,
+    /// The exact option list the proxy extracted (empty for free-form /
+    /// confirmation).
+    pub options: Vec<SessionAgentQuestionOption>,
+}
+
+impl ProxyQuestion {
+    /// Build from the recorder's decoded `QuestionAsked` notification (the proxy
+    /// upfront signal). `options_json` is the JSON array of
+    /// `{ id?, label, description? }` objects the proxy extracted from the tool
+    /// call.
+    pub fn from_question_event(data: &ah_core::expected_events_client::QuestionEventData) -> Self {
+        use ah_core::expected_events_client::question_kinds;
+        let kind = match data.kind {
+            question_kinds::MULTI_CHOICE => SessionAgentQuestionKind::MultiChoice,
+            question_kinds::CONFIRMATION => SessionAgentQuestionKind::Confirmation,
+            question_kinds::FREE_FORM => SessionAgentQuestionKind::FreeForm,
+            _ => SessionAgentQuestionKind::SingleChoice,
+        };
+        let options = serde_json::from_slice::<Vec<serde_json::Value>>(&data.options_json)
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|opt| {
+                let label = opt.get("label").and_then(|v| v.as_str())?.to_string();
+                Some(SessionAgentQuestionOption {
+                    id: opt.get("id").and_then(|v| v.as_str()).map(|s| s.to_string()),
+                    label,
+                    description: opt
+                        .get("description")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string()),
+                    preview: None,
+                    recommended: None,
+                })
+            })
+            .collect();
+        Self {
+            tool_use_id: data.tool_use_id_str().unwrap_or_default().to_string(),
+            kind,
+            prompt: data.prompt_str().unwrap_or_default().to_string(),
+            options,
+        }
+    }
+}
 
 /// State of the recorder-driven question pipe.
 enum PipeState {
@@ -115,6 +187,14 @@ pub struct RecorderQuestionPipe {
     request_seq: u64,
     /// The session id this pipe belongs to (used to namespace request ids).
     session_id: String,
+    /// The emulated terminal geometry — the recorder's ACTUAL PTY size, updated
+    /// on `PtyEvent::Resize` via [`Self::resize`]. Threaded into the vt100
+    /// emulation so recognition is screen-size-adaptive (no fixed 80x24).
+    size: ScreenSize,
+    /// The authoritative question content the proxy extracted upfront, if it has
+    /// arrived. Consumed on the next park; when absent the pipe falls back to
+    /// screen-recognized content.
+    pending_proxy: Option<ProxyQuestion>,
 }
 
 impl RecorderQuestionPipe {
@@ -128,6 +208,7 @@ impl RecorderQuestionPipe {
         pty_writer: SharedPtyWriter,
         auto_answer: bool,
         session_id: impl Into<String>,
+        size: ScreenSize,
     ) -> Self {
         Self {
             agent,
@@ -137,12 +218,39 @@ impl RecorderQuestionPipe {
             state: PipeState::Idle,
             request_seq: 0,
             session_id: session_id.into(),
+            size,
+            pending_proxy: None,
         }
     }
 
     /// The agent identity this pipe recognizes questions for.
     pub fn agent(&self) -> QuestionAgent {
         self.agent
+    }
+
+    /// Update the emulated terminal geometry to the recorder's current PTY size.
+    ///
+    /// Called by the recorder on `PtyEvent::Resize` so the vt100 emulation stays
+    /// matched to whatever geometry the agent is painting into. Subsequent
+    /// detection/confirmation runs at the new size.
+    pub fn resize(&mut self, cols: u16, rows: u16) {
+        self.size = ScreenSize::new(cols, rows);
+    }
+
+    /// Supply the authoritative question content the LLM API proxy extracted
+    /// from the tool call BEFORE the agent rendered it (the earliest signal).
+    ///
+    /// Stored until the next park; the pipe then emits the proxy's exact prompt /
+    /// options / kind rather than the screen-scraped content. The recognizer is
+    /// still used for readiness (when to inject) and confirmation (the selection
+    /// landed).
+    pub fn set_proxy_question(&mut self, question: ProxyQuestion) {
+        debug!(
+            tool_use_id = %question.tool_use_id,
+            prompt = %question.prompt,
+            "received authoritative question content from proxy upfront signal"
+        );
+        self.pending_proxy = Some(question);
     }
 
     /// Whether a question is currently parked (recognized, awaiting an answer or
@@ -187,17 +295,36 @@ impl RecorderQuestionPipe {
     /// Idle-state settle: detect a question and, if found, park it (and, in
     /// auto-answer mode, immediately drive the resolved answer).
     fn settle_idle(&mut self, now: u64) -> Vec<SessionEvent> {
-        let Some(recognized) = recognize_from_bytes(self.agent, &self.buffer) else {
+        // Readiness: the recognizer signals that a question is now rendered on
+        // the terminal and awaiting input (screen-size-adaptive). It is NOT the
+        // source of the question content when the proxy has supplied it.
+        let Some(recognized) = recognize_from_bytes(self.agent, &self.buffer, self.size) else {
             return Vec::new();
         };
         self.request_seq += 1;
         let request = format!("{}:native-question:{}", self.session_id, self.request_seq);
-        let (kind, options) = recognized_to_contract(&recognized);
+
+        // Content: the proxy's upfront tool-call signal is authoritative when
+        // present; otherwise fall back to the screen-recognized content.
+        let (kind, options, prompt) = match self.pending_proxy.take() {
+            Some(proxy) => {
+                debug!(
+                    request = %request,
+                    tool_use_id = %proxy.tool_use_id,
+                    "using authoritative proxy question content for park"
+                );
+                (proxy.kind, proxy.options, proxy.prompt)
+            }
+            None => {
+                let (kind, options) = recognized_to_contract(&recognized);
+                (kind, options, recognized.prompt.clone())
+            }
+        };
 
         debug!(
             request = %request,
-            prompt = %recognized.prompt,
-            "native-TUI question recognized on settled screen; parking"
+            prompt = %prompt,
+            "native-TUI question rendered on settled screen; parking"
         );
 
         // Park: surface the blocking question so the session UI + analytics see
@@ -205,13 +332,7 @@ impl RecorderQuestionPipe {
         // first-class question payload — the same pair the ACP park emits.
         let events = vec![
             SessionEvent::session_awaiting_input(request.clone(), now),
-            SessionEvent::agent_question(
-                request.clone(),
-                kind,
-                recognized.prompt.clone(),
-                &options,
-                now,
-            ),
+            SessionEvent::agent_question(request.clone(), kind, prompt, &options, now),
         ];
 
         if self.auto_answer {
@@ -259,7 +380,7 @@ impl RecorderQuestionPipe {
         now: u64,
     ) -> Vec<SessionEvent> {
         let driver = QuestionDriver::new(self.agent);
-        if driver.detect(screen_from_bytes(&self.buffer).screen()).is_none() {
+        if driver.detect(screen_from_bytes(&self.buffer, self.size).screen()).is_none() {
             debug!("parked native-TUI question advanced off screen (human answered); resuming");
             self.buffer.clear();
             self.state = PipeState::Idle;
@@ -379,7 +500,7 @@ impl RecorderQuestionPipe {
     /// landed on the target option; a question no longer on screen (the agent
     /// accepted the answer and advanced) is likewise treated as confirmed.
     fn confirm_landed(&self, recognized: &RecognizedQuestion, spec: &QuestionSpec) -> bool {
-        let parser = screen_from_bytes(&self.buffer);
+        let parser = screen_from_bytes(&self.buffer, self.size);
         let driver = QuestionDriver::new(self.agent);
         // The question advanced off-screen -> the answer was accepted.
         if driver.detect(parser.screen()).is_none() {
@@ -454,8 +575,13 @@ mod tests {
     #[test]
     fn auto_answer_parks_injects_and_resumes() {
         let (writer, sink) = shared_writer();
-        let mut pipe =
-            RecorderQuestionPipe::new(QuestionAgent::Codex, writer, true, "sess-auto".to_string());
+        let mut pipe = RecorderQuestionPipe::new(
+            QuestionAgent::Codex,
+            writer,
+            true,
+            "sess-auto".to_string(),
+            ScreenSize::default(),
+        );
 
         // Observe the question screen and settle: parks + injects the answer.
         pipe.observe(CODEX_FRAME);
@@ -500,6 +626,7 @@ mod tests {
             writer,
             false, // interactive: wait for a human answer
             "sess-human".to_string(),
+            ScreenSize::default(),
         );
 
         pipe.observe(CODEX_FRAME);
@@ -531,10 +658,118 @@ mod tests {
     #[test]
     fn no_question_no_events() {
         let (writer, _sink) = shared_writer();
-        let mut pipe =
-            RecorderQuestionPipe::new(QuestionAgent::Codex, writer, true, "sess".to_string());
+        let mut pipe = RecorderQuestionPipe::new(
+            QuestionAgent::Codex,
+            writer,
+            true,
+            "sess".to_string(),
+            ScreenSize::default(),
+        );
         pipe.observe(b"just some normal agent output, nothing to answer\r\n");
         assert!(pipe.on_settled(1).is_empty());
         assert!(!pipe.is_parked());
+    }
+
+    /// The pipe detects readiness at a NON-80x24 geometry once the recorder has
+    /// resized it, and it parks + drives correctly. A tall PTY paints the
+    /// question well below row 24; the sized emulation still sees it.
+    #[test]
+    fn resized_pipe_parks_and_confirms_on_tall_screen() {
+        let (writer, sink) = shared_writer();
+        let mut pipe = RecorderQuestionPipe::new(
+            QuestionAgent::Codex,
+            writer,
+            true,
+            "sess-tall".to_string(),
+            ScreenSize::default(),
+        );
+        pipe.resize(120, 50);
+
+        // Push the question near the bottom of a 50-row terminal.
+        let mut frame = Vec::new();
+        for _ in 0..40 {
+            frame.extend_from_slice(b"\r\n");
+        }
+        frame.extend_from_slice(CODEX_FRAME);
+
+        pipe.observe(&frame);
+        let events = pipe.on_settled(1000);
+        assert_eq!(
+            events.len(),
+            2,
+            "park emits awaiting-input + question at 120x50"
+        );
+        match &events[1] {
+            SessionEvent::AgentQuestion(q) => assert_eq!(q.prompt, b"Which auth method?"),
+            other => panic!("expected AgentQuestion, got {other:?}"),
+        }
+        assert_eq!(
+            sink.lock().unwrap().clone(),
+            b"\r",
+            "Enter confirms focused option"
+        );
+
+        pipe.observe(CODEX_ANSWERED);
+        let events = pipe.on_settled(2000);
+        match events.as_slice() {
+            [SessionEvent::SessionResumed(r)] => assert_eq!(r.deliverer, SessionDeliverer::Manager),
+            other => panic!("expected SessionResumed(Manager), got {other:?}"),
+        }
+    }
+
+    /// When the proxy supplies authoritative content, the parked `AgentQuestion`
+    /// carries the PROXY's prompt/options — not the screen-scraped text — while
+    /// the recognizer still provides readiness (park) and drives the answer.
+    #[test]
+    fn proxy_content_is_authoritative_for_park() {
+        let (writer, _sink) = shared_writer();
+        let mut pipe = RecorderQuestionPipe::new(
+            QuestionAgent::Codex,
+            writer,
+            true,
+            "sess-proxy".to_string(),
+            ScreenSize::default(),
+        );
+        pipe.set_proxy_question(ProxyQuestion {
+            tool_use_id: "auth_method".to_string(),
+            kind: SessionAgentQuestionKind::SingleChoice,
+            prompt: "Proxy: pick the authentication strategy".to_string(),
+            options: vec![
+                SessionAgentQuestionOption {
+                    id: Some("jwt".to_string()),
+                    label: "JWT (Recommended)".to_string(),
+                    description: Some("Stateless".to_string()),
+                    preview: None,
+                    recommended: Some(true),
+                },
+                SessionAgentQuestionOption {
+                    id: Some("cookies".to_string()),
+                    label: "Session cookies".to_string(),
+                    description: None,
+                    preview: None,
+                    recommended: Some(false),
+                },
+            ],
+        });
+
+        pipe.observe(CODEX_FRAME);
+        let events = pipe.on_settled(1000);
+        assert_eq!(events.len(), 2, "park emits awaiting-input + question");
+        match &events[1] {
+            SessionEvent::AgentQuestion(q) => {
+                // The PROXY prompt/options win over the screen-scraped ones.
+                assert_eq!(q.prompt, b"Proxy: pick the authentication strategy");
+                let options_json = String::from_utf8(q.options_json.clone()).unwrap();
+                assert!(
+                    options_json.contains("JWT (Recommended)"),
+                    "proxy options carried through: {options_json}"
+                );
+                assert!(
+                    options_json.contains("Stateless"),
+                    "proxy option description carried through: {options_json}"
+                );
+            }
+            other => panic!("expected AgentQuestion, got {other:?}"),
+        }
     }
 }

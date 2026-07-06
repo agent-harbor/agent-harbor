@@ -36,13 +36,54 @@ use ah_scenario_format::agent_question::tui::{
 };
 use ah_scenario_format::{ExpectedAnswer, QuestionKind, QuestionSpec};
 
-/// Default emulated terminal geometry for the native-TUI screen model. The real
-/// PTY is opened 80x24 (see `ah_recorder::create_pty_pair`), so the emulator is
-/// sized to match; agents that resize renegotiate through the byte stream the
-/// emulator replays.
+/// Fallback emulated terminal geometry for the native-TUI screen model, used
+/// ONLY when the real PTY size is unknown (e.g. size-agnostic unit tests).
+///
+/// The recognizer is **screen-size-adaptive** (Agent-Question-Automation M13):
+/// production threads the recorder's ACTUAL PTY `cols`×`rows` into
+/// [`screen_from_bytes`] / [`recognize_from_bytes`] and re-sizes on
+/// `PtyEvent::Resize`, so the emulator matches whatever geometry the agent
+/// actually paints into. These constants are the historical 80×24 default kept
+/// only as a convenience for callers that have no real size to supply.
 pub const SCREEN_ROWS: u16 = 24;
-/// Default emulated terminal columns. See [`SCREEN_ROWS`].
+/// Fallback emulated terminal columns. See [`SCREEN_ROWS`].
 pub const SCREEN_COLS: u16 = 80;
+
+/// The emulated terminal geometry a recognizer runs against.
+///
+/// This is the recorder's ACTUAL PTY size, threaded through so the vt100
+/// emulation matches exactly what the real agent painted — a question rendered
+/// near the bottom of a tall PTY, or reflowed on a narrow one, is emulated at
+/// the same geometry and therefore recognized. Construct from the recorder's
+/// `PtySize` (and update on `PtyEvent::Resize`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScreenSize {
+    /// Terminal columns (width).
+    pub cols: u16,
+    /// Terminal rows (height).
+    pub rows: u16,
+}
+
+impl ScreenSize {
+    /// A size with the given `cols`×`rows`, clamped to at least 1×1 so the
+    /// vt100 parser never receives a degenerate geometry.
+    pub fn new(cols: u16, rows: u16) -> Self {
+        Self {
+            cols: cols.max(1),
+            rows: rows.max(1),
+        }
+    }
+}
+
+impl Default for ScreenSize {
+    /// The historical 80×24 fallback (see [`SCREEN_COLS`] / [`SCREEN_ROWS`]).
+    fn default() -> Self {
+        Self {
+            cols: SCREEN_COLS,
+            rows: SCREEN_ROWS,
+        }
+    }
+}
 
 /// A question detected on the native-TUI screen that the session has parked on.
 ///
@@ -57,21 +98,28 @@ pub struct ParkedQuestion {
     pub recognized: RecognizedQuestion,
 }
 
-/// Build a settled [`vt100::Parser`] from the rolling PTY output bytes.
+/// Build a settled [`vt100::Parser`] from the rolling PTY output bytes at the
+/// given terminal `size`.
 ///
 /// Returns the parser (own it so the borrowed `screen()` outlives the caller's
 /// use). The bytes are the raw PTY master output — real terminal control
-/// sequences — replayed verbatim into the emulator, so the resulting screen is
-/// the SETTLED state detection runs against.
-pub fn screen_from_bytes(bytes: &[u8]) -> vt100::Parser {
-    let mut parser = vt100::Parser::new(SCREEN_ROWS, SCREEN_COLS, 0);
+/// sequences — replayed verbatim into an emulator sized to the recorder's
+/// ACTUAL PTY geometry, so the resulting screen is the SETTLED state detection
+/// runs against at exactly the size the agent painted into.
+pub fn screen_from_bytes(bytes: &[u8], size: ScreenSize) -> vt100::Parser {
+    let mut parser = vt100::Parser::new(size.rows, size.cols, 0);
     parser.process(bytes);
     parser
 }
 
-/// Recognize a question for `agent` on the settled screen emulated from `bytes`.
-pub fn recognize_from_bytes(agent: QuestionAgent, bytes: &[u8]) -> Option<RecognizedQuestion> {
-    let parser = screen_from_bytes(bytes);
+/// Recognize a question for `agent` on the settled screen emulated from `bytes`
+/// at the given terminal `size`.
+pub fn recognize_from_bytes(
+    agent: QuestionAgent,
+    bytes: &[u8],
+    size: ScreenSize,
+) -> Option<RecognizedQuestion> {
+    let parser = screen_from_bytes(bytes, size);
     tui_recognize(agent, parser.screen())
 }
 
@@ -219,9 +267,15 @@ mod tests {
 
     const CODEX_FRAME: &[u8] = b"Which auth method?\r\n\r\n  1. JWT (Recommended)\r\n\xe2\x80\xba 2. Session cookies\r\n\r\nPress arrows to move\r\n";
 
+    /// The historical 80x24 default size, for the size-agnostic assertions.
+    const DEFAULT_SIZE: ScreenSize = ScreenSize {
+        cols: SCREEN_COLS,
+        rows: SCREEN_ROWS,
+    };
+
     #[test]
     fn recognizes_codex_single_choice_from_bytes() {
-        let recognized = recognize_from_bytes(QuestionAgent::Codex, CODEX_FRAME)
+        let recognized = recognize_from_bytes(QuestionAgent::Codex, CODEX_FRAME, DEFAULT_SIZE)
             .expect("codex question recognized");
         assert_eq!(recognized.prompt, "Which auth method?");
         let (kind, options) = recognized_to_contract(&recognized);
@@ -233,8 +287,8 @@ mod tests {
 
     #[test]
     fn target_index_locates_answer_option() {
-        let recognized =
-            recognize_from_bytes(QuestionAgent::Codex, CODEX_FRAME).expect("recognized");
+        let recognized = recognize_from_bytes(QuestionAgent::Codex, CODEX_FRAME, DEFAULT_SIZE)
+            .expect("recognized");
         // Cursor starts on option 2; the answer selects option 1 (JWT).
         assert_eq!(recognized.focused_index(), Some(1));
         assert_eq!(
@@ -245,14 +299,70 @@ mod tests {
 
     #[test]
     fn answer_spec_shapes_choice() {
-        let recognized =
-            recognize_from_bytes(QuestionAgent::Codex, CODEX_FRAME).expect("recognized");
+        let recognized = recognize_from_bytes(QuestionAgent::Codex, CODEX_FRAME, DEFAULT_SIZE)
+            .expect("recognized");
         let spec = answer_to_question_spec(&recognized, "JWT (Recommended)");
         assert_eq!(spec.kind, QuestionKind::SingleChoice);
         assert_eq!(
             spec.expected_answer.option_labels.as_deref(),
             Some(&["JWT (Recommended)".to_string()][..])
         );
+    }
+
+    /// The recognizer must adapt to ANY terminal geometry (Agent-Question-
+    /// Automation M13): the SAME Codex question, emulated at a wide, tall,
+    /// narrow, and square screen, must recognize the same prompt + options and
+    /// drive the same answer keystrokes. The recorder threads its ACTUAL PTY
+    /// size in; this proves detection no longer depends on the fixed 80x24 the
+    /// M12 harness had to force.
+    #[test]
+    fn recognizer_adapts_across_screen_sizes() {
+        // A tall PTY paints the question near the bottom: pad with blank lines
+        // so the option list lands well past row 24. A fixed-24-row emulator
+        // would scroll it off; the sized emulator must still see it.
+        let mut tall_frame = Vec::new();
+        for _ in 0..40 {
+            tall_frame.extend_from_slice(b"\r\n");
+        }
+        tall_frame.extend_from_slice(CODEX_FRAME);
+
+        let cases: &[(u16, u16, &[u8])] = &[
+            (80, 24, CODEX_FRAME),
+            (120, 40, CODEX_FRAME),
+            (100, 30, CODEX_FRAME),
+            (60, 20, CODEX_FRAME),
+            (80, 50, &tall_frame),
+        ];
+        for (cols, rows, frame) in cases {
+            let size = ScreenSize::new(*cols, *rows);
+            let recognized = recognize_from_bytes(QuestionAgent::Codex, frame, size)
+                .unwrap_or_else(|| panic!("codex question must be recognized at {cols}x{rows}"));
+            assert_eq!(
+                recognized.prompt, "Which auth method?",
+                "prompt at {cols}x{rows}"
+            );
+            let (kind, options) = recognized_to_contract(&recognized);
+            assert_eq!(
+                kind,
+                SessionAgentQuestionKind::SingleChoice,
+                "{cols}x{rows}"
+            );
+            assert_eq!(options.len(), 2, "option count at {cols}x{rows}");
+            assert_eq!(options[0].label, "JWT (Recommended)", "{cols}x{rows}");
+            assert_eq!(options[1].label, "Session cookies", "{cols}x{rows}");
+            // Cursor starts on option 2 regardless of geometry; answering JWT
+            // targets option 0.
+            assert_eq!(
+                recognized.focused_index(),
+                Some(1),
+                "focus at {cols}x{rows}"
+            );
+            assert_eq!(
+                target_focus_index(&recognized, "JWT (Recommended)"),
+                Some(0),
+                "answer index at {cols}x{rows}"
+            );
+        }
     }
 
     #[test]

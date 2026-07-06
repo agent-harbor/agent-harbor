@@ -289,17 +289,29 @@ fn ahr_recognized_question(
     ahr_path: &std::path::Path,
     agent: ah_scenario_format::agent_question::QuestionAgent,
 ) -> Option<ah_scenario_format::agent_question::tui::RecognizedQuestion> {
+    use ah_agents::native_tui_question::ScreenSize;
     let mut reader = ah_recorder::AhrReader::new(ahr_path).ok()?;
     let events = reader.read_all_events().ok()?;
     let mut acc: Vec<u8> = Vec::new();
+    // Recognize at the recording's ACTUAL geometry (M13 screen-size-adaptive):
+    // the recorder now emulates at the real PTY size, so the post-hoc scan must
+    // do the same. Track the current size from `Resize` records in the stream
+    // (the recorder writes an initial Resize with the launch geometry).
+    let mut size = ScreenSize::default();
     for event in events {
-        if let ah_recorder::AhrEvent::Data { data, .. } = event {
-            acc.extend_from_slice(&data);
-            if let Some(question) =
-                ah_agents::native_tui_question::recognize_from_bytes(agent, &acc)
-            {
-                return Some(question);
+        match event {
+            ah_recorder::AhrEvent::Resize { cols, rows, .. } => {
+                size = ScreenSize::new(cols, rows);
             }
+            ah_recorder::AhrEvent::Data { data, .. } => {
+                acc.extend_from_slice(&data);
+                if let Some(question) =
+                    ah_agents::native_tui_question::recognize_from_bytes(agent, &acc, size)
+                {
+                    return Some(question);
+                }
+            }
+            _ => {}
         }
     }
     None

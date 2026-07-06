@@ -804,28 +804,20 @@ impl NativeTuiHarness {
         // native-TUI question pipe (Agent-Question-Automation M12) selects the
         // right recognizer, and enable unattended auto-answer when requested.
         //
-        // The native-TUI question RECOGNIZER emulates the agent's terminal at a
-        // FIXED 80x24 (ah_agents::native_tui_question::SCREEN_COLS/SCREEN_ROWS).
-        // The recorder's on-screen recognition (and the post-hoc .ahr replay the
-        // test recognizes against) only see what fits that emulated screen, so the
-        // wrapped agent's PTY MUST be sized 80x24 too — otherwise the agent paints
-        // the question at rows beyond row 24 (e.g. codex renders it near the bottom
-        // of a 40-row PTY) and the recognizer never sees it. Match the PTY to the
-        // emulator whenever the auto-answer pipe is active.
-        let (cols, rows) = if self.native_tui_auto_answer {
-            (
-                ah_agents::native_tui_question::SCREEN_COLS,
-                ah_agents::native_tui_question::SCREEN_ROWS,
-            )
-        } else {
-            (DEFAULT_COLS, DEFAULT_ROWS)
-        };
+        // The native-TUI question recognizer is now **screen-size-adaptive**
+        // (M13): the recorder threads its ACTUAL PTY geometry into the vt100
+        // emulation and re-sizes on `PtyEvent::Resize`, so a question the agent
+        // paints anywhere on screen (e.g. codex rendering near the bottom of a
+        // 40-row PTY) is emulated at the same geometry and recognized. The M12
+        // hack that forced the wrapped agent's PTY to 80x24 whenever auto-answer
+        // was active is therefore removed — the harness runs at its natural size,
+        // and the post-hoc `.ahr` stream scan recognizes against that same size.
         let options = RecorderOptions {
             out_file: self.ahr_output_file.clone(),
             task_manager_socket: self.task_manager_socket.clone(),
             headless: true, // Always headless for automated tests
-            cols: Some(cols),
-            rows: Some(rows),
+            cols: Some(DEFAULT_COLS),
+            rows: Some(DEFAULT_ROWS),
             agent_software: Some(self.agent_type.binary_name().to_string()),
             native_tui_auto_answer: self.native_tui_auto_answer,
             ..Default::default()
