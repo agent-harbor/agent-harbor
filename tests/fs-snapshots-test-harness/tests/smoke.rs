@@ -576,6 +576,13 @@ fn validate_agentfs_matrix_result(
     })?;
 
     if !status.success() {
+        if label.eq_ignore_ascii_case("FSKit") && agentfs_fskit_module_disabled(&result) {
+            info!(
+                "Skipping AgentFS FSKit provider matrix: AgentHarborFS module is registered but disabled"
+            );
+            return Ok(());
+        }
+
         anyhow::bail!(
             "AgentFS {label} provider-matrix failed with status {status} (code {:?}).\n\
              STDOUT:\n{}\n\
@@ -595,6 +602,12 @@ fn validate_agentfs_matrix_result(
         "expected matrix success message in {label} stdout, got:\n{}",
         result.stdout
     )
+}
+
+#[cfg(target_os = "macos")]
+fn agentfs_fskit_module_disabled(result: &fs_snapshots_test_harness::SubprocessResult) -> bool {
+    const DISABLED_MODULE: &str = "Module com.agentharbor.AgentHarbor.AgentHarborFS is disabled!";
+    result.stdout.contains(DISABLED_MODULE) || result.stderr.contains(DISABLED_MODULE)
 }
 
 #[cfg(target_os = "macos")]
@@ -642,6 +655,34 @@ mod agentfs_matrix_result_validation_tests {
         )
         .expect_err("non-zero exit must fail even when stdout contains success marker");
 
+        assert!(
+            err.to_string().contains("failed with status"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn validate_agentfs_matrix_result_skips_disabled_fskit_module() {
+        let mut result = subprocess_result(Some(std::process::ExitStatus::from_raw(1 << 8)));
+        result.stdout.clear();
+        result.stderr =
+            "mount failed: Module com.agentharbor.AgentHarbor.AgentHarborFS is disabled!\n"
+                .to_string();
+
+        validate_agentfs_matrix_result(result, "FSKit")
+            .expect("disabled AgentHarborFS module should be treated as host-unavailable");
+    }
+
+    #[test]
+    fn validate_agentfs_matrix_result_does_not_skip_disabled_fskit_for_interpose() {
+        let mut result = subprocess_result(Some(std::process::ExitStatus::from_raw(1 << 8)));
+        result.stdout.clear();
+        result.stderr =
+            "mount failed: Module com.agentharbor.AgentHarbor.AgentHarborFS is disabled!\n"
+                .to_string();
+
+        let err = validate_agentfs_matrix_result(result, "interpose")
+            .expect_err("disabled FSKit module should not mask interpose failures");
         assert!(
             err.to_string().contains("failed with status"),
             "unexpected error: {err}"
