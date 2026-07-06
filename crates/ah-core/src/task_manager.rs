@@ -1597,6 +1597,18 @@ pub enum SessionEvent {
         options: Vec<ah_rest_api_contract::types::SessionAgentQuestionOption>,
         ts: DateTime<Utc>,
     },
+    /// The session parked awaiting a **login interaction** for a provider.
+    /// Bridged 1:1 from [`ah_rest_api_contract::SessionEvent::LoginRequired`].
+    /// Released only by delivering an answer through `Session::deliver`.
+    LoginRequired {
+        /// The LoginRequest id that opened the wait.
+        request: String,
+        /// The login provider (e.g. `claude`, `chatgpt`, `gemini`).
+        provider: String,
+        /// Surface handle: `local_desktop` or `remote_view` (empty in M1).
+        surface: String,
+        ts: DateTime<Utc>,
+    },
 }
 
 /// Result of [`TaskManager::prepare_session`].

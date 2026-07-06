@@ -4,7 +4,7 @@
   :PROPERTIES:
   :next_steps: Implement M0 — the LoginRequest record, REST resource, and Pending→Completed|Expired|Withdrawn status lifecycle mirroring FeedbackStatus.
   :last_updated: 2026-07-06
-  :current_milestone: M0
+  :current_milestone: M1
   :executive_summary: Turn missing/expired provider logins into durable, resumable Inbox tasks reusing the feedback/agent-question request substrate; retire the ad-hoc timeout-bound login window and global remote-view state. Every login runs in a real system Chromium (never Electron), and the session is carried into and re-verified against the Electron automation profile before the requester resumes.
   :END:
 
@@ -26,28 +26,28 @@
 
 ** M0: LoginRequest Record + REST Resource + Status Lifecycle
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :complexity: medium
    :depends_on:
    :END:
 
 *** Deliverables
-    - [ ] =LoginStatus= enum (=Pending → Completed | Expired | Withdrawn=) mirroring =FeedbackStatus= in =crates/ah-rest-api-contract/src/types.rs=
-    - [ ] =CreateLoginRequest= contract type (provider, optional =task_id=/=session_id=, =profile_path=, optional =expires_at=) modeled on =CreateFeedbackRequest=
-    - [ ] Top-level durable =LoginRequest= record + tenant-scoped store (create / get / list / transition), addressable without a task or session
-    - [ ] REST endpoints: create, get, list, and a complete/withdraw transition, mirroring the feedback handlers
-    - [ ] Status-transition guards (only =Pending= may transition; terminal states are final)
+    - [X] =LoginStatus= enum (=Pending → Completed | Expired | Withdrawn=) mirroring =FeedbackStatus= in =crates/ah-rest-api-contract/src/types.rs=
+    - [X] =CreateLoginRequest= contract type (provider, optional =task_id=/=session_id=, =profile_path=, optional =expires_at=) modeled on =CreateFeedbackRequest=
+    - [X] Top-level durable =LoginRequest= record + tenant-scoped store (create / get / list / transition), addressable without a task or session
+    - [X] REST endpoints: create, get, list, and a complete/withdraw transition, mirroring the feedback handlers
+    - [X] Status-transition guards (only =Pending= may transition; terminal states are final)
 
 *** Verification
     - test_name: test_login_status_lifecycle_transitions
       description: LoginStatus permits Pending→Completed|Expired|Withdrawn and rejects transitions out of terminal states
-      status: pending
+      status: passing
     - test_name: test_create_login_request_record
       description: A top-level LoginRequest can be created without a task or session and round-trips through the tenant-scoped store
-      status: pending
+      status: passing
     - test_name: e2e_login_request_rest_resource
       description: REST create/get/list/transition endpoints behave like the feedback resource for a LoginRequest
-      status: pending
+      status: passing
 
 ** M1: Detection Raises The Request + Requester Park/Resume
    :PROPERTIES:

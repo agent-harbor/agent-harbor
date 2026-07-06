@@ -184,6 +184,15 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             FeedbackContentFile,
             FeedbackContentListResponse,
             FeedbackContentPutResponse,
+            // Login request types
+            LoginStatus,
+            CreateLoginRequest,
+            CreateLoginResponse,
+            LoginRequestResponse,
+            LoginRequestListResponse,
+            CompleteLoginResponse,
+            WithdrawLoginResponse,
+            LoginRequestFilterQuery,
             // Fleet shape types
             FleetMode,
             OsRequirement,

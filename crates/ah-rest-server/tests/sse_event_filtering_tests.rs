@@ -518,6 +518,7 @@ fn event_type_name(event: &SessionEvent) -> &'static str {
         SessionEvent::AntiHaltingResumeConfirmed(_) => "AntiHaltingResumeConfirmed",
         SessionEvent::SessionLeadershipMigrated(_) => "SessionLeadershipMigrated",
         SessionEvent::AgentQuestion(_) => "AgentQuestion",
+        SessionEvent::LoginRequired(_) => "LoginRequired",
     }
 }
 

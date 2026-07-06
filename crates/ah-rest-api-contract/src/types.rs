@@ -2814,6 +2814,43 @@ pub struct SessionAgentQuestionOption {
     pub recommended: Option<bool>,
 }
 
+/// Session-lifecycle event: the session parked awaiting a **login interaction**
+/// for a provider. Emitted alongside [`SessionEvent::SessionAwaitingInput`]
+/// when the session parks on a login request (see
+/// [`crate::SessionEvent::login_required`]). Released only by the existing
+/// `Session::deliver` path (once the LoginRequest transitions to `Completed`).
+/// Correlated with the [`SessionEvent::SessionAwaitingInput`] emitted for the
+/// same park by the same `request` id (the LoginRequest record id).
+#[derive(
+    Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ssz_derive::Encode, ssz_derive::Decode,
+)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct SessionLoginRequiredEvent {
+    /// The LoginRequest id that opened the wait. UTF-8 encoded for SSZ
+    /// compatibility.
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub request: Vec<u8>,
+    /// The login provider name (e.g. `claude`, `chatgpt`, `gemini`). UTF-8
+    /// encoded.
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub provider: Vec<u8>,
+    /// The surface handle: `local_desktop` or `remote_view`. UTF-8 encoded.
+    /// Empty string when the surface has not yet been determined (M2).
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub surface: Vec<u8>,
+    /// Unix timestamp.
+    pub timestamp: u64,
+}
+
 /// Session-lifecycle event: the native/third-party agent is **blocked on a
 /// question** and the session has parked awaiting an answer.
 ///
@@ -2940,6 +2977,11 @@ pub enum SessionEvent {
     /// `Session::deliver`. Emitted alongside `SessionAwaitingInput`. See
     /// `specs/Public/Agent-Question-Automation.md`.
     AgentQuestion(SessionAgentQuestionEvent),
+    /// Session-lifecycle: the session parked awaiting a **login interaction**
+    /// for a provider. Raised when auth fails and a LoginRequest record is
+    /// created. Emitted alongside `SessionAwaitingInput`, correlated by the
+    /// same request id (the LoginRequest id). Released only by `Session::deliver`.
+    LoginRequired(SessionLoginRequiredEvent),
 }
 
 /// Text fragments that represent either the full diff or truncated head/tail sections.
@@ -2990,6 +3032,7 @@ impl SessionEvent {
             SessionEvent::AntiHaltingResumeConfirmed(event) => event.timestamp,
             SessionEvent::SessionLeadershipMigrated(event) => event.timestamp,
             SessionEvent::AgentQuestion(event) => event.timestamp,
+            SessionEvent::LoginRequired(event) => event.timestamp,
         }
     }
 
@@ -3516,6 +3559,26 @@ impl SessionEvent {
             kind,
             prompt: prompt.into().into_bytes(),
             options_json,
+            timestamp,
+        })
+    }
+
+    /// Create a `LoginRequired` lifecycle event — the session parked on a
+    /// **login interaction** for `provider`, correlated with the `request`
+    /// LoginRequest id (the same id carried by the `SessionAwaitingInput`
+    /// emitted for the same park). `surface` is `local_desktop` or
+    /// `remote_view`; pass an empty string when the surface is not yet
+    /// determined (resolved in M2).
+    pub fn login_required(
+        request: impl Into<String>,
+        provider: impl Into<String>,
+        surface: impl Into<String>,
+        timestamp: u64,
+    ) -> Self {
+        Self::LoginRequired(SessionLoginRequiredEvent {
+            request: request.into().into_bytes(),
+            provider: provider.into().into_bytes(),
+            surface: surface.into().into_bytes(),
             timestamp,
         })
     }
@@ -5365,6 +5428,236 @@ pub struct FeedbackContentListResponse {
 pub struct FeedbackContentPutResponse {
     /// Stored file metadata.
     pub file: FeedbackContentFile,
+}
+
+// =============================================================================
+// Interactive Login Request API Types
+// =============================================================================
+
+/// Status of a login request in its lifecycle.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "lowercase")]
+pub enum LoginStatus {
+    /// Login request is pending completion.
+    #[default]
+    Pending,
+    /// Login was completed successfully.
+    Completed,
+    /// Login request has expired without completion.
+    Expired,
+    /// Login request was withdrawn.
+    Withdrawn,
+}
+
+impl std::fmt::Display for LoginStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            LoginStatus::Pending => write!(f, "pending"),
+            LoginStatus::Completed => write!(f, "completed"),
+            LoginStatus::Expired => write!(f, "expired"),
+            LoginStatus::Withdrawn => write!(f, "withdrawn"),
+        }
+    }
+}
+
+/// Request body for creating a new login request.
+///
+/// POST /api/v1/login-requests
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Validate)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct CreateLoginRequest {
+    /// The login provider (e.g., "github", "google")
+    #[validate(length(min = 1, max = 100, message = "Provider must be 1–100 characters"))]
+    pub provider: String,
+
+    /// Optional task ID associated with this login request
+    #[validate(length(max = 255, message = "Task ID must be at most 255 characters"))]
+    #[serde(
+        rename = "taskId",
+        alias = "task_id",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub task_id: Option<String>,
+
+    /// Optional session ID associated with this login request
+    #[validate(length(max = 255, message = "Session ID must be at most 255 characters"))]
+    #[serde(
+        rename = "sessionId",
+        alias = "session_id",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub session_id: Option<String>,
+
+    /// Path to the browser profile to use for login
+    #[validate(length(
+        min = 1,
+        max = 4096,
+        message = "Profile path must be 1–4096 characters"
+    ))]
+    #[serde(rename = "profilePath", alias = "profile_path")]
+    pub profile_path: String,
+
+    /// Optional expiration timestamp (RFC 3339 / ISO 8601 UTC format)
+    #[serde(
+        rename = "expiresAt",
+        alias = "expires_at",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub expires_at: Option<String>,
+}
+
+impl CreateLoginRequest {
+    pub fn validate_contract(&self) -> Result<(), String> {
+        if self.provider.trim().is_empty() {
+            return Err("Provider cannot be empty".to_string());
+        }
+        if self.profile_path.trim().is_empty() {
+            return Err("Profile path cannot be empty".to_string());
+        }
+        if let Some(ref expires_at) = self.expires_at {
+            chrono::DateTime::parse_from_rfc3339(expires_at).map_err(|_| {
+                format!("expiresAt is not a valid RFC 3339 timestamp: '{expires_at}'")
+            })?;
+        }
+        Ok(())
+    }
+}
+
+/// Response body for login request creation.
+///
+/// POST /api/v1/login-requests response
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct CreateLoginResponse {
+    /// Unique identifier for the created login request
+    pub id: String,
+    /// Current status of the login request (initially "pending")
+    pub status: LoginStatus,
+    /// Link to this login request resource
+    #[serde(rename = "self")]
+    pub self_link: String,
+}
+
+/// Login request details response.
+///
+/// GET /api/v1/login-requests/{id} response
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct LoginRequestResponse {
+    /// Unique identifier for this login request
+    pub id: String,
+    /// The login provider
+    pub provider: String,
+    /// Optional task ID associated with this login request
+    #[serde(
+        rename = "taskId",
+        alias = "task_id",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub task_id: Option<String>,
+    /// Optional session ID associated with this login request
+    #[serde(
+        rename = "sessionId",
+        alias = "session_id",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub session_id: Option<String>,
+    /// Path to the browser profile for login
+    #[serde(rename = "profilePath", alias = "profile_path")]
+    pub profile_path: String,
+    /// Current status of this login request
+    pub status: LoginStatus,
+    /// Timestamp when this request was created (ISO 8601 format)
+    #[serde(rename = "createdAt", alias = "created_at")]
+    pub created_at: String,
+    /// Timestamp when this request was last updated (ISO 8601 format)
+    #[serde(rename = "updatedAt", alias = "updated_at")]
+    pub updated_at: String,
+    /// Optional expiration timestamp (ISO 8601 format)
+    #[serde(
+        rename = "expiresAt",
+        alias = "expires_at",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub expires_at: Option<String>,
+}
+
+/// Response body for listing login requests.
+///
+/// GET /api/v1/login-requests response
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct LoginRequestListResponse {
+    /// List of login requests
+    pub items: Vec<LoginRequestResponse>,
+    /// Total number of login requests
+    pub total: i64,
+}
+
+/// Response body for completing a login request.
+///
+/// POST /api/v1/login-requests/{id}/complete response
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct CompleteLoginResponse {
+    /// Login request ID
+    pub id: String,
+    /// New status (should be "completed")
+    pub status: LoginStatus,
+    /// Human-readable message about the operation result
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+
+/// Response body for withdrawing a login request.
+///
+/// POST /api/v1/login-requests/{id}/withdraw response
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct WithdrawLoginResponse {
+    /// Login request ID
+    pub id: String,
+    /// New status (should be "withdrawn")
+    pub status: LoginStatus,
+    /// Human-readable message about the operation result
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+
+/// Query parameters for filtering login requests.
+///
+/// GET /api/v1/login-requests query parameters
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct LoginRequestFilterQuery {
+    /// Filter by status
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+
+    /// Filter by task ID
+    #[serde(
+        rename = "taskId",
+        alias = "task_id",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub task_id: Option<String>,
+
+    /// Filter by session ID
+    #[serde(
+        rename = "sessionId",
+        alias = "session_id",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub session_id: Option<String>,
+
+    /// Maximum number of results to return (pagination)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub limit: Option<i64>,
+
+    /// Number of results to skip (pagination)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub offset: Option<i64>,
 }
 
 // =============================================================================
@@ -7968,5 +8261,99 @@ mod tests {
             serde_json::from_str::<serde_json::Value>(inner_json)
                 .expect("expected inner event JSON")
         );
+    }
+
+    // =========================================================================
+    // CreateLoginRequest::validate_contract tests
+    // =========================================================================
+
+    #[test]
+    fn create_login_request_validate_contract_accepts_minimal_valid_input() {
+        let req = CreateLoginRequest {
+            provider: "github".to_string(),
+            task_id: None,
+            session_id: None,
+            profile_path: "/tmp/profile".to_string(),
+            expires_at: None,
+        };
+        assert!(req.validate_contract().is_ok());
+    }
+
+    #[test]
+    fn create_login_request_validate_contract_rejects_empty_provider() {
+        let req = CreateLoginRequest {
+            provider: "   ".to_string(),
+            task_id: None,
+            session_id: None,
+            profile_path: "/tmp/profile".to_string(),
+            expires_at: None,
+        };
+        assert!(req.validate_contract().is_err());
+    }
+
+    #[test]
+    fn create_login_request_validate_contract_rejects_empty_profile_path() {
+        let req = CreateLoginRequest {
+            provider: "github".to_string(),
+            task_id: None,
+            session_id: None,
+            profile_path: "  ".to_string(),
+            expires_at: None,
+        };
+        assert!(req.validate_contract().is_err());
+    }
+
+    #[test]
+    fn create_login_request_validate_contract_rejects_invalid_expires_at() {
+        let req = CreateLoginRequest {
+            provider: "github".to_string(),
+            task_id: None,
+            session_id: None,
+            profile_path: "/tmp/profile".to_string(),
+            expires_at: Some("not-a-date".to_string()),
+        };
+        let err = req.validate_contract().expect_err("invalid expiresAt should be rejected");
+        assert!(
+            err.contains("expiresAt"),
+            "error should mention field name: {err}"
+        );
+    }
+
+    #[test]
+    fn create_login_request_validate_contract_accepts_valid_expires_at() {
+        let req = CreateLoginRequest {
+            provider: "github".to_string(),
+            task_id: None,
+            session_id: None,
+            profile_path: "/tmp/profile".to_string(),
+            expires_at: Some("2099-12-31T23:59:59Z".to_string()),
+        };
+        assert!(req.validate_contract().is_ok());
+    }
+
+    #[test]
+    fn create_login_request_deserializes_camel_and_snake_case() {
+        let camel = json!({
+            "provider": "github",
+            "profilePath": "/tmp/p",
+            "taskId": "task-1",
+            "sessionId": "sess-1"
+        });
+        let req: CreateLoginRequest =
+            serde_json::from_value(camel).expect("camelCase JSON should deserialize");
+        assert_eq!(req.task_id.as_deref(), Some("task-1"));
+        assert_eq!(req.session_id.as_deref(), Some("sess-1"));
+        assert_eq!(req.profile_path, "/tmp/p");
+
+        let snake = json!({
+            "provider": "google",
+            "profile_path": "/tmp/p2",
+            "task_id": "task-2",
+            "session_id": "sess-2"
+        });
+        let req: CreateLoginRequest =
+            serde_json::from_value(snake).expect("snake_case JSON should deserialize");
+        assert_eq!(req.task_id.as_deref(), Some("task-2"));
+        assert_eq!(req.session_id.as_deref(), Some("sess-2"));
     }
 }

@@ -2454,6 +2454,10 @@ pub fn process_activity_event_with_clock(
                 modified = true;
             }
         }
+        SessionEvent::LoginRequired { .. } => {
+            // Login-required park — rendered as a WebUI Inbox card (M3).
+            // No activity row yet.
+        }
     };
 
     // Keep only the most recent N events

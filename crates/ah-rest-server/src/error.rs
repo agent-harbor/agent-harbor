@@ -38,6 +38,9 @@ pub enum ServerError {
     #[error("Feedback request not found: {0}")]
     FeedbackNotFound(String),
 
+    #[error("Login request not found: {0}")]
+    LoginRequestNotFound(String),
+
     #[error("Invalid request: {0}")]
     BadRequest(String),
 
@@ -140,6 +143,13 @@ impl ServerError {
                 title: "Feedback Request Not Found".to_string(),
                 status: Some(StatusCode::NOT_FOUND.as_u16()),
                 detail: format!("Feedback request with ID '{}' not found", id),
+                errors: Default::default(),
+            },
+            ServerError::LoginRequestNotFound(id) => ProblemDetails {
+                problem_type: "https://docs.example.com/errors/not-found".to_string(),
+                title: "Login Request Not Found".to_string(),
+                status: Some(StatusCode::NOT_FOUND.as_u16()),
+                detail: format!("Login request with ID '{}' not found", id),
                 errors: Default::default(),
             },
             ServerError::BadRequest(msg) => ProblemDetails {

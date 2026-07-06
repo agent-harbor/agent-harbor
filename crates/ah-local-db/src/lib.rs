@@ -281,6 +281,8 @@ pub use models::{
     CreateAuditEventParams,
     // Feedback types (task-centric)
     CreateFeedbackRequestParams,
+    // Login request types (top-level, tenant-scoped)
+    CreateLoginRequestParams,
     // Starting point types (M7 — Session Starting Points)
     CreateStartingPointParams,
     // Task types (first-class user entity)
@@ -300,6 +302,11 @@ pub use models::{
     FsSnapshotRecord,
     FsSnapshotStore,
     KvStore,
+    LoginRequestFilter,
+    LoginRequestId,
+    LoginRequestRecord,
+    LoginRequestStore,
+    LoginStatus,
     // Recordings index (Dev-VM-Sessions M3 AHR streaming HWM + finalize state)
     RecordingsIndexRecord,
     RecordingsIndexStore,

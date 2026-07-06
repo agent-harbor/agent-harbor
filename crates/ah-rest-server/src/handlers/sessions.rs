@@ -443,6 +443,7 @@ fn event_kind(event: &SessionEvent) -> &'static str {
         SessionEvent::AntiHaltingResumeConfirmed(_) => "anti_halting_resume_confirmed",
         SessionEvent::SessionLeadershipMigrated(_) => "session_leadership_migrated",
         SessionEvent::AgentQuestion(_) => "agent_question",
+        SessionEvent::LoginRequired(_) => "login_required",
     }
 }
 
@@ -562,6 +563,10 @@ fn event_label(event: &SessionEvent) -> String {
                 "Agent question: {}",
                 prompt.trim().chars().take(80).collect::<String>()
             )
+        }
+        SessionEvent::LoginRequired(event) => {
+            let provider = String::from_utf8_lossy(&event.provider);
+            format!("Login required: {provider}")
         }
     }
 }

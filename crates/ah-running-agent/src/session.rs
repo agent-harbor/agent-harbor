@@ -384,6 +384,41 @@ impl Session {
         self.emit(SessionEvent::session_awaiting_input(request, now_millis()));
     }
 
+    /// Transition: the session parks awaiting a **login interaction** for a
+    /// provider (Interactive-Login-Requests M1).
+    ///
+    /// Mirrors [`Session::await_question`] exactly: drops the live handle, sets
+    /// `awaiting_input`, persists `Dormant`-mapped status (`Paused`), and emits
+    /// **both** [`SessionEvent::SessionAwaitingInput`] (the generic park signal)
+    /// **and** the first-class [`SessionEvent::LoginRequired`] (carrying the
+    /// `provider` and `surface`), both correlated by the same `request` id (the
+    /// LoginRequest record id).
+    ///
+    /// Release is the **existing** [`Session::deliver`] path only — no parallel
+    /// release primitive. Delivery (once the LoginRequest transitions to
+    /// `Completed`) clears `awaiting_input` and emits `SessionResumed`.
+    pub fn await_login(
+        &mut self,
+        request: impl Into<String>,
+        provider: impl Into<String>,
+        surface: impl Into<String>,
+    ) {
+        let request = request.into();
+        self.mark_dormant();
+        self.awaiting_input = true;
+        self.persist_status(SessionStatus::Paused);
+        self.emit(SessionEvent::session_awaiting_input(
+            request.clone(),
+            now_millis(),
+        ));
+        self.emit(SessionEvent::login_required(
+            request,
+            provider,
+            surface,
+            now_millis(),
+        ));
+    }
+
     /// Transition: the session parks on a **synchronous blocking question** the
     /// native/third-party agent asked (Agent-Question-Automation M4).
     ///

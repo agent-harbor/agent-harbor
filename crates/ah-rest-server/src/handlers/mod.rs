@@ -38,6 +38,7 @@ pub mod health;
 pub mod hosted_platform;
 pub mod irc_oauth;
 pub mod linear_oauth;
+pub mod login_request;
 pub mod manager_agent;
 pub mod manager_channels;
 pub mod manager_thinking;

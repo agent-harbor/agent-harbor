@@ -7870,6 +7870,17 @@ fn task_event_to_session_event(
             options,
             ts.timestamp_millis() as u64,
         )),
+        CoreSessionEvent::LoginRequired {
+            request,
+            provider,
+            surface,
+            ts,
+        } => Some(ApiSessionEvent::login_required(
+            request.clone(),
+            provider.clone(),
+            surface.clone(),
+            ts.timestamp_millis() as u64,
+        )),
     }
 }
 

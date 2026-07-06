@@ -585,6 +585,14 @@ where
                     ts: datetime_ts,
                 }
             }
+            ah_rest_api_contract::SessionEvent::LoginRequired(event) => {
+                SessionEvent::LoginRequired {
+                    request: String::from_utf8_lossy(&event.request).into_owned(),
+                    provider: String::from_utf8_lossy(&event.provider).into_owned(),
+                    surface: String::from_utf8_lossy(&event.surface).into_owned(),
+                    ts: datetime_ts,
+                }
+            }
         }
     }
 }

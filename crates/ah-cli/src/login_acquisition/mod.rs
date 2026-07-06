@@ -68,6 +68,7 @@ pub enum AcquisitionStep {
     BrowserSelection,
     LoginSurface,
     FinalStatusCheck,
+    RaisingLoginRequest,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -111,6 +112,7 @@ impl ProgressReporter for StderrProgressReporter {
             AcquisitionStep::BrowserSelection => "browser",
             AcquisitionStep::LoginSurface => "surface",
             AcquisitionStep::FinalStatusCheck => "verify",
+            AcquisitionStep::RaisingLoginRequest => "raise-request",
         };
         let state = match progress.state {
             ProgressState::Started => "started",
@@ -166,6 +168,22 @@ pub struct AcquisitionOutcome {
     pub username: Option<String>,
 }
 
+/// Outcome of [`LoginAcquisitionOrchestrator::ensure_authenticated`].
+///
+/// The fast path (StatusCheck → BrowserSurvey → SessionImport → FinalStatusCheck)
+/// returns `Authenticated` when any step recovers an authenticated session.
+/// When the fast path fails, `LoginRequestRaised` is returned carrying the
+/// opaque request id — the caller is responsible for waiting (long-poll or
+/// session park) until the request completes, then retrying.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EnsureAuthOutcome {
+    /// The fast path produced an authenticated session.
+    Authenticated(AcquisitionOutcome),
+    /// The fast path failed; a LoginRequest has been raised with this id.
+    /// The caller must wait for it to complete before retrying.
+    LoginRequestRaised(String),
+}
+
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub fn expected_session_domains(service: ChatService) -> &'static [&'static str] {
     import::expected_session_domains(service)
@@ -187,6 +205,36 @@ pub trait LoginAcquisitionRuntime: Send + Sync {
         profile_path: &Path,
         survey: &BrowserSurvey,
     ) -> Result<ImportAttempt>;
+    /// Raise a durable LoginRequest record and return its opaque id.
+    ///
+    /// Called by [`LoginAcquisitionOrchestrator::ensure_authenticated`] when
+    /// the fast path (status-check → import → re-verify) fails to recover an
+    /// authenticated session. The caller then waits via
+    /// [`LoginAcquisitionRuntime::poll_login_request_until_done`] or parks a
+    /// Session on `LoginRequired` before retrying.
+    async fn raise_login_request(
+        &self,
+        service: ChatService,
+        profile_path: &Path,
+        trigger: LoginAcquisitionTrigger,
+        surface: LoginSurface,
+    ) -> Result<String>;
+
+    /// Long-poll the LoginRequest identified by `request_id` until it reaches
+    /// a terminal state (`Completed`, `Expired`, or `Withdrawn`). Returns `Ok`
+    /// only for `Completed`; returns `Err` for `Expired`/`Withdrawn` or
+    /// timeout.
+    async fn poll_login_request_until_done(
+        &self,
+        request_id: &str,
+        timeout: std::time::Duration,
+    ) -> Result<()>;
+
+    /// Legacy interactive fallback — superseded by `raise_login_request` in
+    /// M1 but kept for custom runtimes that still implement the old path.
+    ///
+    /// No longer called by `ensure_authenticated`. May be removed in a future
+    /// milestone once all custom runtimes have migrated.
     async fn acquire_interactively(
         &self,
         request: InteractiveLoginRequest,
@@ -207,13 +255,23 @@ impl<R> LoginAcquisitionOrchestrator<R>
 where
     R: LoginAcquisitionRuntime,
 {
+    /// Run the acquisition fast path (StatusCheck → BrowserSurvey →
+    /// SessionImport → FinalStatusCheck). If any step recovers an authenticated
+    /// session, returns `EnsureAuthOutcome::Authenticated`. Otherwise raises a
+    /// durable LoginRequest and returns `EnsureAuthOutcome::LoginRequestRaised`.
+    ///
+    /// The interactive fallback (`acquire_interactively`) is **no longer called
+    /// here** (M1). Callers that receive `LoginRequestRaised` should either:
+    /// - park a `Session` via `Session::await_login` and wait for `deliver`
+    ///   (task-backed path), or
+    /// - long-poll via `poll_login_request_until_done` and retry (task-less path).
     pub async fn ensure_authenticated(
         &self,
         service: ChatService,
         profile_path: impl Into<PathBuf>,
         trigger: LoginAcquisitionTrigger,
         reporter: &mut dyn ProgressReporter,
-    ) -> Result<AcquisitionOutcome> {
+    ) -> Result<EnsureAuthOutcome> {
         let profile_path = profile_path.into();
         let provider_class = classify_provider(service);
 
@@ -229,7 +287,7 @@ where
                 state: ProgressState::Succeeded,
                 message: Some("session already authenticated".to_string()),
             });
-            return Ok(AcquisitionOutcome {
+            return Ok(EnsureAuthOutcome::Authenticated(AcquisitionOutcome {
                 service,
                 profile_path,
                 provider_class,
@@ -237,7 +295,7 @@ where
                 imported: false,
                 trigger,
                 username: status.username,
-            });
+            }));
         }
         reporter.report(LoginAcquisitionProgress {
             step: AcquisitionStep::StatusCheck,
@@ -285,7 +343,7 @@ where
                 state: ProgressState::Succeeded,
                 message: Some("import restored an authenticated session".to_string()),
             });
-            return Ok(AcquisitionOutcome {
+            return Ok(EnsureAuthOutcome::Authenticated(AcquisitionOutcome {
                 service,
                 profile_path,
                 provider_class,
@@ -293,7 +351,7 @@ where
                 imported: import.imported,
                 trigger,
                 username: post_import_status.username,
-            });
+            }));
         }
         reporter.report(LoginAcquisitionProgress {
             step: AcquisitionStep::FinalStatusCheck,
@@ -301,103 +359,37 @@ where
             message: Some(format!("status={}", post_import_status.status)),
         });
 
+        // Fast path exhausted — raise a durable LoginRequest.
         reporter.report(LoginAcquisitionProgress {
-            step: AcquisitionStep::BrowserSelection,
+            step: AcquisitionStep::RaisingLoginRequest,
             state: ProgressState::Started,
-            message: None,
-        });
-        let browser = browser_for_class(provider_class);
-        reporter.report(LoginAcquisitionProgress {
-            step: AcquisitionStep::BrowserSelection,
-            state: ProgressState::Succeeded,
-            message: Some(match browser {
-                InteractiveBrowser::EmbeddedAutomation => {
-                    "provider allows embedded-browser login".to_string()
-                }
-                InteractiveBrowser::RealBrowser => {
-                    "provider requires a real browser login".to_string()
-                }
-            }),
-        });
-
-        reporter.report(LoginAcquisitionProgress {
-            step: AcquisitionStep::LoginSurface,
-            state: ProgressState::Started,
-            message: Some("resolving interactive login surface".to_string()),
+            message: Some(format!("raising login request for {service}")),
         });
         let surface = self.runtime.select_login_surface().await?;
-        reporter.report(LoginAcquisitionProgress {
-            step: AcquisitionStep::LoginSurface,
-            state: ProgressState::Succeeded,
-            message: Some(match surface {
-                LoginSurface::LocalDesktop => {
-                    "starting interactive login on the local desktop".to_string()
-                }
-                LoginSurface::RemoteView => {
-                    "starting interactive login through the WebUI remote view".to_string()
-                }
-            }),
-        });
-        let interactive = self
+        let request_id = self
             .runtime
-            .acquire_interactively(InteractiveLoginRequest {
-                service,
-                profile_path: profile_path.clone(),
-                provider_class,
-                browser,
-                surface,
-                trigger,
-            })
+            .raise_login_request(service, &profile_path, trigger, surface)
             .await?;
         reporter.report(LoginAcquisitionProgress {
-            step: AcquisitionStep::LoginSurface,
-            state: if interactive.completed {
-                ProgressState::Succeeded
-            } else {
-                ProgressState::Failed
-            },
-            message: interactive.detail.clone(),
-        });
-        if !interactive.completed {
-            let detail = interactive
-                .detail
-                .unwrap_or_else(|| "interactive login did not complete".to_string());
-            bail!("interactive login failed for {service}: {detail}");
-        }
-
-        reporter.report(LoginAcquisitionProgress {
-            step: AcquisitionStep::FinalStatusCheck,
-            state: ProgressState::Started,
-            message: Some("re-checking after interactive login".to_string()),
-        });
-        let final_status = self.runtime.verify_login(service, &profile_path).await?;
-        if !final_status.authenticated {
-            reporter.report(LoginAcquisitionProgress {
-                step: AcquisitionStep::FinalStatusCheck,
-                state: ProgressState::Failed,
-                message: Some(format!("status={}", final_status.status)),
-            });
-            bail!(
-                "login acquisition did not produce an authenticated {} session (status={})",
-                service,
-                final_status.status
-            );
-        }
-        reporter.report(LoginAcquisitionProgress {
-            step: AcquisitionStep::FinalStatusCheck,
+            step: AcquisitionStep::RaisingLoginRequest,
             state: ProgressState::Succeeded,
-            message: Some("interactive login verified".to_string()),
+            message: Some(format!(
+                "login request {request_id} raised; awaiting user interaction"
+            )),
         });
 
-        Ok(AcquisitionOutcome {
-            service,
-            profile_path,
-            provider_class,
-            browser: Some(browser),
-            imported: import.imported,
-            trigger,
-            username: final_status.username,
-        })
+        Ok(EnsureAuthOutcome::LoginRequestRaised(request_id))
+    }
+
+    /// Long-poll the LoginRequest identified by `request_id` until it reaches
+    /// `Completed`, delegating to the runtime. Returns `Err` on `Expired`,
+    /// `Withdrawn`, or timeout.
+    pub async fn poll_login_request_until_done(
+        &self,
+        request_id: &str,
+        timeout: std::time::Duration,
+    ) -> Result<()> {
+        self.runtime.poll_login_request_until_done(request_id, timeout).await
     }
 }
 
@@ -503,6 +495,82 @@ impl LoginAcquisitionRuntime for DefaultLoginAcquisitionRuntime {
                 imported: false,
                 skipped_reason: Some(reason),
             })
+        }
+    }
+
+    async fn raise_login_request(
+        &self,
+        service: ChatService,
+        profile_path: &Path,
+        _trigger: LoginAcquisitionTrigger,
+        _surface: LoginSurface,
+    ) -> Result<String> {
+        use ah_rest_api_contract::CreateLoginRequest;
+
+        let base_url = crate::rest_cli::discover_local_daemon_rest_base_url()
+            .context("resolving local daemon URL for raise_login_request")?;
+        let url = format!("{base_url}/api/v1/login-requests");
+        let body = CreateLoginRequest {
+            provider: service.to_string(),
+            task_id: None,
+            session_id: None,
+            profile_path: profile_path.to_string_lossy().into_owned(),
+            expires_at: None,
+        };
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .context("building HTTP client for raise_login_request")?;
+        let resp = client
+            .post(&url)
+            .json(&body)
+            .send()
+            .await
+            .context("POST /api/v1/login-requests")?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            bail!("POST /api/v1/login-requests returned {status}: {text}");
+        }
+        let created: ah_rest_api_contract::CreateLoginResponse =
+            resp.json().await.context("decoding CreateLoginResponse")?;
+        Ok(created.id)
+    }
+
+    async fn poll_login_request_until_done(
+        &self,
+        request_id: &str,
+        timeout: std::time::Duration,
+    ) -> Result<()> {
+        use ah_rest_api_contract::LoginStatus;
+
+        let base_url = crate::rest_cli::discover_local_daemon_rest_base_url()
+            .context("resolving local daemon URL for poll_login_request_until_done")?;
+        let url = format!("{base_url}/api/v1/login-requests/{request_id}");
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .context("building HTTP client for poll_login_request_until_done")?;
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let resp = client.get(&url).send().await.context("GET /api/v1/login-requests/{id}")?;
+            if !resp.status().is_success() {
+                let status = resp.status();
+                let text = resp.text().await.unwrap_or_default();
+                bail!("GET /api/v1/login-requests/{request_id} returned {status}: {text}");
+            }
+            let lr: ah_rest_api_contract::LoginRequestResponse =
+                resp.json().await.context("decoding LoginRequestResponse")?;
+            match lr.status {
+                LoginStatus::Completed => return Ok(()),
+                LoginStatus::Expired => bail!("login request {request_id} expired"),
+                LoginStatus::Withdrawn => bail!("login request {request_id} was withdrawn"),
+                LoginStatus::Pending => {}
+            }
+            if tokio::time::Instant::now() >= deadline {
+                bail!("timed out waiting for login request {request_id} to complete");
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
         }
     }
 

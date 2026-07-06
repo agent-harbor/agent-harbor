@@ -651,6 +651,32 @@ impl Server {
                 "/feedback-client.js",
                 get(handlers::feedback::serve_feedback_client_js),
             )
+            // Interactive Login Requests (Interactive-Login-Requests M0)
+            // POST /login-requests - create a login request
+            .route(
+                "/login-requests",
+                post(handlers::login_request::create_login_request),
+            )
+            // GET /login-requests - list login requests
+            .route(
+                "/login-requests",
+                get(handlers::login_request::list_login_requests),
+            )
+            // GET /login-requests/{id} - get login request details
+            .route(
+                "/login-requests/:id",
+                get(handlers::login_request::get_login_request),
+            )
+            // POST /login-requests/{id}/complete - mark as completed
+            .route(
+                "/login-requests/:id/complete",
+                post(handlers::login_request::complete_login_request),
+            )
+            // POST /login-requests/{id}/withdraw - withdraw
+            .route(
+                "/login-requests/:id/withdraw",
+                post(handlers::login_request::withdraw_login_request),
+            )
             // Research threads (sessions as research threads)
             .route(
                 "/tasks/:id/research-threads",

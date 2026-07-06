@@ -172,6 +172,10 @@ pub fn session_event_to_notification(
             evt.kind,
             bytes_to_string(&evt.prompt)
         )),
+        ApiSessionEvent::LoginRequired(evt) => agent_chunk(&format!(
+            "[login required] provider={}",
+            bytes_to_string(&evt.provider)
+        )),
     };
 
     SessionNotification {
@@ -680,6 +684,21 @@ pub fn task_event_to_notification(
                 "timestamp": ts.timestamp_millis(),
             }),
         ),
+        CoreSessionEvent::LoginRequired {
+            request,
+            provider,
+            surface,
+            ts,
+        } => (
+            agent_chunk(&format!("[login_required] provider={provider}")),
+            json!({
+                "type": "login_required",
+                "request": request,
+                "provider": provider,
+                "surface": surface,
+                "timestamp": ts.timestamp_millis(),
+            }),
+        ),
     };
 
     SessionNotification {
@@ -1180,6 +1199,13 @@ fn session_event_meta(event: &ApiSessionEvent) -> Value {
             "prompt": bytes_to_string(&evt.prompt),
             "options": serde_json::from_slice::<serde_json::Value>(&evt.options_json)
                 .unwrap_or(serde_json::Value::Array(vec![])),
+            "timestamp": evt.timestamp,
+        }),
+        ApiSessionEvent::LoginRequired(evt) => json!({
+            "type": "login_required",
+            "request": bytes_to_string(&evt.request),
+            "provider": bytes_to_string(&evt.provider),
+            "surface": bytes_to_string(&evt.surface),
             "timestamp": evt.timestamp,
         }),
     }

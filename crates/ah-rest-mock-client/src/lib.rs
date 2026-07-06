@@ -573,6 +573,7 @@ impl ah_core::RestApiClient for MockRestClient {
                         ah_core::SessionEvent::LlmRequest { ts, .. } => ts.timestamp() as u64,
                         ah_core::SessionEvent::ContextFiles { ts, .. } => ts.timestamp() as u64,
                         ah_core::SessionEvent::AgentQuestion { ts, .. } => ts.timestamp() as u64,
+                        ah_core::SessionEvent::LoginRequired { ts, .. } => ts.timestamp() as u64,
                     };
 
                     let session_event = match task_event {
@@ -999,6 +1000,14 @@ impl ah_core::RestApiClient for MockRestClient {
                             ..
                         } => ah_rest_api_contract::SessionEvent::agent_question(
                             request, kind, prompt, &options, timestamp,
+                        ),
+                        ah_core::SessionEvent::LoginRequired {
+                            request,
+                            provider,
+                            surface,
+                            ..
+                        } => ah_rest_api_contract::SessionEvent::login_required(
+                            request, provider, surface, timestamp,
                         ),
                     };
 

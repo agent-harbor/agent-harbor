@@ -496,6 +496,9 @@ fn format_task_event_as_text(event: &CoreSessionEvent) -> Option<String> {
         CoreSessionEvent::AgentQuestion { kind, prompt, .. } => {
             Some(format!("[agent_question:{:?}] {}", kind, prompt))
         }
+        CoreSessionEvent::LoginRequired { provider, request, .. } => {
+            Some(format!("[login_required:{}] request={}", provider, request))
+        }
     }
 }
 
@@ -1066,7 +1069,8 @@ fn task_event_to_activity_row(
         // Plan, turn complete, and LLM request events don't map to activity rows currently
         CoreSessionEvent::Plan { .. }
         | CoreSessionEvent::TurnComplete { .. }
-        | CoreSessionEvent::LlmRequest { .. } => None,
+        | CoreSessionEvent::LlmRequest { .. }
+        | CoreSessionEvent::LoginRequired { .. } => None,
     }
 }
 
@@ -1292,6 +1296,17 @@ fn task_event_to_session_event(
             *kind,
             prompt.clone(),
             options,
+            ts.timestamp_millis() as u64,
+        )),
+        CoreSessionEvent::LoginRequired {
+            request,
+            provider,
+            surface,
+            ts,
+        } => Some(SessionEvent::login_required(
+            request.clone(),
+            provider.clone(),
+            surface.clone(),
             ts.timestamp_millis() as u64,
         )),
     }
