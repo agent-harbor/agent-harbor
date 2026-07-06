@@ -966,6 +966,7 @@ async fn test_sse_all_event_variants_streamable() {
 #[serial(sse_filtering)]
 async fn test_sse_status_event_field_validation() {
     let (base_url, session_store, handle) = spawn_test_server().await;
+    let test_start_ts = chrono::Utc::now().timestamp_millis() as u64;
 
     // Create a session
     let request = sample_task_request("Status event validation test");
@@ -1045,14 +1046,17 @@ async fn test_sse_status_event_field_validation() {
         "Should have received status events"
     );
 
-    // Verify status values are valid and timestamps are reasonable
+    // The stream includes historical status events, including the session
+    // store's auto-created `Queued` event from `create_session`. Validate
+    // timestamps against the scenario start rather than the later live-injection
+    // base timestamp so historical replay stays part of the contract.
     for status_event in &status_events {
         // Verify timestamp is within a reasonable range (not 0, not too far in the future)
         assert!(
-            status_event.timestamp >= base_timestamp - 1000,
-            "Timestamp {} should be at or after base timestamp {}",
+            status_event.timestamp >= test_start_ts - 1000,
+            "Timestamp {} should be at or after test start timestamp {}",
             status_event.timestamp,
-            base_timestamp
+            test_start_ts
         );
         assert!(
             status_event.timestamp < base_timestamp + 60_000, // Within 1 minute
