@@ -934,18 +934,34 @@ pub fn resolve_mode_entry(
     }
 }
 
+/// The launch-time config override that makes native Codex's `request_user_input`
+/// tool available in the default collaboration mode (codex-cli 0.128.0). Applied
+/// as two argv tokens (`-c` and the key=value) when spawning codex; NEVER
+/// injected into the running PTY. Equivalent to `--enable
+/// default_mode_request_user_input`.
+pub const CODEX_REQUEST_USER_INPUT_LAUNCH_FLAG: &str =
+    "-c features.default_mode_request_user_input=true";
+
 /// Resolve Plan-mode entry for an agent using the capability model's
 /// `plan_mode_only` facet as the "has plan mode" signal.
 fn resolve_plan_mode(agent: QuestionAgent, version: Option<&str>, mode: String) -> ModeResolution {
     match agent {
-        // Native Codex enters Plan mode from the TUI via the `/plan` slash command
-        // typed into the composer. The captured `codex --help` exposes no Plan
-        // launch flag, and Shift+Tab cycles approval presets (Read Only / Auto /
-        // Full Access), NOT Plan — so the slash command is the established native
-        // entry. `request_user_input` is Plan-mode-only, so this is load-bearing.
+        // Native Codex (codex-cli 0.128.0) does NOT expose a `/plan` slash
+        // command, and its Shift+Tab popup cycles the collaboration modes (Plan /
+        // Pair Programming / Execute) interactively rather than via a stable
+        // launch flag. `request_user_input` is gated on the collaboration mode —
+        // the binary carries the message "request_user_input is unavailable in
+        // <mode> mode" — and codex ships a graduated feature that makes the tool
+        // available in the DEFAULT collaboration mode: `default_mode_request_user_input`
+        // (see `codex features list`). We unlock it at LAUNCH with the config
+        // override `-c features.default_mode_request_user_input=true` (equivalent
+        // to `--enable default_mode_request_user_input`), applied on the codex
+        // command line — NOT injected into the running PTY. This is the real,
+        // verified native mechanism; `request_user_input` is still mode-gated
+        // (`plan_mode_only` stays true), so this entry is load-bearing.
         QuestionAgent::Codex => ModeResolution::Enter {
             mode_id: mode,
-            mechanism: ModeEntryMechanism::SlashCommand("/plan"),
+            mechanism: ModeEntryMechanism::LaunchFlag(CODEX_REQUEST_USER_INPUT_LAUNCH_FLAG),
         },
         _ => {
             // Does the capability model gate a facet on Plan mode for this agent?

@@ -410,8 +410,16 @@ pub fn infer_agent_type_from_path(path: &Path) -> AgentType {
         return AgentType::ClaudeCode;
     }
 
-    // Codex: ~/.codex/sessions/YYYY/MM/DD/<session-id>.rollout.jsonl
-    if path_str.contains(".codex/sessions/") && path_str.ends_with(".rollout.jsonl") {
+    // Codex rollout files under ~/.codex/sessions/YYYY/MM/DD/:
+    //   - codex 0.128: `rollout-<timestamp>-<uuid>.jsonl`
+    //   - older builds: `<session-id>.rollout.jsonl`
+    if path_str.contains(".codex/sessions/")
+        && (path_str.ends_with(".rollout.jsonl")
+            || path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("rollout-") && name.ends_with(".jsonl")))
+    {
         return AgentType::Codex;
     }
 

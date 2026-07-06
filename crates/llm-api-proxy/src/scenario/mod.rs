@@ -1598,17 +1598,65 @@ impl ScenarioSession {
 
     fn question_tool_use_for(
         &self,
+        scenario: &Scenario,
         event: &ah_scenario_format::AgentQuestionData,
     ) -> Option<ToolUseData> {
         use ah_scenario_format::agent_question::{AgentMode, QuestionTransport};
 
+        // Transport: the native CLI surface unless this is an ACP-wrapper build
+        // (e.g. codex-acp), which the capability model records as NOT surfacing
+        // Codex `request_user_input`. Without this, a native-TUI agent (the
+        // Agent-Question-Automation M12 path) would be classified over `Acp` and
+        // its genuine question tool would never be scripted.
+        let transport = if self.agent_version.to_ascii_lowercase().contains("acp") {
+            QuestionTransport::Acp
+        } else {
+            QuestionTransport::Native
+        };
+
+        // Mode: Plan when the scenario drives THIS agent into plan mode via an
+        // `enterPlanMode`/`enterMode` event (Agent-Capability-Model CM0). Codex
+        // `request_user_input` is plan-mode-only, so without honoring the
+        // scenario's mode transition `classify` would return
+        // `Invalid{PlanModeRequired}` and no tool call would be emitted.
+        let mode = if self.scenario_drives_plan_mode(scenario) {
+            AgentMode::Plan
+        } else {
+            AgentMode::Default
+        };
+
         question_tool_use_for(
             self.agent_type,
             Some(self.agent_version.as_str()),
-            AgentMode::Default,
-            QuestionTransport::Acp,
+            mode,
+            transport,
             event,
         )
+    }
+
+    /// Whether the scenario drives THIS agent into plan mode via an
+    /// `enterPlanMode`/`enterMode` timeline event, resolved through the
+    /// capability model (Agent-Capability-Model CM0 `EnterModeData::dispatch`).
+    fn scenario_drives_plan_mode(&self, scenario: &Scenario) -> bool {
+        use ah_scenario_format::{EnterModeDispatch, TimelineEvent};
+
+        let Some(question_agent) = question_agent_for(self.agent_type) else {
+            return false;
+        };
+        let version = Some(self.agent_version.as_str());
+        scenario.timeline.iter().any(|tagged| {
+            let (data, is_plan_sugar) = match &tagged.event {
+                TimelineEvent::EnterPlanMode {
+                    enter_plan_mode, ..
+                } => (enter_plan_mode, true),
+                TimelineEvent::EnterMode { enter_mode, .. } => (enter_mode, false),
+                _ => return false,
+            };
+            matches!(
+                data.dispatch(is_plan_sugar, question_agent, version),
+                EnterModeDispatch::Drive { .. }
+            )
+        })
     }
 
     /// Get the effective response format for mock responses
@@ -1915,7 +1963,7 @@ impl ScenarioSession {
                     };
                 }
                 TimelineEvent::AgentQuestion { agent_question, .. } => {
-                    if self.question_tool_use_for(agent_question).is_none() {
+                    if self.question_tool_use_for(scenario, agent_question).is_none() {
                         continue;
                     }
                     let mut response_parts = Vec::new();
@@ -2049,10 +2097,15 @@ impl ScenarioSession {
                     return self.collect_following_agent_actions(scenario, idx, response_parts);
                 }
                 TimelineEvent::AgentQuestion { agent_question, .. } => {
-                    if let Some(tool_use) = self.question_tool_use_for(agent_question) {
+                    if let Some(tool_use) = self.question_tool_use_for(scenario, agent_question) {
                         response_parts.push(ResponsePart::ToolUse(tool_use));
-                        idx += 1;
-                        return self.collect_following_agent_actions(scenario, idx, response_parts);
+                        // A rendered question BLOCKS the agent until it is
+                        // answered, so the post-answer model turn (the follow-up
+                        // llmResponse + any post-answer tool use) must be served on
+                        // the SUBSEQUENT request that carries the answer — matched
+                        // by the question id in `find_response_for_tool_result` —
+                        // NOT bundled into this question response. Stop bundling.
+                        return idx + 1;
                     }
                     idx += 1;
                 }
@@ -2084,6 +2137,28 @@ impl ScenarioSession {
         // Scan timeline to find matching agentToolUse and its following llmResponse
         for (idx, tagged) in scenario.timeline.iter().enumerate() {
             if !self.event_visible(tagged) {
+                continue;
+            }
+            // A native-TUI question (Agent-Question-Automation M12) is answered by
+            // the agent sending the question tool's result back (call id = the
+            // question id, e.g. Codex `request_user_input`'s `auth_method`). Match
+            // it here so the post-answer model turn — held back by the
+            // now-unbundled `AgentQuestion` handler — is served on this request.
+            if let TimelineEvent::AgentQuestion { agent_question, .. } = &tagged.event {
+                if let Some(actual_call_id) = tool_call_id.as_deref() {
+                    let answers_this_question = agent_question
+                        .questions
+                        .iter()
+                        .any(|q| q.id.as_deref() == Some(actual_call_id));
+                    if answers_this_question {
+                        return self.next_model_response_after_index(
+                            scenario,
+                            idx,
+                            client_format,
+                            streaming,
+                        );
+                    }
+                }
                 continue;
             }
             if let TimelineEvent::AgentToolUse { agent_tool_use, .. } = &tagged.event {
@@ -2170,7 +2245,7 @@ impl ScenarioSession {
                 // question on cue. Skip it silently for agents with no genuine
                 // question tool (no substitution).
                 TimelineEvent::AgentQuestion { agent_question, .. } => {
-                    if let Some(tool_use) = self.question_tool_use_for(agent_question) {
+                    if let Some(tool_use) = self.question_tool_use_for(scenario, agent_question) {
                         response_parts.push(ResponsePart::ToolUse(tool_use));
                     }
                     idx += 1;

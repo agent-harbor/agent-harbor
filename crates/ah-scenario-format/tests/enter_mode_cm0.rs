@@ -49,13 +49,19 @@ enterPlanMode:
         "enterPlanMode parses as the plan-sugar variant"
     );
 
-    // The matching agent (Codex) is DRIVEN into plan mode via its native entry
-    // (the `/plan` slash command typed into the TUI composer).
+    // The matching agent (Codex) is DRIVEN into plan mode via its real native
+    // entry: the launch-time config override that makes `request_user_input`
+    // available in codex's default collaboration mode (codex-cli 0.128.0 has no
+    // `/plan` slash command). This is a LaunchFlag applied on the codex command
+    // line, not injected into the PTY.
     let codex = data.dispatch(is_plan_sugar, QuestionAgent::Codex, None);
     match codex {
         EnterModeDispatch::Drive { mode_id, mechanism } => {
             assert_eq!(mode_id, "plan");
-            assert_eq!(mechanism, ModeEntryMechanism::SlashCommand("/plan"));
+            assert_eq!(
+                mechanism,
+                ModeEntryMechanism::LaunchFlag("-c features.default_mode_request_user_input=true")
+            );
         }
         other => panic!("Codex must be driven into plan mode, got {other:?}"),
     }

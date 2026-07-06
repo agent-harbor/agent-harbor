@@ -31,7 +31,7 @@ fn test_recorder_options_defaults() {
     assert!(options.out_file.is_none());
     assert!(options.task_manager_socket.is_none());
     assert!(!options.headless);
-    assert!(options.ipc_socket.is_none());
+    assert!(options.session_socket.is_none());
     assert!(options.env_vars.is_empty());
     assert!(options.cols.is_none());
     assert!(options.rows.is_none());
@@ -45,7 +45,7 @@ fn test_recorder_builder_configuration() {
         .working_dir("/tmp/workspace")
         .out_file("/tmp/recording.ahr")
         .task_manager_socket("/tmp/events.sock")
-        .ipc_socket("/tmp/recorder-ipc.sock")
+        .session_socket("/tmp/recorder-session.sock")
         .headless()
         .cols(120)
         .rows(40)
@@ -67,8 +67,8 @@ fn test_recorder_builder_configuration() {
         Some(PathBuf::from("/tmp/events.sock"))
     );
     assert_eq!(
-        builder.options.ipc_socket,
-        Some(PathBuf::from("/tmp/recorder-ipc.sock"))
+        builder.options.session_socket,
+        Some(PathBuf::from("/tmp/recorder-session.sock"))
     );
     assert!(builder.options.headless);
     assert_eq!(builder.options.cols, Some(120));
@@ -122,7 +122,7 @@ fn test_recorder_options_custom() {
         out_file: Some(PathBuf::from("/tmp/test.ahr")),
         task_manager_socket: Some(PathBuf::from("/tmp/events.sock")),
         headless: true,
-        ipc_socket: Some(PathBuf::from("/tmp/ipc.sock")),
+        session_socket: Some(PathBuf::from("/tmp/session.sock")),
         env_vars: vec![("KEY".to_string(), "value".to_string())],
         cols: Some(80),
         rows: Some(24),
@@ -135,7 +135,10 @@ fn test_recorder_options_custom() {
         Some(PathBuf::from("/tmp/events.sock"))
     );
     assert!(options.headless);
-    assert_eq!(options.ipc_socket, Some(PathBuf::from("/tmp/ipc.sock")));
+    assert_eq!(
+        options.session_socket,
+        Some(PathBuf::from("/tmp/session.sock"))
+    );
     assert_eq!(options.env_vars.len(), 1);
     assert_eq!(options.cols, Some(80));
     assert_eq!(options.rows, Some(24));

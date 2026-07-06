@@ -272,6 +272,39 @@ fn ahr_terminal_bytes(ahr_path: &std::path::Path) -> Vec<u8> {
     bytes
 }
 
+/// Scan the recording for the FIRST recognizable native-TUI question the real
+/// terminal rendered at ANY point in the stream, running the EXACT production
+/// recognizer (`recognize_from_bytes`) the recorder pipe uses.
+///
+/// This mirrors what the recorder's LIVE question pipe does — it recognizes on
+/// each settle boundary while the question is on screen. Concatenating the WHOLE
+/// stream and recognizing only the FINAL screen (as `ahr_terminal_bytes` +
+/// `recognize_from_bytes` would) MISSES a TRANSIENT question that was already
+/// answered and scrolled off-screen by the end of the recording — which is
+/// exactly the M12 auto-answer case: the pipe detects the question, injects the
+/// answer, and the same agent moves on, so the final frame shows the post-answer
+/// state, not the question. Feeding cumulative `Data`-record prefixes to the same
+/// recognizer catches the moment the question was genuinely rendered.
+fn ahr_recognized_question(
+    ahr_path: &std::path::Path,
+    agent: ah_scenario_format::agent_question::QuestionAgent,
+) -> Option<ah_scenario_format::agent_question::tui::RecognizedQuestion> {
+    let mut reader = ah_recorder::AhrReader::new(ahr_path).ok()?;
+    let events = reader.read_all_events().ok()?;
+    let mut acc: Vec<u8> = Vec::new();
+    for event in events {
+        if let ah_recorder::AhrEvent::Data { data, .. } = event {
+            acc.extend_from_slice(&data);
+            if let Some(question) =
+                ah_agents::native_tui_question::recognize_from_bytes(agent, &acc)
+            {
+                return Some(question);
+            }
+        }
+    }
+    None
+}
+
 /// LOAD-BEARING (Agent-Question-Automation M12): a REAL Codex binary runs in its
 /// NATIVE TERMINAL UI under the PRODUCTION `ah agent record` recorder (Scenario →
 /// LLM Proxy → real Codex in native TUI, wrapped by `ah agent record` which owns
@@ -361,11 +394,13 @@ async fn e2e_native_tui_question_real_agent_mock_llm_only() -> Result<()> {
     }
 
     // Reconstruct the REAL Codex terminal from the recorder's .ahr and run the
-    // EXACT production recognizer the recorder pipe used.
+    // EXACT production recognizer the recorder pipe used. Scan the stream (not
+    // just the final screen) so a TRANSIENT question the pipe already answered
+    // and scrolled past is still detected — see `ahr_recognized_question`.
     let terminal_bytes = ahr_terminal_bytes(&ahr_path);
-    let recognized = ah_agents::native_tui_question::recognize_from_bytes(
+    let recognized = ahr_recognized_question(
+        &ahr_path,
         ah_scenario_format::agent_question::QuestionAgent::Codex,
-        &terminal_bytes,
     );
     let terminal_text = String::from_utf8_lossy(&terminal_bytes);
 

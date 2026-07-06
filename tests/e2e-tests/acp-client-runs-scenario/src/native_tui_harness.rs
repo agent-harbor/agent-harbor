@@ -803,12 +803,29 @@ impl NativeTuiHarness {
         // Configure recorder options. Thread the agent identity so the recorder's
         // native-TUI question pipe (Agent-Question-Automation M12) selects the
         // right recognizer, and enable unattended auto-answer when requested.
+        //
+        // The native-TUI question RECOGNIZER emulates the agent's terminal at a
+        // FIXED 80x24 (ah_agents::native_tui_question::SCREEN_COLS/SCREEN_ROWS).
+        // The recorder's on-screen recognition (and the post-hoc .ahr replay the
+        // test recognizes against) only see what fits that emulated screen, so the
+        // wrapped agent's PTY MUST be sized 80x24 too — otherwise the agent paints
+        // the question at rows beyond row 24 (e.g. codex renders it near the bottom
+        // of a 40-row PTY) and the recognizer never sees it. Match the PTY to the
+        // emulator whenever the auto-answer pipe is active.
+        let (cols, rows) = if self.native_tui_auto_answer {
+            (
+                ah_agents::native_tui_question::SCREEN_COLS,
+                ah_agents::native_tui_question::SCREEN_ROWS,
+            )
+        } else {
+            (DEFAULT_COLS, DEFAULT_ROWS)
+        };
         let options = RecorderOptions {
             out_file: self.ahr_output_file.clone(),
             task_manager_socket: self.task_manager_socket.clone(),
             headless: true, // Always headless for automated tests
-            cols: Some(DEFAULT_COLS),
-            rows: Some(DEFAULT_ROWS),
+            cols: Some(cols),
+            rows: Some(rows),
             agent_software: Some(self.agent_type.binary_name().to_string()),
             native_tui_auto_answer: self.native_tui_auto_answer,
             ..Default::default()
@@ -820,16 +837,24 @@ impl NativeTuiHarness {
             .context("Failed to spawn ah agent record")?;
 
         info!(
-            "Agent spawned via recorder (pid={:?}, ipc_socket={})",
+            "Agent spawned via recorder (pid={:?}, session_socket={})",
             recorder.pid(),
-            recorder.ipc_socket().display()
+            recorder.session_socket().display()
         );
 
         // Store the recorder handle
         *self.recorder.lock().unwrap() = Some(recorder);
 
-        // Give the agent time to start up and render its UI
-        tokio::time::sleep(Duration::from_millis(2000)).await;
+        // Give the agent time to start up and render its UI before any input is
+        // injected. Codex 0.128's native TUI loads skills/config and paints its
+        // composer over several seconds; injecting the prompt before it is ready
+        // drops the keystrokes and no turn (and no session file) is ever started.
+        let startup_wait = if matches!(self.agent_type, AgentType::Codex) {
+            Duration::from_millis(5000)
+        } else {
+            Duration::from_millis(2000)
+        };
+        tokio::time::sleep(startup_wait).await;
 
         Ok(())
     }
@@ -1090,11 +1115,35 @@ impl NativeTuiHarness {
                     // (resolved_native_mode_entries / inject_mode_entry).
                     let codex_home = self.working_dir.join(".codex");
                     let _ = fs::create_dir_all(&codex_home);
+                    // Pre-trust the working directory so codex 0.128 skips its
+                    // interactive "Do you trust the contents of this directory?"
+                    // startup dialog — otherwise codex sits on that prompt under
+                    // the recorder PTY, never sends a request to the mock proxy,
+                    // and no session/rollout file is ever written.
+                    self.write_codex_trust_config(&codex_home)?;
                     let home = self.working_dir.to_string_lossy().to_string();
                     let provider = format!(
                         "model_providers.aharbor={{ name = \"aharbor\", base_url = \"{base_url}\", \
                          env_key = \"OPENAI_API_KEY\", wire_api = \"responses\" }}"
                     );
+                    // Apply any resolved LaunchFlag mode-entry (Agent-Capability-Model
+                    // CM0) on the codex command line — for Codex this is
+                    // `-c features.default_mode_request_user_input=true`, which makes
+                    // `request_user_input` available in the default collaboration mode
+                    // (codex-cli 0.128.0). Applied at LAUNCH, not injected into the PTY.
+                    let launch_flags = self.resolved_launch_flag_args();
+                    let launch_flag_suffix = if launch_flags.is_empty() {
+                        String::new()
+                    } else {
+                        format!(
+                            " {}",
+                            launch_flags
+                                .into_iter()
+                                .map(|arg| shell_escape::escape(arg.into()).into_owned())
+                                .collect::<Vec<_>>()
+                                .join(" ")
+                        )
+                    };
                     Ok(format!(
                         "OPENAI_API_KEY=test-session CODEX_API_KEY=test-session \
                          OPENAI_BASE_URL={base} CODEX_HOME={home_esc}/.codex HOME={home_esc} codex \
@@ -1102,7 +1151,7 @@ impl NativeTuiHarness {
                          -c model_provider=\"aharbor\" \
                          -c model=\"gpt-5.2-codex\" \
                          -c approval_policy=\"never\" \
-                         -c sandbox_mode=\"danger-full-access\"",
+                         -c sandbox_mode=\"danger-full-access\"{launch_flag_suffix}",
                         base = shell_escape::escape(base_url.clone().into()),
                         home_esc = shell_escape::escape(home.clone().into()),
                         provider = shell_escape::escape(provider.into()),
@@ -1183,6 +1232,25 @@ impl NativeTuiHarness {
     /// `None` otherwise.
     pub fn ahr_output_file(&self) -> Option<&Path> {
         self.ahr_output_file.as_deref()
+    }
+
+    /// Write a codex `config.toml` into `codex_home` that marks the harness
+    /// working directory as a trusted project, so codex 0.128 skips its startup
+    /// trust dialog. The recorder spawns codex with `cwd = working_dir`, so the
+    /// project key must match that path (canonicalized to survive symlinked temp
+    /// roots). Any `-c` overrides on the command line still merge over this file.
+    fn write_codex_trust_config(&self, codex_home: &Path) -> Result<()> {
+        let project = self
+            .working_dir
+            .canonicalize()
+            .unwrap_or_else(|_| self.working_dir.clone())
+            .to_string_lossy()
+            .to_string();
+        let config_path = codex_home.join("config.toml");
+        let contents = format!("[projects.\"{project}\"]\ntrust_level = \"trusted\"\n");
+        fs::write(&config_path, contents)
+            .with_context(|| format!("write codex trust config at {}", config_path.display()))?;
+        Ok(())
     }
 
     fn prepare_grok_home(&self) -> Result<PathBuf> {
@@ -1450,8 +1518,12 @@ impl NativeTuiHarness {
                 file_name.ends_with(".jsonl")
             }
             AgentType::Codex => {
-                // Codex: *.rollout.jsonl
-                file_name.ends_with(".rollout.jsonl")
+                // Codex 0.128 writes rollout files named
+                // `rollout-<timestamp>-<uuid>.jsonl` under
+                // `$CODEX_HOME/sessions/YYYY/MM/DD/`. Older codex builds used the
+                // `<id>.rollout.jsonl` suffix; accept both.
+                (file_name.starts_with("rollout-") && file_name.ends_with(".jsonl"))
+                    || file_name.ends_with(".rollout.jsonl")
             }
             AgentType::Goose => {
                 // Goose: *.jsonl (typically with YYYYMMDD_HHMMSS prefix)
@@ -1504,9 +1576,14 @@ impl NativeTuiHarness {
                 PathBuf::from(&home).join(".claude/projects").join(encoded_path)
             }
             AgentType::Codex => {
-                // Codex: ~/.codex/sessions/YYYY/MM/DD/<session-id>.rollout.jsonl
+                // Codex: $CODEX_HOME/sessions/YYYY/MM/DD/<session-id>.rollout.jsonl.
+                // Both the PTY launch (`build_agent_command`) and the recorder
+                // command string set `CODEX_HOME=<working_dir>/.codex` (and
+                // `HOME=<working_dir>`) so each test is isolated, so we must look
+                // under the per-test working dir — NOT the harness process's real
+                // $HOME.
                 let now = chrono::Utc::now();
-                PathBuf::from(&home).join(".codex/sessions").join(format!(
+                self.working_dir.join(".codex/sessions").join(format!(
                     "{}/{:02}/{:02}",
                     now.format("%Y"),
                     now.format("%m"),
@@ -1638,8 +1715,39 @@ impl NativeTuiHarness {
         Ok(mechanisms)
     }
 
+    /// Resolve the scenario's native mode-transition events and return only the
+    /// [`ModeEntryMechanism::LaunchFlag`] entries, split into the argv tokens to
+    /// append to the agent's launch command line (Agent-Capability-Model CM0).
+    ///
+    /// A `LaunchFlag` mode-entry (e.g. Codex's
+    /// `-c features.default_mode_request_user_input=true`) is applied when
+    /// SPAWNING the agent — NOT injected into the running PTY like a
+    /// `SlashCommand`/`KeyChord`. This is called by the command builders so the
+    /// flag is present on the process argv from the start.
+    fn resolved_launch_flag_args(&self) -> Vec<String> {
+        use ah_scenario_format::agent_question::ModeEntryMechanism;
+        let mechanisms = match self.resolved_native_mode_entries() {
+            Ok(m) => m,
+            Err(_) => return Vec::new(),
+        };
+        let mut args = Vec::new();
+        for mechanism in mechanisms {
+            if let ModeEntryMechanism::LaunchFlag(flag) = mechanism {
+                // A launch flag may carry multiple whitespace-separated argv
+                // tokens (e.g. `-c key=value`); split them so the caller can add
+                // each as a distinct argument.
+                args.extend(flag.split_whitespace().map(str::to_string));
+            }
+        }
+        args
+    }
+
     /// Execute a resolved native mode-entry mechanism by injecting it into the
     /// agent's PTY (Agent-Capability-Model CM0 playback in the native-TUI path).
+    ///
+    /// Only `SlashCommand`/`KeyChord`/`AcpSetMode` are handled here; a
+    /// `LaunchFlag` mechanism is applied at agent-spawn time (see
+    /// [`Self::resolved_launch_flag_args`]) and is a no-op during PTY playback.
     fn inject_mode_entry(
         &self,
         mechanism: &ah_scenario_format::agent_question::ModeEntryMechanism,
@@ -1661,11 +1769,12 @@ impl NativeTuiHarness {
                 );
                 self.send_recorder_input_raw(&seq)
             }
-            // A launch flag is applied at spawn time, not injected mid-session.
+            // A launch flag is applied at spawn time (resolved_launch_flag_args),
+            // not injected mid-session — a no-op during PTY playback.
             ModeEntryMechanism::LaunchFlag(flag) => {
-                warn!(
-                    "native mode-entry launch flag {:?} is applied at spawn, not injected; \
-                     ignoring at playback time",
+                debug!(
+                    "native mode-entry launch flag {:?} already applied at agent spawn; \
+                     nothing to inject at playback time",
                     flag
                 );
                 Ok(())
@@ -1683,16 +1792,11 @@ impl NativeTuiHarness {
     }
 
     /// Inject raw bytes (no trailing newline) into the agent's PTY via the
-    /// recorder IPC (or the direct PTY writer when not using the recorder).
+    /// recorder session socket (or the direct PTY writer when not using the
+    /// recorder).
     fn send_recorder_input_raw(&self, input: &str) -> Result<()> {
         if self.use_recorder {
-            let mut recorder_guard = self.recorder.lock().unwrap();
-            let recorder = recorder_guard.as_mut().context("Recorder not available")?;
-            let handle = tokio::runtime::Handle::try_current()
-                .map_err(|_| anyhow::anyhow!("No tokio runtime available for recorder input"))?;
-            std::thread::scope(|_| handle.block_on(async { recorder.inject_input(input).await }))
-                .context("Failed to inject raw input via recorder")?;
-            return Ok(());
+            return self.inject_bytes_via_recorder(input.as_bytes().to_vec());
         }
         let mut writer_guard = self.pty_writer.lock().unwrap();
         if let Some(ref mut writer) = *writer_guard {
@@ -1704,40 +1808,86 @@ impl NativeTuiHarness {
         }
     }
 
-    /// Send input to the agent via the recorder's IPC socket.
+    /// Send a prompt to the agent via the recorder's session socket, then submit
+    /// it with a SEPARATE Enter keystroke after a short pause.
     ///
-    /// This injects input through the `ah agent record` IPC protocol, which
-    /// then forwards it to the agent's PTY. This method blocks while waiting
-    /// for the async IPC operation to complete.
+    /// This injects through the current `ah agent record` wire protocol (a
+    /// length-prefixed SSZ `TaskManagerMessage::InjectInput` frame written to the
+    /// recorder's `--session-socket`, forwarded to the agent's PTY). The text and
+    /// the submit key are sent as TWO separate injections — mirroring the
+    /// recorder's own `--initial-input` handling (`split_initial_input_submit` in
+    /// record.rs). A native TUI composer (e.g. codex) treats a single paste that
+    /// ends in a newline as a literal newline in the composer rather than a turn
+    /// submit; only a distinct Enter (`\r`) keystroke after the text has settled
+    /// actually submits the turn. It blocks until both injections complete.
     fn send_recorder_input(&self, input: &str) -> Result<()> {
-        debug!("Sending input via recorder IPC: {}", input);
-
-        let mut recorder_guard = self.recorder.lock().unwrap();
-        let recorder = recorder_guard.as_mut().context("Recorder not available")?;
-
-        // Append newline to simulate Enter key press
-        let input_with_newline = format!("{}\n", input);
-
-        // Use tokio runtime to execute async inject_input
-        // This is necessary because send_pty_input is called from sync context
-        let rt = tokio::runtime::Handle::try_current();
-        match rt {
-            Ok(handle) => {
-                // We're already in an async context, use block_on
-                // Note: This works because we're in a multi-threaded runtime
-                std::thread::scope(|_| {
-                    handle.block_on(async { recorder.inject_input(&input_with_newline).await })
-                })
-                .context("Failed to inject input via recorder")?;
-            }
-            Err(_) => {
-                // No runtime available - this shouldn't happen in tests
-                anyhow::bail!("No tokio runtime available for recorder input injection");
-            }
-        }
-
-        debug!("Sent input via recorder: {}", input);
+        debug!("Sending input via recorder session socket: {}", input);
+        // 1) the prompt text (no trailing newline)
+        self.inject_bytes_via_recorder(input.as_bytes().to_vec())?;
+        // 2) let the composer render the pasted text, then submit with Enter
+        std::thread::sleep(Duration::from_millis(500));
+        self.inject_bytes_via_recorder(vec![b'\r'])?;
+        debug!("Sent input + submit via recorder: {}", input);
         Ok(())
+    }
+
+    /// Inject raw bytes into the wrapped agent's PTY through the recorder's
+    /// `--session-socket`, using the current length-prefixed SSZ
+    /// `TaskManagerMessage::InjectInput` protocol.
+    ///
+    /// `send_pty_input` (and thus this method) is called from a SYNC context that
+    /// may already be running inside the test's tokio runtime, so we must not
+    /// `block_on` the current runtime thread (that panics with "Cannot start a
+    /// runtime from within a runtime"). We resolve the socket path, then perform
+    /// the connect+write on a DEDICATED OS thread with its own current-thread
+    /// runtime, joining for the result — safe regardless of the caller's runtime
+    /// flavor.
+    fn inject_bytes_via_recorder(&self, bytes: Vec<u8>) -> Result<()> {
+        let socket_path = {
+            let guard = self.recorder.lock().unwrap();
+            let recorder = guard.as_ref().context("Recorder not available")?;
+            recorder.session_socket().to_path_buf()
+        };
+
+        let frame = ah_core::task_manager_wire::TaskManagerMessage::InjectInput(bytes)
+            .to_length_prefixed_bytes();
+
+        std::thread::spawn(move || -> Result<()> {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .context("build recorder-inject runtime")?;
+            rt.block_on(async move {
+                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                let mut socket = ah_ipc::connect(&socket_path)
+                    .await
+                    .context("connect recorder session socket")?;
+                socket.write_all(&frame).await.context("write InjectInput frame")?;
+                socket.flush().await.context("flush InjectInput frame")?;
+                // The recorder's session-socket handler (record.rs
+                // `setup_session_socket`) streams the buffered PTY backlog to every
+                // follower BEFORE it enters its read loop for injected frames. If we
+                // close immediately without reading, that backlog write fails and the
+                // handler returns BEFORE consuming our InjectInput frame — so the
+                // keystrokes never reach the agent's PTY. Drain (and discard) the
+                // backlog for a short grace period so the recorder's writer completes,
+                // it reaches the read loop, and our frame is delivered.
+                let mut scratch = [0u8; 8192];
+                let _ = tokio::time::timeout(Duration::from_millis(800), async {
+                    loop {
+                        match socket.read(&mut scratch).await {
+                            Ok(0) => break,
+                            Ok(_) => continue,
+                            Err(_) => break,
+                        }
+                    }
+                })
+                .await;
+                Ok(())
+            })
+        })
+        .join()
+        .map_err(|_| anyhow::anyhow!("recorder-inject thread panicked"))?
     }
 
     /// Send a prompt to OpenCode using the `run` command.
