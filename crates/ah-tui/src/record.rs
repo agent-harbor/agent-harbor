@@ -3379,6 +3379,7 @@ async fn setup_session_socket(
     path: &PathBuf,
     inject_tx: mpsc::UnboundedSender<Vec<u8>>,
     resize_tx: mpsc::UnboundedSender<(u16, u16)>,
+    answer_tx: mpsc::UnboundedSender<Vec<u8>>,
 ) -> Result<(SessionSocket, tokio::task::JoinHandle<()>)> {
     if path.exists() {
         let _ = std::fs::remove_file(path);
@@ -3403,6 +3404,7 @@ async fn setup_session_socket(
                     let backlog = backlog_clone.clone();
                     let inject_tx = inject_tx.clone();
                     let resize_tx = resize_tx.clone();
+                    let answer_tx = answer_tx.clone();
                     tokio::spawn(async move {
                         let (mut reader, mut writer) = tokio::io::split(stream);
 
@@ -3459,6 +3461,12 @@ async fn setup_session_socket(
                                     }
                                     let _ = tx_clone.send(frame);
                                     let _ = resize_tx.send((c, r));
+                                }
+                                Ok(TaskManagerMessage::DeliverQuestionAnswer(bytes)) => {
+                                    // M14 human path: route the human answer to the
+                                    // record loop, which owns the native-TUI question
+                                    // pipe and calls deliver_answer.
+                                    let _ = answer_tx.send(bytes);
                                 }
                                 Ok(_) => {
                                     // Ignore other message types from follower
@@ -4415,14 +4423,21 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
     let (tm_signal_tx, mut tm_signal_rx) = mpsc::unbounded_channel::<u32>();
     // Channel for follower-driven resize events
     let (session_resize_tx, mut session_resize_rx) = mpsc::unbounded_channel::<(u16, u16)>();
+    // M14 human path: inbound human answers for a parked native-TUI question.
+    let (tm_answer_tx, mut tm_answer_rx) = mpsc::unbounded_channel::<Vec<u8>>();
 
     // Optional session socket for follower terminals (passthrough mode)
     let mut session_socket_broadcast: Option<SessionSocket> = None;
     let _session_socket_guard = if let Some(ref socket_path) = args.session_socket {
         let path = PathBuf::from(socket_path);
         info!(path = %path.display(), "Starting session socket for followers");
-        let (sock, handle) =
-            setup_session_socket(&path, tm_inject_tx.clone(), session_resize_tx.clone()).await?;
+        let (sock, handle) = setup_session_socket(
+            &path,
+            tm_inject_tx.clone(),
+            session_resize_tx.clone(),
+            tm_answer_tx.clone(),
+        )
+        .await?;
         session_socket_broadcast = Some(sock);
         // Propagate to child processes so downstream exec rewrites can find it
         std::env::set_var(
@@ -4523,9 +4538,12 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                                 | Ok(TaskManagerMessage::RegisterSession(_))
                                 | Ok(TaskManagerMessage::RegisterRunner(_))
                                 | Ok(TaskManagerMessage::PassthroughPing(_))
-                                | Ok(TaskManagerMessage::PassthroughPong(_)) => {
+                                | Ok(TaskManagerMessage::PassthroughPong(_))
+                                | Ok(TaskManagerMessage::DeliverQuestionAnswer(_)) => {
                                     // PTY recorder doesn't handle SendPrompt — that's
                                     // for the ACP launcher's socket reader.
+                                    // DeliverQuestionAnswer arrives on the session
+                                    // socket (setup_session_socket), not here.
                                     // Recorder should not receive the rest; ignore.
                                 }
                                 Err(e) => {
@@ -6098,6 +6116,24 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                     let _ = session.write_input(&bytes);
                 } else {
                     debug!("Task manager inject channel closed");
+                }
+            }
+            // M14 human path: a human answer delivered for the currently PARKED
+            // native-TUI question. Routes through the question pipe's
+            // deliver_answer (recognize → drive → confirm), not a raw PTY write.
+            answer = tm_answer_rx.recv() => {
+                if let Some(bytes) = answer {
+                    let answer = String::from_utf8_lossy(&bytes).to_string();
+                    debug!(answer = %answer, "Received human question answer from task manager");
+                    if let Some(pipe) = question_pipe.as_mut() {
+                        if pipe.deliver_answer(&answer) {
+                            debug!("delivered human answer to parked native-TUI question");
+                        } else {
+                            debug!("no parked native-TUI question for the human answer");
+                        }
+                    }
+                } else {
+                    debug!("Task manager answer channel closed");
                 }
             }
             // Stop/terminate signals coming from task manager (dashboard Stop button).
@@ -8178,9 +8214,11 @@ mod session_socket_tests {
 
         let (inject_tx, mut inject_rx) = tokio::sync::mpsc::unbounded_channel();
         let (resize_tx, mut resize_rx) = tokio::sync::mpsc::unbounded_channel();
-        let (session_socket, handle) = setup_session_socket(&socket_path, inject_tx, resize_tx)
-            .await
-            .expect("session socket");
+        let (answer_tx, _answer_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (session_socket, handle) =
+            setup_session_socket(&socket_path, inject_tx, resize_tx, answer_tx)
+                .await
+                .expect("session socket");
 
         // Seed backlog with PTY data + resize frames.
         let data_frame = TaskManagerMessage::PtyData(vec![1u8, 2, 3]).to_length_prefixed_bytes();
@@ -8257,9 +8295,11 @@ mod session_socket_tests {
 
         let (inject_tx, mut inject_rx) = tokio::sync::mpsc::unbounded_channel();
         let (resize_tx, _resize_rx) = tokio::sync::mpsc::unbounded_channel();
-        let (session_socket, handle) = setup_session_socket(&socket_path, inject_tx, resize_tx)
-            .await
-            .expect("session socket");
+        let (answer_tx, _answer_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (session_socket, handle) =
+            setup_session_socket(&socket_path, inject_tx, resize_tx, answer_tx)
+                .await
+                .expect("session socket");
 
         // Fast follower
         let mut fast = ipc_connect(&socket_path).await.expect("fast connect");

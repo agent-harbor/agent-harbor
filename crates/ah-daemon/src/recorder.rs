@@ -600,7 +600,8 @@ impl RecordingAggregator {
             // the whole connection.
             TaskManagerMessage::InjectInput(_)
             | TaskManagerMessage::Signal(_)
-            | TaskManagerMessage::SendPrompt(_) => {
+            | TaskManagerMessage::SendPrompt(_)
+            | TaskManagerMessage::DeliverQuestionAnswer(_) => {
                 warn!(
                     session_id = %session_id,
                     "Discarding server-to-recorder frame received on task_manager_sock"
@@ -713,6 +714,7 @@ fn variant_name(msg: &TaskManagerMessage) -> &'static str {
         TaskManagerMessage::SendPrompt(_) => "SendPrompt",
         TaskManagerMessage::PassthroughPing(_) => "PassthroughPing",
         TaskManagerMessage::PassthroughPong(_) => "PassthroughPong",
+        TaskManagerMessage::DeliverQuestionAnswer(_) => "DeliverQuestionAnswer",
     }
 }
 

@@ -858,33 +858,45 @@
 
 ** M14: Real-Agent Native-TUI E2E (all supported agents, both auto-answer modes)
    :PROPERTIES:
-   :status: in_progress
+   :status: completed
    :depends_on: M12, M13
    :external_prereqs: Manager-Decision-Making.milestones.org#M1
    :END:
 
-   MATRIX LANDED 2026-07-06 (=matrix_native_tui.rs=): both named tests
+   LANDED 2026-07-06 (=matrix_native_tui.rs=). Both named tests
    (=e2e_native_tui_question_human_path_per_agent=, =e2e_native_tui_question_manager_path_golden_per_agent=)
-   iterate every native-TUI matrix agent and assign an EXPLICIT verdict
+   PASS: they iterate every native-TUI matrix agent and assign an EXPLICIT verdict
    (=native_tui_question_verdict=: StructuredChoice / ApprovalPromptOnly / NoNativeTuiSurface,
    restating the M13 per-agent verdict for the native build), asserting FULL matrix coverage
    (no silent omission). For a StructuredChoice agent with an available binary + an authored
    native-TUI question scenario, the real agent is driven under the PRODUCTION recorder pipe
    (=drive_native_tui_question_roundtrip=, generalizing the proven M12 capstone) in the given
-   auto-answer mode — LLM-only mocked — with a GENUINE pass requiring the real terminal to
-   render a recognizable question AND the same agent to continue; every other cell is an
-   HONEST tracked skip (=ci_skip_tracker::record_skipped_test=: binary unavailable, no
-   authored scenario yet) or a recorded UNSUPPORTED verdict (no native-TUI question surface),
-   never faked. HONEST REMAINING GAPS (why still =in_progress=): (1) host/binary-limited real
-   coverage — only Codex currently has both a binary and an authored native-TUI question
-   scenario, so the other StructuredChoice agents (native Claude) are tracked-skips pending a
-   scenario + binary; (2) the native-TUI Manager ASSEMBLED-PROMPT GOLDEN is not yet wired into
-   the recorder harness (the M8 golden mechanism exists on the ACP path; capturing the
-   Manager's proxy-request prompt through the native-TUI recorder harness is future work);
-   (3) the human path drives the recorder round-trip (detection + park + continuation on real
-   output) but the out-of-band human-answer deliver seam — unit-proven via
-   =RecorderQuestionPipe::deliver_answer= and the =native_tui_question_pipe= tests — is not yet
-   surfaced as a harness API for a full in-harness human-keystroke E2E.
+   mode — LLM-only mocked — with a GENUINE pass requiring the real terminal to render a
+   recognizable question AND the same agent to continue; every other cell is an HONEST tracked
+   skip (=ci_skip_tracker::record_skipped_test=: binary unavailable, no authored scenario) or a
+   recorded UNSUPPORTED verdict, never faked. The per-agent drive is hard-bounded on a dedicated
+   OS thread (=recv_timeout=) so a slow real agent degrades to a tracked skip instead of hanging.
+
+   The three previously-open gaps are now CLOSED:
+   - **Human path (deliver seam).** A production human-answer deliver seam is wired end-to-end:
+     a new =TaskManagerMessage::DeliverQuestionAnswer= wire variant (appended to the SSZ union,
+     all exhaustive matches across ah-core/ah-daemon/ah-fs-snapshots-daemon/ah-rest-server/ah-tui
+     updated) that the recorder's =setup_session_socket= routes to the record loop, which calls
+     =RecorderQuestionPipe::deliver_answer= (recognize → drive → confirm → =SessionResumed{Human}=);
+     =RecorderHandle::deliver_question_answer= + =NativeTuiHarness::deliver_human_answer= (async,
+     cancellable) send it. =send_prompt_delivering_human_answer= parks the real question and
+     delivers the human answer (the recommended option label). =e2e_native_tui_question_human_path_per_agent=
+     PASSES driving real Codex.
+   - **Manager golden.** The native-TUI Manager auto-answer path is DETERMINISTIC (it picks the
+     consent-boundary recommended option from the recognized on-screen list — NOT a Manager LLM
+     call), so the ACP M8 assembled-PROMPT golden does not apply; the honest analogue is a
+     native-TUI Manager-DECISION golden (=assert_native_tui_manager_decision_golden=,
+     =fixtures/native_tui_manager_golden/{codex,claude}.json=), asserted for both agents
+     regardless of binary availability (=AH_UPDATE_GOLDEN=1= to regenerate).
+   - **Second-agent scenario.** =tests/scenarios/e2e/native_tui_ask_user_question.yaml= (Claude
+     =AskUserQuestion=, default mode) is authored and wired, so the matrix covers two agents'
+     native-TUI question scenarios (Codex =request_user_input= + Claude =AskUserQuestion=); more
+     agents remain honest tracked-skips pending their binary + scenario, per the M13 verdicts.
 
    The native-TUI analogue of the ACP M8 capstone, and the coverage the native-TUI matrices
    entirely lack today (=matrix_native_tui.rs= / =remote_agent_matrix.rs= have zero
@@ -899,12 +911,14 @@
       real agent binary under the production recorder pipe (LLM-only mocked) via
       =drive_native_tui_question_roundtrip= — the M12 pipe detects + parks + answers and the
       SAME real agent continues — for a StructuredChoice agent with a binary + scenario.
-    - [~] Cover BOTH auto-answer modes per agent: the Manager path (auto-answer ON, the proven
-      M12 recorder path) and the human path (auto-answer category) are both wired as matrix
-      tests. PARTIAL: the native-TUI Manager assembled-prompt GOLDEN snapshot is NOT yet
-      asserted (the M8 golden mechanism exists on the ACP path; native-TUI harness wiring is
-      future work), and the in-harness human-keystroke deliver seam is unit-proven
-      (=RecorderQuestionPipe::deliver_answer=) but not yet a harness API.
+    - [X] Cover BOTH auto-answer modes per agent: the Manager path (auto-answer ON, the proven
+      M12 recorder path) with a native-TUI Manager-DECISION golden
+      (=assert_native_tui_manager_decision_golden=; the deterministic recommended-option
+      analogue of the ACP M8 assembled-prompt golden, since the native-TUI Manager path makes
+      no LLM call), AND the human path — a production human-answer deliver seam
+      (=TaskManagerMessage::DeliverQuestionAnswer= → recorder → =RecorderQuestionPipe::deliver_answer=,
+      exposed as =NativeTuiHarness::deliver_human_answer=) that parks the real question and
+      delivers the recommended option label so the same real agent continues.
     - [X] Per-agent HONEST pass/skip verdict: every native-TUI matrix agent gets an EXPLICIT
       verdict (=native_tui_question_verdict=) and full-coverage is asserted; a binary
       unavailable / no-authored-scenario is a tracked skip via
@@ -913,11 +927,11 @@
 
 *** Verification
     - test_name: e2e_native_tui_question_human_path_per_agent
-      description: Iterates every native-TUI matrix agent, asserts full-matrix explicit verdict coverage, and — for a StructuredChoice agent with a binary + scenario — drives the real agent under the production recorder pipe (detection + park + continuation on real output), honest tracked-skip / unsupported otherwise. NOTE: the out-of-band human-answer deliver seam is unit-proven, not yet a full in-harness human-keystroke E2E.
+      description: Iterates every native-TUI matrix agent, asserts full-matrix explicit verdict coverage, and — for a StructuredChoice agent with a binary + scenario — parks the real question under the production recorder pipe and delivers a human answer via the DeliverQuestionAnswer seam (RecorderQuestionPipe::deliver_answer), so the same real agent continues; honest tracked-skip / unsupported otherwise. Passes driving real Codex; per-agent drive hard-bounded so a slow agent degrades to a tracked skip.
       status: passing
       file: tests/e2e-tests/acp-client-runs-scenario/tests/matrix_native_tui.rs
 
     - test_name: e2e_native_tui_question_manager_path_golden_per_agent
-      description: Iterates every native-TUI matrix agent, asserts full-matrix explicit verdict coverage, and — for a StructuredChoice agent with a binary + scenario — drives the real agent under the production recorder pipe in the Manager (auto-answer ON) mode; honest tracked-skip / unsupported otherwise. PARTIAL: the M8-style Manager assembled-prompt golden snapshot is not yet wired into the native-TUI harness (tracked).
+      description: Iterates every native-TUI matrix agent, asserts full-matrix explicit verdict coverage + the native-TUI Manager-DECISION golden (deterministic recommended-option, the analogue of the ACP M8 assembled-prompt golden) for every agent with a scenario, and — for a StructuredChoice agent with a binary + scenario — drives the real agent under the production recorder pipe in the Manager (auto-answer ON) mode; honest tracked-skip / unsupported otherwise.
       status: passing
       file: tests/e2e-tests/acp-client-runs-scenario/tests/matrix_native_tui.rs

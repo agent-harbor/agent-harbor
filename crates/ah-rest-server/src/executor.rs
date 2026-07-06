@@ -4665,6 +4665,7 @@ fn task_manager_message_debug_name(msg: &TaskManagerMessage) -> &'static str {
         TaskManagerMessage::PassthroughPing(_) => "PassthroughPing",
         TaskManagerMessage::PassthroughPong(_) => "PassthroughPong",
         TaskManagerMessage::RegisterRunner(_) => "RegisterRunner",
+        TaskManagerMessage::DeliverQuestionAnswer(_) => "DeliverQuestionAnswer",
     }
 }
 
@@ -4908,11 +4909,12 @@ async fn handle_recorder_connection(
                     debug!(session = %session_id, "Received SessionEventSeq with undecodable inner event");
                 }
             }
-            Ok(TaskManagerMessage::SendPrompt(_)) => {
-                // SendPrompt is task-manager → recorder/launcher. The REST
-                // executor's read half receives recorder→server frames,
-                // so we should never see SendPrompt here. Drop it.
-                debug!(session = %session_id, "Received unexpected SendPrompt on REST executor socket; ignoring");
+            Ok(TaskManagerMessage::SendPrompt(_))
+            | Ok(TaskManagerMessage::DeliverQuestionAnswer(_)) => {
+                // SendPrompt / DeliverQuestionAnswer are task-manager → recorder
+                // controls. The REST executor's read half receives recorder→server
+                // frames, so we should never see these here. Drop them.
+                debug!(session = %session_id, "Received unexpected task-manager→recorder control on REST executor socket; ignoring");
             }
             Ok(TaskManagerMessage::PassthroughPing(_))
             | Ok(TaskManagerMessage::PassthroughPong(_)) => {

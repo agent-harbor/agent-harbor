@@ -409,6 +409,27 @@ impl RecorderHandle {
         Ok(())
     }
 
+    /// Deliver a human answer (Agent-Question-Automation M14 human path) to the
+    /// currently PARKED native-TUI question, via a length-prefixed SSZ
+    /// [`TaskManagerMessage::DeliverQuestionAnswer`] frame. Unlike [`inject_input`]
+    /// (raw PTY bytes), the recorder routes this to the native-TUI question pipe's
+    /// `deliver_answer` (recognize → drive → confirm), so the answer is the option
+    /// LABEL (e.g. `"JWT"`), not keystrokes, and a `SessionResumed { Human }` is
+    /// emitted when it lands.
+    ///
+    /// [`inject_input`]: RecorderHandle::inject_input
+    pub async fn deliver_question_answer(&mut self, answer: &str) -> Result<()> {
+        debug!("Delivering human question answer via session socket: {:?}", answer);
+        let mut socket = ah_ipc::connect(&self.session_socket)
+            .await
+            .context("Failed to connect to session socket")?;
+        let frame = TaskManagerMessage::DeliverQuestionAnswer(answer.as_bytes().to_vec())
+            .to_length_prefixed_bytes();
+        socket.write_all(&frame).await.context("write DeliverQuestionAnswer frame")?;
+        socket.flush().await?;
+        Ok(())
+    }
+
     /// Send input directly via stdin (fallback if the session socket is unavailable).
     ///
     /// This is a simpler method that doesn't go through the IPC socket.

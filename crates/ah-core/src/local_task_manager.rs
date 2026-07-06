@@ -47,6 +47,7 @@ fn task_manager_message_debug_name(msg: &TaskManagerMessage) -> &'static str {
         TaskManagerMessage::PassthroughPing(_) => "PassthroughPing",
         TaskManagerMessage::PassthroughPong(_) => "PassthroughPong",
         TaskManagerMessage::RegisterRunner(_) => "RegisterRunner",
+        TaskManagerMessage::DeliverQuestionAnswer(_) => "DeliverQuestionAnswer",
     }
 }
 
@@ -2672,6 +2673,15 @@ impl GenericLocalTaskManager {
                     tracing::trace!(
                         session_id = %session_id,
                         "Ignoring passthrough latency probe on local task manager socket"
+                    );
+                }
+                Ok(TaskManagerMessage::DeliverQuestionAnswer(_)) => {
+                    // M14 human-answer delivery is a task-manager → recorder control
+                    // message consumed by the recorder's session-socket handler
+                    // (record.rs setup_session_socket), not by the event stream.
+                    tracing::trace!(
+                        session_id = %session_id,
+                        "Ignoring DeliverQuestionAnswer frame on local task manager event stream"
                     );
                 }
                 Err(_) => {

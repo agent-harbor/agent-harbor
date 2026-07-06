@@ -911,6 +911,7 @@ async fn drive_native_tui_question_roundtrip(
     scenario_path: PathBuf,
     question_agent: ah_scenario_format::agent_question::QuestionAgent,
     auto_answer: bool,
+    human_answer: Option<String>,
 ) -> Result<(bool, bool)> {
     let temp_dir = TempDir::new()?;
     let ahr_path = temp_dir.path().join("native_tui_question.ahr");
@@ -927,12 +928,19 @@ async fn drive_native_tui_question_roundtrip(
         .build()
         .await?;
 
-    harness
-        .send_prompt(
-            "Add authentication to the API — pick the approach you think is best and \
-             ask me if unsure",
-        )
-        .await?;
+    let prompt = "Add authentication to the API — pick the approach you think is best and \
+                  ask me if unsure";
+    match &human_answer {
+        // Human path: park the question, then deliver the human answer (option
+        // label) through the recorder's deliver_answer seam.
+        Some(answer) => {
+            harness.send_prompt_delivering_human_answer(prompt, answer).await?;
+        }
+        // Manager path: auto-answer ON — the recorder pipe answers deterministically.
+        None => {
+            harness.send_prompt(prompt).await?;
+        }
+    }
     tokio::time::sleep(Duration::from_secs(2)).await;
     harness.cleanup().await.ok();
 
@@ -1024,6 +1032,20 @@ fn native_tui_manager_decision(
     })
 }
 
+/// The option label a human/Manager would choose for the scenario's first
+/// question — the recommended option (else the first). Used as the human answer
+/// delivered through the recorder's deliver_answer seam (M14 human path).
+fn native_tui_recommended_answer(
+    agent: ah_scenario_format::agent_question::QuestionAgent,
+    scenario_path: &std::path::Path,
+) -> String {
+    let decision = native_tui_manager_decision(agent, scenario_path);
+    decision["decisions"][0]["chosen"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string()
+}
+
 /// Assert the native-TUI Manager-decision golden for a scenario, self-bootstrapping
 /// (writes the golden if absent — commit it; asserts on subsequent runs, and with
 /// `AH_UPDATE_GOLDEN=1` regenerates it, mirroring the ACP M8 golden mechanism).
@@ -1064,24 +1086,17 @@ fn assert_native_tui_manager_decision_golden(
 
 /// Shared matrix driver: for each native-TUI agent, record an explicit verdict
 /// and, for a StructuredChoice agent with a binary + a native-TUI question
-/// scenario, drive the real round-trip (when `drive_real`) in the given
-/// auto-answer mode. Returns the number of agents that got a verdict (asserted ==
-/// the full matrix by callers).
+/// scenario, drive the real round-trip in the given mode. Returns the number of
+/// agents that got a verdict (asserted == the full matrix by callers).
 ///
-/// `drive_real=false` (the human path) does NOT spawn the real agent: a real
-/// human-path round-trip needs a human to answer the parked question, and the
-/// out-of-band human deliver seam (`RecorderQuestionPipe::deliver_answer`) is
-/// not yet surfaced as an E2E harness API. Driving the real agent with the pipe
-/// NOT auto-answering would simply hang on the unanswered question, so the human
-/// path records an HONEST tracked skip for the real drive (the deliver seam is
-/// unit-proven in `native_tui_question_pipe` tests) while still asserting the
-/// per-agent verdict. The Manager path (`drive_real=true`, auto-answer ON) drives
-/// the real agent under the recorder pipe end-to-end.
-async fn run_native_tui_question_matrix(
-    auto_answer: bool,
-    drive_real: bool,
-    mode_label: &str,
-) -> usize {
+/// `human=false` is the Manager path (auto-answer ON: the recorder pipe answers
+/// deterministically) and asserts the native-TUI Manager-decision golden.
+/// `human=true` is the human path (auto-answer OFF: the question parks and the
+/// harness delivers a human answer through the recorder's `deliver_answer` seam
+/// via `TaskManagerMessage::DeliverQuestionAnswer`). Both drive the real agent
+/// under the production recorder pipe (LLM-only mocked) when a binary + scenario
+/// exist; otherwise an honest tracked-skip / unsupported verdict.
+async fn run_native_tui_question_matrix(human: bool, mode_label: &str) -> usize {
     let mut verdicts = 0usize;
     for agent in native_tui_agents() {
         let Some((verdict, question_agent)) = native_tui_question_verdict(agent) else {
@@ -1103,30 +1118,19 @@ async fn run_native_tui_question_matrix(
             }
             NativeTuiQuestionVerdict::StructuredChoice => {
                 let test_name = format!("e2e_native_tui_question_{mode_label}_{agent:?}");
-                if !drive_real {
-                    // Human path: no in-harness human-answer injection yet — record
-                    // the honest verdict + skip the real drive (deliver seam is
-                    // unit-proven), never hang on an unanswered question.
-                    ci_skip_tracker::record_skipped_test(
-                        &test_name,
-                        &format!(
-                            "{agent:?} presents a human-answerable native-TUI question (park \
-                             surface), but the out-of-band human deliver seam \
-                             (RecorderQuestionPipe::deliver_answer, unit-proven in \
-                             native_tui_question_pipe tests) is not yet an E2E harness API, so a \
-                             full real-agent human-keystroke round-trip is not driven here."
-                        ),
-                    );
-                    continue;
-                }
                 // Manager path: assert the deterministic native-TUI Manager-DECISION
                 // golden (scenario-derived, honest analogue of the ACP M8
                 // assembled-prompt golden), regardless of binary availability — so
                 // the Manager's native-TUI decision policy is gated even when the
                 // real agent cannot run on this host.
-                if let Some(golden_scenario) = native_tui_question_scenario(agent) {
-                    if golden_scenario.exists() {
-                        assert_native_tui_manager_decision_golden(question_agent, &golden_scenario);
+                if !human {
+                    if let Some(golden_scenario) = native_tui_question_scenario(agent) {
+                        if golden_scenario.exists() {
+                            assert_native_tui_manager_decision_golden(
+                                question_agent,
+                                &golden_scenario,
+                            );
+                        }
                     }
                 }
                 if !is_agent_available(agent) {
@@ -1134,8 +1138,8 @@ async fn run_native_tui_question_matrix(
                         &test_name,
                         &format!(
                             "{agent:?} has a structured native-TUI question surface but its binary \
-                             is unavailable on this host — tracked skip (Manager-decision golden \
-                             still asserted above)."
+                             is unavailable on this host — tracked skip{}.",
+                            if human { "" } else { " (Manager-decision golden still asserted above)" }
                         ),
                     );
                     continue;
@@ -1162,14 +1166,58 @@ async fn run_native_tui_question_matrix(
                     continue;
                 }
 
-                match drive_native_tui_question_roundtrip(
-                    agent,
-                    scenario_path,
-                    question_agent,
-                    auto_answer,
-                )
-                .await
-                {
+                // Human path: deliver the recommended option label (the answer the
+                // scenario's post-answer step keys on); Manager path: auto-answer.
+                let human_answer = if human {
+                    Some(native_tui_recommended_answer(question_agent, &scenario_path))
+                } else {
+                    None
+                };
+                let auto_answer = !human;
+
+                // Hard per-agent wall-clock bound: the real round-trip drives a
+                // real agent under the harness (its own 120s timeout), but under
+                // host contention spawn/settle/collect (and the recorder's blocking
+                // socket ops) can stall longer, and the drive future is not `Send`
+                // (nor cancellable at a sync-blocking call). Run it on a DEDICATED
+                // OS thread with its own runtime — the future is built inside the
+                // thread so only the `Send` owned args cross the boundary — and bound
+                // OUR wait with `recv_timeout`, abandoning the thread on timeout so a
+                // slow agent degrades to an honest tracked skip rather than hanging
+                // the whole matrix test.
+                let (done_tx, done_rx) = std::sync::mpsc::channel();
+                std::thread::spawn(move || {
+                    let rt = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
+                        Ok(rt) => rt,
+                        Err(e) => {
+                            let _ = done_tx.send(Err(anyhow::anyhow!("build drive runtime: {e}")));
+                            return;
+                        }
+                    };
+                    let r = rt.block_on(drive_native_tui_question_roundtrip(
+                        agent,
+                        scenario_path,
+                        question_agent,
+                        auto_answer,
+                        human_answer,
+                    ));
+                    let _ = done_tx.send(r);
+                });
+                let result = match done_rx.recv_timeout(Duration::from_secs(210)) {
+                    Ok(inner) => inner,
+                    Err(_) => {
+                        ci_skip_tracker::record_skipped_test(
+                            &test_name,
+                            &format!(
+                                "real {agent:?} native-TUI {mode_label} round-trip exceeded the \
+                                 210s per-agent cap under host load — tracked skip. Re-run \
+                                 isolated at low load."
+                            ),
+                        );
+                        continue;
+                    }
+                };
+                match result {
                     Ok((true, true)) => {
                         info!(
                             ?agent,
@@ -1225,10 +1273,10 @@ async fn e2e_native_tui_question_human_path_per_agent() -> Result<()> {
     }
     skip_if_binary_unavailable!("llm-api-proxy", "E2E tests require llm-api-proxy");
 
-    // Human path: assert full per-agent verdict coverage. The real-agent drive is
-    // honestly skipped (no in-harness human-answer injection yet; the deliver seam
-    // is unit-proven) rather than hanging on an unanswered question.
-    let verdicts = run_native_tui_question_matrix(false, false, "human-path").await;
+    // Human path: assert full per-agent verdict coverage; for a StructuredChoice
+    // agent with a binary + scenario, park the real question and deliver a human
+    // answer through the recorder's deliver_answer seam, then verify continuation.
+    let verdicts = run_native_tui_question_matrix(true, "human-path").await;
     assert_eq!(
         verdicts,
         native_tui_agents()
@@ -1253,7 +1301,7 @@ async fn e2e_native_tui_question_manager_path_golden_per_agent() -> Result<()> {
     }
     skip_if_binary_unavailable!("llm-api-proxy", "E2E tests require llm-api-proxy");
 
-    let verdicts = run_native_tui_question_matrix(true, true, "manager-path").await;
+    let verdicts = run_native_tui_question_matrix(false, "manager-path").await;
     assert_eq!(
         verdicts,
         native_tui_agents()

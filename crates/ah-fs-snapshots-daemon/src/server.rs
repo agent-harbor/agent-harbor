@@ -2640,7 +2640,8 @@ impl DaemonState {
                                             | TaskManagerMessage::RegisterSession(_)
                                             | TaskManagerMessage::RegisterRunner(_)
                                             | TaskManagerMessage::SessionEventSeq(_)
-                                            | TaskManagerMessage::SendPrompt(_),
+                                            | TaskManagerMessage::SendPrompt(_)
+                                            | TaskManagerMessage::DeliverQuestionAnswer(_),
                                         ) => {
                                             // These recorder-originated or ACP-only messages are
                                             // not controls for this child process.

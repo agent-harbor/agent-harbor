@@ -1882,6 +1882,54 @@ impl NativeTuiHarness {
         .map_err(|_| anyhow::anyhow!("recorder-inject thread panicked"))?
     }
 
+    /// Deliver a human answer (Agent-Question-Automation M14 human path) to the
+    /// currently PARKED native-TUI question, through the recorder's
+    /// `--session-socket` via `TaskManagerMessage::DeliverQuestionAnswer`. The
+    /// recorder routes it to the native-TUI question pipe's `deliver_answer`
+    /// (recognize → drive → confirm), so `answer` is the option LABEL (e.g.
+    /// `"JWT"`), not keystrokes. Requires recorder mode (`native_tui_auto_answer`
+    /// OFF so the pipe parks for a human).
+    ///
+    /// This is `async` (unlike the sync `inject_bytes_via_recorder`) so the whole
+    /// delivery is cancellable at await points by an enclosing `tokio::time::timeout`
+    /// — a blocking `thread::join` here would be un-cancellable and could hang the
+    /// test under host load if the socket connect/drain stalled.
+    pub async fn deliver_human_answer(&self, answer: &str) -> Result<()> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let socket_path = {
+            let guard = self.recorder.lock().unwrap();
+            let recorder = guard.as_ref().context("Recorder not available")?;
+            recorder.session_socket().to_path_buf()
+        };
+        let frame = ah_core::task_manager_wire::TaskManagerMessage::DeliverQuestionAnswer(
+            answer.as_bytes().to_vec(),
+        )
+        .to_length_prefixed_bytes();
+
+        let mut socket = ah_ipc::connect(&socket_path)
+            .await
+            .context("connect recorder session socket")?;
+        socket
+            .write_all(&frame)
+            .await
+            .context("write DeliverQuestionAnswer frame")?;
+        socket.flush().await.context("flush DeliverQuestionAnswer frame")?;
+        // Drain the backlog for a grace period so the recorder's writer completes
+        // and its read loop consumes our frame (see inject_bytes_via_recorder).
+        let mut scratch = [0u8; 8192];
+        let _ = tokio::time::timeout(Duration::from_millis(800), async {
+            loop {
+                match socket.read(&mut scratch).await {
+                    Ok(0) => break,
+                    Ok(_) => continue,
+                    Err(_) => break,
+                }
+            }
+        })
+        .await;
+        Ok(())
+    }
+
     /// Send a prompt to OpenCode using the `run` command.
     ///
     /// This spawns `opencode run <prompt>` as a subprocess, which is more reliable
@@ -2306,6 +2354,62 @@ impl TestHarness for NativeTuiHarness {
 
         info!("NativeTuiHarness cleanup complete");
         Ok(())
+    }
+}
+
+impl NativeTuiHarness {
+    /// M14 human path: send `prompt`, wait for the agent to render + PARK its
+    /// native-TUI question, then deliver `answer` (option label) as a HUMAN answer
+    /// through the recorder's `deliver_answer` seam, and collect events until the
+    /// same agent continues. Requires recorder mode with `native_tui_auto_answer`
+    /// OFF (so the pipe parks for a human rather than auto-answering).
+    ///
+    /// The answer is delivered a few times across a window because the harness
+    /// cannot observe the pipe's park state over the fire-and-forget socket:
+    /// `deliver_answer` is a no-op until the question is parked, so re-sending
+    /// covers render/park timing under host load without double-answering (once
+    /// resumed, the pipe is Idle and further deliveries are no-ops).
+    pub async fn send_prompt_delivering_human_answer(
+        &mut self,
+        prompt: &str,
+        answer: &str,
+    ) -> Result<Vec<TestEvent>> {
+        info!("NativeTuiHarness: send_prompt_delivering_human_answer({prompt}, {answer})");
+        self.initialize().await?;
+
+        let mode_entries = self.resolved_native_mode_entries()?;
+        for mechanism in &mode_entries {
+            self.inject_mode_entry(mechanism)?;
+            tokio::time::sleep(Duration::from_millis(1200)).await;
+        }
+
+        self.send_pty_input(prompt)?;
+        // Let the agent process the prompt, call the (mock) LLM, render the
+        // question, and let the recorder settle + park it.
+        tokio::time::sleep(Duration::from_millis(3000)).await;
+
+        if self.session_watcher.lock().unwrap().is_none() {
+            self.start_session_watcher().await?;
+        }
+
+        // Deliver the human answer across a window to cover render/park timing.
+        for _ in 0..6 {
+            if let Err(e) = self.deliver_human_answer(answer).await {
+                debug!("deliver_human_answer attempt failed (will retry): {e}");
+            }
+            tokio::time::sleep(Duration::from_millis(2000)).await;
+        }
+
+        let events = self.collect_events().await?;
+        self.all_events.lock().unwrap().extend(events.clone());
+        if let Some(TestEvent::Status { state, .. }) = events.last() {
+            *self.last_stop_reason.lock().unwrap() = Some(match state {
+                TestState::Completed | TestState::Failed => StopReason::EndTurn,
+                TestState::Cancelled => StopReason::Cancelled,
+                _ => StopReason::EndTurn,
+            });
+        }
+        Ok(events)
     }
 }
 

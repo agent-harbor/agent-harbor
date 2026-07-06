@@ -98,6 +98,14 @@ pub enum TaskManagerMessage {
     /// runner protocol version. Appended after every pre-M6 variant so older
     /// SSZ union selectors remain stable.
     RegisterRunner(RegisterRunnerPayload),
+    /// Task manager → recorder: deliver a human answer (UTF-8 option label /
+    /// free-form text) to the currently PARKED native-TUI question
+    /// (Agent-Question-Automation M14 human path). Unlike `InjectInput` (raw PTY
+    /// bytes), this routes to the recorder's `RecorderQuestionPipe::deliver_answer`
+    /// so the answer goes through the recognize → drive → confirm cycle (a
+    /// `SessionResumed { Human }` is emitted). Appended last to keep every prior
+    /// SSZ union selector stable.
+    DeliverQuestionAnswer(Vec<u8>),
 }
 
 /// Payload for the M9 idempotent RegisterSession handshake.
