@@ -1621,7 +1621,7 @@ STATUS: Preserve unrelated user or generated working-tree changes.
    - Remaining failures: expected unresolved is 2 failed JUnit entries before focused fixes, plus the 1 passing leak marker.
 
 1.118 completed - Raw TLS MITM timing rerun:
-   - Commit SHA(s): `PENDING`.
+   - Commit SHA(s): `6bd89a655`.
    - Closed: Section 5 item 1. `crates/llm-api-proxy/tests/raw_tls_mitm.rs::raw_tls_mitm_emits_live_request_timing` passes in the current in-place worktree; no product code changes were needed in this pass.
    - Before/after counts: expected unresolved drops from 2 to 1 failed JUnit entry before a fresh `just test-rust`; Section 5 open items drop from 3 to 2. Focused item-1 check went from 1 archived failed entry to 1 passing focused rerun. No fresh full baseline was run.
    - Tests run:
