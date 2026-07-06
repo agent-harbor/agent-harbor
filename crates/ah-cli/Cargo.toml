@@ -209,6 +209,9 @@ ah-access-pointd = { workspace = true }
 ah-acp-bridge = { workspace = true }
 ah-activation-store = { workspace = true }
 ah-agents = { workspace = true }
+# Agent-Capability-Model CM2: `ah session <feature>` resolves the session's agent
+# against the mode-aware capability model in ah-scenario-format.
+ah-scenario-format = { workspace = true }
 # M8 — refresh-adapter interface is built over the AMPA `Primitive` trait so the
 # per-agent adapters drive a provider login through a bound browser profile.
 ah-ampa-ui-adapter-sdk = { workspace = true }
@@ -388,7 +391,6 @@ ah-manager-agent = { workspace = true }
 # (`ah-remote-session-daemon`, located in target/ at test time).
 ah-remote-exec = { workspace = true, features = ["test-support"] }
 ah-remote-session-daemon = { workspace = true }
-ah-scenario-format = { workspace = true }
 assert_cmd = "2.0"
 async-trait = "0.1"
 axum = { version = "0.7", features = ["tokio", "macros"] }
