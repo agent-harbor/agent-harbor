@@ -104,67 +104,12 @@ ah_git_init_fetch_checkout() {
   local url="$2"
   local commit="$3"
 
-  # Extend the interpose-friendly clone workaround used for csources to the
-  # dependency repositories that koch creates internally. If a previous failed
-  # run left an incomplete nested .git directory, remove it before re-seeding;
-  # otherwise Git may walk up to the outer Nim repository and report confusing
-  # success while the dependency repo is still unusable.
   if [ -d "$dest/.git" ] && { [ ! -f "$dest/.git/HEAD" ] || [ ! -f "$dest/.git/config" ]; }; then
     echo "bench-nim-bootstrap.sh: removing incomplete dependency repo: $dest"
     rm -rf "$dest"
   fi
 
   local git_dest="$dest"
-  local use_native_backstore=0
-  if [ -n "${AGENTFS_INTERPOSE_BACKSTORE_ROOT:-}" ]; then
-    git_dest="$AGENTFS_INTERPOSE_BACKSTORE_ROOT/$dest"
-    use_native_backstore=1
-  fi
-
-  if [ -d "$git_dest/.git" ] && { [ ! -f "$git_dest/.git/HEAD" ] || [ ! -f "$git_dest/.git/config" ]; }; then
-    echo "bench-nim-bootstrap.sh: removing incomplete dependency repo: $git_dest"
-    if [ "$use_native_backstore" = "1" ]; then
-      env AGENTFS_INTERPOSE_ENABLED=0 AGENTFS_INTERPOSE_SOCKET= DYLD_INSERT_LIBRARIES= \
-        rm -rf "$git_dest"
-    else
-      rm -rf "$git_dest"
-    fi
-  fi
-
-  if [ "$use_native_backstore" = "1" ]; then
-    env AGENTFS_INTERPOSE_ENABLED=0 AGENTFS_INTERPOSE_SOCKET= DYLD_INSERT_LIBRARIES= \
-      bash -c '
-        set -euo pipefail
-        git_dest="$1"
-        url="$2"
-        commit="$3"
-        mkdir -p "$git_dest"
-        cd "$git_dest"
-        git init -q
-        if git remote get-url origin >/dev/null 2>&1; then
-          git remote set-url origin "$url"
-        else
-          git remote add origin "$url"
-        fi
-
-        if [ "$commit" = "HEAD" ]; then
-          git fetch -q --depth 1 origin HEAD || git fetch -q --depth 1 origin
-          git checkout -q FETCH_HEAD
-          exit 0
-        fi
-
-        if ! git cat-file -e "$commit^{commit}" >/dev/null 2>&1; then
-          git fetch -q --depth 1 origin "$commit" ||
-            git fetch -q --depth 1 origin "+refs/heads/*:refs/remotes/origin/*" "+refs/tags/*:refs/tags/*" ||
-            git fetch -q origin
-        fi
-        if ! git cat-file -e "$commit^{commit}" >/dev/null 2>&1; then
-          git fetch -q origin
-        fi
-        git checkout -q "$commit"
-      ' bash "$git_dest" "$url" "$commit"
-    return
-  fi
 
   mkdir -p "$git_dest"
   (
@@ -200,15 +145,6 @@ ah_remove_nested_git_dir() {
     echo "bench-nim-bootstrap.sh: removing nested git metadata: $dest/.git"
     rm -rf "$dest/.git"
   fi
-
-  if [ -n "${AGENTFS_INTERPOSE_BACKSTORE_ROOT:-}" ]; then
-    local backstore_dest="$AGENTFS_INTERPOSE_BACKSTORE_ROOT/$dest"
-    if [ -d "$backstore_dest/.git" ]; then
-      echo "bench-nim-bootstrap.sh: removing nested git metadata: $backstore_dest/.git"
-      env AGENTFS_INTERPOSE_ENABLED=0 AGENTFS_INTERPOSE_SOCKET= DYLD_INSERT_LIBRARIES= \
-        rm -rf "$backstore_dest/.git"
-    fi
-  fi
 }
 
 ah_remove_nested_git_dirs_under() {
@@ -216,22 +152,11 @@ ah_remove_nested_git_dirs_under() {
   if [ -d "$dest" ]; then
     find "$dest" -type d -name .git -prune -exec rm -rf {} +
   fi
-
-  if [ -n "${AGENTFS_INTERPOSE_BACKSTORE_ROOT:-}" ]; then
-    local backstore_dest="$AGENTFS_INTERPOSE_BACKSTORE_ROOT/$dest"
-    if [ -d "$backstore_dest" ]; then
-      env AGENTFS_INTERPOSE_ENABLED=0 AGENTFS_INTERPOSE_SOCKET= DYLD_INSERT_LIBRARIES= \
-        find "$backstore_dest" -type d -name .git -prune -exec rm -rf {} +
-    fi
-  fi
 }
 
 ah_preseed_git_submodules() {
   local root="$1"
   local inspect_root="$root"
-  if [ -n "${AGENTFS_INTERPOSE_BACKSTORE_ROOT:-}" ]; then
-    inspect_root="$AGENTFS_INTERPOSE_BACKSTORE_ROOT/$root"
-  fi
 
   if [ ! -f "$inspect_root/.gitmodules" ]; then
     return
@@ -260,52 +185,11 @@ ah_preseed_git_submodules() {
     done
 }
 
-ah_materialize_interpose_sources() {
-  if [ -z "${AGENTFS_INTERPOSE_BACKSTORE_ROOT:-}" ]; then
-    return
-  fi
-
-  # Bootstrapped Nim binaries can later resolve compiler support modules through
-  # source paths captured while AgentFS has promoted writes into the HostFs
-  # upper. Mirror the read-only source directories there so those paths remain
-  # valid without switching the build itself to native backstore paths.
-  env AGENTFS_INTERPOSE_ENABLED=0 AGENTFS_INTERPOSE_SOCKET= DYLD_INSERT_LIBRARIES= \
-    bash -c '
-      set -euo pipefail
-      repo_root="$1"
-      backstore="$2"
-      for rel in compiler lib; do
-        mkdir -p "$backstore/$rel"
-        tar -C "$repo_root/$rel" -cf - . | tar -C "$backstore/$rel" -xf -
-      done
-    ' bash "$repo_root" "$AGENTFS_INTERPOSE_BACKSTORE_ROOT"
-}
-
 ah_preseed_koch_boot_dependencies() {
   # checksums is treated as bundled by koch when a non-git dist/checksums tree
-  # already exists. Plain `git clone` leaves broken metadata under AgentFS
-  # interpose, so seed sources explicitly at the pinned revision and then remove
-  # `.git`.
-  if [ -n "${AGENTFS_INTERPOSE_BACKSTORE_ROOT:-}" ]; then
-    ah_git_init_fetch_checkout .bench-deps/checksums https://github.com/nim-lang/checksums.git "$checksums_hash"
-    env AGENTFS_INTERPOSE_ENABLED=0 AGENTFS_INTERPOSE_SOCKET= DYLD_INSERT_LIBRARIES= \
-      HOME="$AGENTFS_INTERPOSE_BACKSTORE_ROOT/.bench-deps/checksums" \
-      GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL= \
-      bash -c '
-        set -euo pipefail
-        src=$1
-        dest=$2
-        chmod -R u+rwX "$dest" 2>/dev/null || true
-        rm -rf "$dest"
-        mkdir -p "$dest"
-        cd "$src"
-        git archive --format=tar HEAD | tar -C "$dest" -xf -
-      ' bash \
-      "$AGENTFS_INTERPOSE_BACKSTORE_ROOT/.bench-deps/checksums" \
-      "$AGENTFS_INTERPOSE_BACKSTORE_ROOT/dist/checksums"
-  else
-    ah_git_init_fetch_checkout dist/checksums https://github.com/nim-lang/checksums.git "$checksums_hash"
-  fi
+  # already exists. Seed sources at the pinned revision and then remove `.git`
+  # so every filesystem mode exercises the same logical workspace behavior.
+  ah_git_init_fetch_checkout dist/checksums https://github.com/nim-lang/checksums.git "$checksums_hash"
   ah_remove_nested_git_dir dist/checksums
 }
 
@@ -406,10 +290,6 @@ ah_phase_begin csources-clone
 # leave checkout artifacts that collide with the next AgentFS overlay run.
 rm -rf "$csources_dir"
 
-# WORKAROUND (interpose-mode-friendly): route csources through the same
-# `git init` + `fetch` + `checkout` helper used for koch dependencies. In
-# AgentFS interpose mode the helper seeds the repository inside the native
-# HostFs backstore, avoiding checkout-time collisions on lower-dir files.
 ah_git_init_fetch_checkout "$csources_dir" "$csources_url" "$csources_hash"
 mkdir -p "$csources_dir"
 ah_phase_end
@@ -489,8 +369,6 @@ ah_preseed_koch_tools_dependencies
 ah_phase_begin koch-tools
 "$koch_bin" tools --skipUserCfg --skipParentCfg --hints:off "${nim_cc_flags[@]}"
 ah_phase_end
-
-ah_materialize_interpose_sources
 
 # --- Sanity probe: does the freshly built compiler actually compile? ------
 # Nim's module name rules forbid leading underscores, so the smoke file

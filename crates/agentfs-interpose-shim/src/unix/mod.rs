@@ -1524,6 +1524,24 @@ fn translate_backstore_path_to_workspace(path: &Path) -> PathBuf {
     normalized_path
 }
 
+fn translate_workspace_path_to_backstore(path: &Path) -> PathBuf {
+    let normalized_path = normalize_lexical_path(path);
+    let (Ok(workspace_root), Ok(backstore_root)) = (
+        std::env::var("AGENTFS_INTERPOSE_WORKSPACE_ROOT"),
+        std::env::var("AGENTFS_INTERPOSE_BACKSTORE_ROOT"),
+    ) else {
+        return normalized_path;
+    };
+
+    let workspace_root = normalize_lexical_path(Path::new(&workspace_root));
+    let backstore_root = normalize_lexical_path(Path::new(&backstore_root));
+    if let Ok(rel) = normalized_path.strip_prefix(&workspace_root) {
+        return backstore_root.join(rel);
+    }
+
+    normalized_path
+}
+
 fn normalize_lexical_path(path: &Path) -> PathBuf {
     let mut normalized = PathBuf::new();
     for component in path.components() {
@@ -1565,9 +1583,10 @@ fn resolve_path_with_dirfd(dirfd: RawFd, path: &CStr) -> Option<PathBuf> {
             // resolve these before checking later components; preserving
             // them in host mirror calls can make paths like
             // `missing/../existing` fail even though `existing` is real.
-            Some(normalize_lexical_path(&resolved_path))
+            Some(translate_backstore_path_to_workspace(&resolved_path))
         }
     }
+    .map(|path| translate_backstore_path_to_workspace(&path))
 }
 
 /// Resolve a `*at` path while preserving the leaf component — that is,
@@ -1592,10 +1611,11 @@ fn resolve_path_with_dirfd_nofollow_leaf(dirfd: RawFd, path: &CStr) -> Option<Pa
     match (resolved_path.parent(), resolved_path.file_name()) {
         (Some(parent), Some(leaf)) => match parent.canonicalize() {
             Ok(canonical_parent) => Some(canonical_parent.join(leaf)),
-            Err(_) => Some(normalize_lexical_path(&resolved_path)),
+            Err(_) => Some(translate_backstore_path_to_workspace(&resolved_path)),
         },
-        _ => Some(normalize_lexical_path(&resolved_path)),
+        _ => Some(translate_backstore_path_to_workspace(&resolved_path)),
     }
+    .map(|path| translate_backstore_path_to_workspace(&path))
 }
 
 /// Helper function to resolve path for *at operations
@@ -2535,6 +2555,65 @@ mod tests {
         ));
 
         remove_env_var("XDG_CACHE_HOME");
+        remove_env_var("AGENTFS_INTERPOSE_BACKSTORE_ROOT");
+        remove_env_var("AGENTFS_INTERPOSE_WORKSPACE_ROOT");
+    }
+
+    #[test]
+    fn realpath_normalization_translates_backstore_workspace_sources() {
+        let _lock = ENV_GUARD.lock().unwrap();
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let backstore = tmp.path().join("backstore");
+        let workspace = tmp.path().join("workspace");
+        std::fs::create_dir_all(backstore.join("lib/system")).expect("create backstore lib");
+        std::fs::create_dir_all(&workspace).expect("create workspace");
+
+        set_env_var(
+            "AGENTFS_INTERPOSE_BACKSTORE_ROOT",
+            &backstore.to_string_lossy(),
+        );
+        set_env_var(
+            "AGENTFS_INTERPOSE_WORKSPACE_ROOT",
+            &workspace.to_string_lossy(),
+        );
+
+        assert_eq!(
+            interpose::normalize_interpose_realpath(&backstore.join("lib/system/basic_types.nim")),
+            workspace.join("lib/system/basic_types.nim"),
+            "successful libc realpath results inside the HostFs upper must be reported as logical workspace paths"
+        );
+
+        remove_env_var("AGENTFS_INTERPOSE_BACKSTORE_ROOT");
+        remove_env_var("AGENTFS_INTERPOSE_WORKSPACE_ROOT");
+    }
+
+    #[test]
+    fn realpath_normalization_preserves_backstore_tmp_passthrough() {
+        let _lock = ENV_GUARD.lock().unwrap();
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let backstore = tmp.path().join("backstore");
+        let workspace = tmp.path().join("workspace");
+        let tmpdir = backstore.join(".ah-tmp");
+        std::fs::create_dir_all(&tmpdir).expect("create backstore tmp");
+        std::fs::create_dir_all(&workspace).expect("create workspace");
+
+        set_env_var(
+            "AGENTFS_INTERPOSE_BACKSTORE_ROOT",
+            &backstore.to_string_lossy(),
+        );
+        set_env_var(
+            "AGENTFS_INTERPOSE_WORKSPACE_ROOT",
+            &workspace.to_string_lossy(),
+        );
+        set_env_var("TMPDIR", &tmpdir.to_string_lossy());
+
+        assert_eq!(
+            interpose::normalize_interpose_realpath(&tmpdir.join("compiler-output.o")),
+            tmpdir.join("compiler-output.o"),
+            "real native temp/cache carveouts must keep their HostFs paths"
+        );
+
+        remove_env_var("TMPDIR");
         remove_env_var("AGENTFS_INTERPOSE_BACKSTORE_ROOT");
         remove_env_var("AGENTFS_INTERPOSE_WORKSPACE_ROOT");
     }
@@ -5676,7 +5755,7 @@ mod interpose {
         is_system_passthrough_path(path) || is_sandbox_tmp_passthrough_path(Path::new(path))
     }
 
-    fn normalize_interpose_realpath(path: &Path) -> PathBuf {
+    pub(super) fn normalize_interpose_realpath(path: &Path) -> PathBuf {
         let mut normalized = PathBuf::new();
         for component in path.components() {
             match component {
@@ -5689,11 +5768,32 @@ mod interpose {
                 std::path::Component::Normal(part) => normalized.push(part),
             }
         }
-        if normalized.as_os_str().is_empty() {
+        let normalized = if normalized.as_os_str().is_empty() {
             PathBuf::from("/")
         } else {
             normalized
+        };
+
+        if is_sandbox_tmp_passthrough_path(&normalized) {
+            normalized
+        } else {
+            translate_backstore_path_to_workspace(&normalized)
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn normalize_interpose_executable_path(path: &Path) -> PathBuf {
+        let staged_source = path.file_name().and_then(|name| {
+            let name = name.to_string_lossy();
+            let rest = name.strip_prefix(".ah-exec-")?;
+            let (pid, source_name) = rest.split_once('-')?;
+            if pid.is_empty() || !pid.bytes().all(|byte| byte.is_ascii_digit()) {
+                return None;
+            }
+            Some(path.with_file_name(source_name))
+        });
+
+        normalize_interpose_realpath(staged_source.as_deref().unwrap_or(path))
     }
 
     unsafe fn copy_realpath_result(resolved: &CString, resolved_path: *mut c_char) -> *mut c_char {
@@ -5747,7 +5847,31 @@ mod interpose {
 
             let native = stackable_hooks::call_next!(path, resolved_path);
             if !native.is_null() {
-                return native;
+                let native_path = unsafe { CStr::from_ptr(native) };
+                let normalized =
+                    normalize_interpose_realpath(Path::new(&native_path.to_string_lossy().into_owned()));
+                let normalized_bytes = normalized.to_string_lossy();
+                if normalized_bytes.as_ref() == native_path.to_string_lossy() {
+                    return native;
+                }
+
+                let Ok(resolved) = CString::new(normalized_bytes.as_bytes()) else {
+                    unsafe { set_errno(libc::EINVAL) };
+                    return std::ptr::null_mut();
+                };
+                let result = unsafe { copy_realpath_result(&resolved, resolved_path) };
+                if resolved_path.is_null() {
+                    unsafe { libc::free(native as *mut libc::c_void) };
+                }
+                if !result.is_null() {
+                    log_message(&format!(
+                        "realpath normalized native backstore path {} -> {}",
+                        native_path.to_string_lossy(),
+                        resolved.to_string_lossy()
+                    ));
+                    unsafe { clear_errno_after_interpose_success() };
+                }
+                return result;
             }
             let native_errno = unsafe { get_errno() };
             if native_errno != libc::ENOENT && native_errno != libc::ENOTDIR {
@@ -5798,6 +5922,40 @@ mod interpose {
             }
         }
     }
+
+    #[cfg(target_os = "macos")]
+    unsafe extern "C" {
+        #[link_name = "realpath$DARWIN_EXTSN"]
+        fn realpath_darwin_extsn_symbol(
+            path: *const c_char,
+            resolved_path: *mut c_char,
+        ) -> *mut c_char;
+
+        #[link_name = "__stackable_dispatch_realpath"]
+        fn stackable_dispatch_realpath_symbol(
+            path: *const c_char,
+            resolved_path: *mut c_char,
+        ) -> *mut c_char;
+    }
+
+    #[cfg(target_os = "macos")]
+    unsafe extern "C" fn realpath_darwin_extsn_replacement(
+        path: *const c_char,
+        resolved_path: *mut c_char,
+    ) -> *mut c_char {
+        unsafe { stackable_dispatch_realpath_symbol(path, resolved_path) }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[allow(non_upper_case_globals)]
+    #[link_section = "__DATA,__interpose"]
+    #[used]
+    static __AGENTFS_INTERPOSE_realpath_DARWIN_EXTSN:
+        stackable_hooks::dyld_insert_libraries::Interpose =
+        stackable_hooks::dyld_insert_libraries::Interpose {
+            replacement: realpath_darwin_extsn_replacement as *const (),
+            replacee: realpath_darwin_extsn_symbol as *const (),
+        };
 
     /// Interposed readlink function
     ///
@@ -9629,18 +9787,94 @@ mod interpose {
         }
     }
 
-    /// Interposed fcntl function (for F_DUPFD fd tracking).
+    #[cfg(target_os = "macos")]
+    unsafe fn rewrite_f_getpath_result(buffer: *mut libc::c_char) {
+        if buffer.is_null() {
+            return;
+        }
+
+        let native_path = unsafe { CStr::from_ptr(buffer) }.to_string_lossy().into_owned();
+        let normalized = normalize_interpose_realpath(Path::new(&native_path));
+        let normalized_bytes = normalized.to_string_lossy();
+        if normalized_bytes.as_ref() == native_path {
+            return;
+        }
+
+        let bytes = normalized_bytes.as_bytes();
+        if bytes.len() >= libc::PATH_MAX as usize {
+            return;
+        }
+
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), buffer.cast::<u8>(), bytes.len());
+            *buffer.add(bytes.len()) = 0;
+        }
+        log_message(&format!(
+            "fcntl(F_GETPATH) normalized native backstore path {} -> {}",
+            native_path, normalized_bytes
+        ));
+    }
+
+    #[cfg(target_os = "macos")]
+    unsafe fn rewrite_path_buffer(buffer: *mut libc::c_char, path: PathBuf, context: &str) {
+        if buffer.is_null() {
+            return;
+        }
+
+        let native_path = unsafe { CStr::from_ptr(buffer) }.to_string_lossy().into_owned();
+        let normalized_bytes = path.to_string_lossy();
+        if normalized_bytes.as_ref() == native_path {
+            return;
+        }
+
+        let bytes = normalized_bytes.as_bytes();
+        if bytes.len() >= libc::PATH_MAX as usize {
+            return;
+        }
+
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), buffer.cast::<u8>(), bytes.len());
+            *buffer.add(bytes.len()) = 0;
+        }
+        log_message(&format!(
+            "{} normalized native backstore path {} -> {}",
+            context, native_path, normalized_bytes
+        ));
+    }
+
+    #[cfg(target_os = "macos")]
+    stackable_hooks::hook! {
+        unsafe fn _NSGetExecutablePath(buf: *mut libc::c_char, bufsize: *mut u32) -> c_int => my_ns_get_executable_path {
+            let result = stackable_hooks::call_next!(buf, bufsize);
+            if result == 0 && !buf.is_null() {
+                let native_path = unsafe { CStr::from_ptr(buf) }.to_string_lossy().into_owned();
+                let normalized = normalize_interpose_executable_path(Path::new(&native_path));
+                unsafe { rewrite_path_buffer(buf, normalized, "_NSGetExecutablePath") };
+            }
+            result
+        }
+    }
+
+    /// Interposed fcntl function (for F_DUPFD fd tracking and macOS F_GETPATH identity).
     ///
     /// Directory walkers such as GNU find duplicate directory fds through
     /// `fcntl(F_DUPFD*)` before issuing relative `fstatat` calls. Preserve the
     /// AgentFS dirfd mapping for those duplicates just like `dup(2)`.
-    // macOS `fcntl` is variadic and commonly receives pointer arguments
-    // such as F_GETPATH. A fixed-arity interposer corrupts calls from LLVM,
-    // so only use this fd-tracking helper on Linux where the ABI is stable.
-    #[cfg(target_os = "linux")]
+    ///
+    /// On macOS, `fcntl(F_GETPATH)` is also a path-identity API. Daemon-opened
+    /// fds point at the HostFs backstore, but callers must see the logical
+    /// workspace path or tools with canonical filename tables can treat one
+    /// source file as two different modules.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     stackable_hooks::hook! {
         unsafe fn fcntl(fd: c_int, cmd: c_int, arg: libc::c_ulong) -> c_int => my_fcntl_fd_tracking {
             let result = stackable_hooks::call_next!(fd, cmd, arg);
+
+            #[cfg(target_os = "macos")]
+            if result >= 0 && cmd == libc::F_GETPATH {
+                unsafe { rewrite_f_getpath_result(arg as *mut libc::c_char) };
+            }
+
             if result >= 0 && (cmd == libc::F_DUPFD || cmd == libc::F_DUPFD_CLOEXEC) {
                 with_dirfd_mapping(|mapping| {
                     mapping.dup_fd(fd, result);
@@ -9700,13 +9934,38 @@ mod interpose {
                 return stackable_hooks::call_next!(path);
             }
 
-            let result = stackable_hooks::call_next!(path);
+            let c_path = unsafe { CStr::from_ptr(path) };
+            let logical_cwd = c_path.to_str().ok().map(|path_str| {
+                let target = PathBuf::from(path_str);
+                with_dirfd_mapping(|mapping| compute_chdir_target(&mapping.cwd, &target))
+            });
+
+            let mut result = stackable_hooks::call_next!(path);
+            if result != 0 {
+                let errno = unsafe { get_errno() };
+                if matches!(errno, libc::ENOENT | libc::ENOTDIR) {
+                    if let Some(ref logical) = logical_cwd {
+                        let backstore = translate_workspace_path_to_backstore(logical);
+                        if backstore != *logical {
+                            if let Ok(backstore_cstr) =
+                                CString::new(backstore.as_os_str().as_encoded_bytes())
+                            {
+                                log_message(&format!(
+                                    "chdir({}) failed with {}; retrying via backstore {}",
+                                    logical.display(),
+                                    errno,
+                                    backstore.display()
+                                ));
+                                result = stackable_hooks::call_next!(backstore_cstr.as_ptr());
+                            }
+                        }
+                    }
+                }
+            }
+
             if result == 0 {
-                let c_path = unsafe { CStr::from_ptr(path) };
-                if let Ok(path_str) = c_path.to_str() {
-                    let target = PathBuf::from(path_str);
+                if let Some(new_cwd) = logical_cwd {
                     with_dirfd_mapping(|mapping| {
-                        let new_cwd = compute_chdir_target(&mapping.cwd, &target);
                         mapping.set_cwd(new_cwd.clone());
                         log_message(&format!("updated cwd to {}", new_cwd.display()));
                     });
@@ -10525,7 +10784,8 @@ mod interpose {
             log_message(&format!("interposing getattrlist({}, attr_list={:p}, attr_buf={:p}, size={}, options={:#x})",
                 c_path.to_string_lossy(), attr_list, attr_buf, attr_buf_size, options));
 
-            let absolute = PathBuf::from(absolutize_path_for_daemon(c_path));
+            let absolute_path = absolutize_path_for_daemon(c_path);
+            let absolute = PathBuf::from(&absolute_path);
             if is_agentfs_native_metadata_or_system_path(&absolute) {
                 log_message("getattrlist: passthrough path routed to native syscall");
                 return stackable_hooks::call_next!(path, attr_list, attr_buf, attr_buf_size, options);
@@ -10537,7 +10797,7 @@ mod interpose {
             }.to_vec();
 
             let request = GetattrlistRequest {
-                path: c_path.to_bytes().to_vec(),
+                path: absolute_path.into_bytes(),
                 attr_list: attr_list_data,
                 options: options as u32,
             };
@@ -10584,7 +10844,8 @@ mod interpose {
             log_message(&format!("interposing setattrlist({}, attr_list={:p}, attr_buf={:p}, size={}, options={:#x})",
                 c_path.to_string_lossy(), attr_list, attr_buf, attr_buf_size, options));
 
-            let absolute = PathBuf::from(absolutize_path_for_daemon(c_path));
+            let absolute_path = absolutize_path_for_daemon(c_path);
+            let absolute = PathBuf::from(&absolute_path);
             if is_agentfs_native_metadata_or_system_path(&absolute) {
                 log_message("setattrlist: passthrough path routed to native syscall");
                 return stackable_hooks::call_next!(path, attr_list, attr_buf, attr_buf_size, options);
@@ -10605,7 +10866,7 @@ mod interpose {
             };
 
             let request = SetattrlistRequest {
-                path: c_path.to_bytes().to_vec(),
+                path: absolute_path.into_bytes(),
                 attr_list: attr_list_data,
                 attr_data,
                 options: options as u32,

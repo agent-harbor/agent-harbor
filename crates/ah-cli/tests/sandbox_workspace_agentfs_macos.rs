@@ -360,7 +360,29 @@ fn macos_sandbox_agentfs_interpose_compiles_c_without_leaking_outputs() {
     let ws_path = workspace.path();
     std::fs::write(
         ws_path.join("compile_check.c"),
-        "int compile_check(void) { return 42; }\n",
+        r#"#include <mach-o/dyld.h>
+#include <stdio.h>
+#include <string.h>
+
+int main(void) {
+    char path[4096];
+    unsigned int size = sizeof(path);
+    if (_NSGetExecutablePath(path, &size) != 0) {
+        fprintf(stderr, "_NSGetExecutablePath buffer too small: %u\n", size);
+        return 2;
+    }
+    if (strstr(path, "agentfs-interpose/backstore") != NULL) {
+        fprintf(stderr, "_NSGetExecutablePath exposed AgentFS backstore path: %s\n", path);
+        return 3;
+    }
+    if (strstr(path, "compile_check") == NULL) {
+        fprintf(stderr, "_NSGetExecutablePath did not preserve executable name: %s\n", path);
+        return 4;
+    }
+    puts("WORKSPACE_EXE_PATH_OK");
+    return 0;
+}
+"#,
     )
     .expect("write compile check source");
 
@@ -368,7 +390,7 @@ fn macos_sandbox_agentfs_interpose_compiles_c_without_leaking_outputs() {
         &ah,
         ws_path,
         "agentfs-interpose",
-        "cc -c compile_check.c -o compile_check.o && test -f compile_check.o && rm compile_check.o",
+        "cc compile_check.c -o compile_check && ./compile_check && rm compile_check",
         &socket_path,
     );
     assert_eq!(
@@ -376,8 +398,12 @@ fn macos_sandbox_agentfs_interpose_compiles_c_without_leaking_outputs() {
         "C compilation inside interpose sandbox failed ({rc}).\nstdout:\n{stdout}\nstderr:\n{stderr}",
     );
     assert!(
-        !ws_path.join("compile_check.o").exists(),
-        "compiled object leaked into host workspace.\nstdout:\n{stdout}\nstderr:\n{stderr}",
+        stdout.contains("WORKSPACE_EXE_PATH_OK"),
+        "compiled executable did not report logical path.\nstdout:\n{stdout}\nstderr:\n{stderr}",
+    );
+    assert!(
+        !ws_path.join("compile_check").exists(),
+        "compiled executable leaked into host workspace.\nstdout:\n{stdout}\nstderr:\n{stderr}",
     );
     assert!(
         !ws_path.join(".ah-tmp").exists(),
@@ -420,6 +446,9 @@ cat >"$probe_c" <<'C'
 #include <sys/stat.h>
 #include <unistd.h>
 
+extern char *realpath_darwin_extsn(const char *path, char *resolved)
+  __asm("realpath$DARWIN_EXTSN");
+
 int main(void) {
   errno = ENOTDIR;
   int fd = open("lib/std/private/since.nim", O_RDONLY);
@@ -432,7 +461,41 @@ int main(void) {
     close(fd);
     return 3;
   }
+  char fd_path[4096];
+  if (fcntl(fd, F_GETPATH, fd_path) != 0) {
+    perror("fcntl F_GETPATH");
+    close(fd);
+    return 4;
+  }
+  if (strstr(fd_path, "agentfs-interpose/backstore") != NULL) {
+    fprintf(stderr, "F_GETPATH exposed AgentFS backstore path: %s\n", fd_path);
+    close(fd);
+    return 5;
+  }
+  if (strstr(fd_path, "lib/std/private/since.nim") == NULL) {
+    fprintf(stderr, "F_GETPATH did not preserve logical source path: %s\n", fd_path);
+    close(fd);
+    return 18;
+  }
   close(fd);
+
+  errno = ENOTDIR;
+  char *resolved = realpath_darwin_extsn("lib/std/private/since.nim", NULL);
+  if (resolved == NULL) {
+    perror("realpath$DARWIN_EXTSN");
+    return 19;
+  }
+  if (strstr(resolved, "agentfs-interpose/backstore") != NULL) {
+    fprintf(stderr, "realpath$DARWIN_EXTSN exposed AgentFS backstore path: %s\n", resolved);
+    free(resolved);
+    return 20;
+  }
+  if (strstr(resolved, "lib/std/private/since.nim") == NULL) {
+    fprintf(stderr, "realpath$DARWIN_EXTSN did not preserve logical source path: %s\n", resolved);
+    free(resolved);
+    return 21;
+  }
+  free(resolved);
 
   FILE *daemon_fp = fopen("lib/std/private/since.nim", "rb");
   if (daemon_fp == NULL) {
