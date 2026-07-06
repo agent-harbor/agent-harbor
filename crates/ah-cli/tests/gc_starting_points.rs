@@ -32,7 +32,7 @@ use ah_cli::gc::{
     DefaultSnapshotVerifier, GcConfig, GcStartingPointsArgs, ImageGcBackend, ImageGcDeleteOutcome,
     ImageGcReconcileOutcome, InUseChecker, LocalImageGcBackend, ProductionImageGcBackend,
     ProviderCloudImageOperations, SessionStoreInUseChecker, SnapshotVerifier,
-    SqliteCloudImageIntentStore, default_provider_cloud_image_operations,
+    SqliteCloudImageIntentStore, default_provider_cloud_image_operations, format_gc_json,
     reconcile_image_artifacts, run_gc, run_gc_with_image_backend,
 };
 use ah_cli::starting_points::{
@@ -490,6 +490,33 @@ impl ImageGcBackend for MockImageGcBackend {
                 .as_ref()
                 .and_then(|cost| cost.estimated_monthly_storage_cost_micros),
         })
+    }
+}
+
+struct FailingDeleteImageGcBackend;
+
+#[async_trait::async_trait]
+impl ImageGcBackend for FailingDeleteImageGcBackend {
+    async fn reconcile(
+        &self,
+        _active_refs: &[ProviderNativeArtifactRef],
+        _dry_run: bool,
+    ) -> anyhow::Result<ImageGcReconcileOutcome> {
+        Ok(ImageGcReconcileOutcome::default())
+    }
+
+    async fn delete_artifact(
+        &self,
+        artifact: &StartingPointArtifact,
+        reason: &str,
+        dry_run: bool,
+    ) -> anyhow::Result<ImageGcDeleteOutcome> {
+        anyhow::bail!(
+            "dry-run must not call provider delete for artifact '{}' reason '{}' dry_run={}",
+            artifact.id,
+            reason,
+            dry_run
+        )
     }
 }
 
@@ -1024,6 +1051,280 @@ async fn test_lru_eviction_enforces_cache_limits() {
         evicted_ids.contains(&"sp-lru-0"),
         "sp-lru-0 (oldest) should be evicted, evicted: {:?}",
         evicted_ids
+    );
+}
+
+#[tokio::test]
+async fn test_gc_dry_run_lru_local_vm_image_without_provider_backend_reports_json() {
+    let db = Database::open_in_memory().await.unwrap();
+    let tenant = TenantContext::default();
+    let store = StartingPointStore::new(db.pool(), &tenant);
+    let repo = "https://github.com/test/dry-run-lru-local-image.git";
+    const GIB: u64 = 1024 * 1024 * 1024;
+
+    store
+        .insert(&image_fixture_params(ImageFixtureParams {
+            id: "sp-dry-lru-old",
+            repo_url: repo,
+            commit: "commit-dry-lru-old",
+            provider: "qemu",
+            reference: "ah-linux-nixos-24.11-agent-harbor-old",
+            kind: StartingPointArtifactKind::LocalVmImage,
+            actual_size_bytes: Some(72 * GIB),
+            logical_size_bytes: Some(72 * GIB),
+            cloud_cost_micros: None,
+        }))
+        .await
+        .unwrap();
+    store
+        .insert(&image_fixture_params(ImageFixtureParams {
+            id: "sp-dry-lru-new",
+            repo_url: repo,
+            commit: "commit-dry-lru-new",
+            provider: "qemu",
+            reference: "ah-linux-nixos-24.11-agent-harbor-new",
+            kind: StartingPointArtifactKind::LocalVmImage,
+            actual_size_bytes: Some(69 * GIB),
+            logical_size_bytes: Some(69 * GIB),
+            cloud_cost_micros: None,
+        }))
+        .await
+        .unwrap();
+    backdate_created_at(&store, "sp-dry-lru-old", 20).await;
+    backdate_created_at(&store, "sp-dry-lru-new", 10).await;
+
+    let backend = ProductionImageGcBackend::new(
+        LocalImageGcBackend::new(Vec::new()),
+        CloudImageGcBackend::new(
+            SqliteCloudImageIntentStore::new(db.pool(), &tenant),
+            Vec::new(),
+        ),
+    );
+    let config = GcConfig {
+        tombstone_retention_days: 30,
+        max_age_days: 365,
+        eviction_threshold_bytes: 50 * GIB,
+        per_repo_quota_bytes: u64::MAX,
+        known_repos: vec![],
+        dry_run: true,
+    };
+
+    let result = run_gc_with_image_backend(
+        &store,
+        &config,
+        &DefaultSnapshotVerifier,
+        &DefaultInUseChecker,
+        &backend,
+    )
+    .await
+    .expect("dry-run LRU image GC must not require a qemu provider delete backend");
+    let json = format_gc_json(&result).unwrap();
+    let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
+    let old_after = store.get("sp-dry-lru-old").await.unwrap();
+    let new_after = store.get("sp-dry-lru-new").await.unwrap();
+    let log_path = write_m65_log(
+        "test_gc_dry_run_lru_local_vm_image_without_provider_backend_reports_json",
+        format!(
+            "result={result:#?}\njson={json}\nold_after={old_after:#?}\nnew_after={new_after:#?}\n"
+        ),
+    );
+
+    assert_eq!(
+        result.evicted_lru.len(),
+        2,
+        "both large local images should be reported as LRU evictions; log={}",
+        log_path.display()
+    );
+    assert_eq!(
+        parsed["evicted_lru"].as_array().map(Vec::len),
+        Some(2),
+        "JSON should report the LRU dry-run evictions; log={}",
+        log_path.display()
+    );
+    assert_eq!(
+        parsed["deleted_image_artifacts"].as_array().map(Vec::len),
+        Some(2),
+        "JSON should report image artifacts that would be deleted; log={}",
+        log_path.display()
+    );
+    assert!(
+        result
+            .deleted_image_artifacts
+            .iter()
+            .all(|entry| entry.reason.contains("would be deleted")),
+        "dry-run image artifact entries should be worded as planned deletes; log={}",
+        log_path.display()
+    );
+    assert!(
+        old_after.is_some() && new_after.is_some(),
+        "dry-run must leave DB-owned local image rows in place; log={}",
+        log_path.display()
+    );
+}
+
+#[tokio::test]
+async fn test_gc_dry_run_image_removal_phases_do_not_call_provider_delete() {
+    let db = Database::open_in_memory().await.unwrap();
+    let tenant = TenantContext::default();
+    let store = StartingPointStore::new(db.pool(), &tenant);
+    let stale_repo = "https://github.com/test/dry-run-stale.git";
+    let orphan_repo = "https://github.com/test/dry-run-orphan.git";
+    let corrupt_repo = "https://github.com/test/dry-run-corrupt.git";
+    let quota_repo = "https://github.com/test/dry-run-quota.git";
+    let tombstone_repo = "https://github.com/test/dry-run-tombstone.git";
+
+    store
+        .insert(&image_fixture_params(ImageFixtureParams {
+            id: "sp-dry-stale-image",
+            repo_url: stale_repo,
+            commit: "commit-dry-stale",
+            provider: "qemu",
+            reference: "local-dry-stale",
+            kind: StartingPointArtifactKind::LocalVmImage,
+            actual_size_bytes: Some(400),
+            logical_size_bytes: Some(400),
+            cloud_cost_micros: None,
+        }))
+        .await
+        .unwrap();
+    backdate_created_at(&store, "sp-dry-stale-image", 90).await;
+
+    store
+        .insert(&image_fixture_params(ImageFixtureParams {
+            id: "sp-dry-orphan-image",
+            repo_url: orphan_repo,
+            commit: "commit-dry-orphan",
+            provider: "qemu",
+            reference: "local-dry-orphan",
+            kind: StartingPointArtifactKind::LocalVmImage,
+            actual_size_bytes: Some(400),
+            logical_size_bytes: Some(400),
+            cloud_cost_micros: None,
+        }))
+        .await
+        .unwrap();
+
+    let mut corrupt_params = image_fixture_params(ImageFixtureParams {
+        id: "sp-dry-corrupt-image",
+        repo_url: corrupt_repo,
+        commit: "commit-dry-corrupt",
+        provider: "qemu",
+        reference: "local-dry-corrupt",
+        kind: StartingPointArtifactKind::LocalVmImage,
+        actual_size_bytes: Some(400),
+        logical_size_bytes: Some(400),
+        cloud_cost_micros: None,
+    });
+    corrupt_params.storage_json = "not-valid-json{{{".to_string();
+    store.insert(&corrupt_params).await.unwrap();
+
+    for id in ["sp-dry-quota-image-0", "sp-dry-quota-image-1"] {
+        store
+            .insert(&image_fixture_params(ImageFixtureParams {
+                id,
+                repo_url: quota_repo,
+                commit: id,
+                provider: "qemu",
+                reference: id,
+                kind: StartingPointArtifactKind::LocalVmImage,
+                actual_size_bytes: Some(700),
+                logical_size_bytes: Some(700),
+                cloud_cost_micros: None,
+            }))
+            .await
+            .unwrap();
+    }
+    backdate_created_at(&store, "sp-dry-quota-image-0", 2).await;
+    backdate_created_at(&store, "sp-dry-quota-image-1", 1).await;
+
+    store
+        .insert(&image_fixture_params(ImageFixtureParams {
+            id: "sp-dry-tombstone-image",
+            repo_url: tombstone_repo,
+            commit: "commit-dry-tombstone",
+            provider: "qemu",
+            reference: "local-dry-tombstone",
+            kind: StartingPointArtifactKind::LocalVmImage,
+            actual_size_bytes: Some(400),
+            logical_size_bytes: Some(400),
+            cloud_cost_micros: None,
+        }))
+        .await
+        .unwrap();
+    store.set_tombstone("sp-dry-tombstone-image").await.unwrap();
+    backdate_tombstoned_at(&store, "sp-dry-tombstone-image", 90).await;
+
+    let config = GcConfig {
+        tombstone_retention_days: 30,
+        max_age_days: 30,
+        eviction_threshold_bytes: u64::MAX,
+        per_repo_quota_bytes: 1000,
+        known_repos: vec![
+            stale_repo.to_string(),
+            corrupt_repo.to_string(),
+            quota_repo.to_string(),
+            tombstone_repo.to_string(),
+        ],
+        dry_run: true,
+    };
+    let backend = FailingDeleteImageGcBackend;
+
+    let result = run_gc_with_image_backend(
+        &store,
+        &config,
+        &DefaultSnapshotVerifier,
+        &DefaultInUseChecker,
+        &backend,
+    )
+    .await
+    .expect("dry-run image GC must not invoke provider delete in any removal phase");
+    let tombstone_after = store.get_including_tombstoned("sp-dry-tombstone-image").await.unwrap();
+    let log_path = write_m65_log(
+        "test_gc_dry_run_image_removal_phases_do_not_call_provider_delete",
+        format!("result={result:#?}\ntombstone_after={tombstone_after:#?}\n"),
+    );
+
+    assert_eq!(
+        result.purged_tombstones,
+        1,
+        "expired image tombstone should be reported in dry-run; log={}",
+        log_path.display()
+    );
+    assert!(
+        result.removed_orphaned.iter().any(|entry| entry.id == "sp-dry-orphan-image"),
+        "orphan image should be reported in dry-run; log={}",
+        log_path.display()
+    );
+    assert!(
+        result.removed_stale.iter().any(|entry| entry.id == "sp-dry-stale-image"),
+        "stale image should be reported in dry-run; log={}",
+        log_path.display()
+    );
+    assert!(
+        result.removed_corrupted.iter().any(|entry| entry.id == "sp-dry-corrupt-image"),
+        "corrupted image should be reported in dry-run; log={}",
+        log_path.display()
+    );
+    assert_eq!(
+        result.evicted_per_repo_quota.len(),
+        1,
+        "per-repo image quota eviction should be reported in dry-run; log={}",
+        log_path.display()
+    );
+    assert_eq!(
+        result.deleted_image_artifacts.len(),
+        5,
+        "each dry-run image removal path should report a planned image delete; log={}",
+        log_path.display()
+    );
+    assert!(
+        store.get("sp-dry-stale-image").await.unwrap().is_some()
+            && store.get("sp-dry-orphan-image").await.unwrap().is_some()
+            && store.get("sp-dry-corrupt-image").await.unwrap().is_some()
+            && store.get("sp-dry-quota-image-0").await.unwrap().is_some()
+            && tombstone_after.is_some(),
+        "dry-run must not remove active or tombstoned image rows; log={}",
+        log_path.display()
     );
 }
 

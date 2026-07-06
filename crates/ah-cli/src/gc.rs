@@ -332,6 +332,10 @@ impl ImageGcBackend for LocalImageGcBackend {
             return Ok(ImageGcDeleteOutcome::default());
         }
 
+        if dry_run {
+            return Ok(ImageGcDeleteOutcome::default());
+        }
+
         let Some(adapter) = self.adapter_for(artifact) else {
             bail!(
                 "no provider-native image GC backend configured for {} artifact '{}' (provider '{}', reference '{}')",
@@ -341,10 +345,6 @@ impl ImageGcBackend for LocalImageGcBackend {
                 artifact.provider_native_artifact_ref.reference,
             );
         };
-
-        if dry_run {
-            return Ok(ImageGcDeleteOutcome::default());
-        }
 
         let outcome =
             adapter.delete(&artifact.provider_native_artifact_ref).await.with_context(|| {
@@ -893,6 +893,10 @@ where
         }
 
         let provider = &artifact.provider_native_artifact_ref.provider;
+        if dry_run {
+            return Ok(ImageGcDeleteOutcome::default());
+        }
+
         let operations = self.operation_for(provider).ok_or_else(|| {
             anyhow::anyhow!(
                 "no provider-native cloud image operations configured for cloud artifact '{}' (provider '{}', reference '{}')",
@@ -901,10 +905,6 @@ where
                 artifact.provider_native_artifact_ref.reference,
             )
         })?;
-
-        if dry_run {
-            return Ok(ImageGcDeleteOutcome::default());
-        }
 
         let deleted =
             delete_cloud_artifact_refs(operations, artifact).await.with_context(|| {
@@ -2564,6 +2564,16 @@ async fn delete_image_artifact_for_record(
         None => return Ok(()),
     };
     if artifact.kind == StartingPointArtifactKind::FilesystemSnapshot {
+        return Ok(());
+    }
+
+    if config.dry_run {
+        result.deleted_image_artifacts.push(GcEntry {
+            id: record.id.clone(),
+            repo_url: record.repo_url.clone(),
+            disk_usage_bytes: record.disk_usage_bytes,
+            reason: format!("image artifact would be deleted: {reason}"),
+        });
         return Ok(());
     }
 
