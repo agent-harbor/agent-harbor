@@ -650,6 +650,48 @@ pub(crate) struct SubmitResearchBriefOptions {
     /// set so a fresh chat stays the default.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) continue_session: Option<bool>,
+    /// Browser engine directive (`--browser`). Serialized as `engine`; omitted
+    /// for the default Electron browser so unaware/older automation servers keep
+    /// their existing behavior. When set, the automation server drives a real
+    /// system Chromium via Playwright instead of the Electron BrowserWindow.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) engine: Option<BrowserEngineDirective>,
+}
+
+/// Engine directive sent to the Electron automation server. `electron` (the
+/// default) is never serialized; `chromium` carries the resolved executable and
+/// the managed chromium `--user-data-dir` so the server launches a real system
+/// Chromium that reads the profile's cookies natively.
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "engine", rename_all = "camelCase")]
+pub(crate) enum BrowserEngineDirective {
+    #[serde(rename = "chromium")]
+    Chromium {
+        #[serde(rename = "executablePath")]
+        executable_path: String,
+        #[serde(rename = "userDataDir")]
+        user_data_dir: String,
+    },
+}
+
+/// Build the wire engine directive for a resolved [`BrowserEngine`], mapping the
+/// managed chromium profile dir from the profile root. Returns `None` for the
+/// Electron default (nothing is sent, preserving legacy behavior).
+fn engine_directive_for(
+    engine: &crate::browser_engine::BrowserEngine,
+    profile_path: &std::path::Path,
+) -> Result<Option<BrowserEngineDirective>> {
+    match engine.chromium_executable() {
+        None => Ok(None),
+        Some(executable_path) => {
+            let user_data_dir =
+                crate::browser_engine::managed_chromium_user_data_dir(profile_path)?;
+            Ok(Some(BrowserEngineDirective::Chromium {
+                executable_path: executable_path.to_string_lossy().to_string(),
+                user_data_dir: user_data_dir.to_string_lossy().to_string(),
+            }))
+        }
+    }
 }
 
 fn build_submit_research_brief_params(
@@ -673,6 +715,8 @@ fn build_submit_research_brief_params(
             // `ah agent ask-expert` always starts a fresh conversation.
             conversation_id: None,
             continue_session: None,
+            // `ah agent ask-expert` always uses the Electron browser.
+            engine: None,
         }),
     }
 }
@@ -1088,6 +1132,43 @@ pub(crate) struct VerifyLoginStatusResponse {
     pub(crate) username: Option<String>,
 }
 
+/// Summary of one conversation thread returned by the `listThreads` RPC.
+/// Mirrors the TypeScript `ChatSummaryJson`.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ThreadSummary {
+    /// Service conversation id (from the `/c/{id}` or `/app/{id}` URL).
+    pub(crate) id: String,
+    #[serde(default)]
+    pub(crate) title: Option<String>,
+    #[serde(default)]
+    pub(crate) updated_at: Option<String>,
+    #[serde(default)]
+    pub(crate) url: Option<String>,
+}
+
+/// Response from the `listThreads` RPC.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ListThreadsResponse {
+    #[allow(dead_code)]
+    #[serde(default)]
+    pub(crate) provider: Option<String>,
+    #[serde(default)]
+    pub(crate) threads: Vec<ThreadSummary>,
+}
+
+/// Response from the `getThread` RPC.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct GetThreadResponse {
+    #[serde(default)]
+    pub(crate) title: Option<String>,
+    #[serde(default)]
+    pub(crate) url: Option<String>,
+    pub(crate) content: String,
+}
+
 fn append_cdp_loopback_flags(cmd: &mut Command) {
     cmd.arg("--remote-debugging-port=0");
     cmd.arg("--remote-debugging-address=127.0.0.1");
@@ -1424,15 +1505,23 @@ impl ElectronRpcClient {
         &mut self,
         provider: &str,
         profile_path: &std::path::Path,
+        engine: Option<&BrowserEngineDirective>,
         timeout: Duration,
     ) -> Result<VerifyLoginStatusResponse> {
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
+        // Reuse the same `options.engine` wire shape `submitResearchBrief` /
+        // `sessionOpen` send so the Electron handler can honor `--browser
+        // chromium` and run the check on a real system Chromium.
+        let mut options = serde_json::json!({ "timeout": timeout.as_secs() });
+        if let Some(engine) = engine {
+            options["engine"] = serde_json::to_value(engine)?;
+        }
         let request = JsonRpcRequest::new(
             "verifyLoginStatus",
             serde_json::json!({
                 "provider": provider,
                 "profilePath": profile_path.to_string_lossy(),
-                "options": { "timeout": timeout.as_secs() },
+                "options": options,
             }),
             id,
         );
@@ -1464,6 +1553,111 @@ impl ElectronRpcClient {
                             .context("Failed to parse verifyLoginStatus response");
                     }
                     anyhow::bail!("verifyLoginStatus response has neither result nor error");
+                }
+            }
+        }
+    }
+
+    /// List existing conversation threads for a provider profile (`listThreads`
+    /// RPC). Fails fast (no interactive login) when the profile is not
+    /// authenticated.
+    pub(crate) fn call_list_threads(
+        &mut self,
+        provider: &str,
+        profile_path: &std::path::Path,
+        limit: Option<u64>,
+        timeout: Duration,
+    ) -> Result<ListThreadsResponse> {
+        let id = self.next_id.fetch_add(1, Ordering::SeqCst);
+        let mut params = serde_json::json!({
+            "provider": provider,
+            "profilePath": profile_path.to_string_lossy(),
+            "timeout": timeout.as_secs(),
+        });
+        if let Some(limit) = limit {
+            params["limit"] = serde_json::json!(limit);
+        }
+        let request = JsonRpcRequest::new("listThreads", params, id);
+        let stdin = self.child.stdin.as_mut().ok_or_else(|| anyhow!("No stdin available"))?;
+        writeln!(stdin, "{}", serde_json::to_string(&request)?)?;
+        stdin.flush()?;
+
+        let deadline = Instant::now() + timeout + Duration::from_secs(30);
+        loop {
+            let Some(line) = recv_electron_stdout_line(
+                &self.stdout_rx,
+                deadline,
+                "Timed out waiting for listThreads response",
+            )?
+            else {
+                anyhow::bail!("Electron process exited unexpectedly");
+            };
+            if let Ok(response) = serde_json::from_str::<JsonRpcResponse>(&line) {
+                if response.id == Some(id) {
+                    if let Some(error) = response.error {
+                        return Err(anyhow!(
+                            "RPC error (code {}): {}{}",
+                            error.code,
+                            error.message,
+                            error.data.map(|d| format!("\nDetails: {}", d)).unwrap_or_default()
+                        ));
+                    }
+                    if let Some(result) = response.result {
+                        return serde_json::from_value(result)
+                            .context("Failed to parse listThreads response");
+                    }
+                    anyhow::bail!("listThreads response has neither result nor error");
+                }
+            }
+        }
+    }
+
+    /// Fetch the full Markdown content of a single conversation thread
+    /// (`getThread` RPC).
+    pub(crate) fn call_get_thread(
+        &mut self,
+        provider: &str,
+        profile_path: &std::path::Path,
+        session_id: &str,
+        timeout: Duration,
+    ) -> Result<GetThreadResponse> {
+        let id = self.next_id.fetch_add(1, Ordering::SeqCst);
+        let params = serde_json::json!({
+            "provider": provider,
+            "profilePath": profile_path.to_string_lossy(),
+            "sessionId": session_id,
+            "timeout": timeout.as_secs(),
+        });
+        let request = JsonRpcRequest::new("getThread", params, id);
+        let stdin = self.child.stdin.as_mut().ok_or_else(|| anyhow!("No stdin available"))?;
+        writeln!(stdin, "{}", serde_json::to_string(&request)?)?;
+        stdin.flush()?;
+
+        let deadline = Instant::now() + timeout + Duration::from_secs(30);
+        loop {
+            let Some(line) = recv_electron_stdout_line(
+                &self.stdout_rx,
+                deadline,
+                "Timed out waiting for getThread response",
+            )?
+            else {
+                anyhow::bail!("Electron process exited unexpectedly");
+            };
+            if let Ok(response) = serde_json::from_str::<JsonRpcResponse>(&line) {
+                if response.id == Some(id) {
+                    if let Some(error) = response.error {
+                        return Err(anyhow!(
+                            "RPC error (code {}): {}{}",
+                            error.code,
+                            error.message,
+                            error.data.map(|d| format!("\nDetails: {}", d)).unwrap_or_default()
+                        ));
+                    }
+                    if let Some(result) = response.result {
+                        return serde_json::from_value(result)
+                            .context("Failed to parse getThread response");
+                    }
+                    anyhow::bail!("getThread response has neither result nor error");
                 }
             }
         }
@@ -2009,6 +2203,8 @@ pub(crate) fn query_chat_service(
     deep_research: bool,
     thinking_level: ah_config_types::ask::ThinkingLevel,
     continuation: &ChatContinuation,
+    browser_engine: &crate::browser_engine::BrowserEngine,
+    non_interactive: bool,
     display_session: &crate::display_session::DisplaySession,
 ) -> Result<ProviderResult> {
     let start = std::time::Instant::now();
@@ -2021,6 +2217,7 @@ pub(crate) fn query_chat_service(
         deep_research,
         thinking_level,
         continuation,
+        browser_engine,
         display_session,
     );
 
@@ -2034,7 +2231,25 @@ pub(crate) fn query_chat_service(
             conversation_id: response.conversation_id,
         }),
         Err(error) if is_authentication_error(&error) => {
-            let runtime = crate::login_acquisition::DefaultLoginAcquisitionRuntime::new();
+            // Thread the resolved engine directive so the login-acquisition
+            // status/verify checks run on the SAME browser engine as the query
+            // (`--browser chromium` must not fall back to the Electron
+            // BrowserWindow, which trips Cloudflare on chatgpt.com).
+            let engine = match engine_directive_for(browser_engine, profile_path) {
+                Ok(engine) => engine,
+                Err(e) => {
+                    return Ok(ProviderResult {
+                        provider: service.to_string(),
+                        content: String::new(),
+                        model: None,
+                        duration_ms: Some(start.elapsed().as_millis() as u64),
+                        error: Some(format!("{}; engine directive error: {}", error, e)),
+                        conversation_id: None,
+                    });
+                }
+            };
+            let runtime =
+                crate::login_acquisition::DefaultLoginAcquisitionRuntime::with_engine(engine);
             let orchestrator = crate::login_acquisition::LoginAcquisitionOrchestrator::new(runtime);
             let reacquire = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -2046,6 +2261,7 @@ pub(crate) fn query_chat_service(
                             service,
                             profile_path.to_path_buf(),
                             crate::login_acquisition::LoginAcquisitionTrigger::SessionExpired,
+                            non_interactive,
                             &mut reporter,
                         )
                         .await
@@ -2060,6 +2276,7 @@ pub(crate) fn query_chat_service(
                     deep_research,
                     thinking_level,
                     continuation,
+                    browser_engine,
                     display_session,
                 ) {
                     Ok(response) => Ok(ProviderResult {
@@ -2128,8 +2345,13 @@ fn query_chat_service_once(
     deep_research: bool,
     thinking_level: ah_config_types::ask::ThinkingLevel,
     continuation: &ChatContinuation,
+    browser_engine: &crate::browser_engine::BrowserEngine,
     display_session: &crate::display_session::DisplaySession,
 ) -> Result<SubmitResearchBriefResponse> {
+    // Resolve the engine directive up-front so a misconfigured `--browser`
+    // (e.g. no managed chromium profile) fails fast before spawning Electron.
+    let engine = engine_directive_for(browser_engine, profile_path)?;
+
     let electron_config = find_electron_for_automation().map_err(|e| {
         anyhow!(
             "Could not find Electron: {}\n\
@@ -2166,6 +2388,7 @@ fn query_chat_service_once(
             } else {
                 None
             },
+            engine,
         }),
     };
 
@@ -2182,6 +2405,77 @@ fn query_chat_service_once(
 fn is_authentication_error(error: &anyhow::Error) -> bool {
     let message = error.to_string();
     message.contains("Not authenticated") || message.contains("AuthenticationFailed")
+}
+
+/// Spawn Electron, wait until ready, run `f` against the RPC client, then shut
+/// down. Shared by the `ah threads` list/get helpers (they only need a
+/// spawn→ready→call→shutdown cycle, without the ask reasoning/streaming path).
+fn with_ready_electron_client<T>(
+    profile_path: &std::path::Path,
+    display_session: &crate::display_session::DisplaySession,
+    f: impl FnOnce(&mut ElectronRpcClient) -> Result<T>,
+) -> Result<T> {
+    let electron_config = find_electron_for_automation().map_err(|e| {
+        anyhow!(
+            "Could not find Electron: {}\n\
+             The command requires the Agent Harbor GUI to be installed,\n\
+             or to be run from a dev workspace with a built electron-app.",
+            e
+        )
+    })?;
+
+    let mut client = ElectronRpcClient::spawn(&electron_config, profile_path, display_session)?;
+    let ready_timeout = Duration::from_secs(
+        std::env::var("AH_ELECTRON_READY_TIMEOUT_SECS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(120),
+    );
+    if let Err(err) = client.wait_for_ready(ready_timeout) {
+        let _ = client.shutdown();
+        return Err(err);
+    }
+
+    let result = f(&mut client);
+
+    if let Err(e) = client.shutdown() {
+        debug!(error = %e, "Error during Electron shutdown (non-fatal)");
+    }
+
+    result
+}
+
+/// List existing conversation threads for a service/profile via browser
+/// automation. Fails fast (never interactive-logs-in) when not authenticated.
+pub(crate) fn list_threads(
+    service: ChatService,
+    profile_path: &std::path::Path,
+    limit: Option<u64>,
+    timeout_secs: u64,
+    display_session: &crate::display_session::DisplaySession,
+) -> Result<Vec<ThreadSummary>> {
+    let provider = service.to_provider_string();
+    let timeout = Duration::from_secs(timeout_secs);
+    with_ready_electron_client(profile_path, display_session, |client| {
+        let response = client.call_list_threads(&provider, profile_path, limit, timeout)?;
+        Ok(response.threads)
+    })
+}
+
+/// Fetch the full content of a single conversation thread via browser
+/// automation.
+pub(crate) fn get_thread(
+    service: ChatService,
+    profile_path: &std::path::Path,
+    session_id: &str,
+    timeout_secs: u64,
+    display_session: &crate::display_session::DisplaySession,
+) -> Result<GetThreadResponse> {
+    let provider = service.to_provider_string();
+    let timeout = Duration::from_secs(timeout_secs);
+    with_ready_electron_client(profile_path, display_session, |client| {
+        client.call_get_thread(&provider, profile_path, session_id, timeout)
+    })
 }
 
 #[cfg(test)]
@@ -2254,13 +2548,15 @@ mod verify_display_session_tests {
 pub(crate) fn verify_chat_service_login(
     service: ChatService,
     profile_path: &std::path::Path,
+    engine: Option<&BrowserEngineDirective>,
 ) -> Result<crate::login_acquisition::LoginCheck> {
-    verify_chat_service_login_with_display_session(service, profile_path, None)
+    verify_chat_service_login_with_display_session(service, profile_path, engine, None)
 }
 
 pub(crate) fn verify_chat_service_login_with_display_session(
     service: ChatService,
     profile_path: &std::path::Path,
+    engine: Option<&BrowserEngineDirective>,
     display_session: Option<&crate::display_session::DisplaySession>,
 ) -> Result<crate::login_acquisition::LoginCheck> {
     let electron_config = find_electron_for_automation().map_err(|e| {
@@ -2289,6 +2585,7 @@ pub(crate) fn verify_chat_service_login_with_display_session(
     let result = client.call_verify_login_status(
         &service.to_provider_string(),
         profile_path,
+        engine,
         Duration::from_secs(30),
     );
     if let Err(e) = client.shutdown() {
@@ -4521,6 +4818,7 @@ mod ask_expert_tests {
                 thinking_level: None,
                 conversation_id: None,
                 continue_session: None,
+                engine: None,
             }),
         };
 
@@ -4556,6 +4854,7 @@ mod ask_expert_tests {
                 thinking_level: None,
                 conversation_id: None,
                 continue_session: None,
+                engine: None,
             }),
         };
 
@@ -4585,6 +4884,7 @@ mod ask_expert_tests {
                 thinking_level: None,
                 conversation_id: None,
                 continue_session: None,
+                engine: None,
             }),
         };
 
@@ -4616,6 +4916,7 @@ mod ask_expert_tests {
                 thinking_level: None,
                 conversation_id: None,
                 continue_session: None,
+                engine: None,
             }),
         };
 

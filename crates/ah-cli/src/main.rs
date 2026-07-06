@@ -88,6 +88,7 @@ async fn main() -> Result<()> {
         // ask/research use Electron+Playwright under the hood and produce
         // noisy debug output that should go to a log file, not the terminal.
         Some(Commands::Ask(_)) => true,
+        Some(Commands::Threads(_)) => true,
         Some(Commands::Research(_)) => true,
         Some(Commands::Spec(_)) => true,
         Some(Commands::Plan(_)) => true,
@@ -154,6 +155,9 @@ async fn main() -> Result<()> {
     let default_level = match cli.command {
         Some(Commands::Ask(ref args)) if !args.verbose => CliLogLevel::Warn,
         Some(Commands::Research(ref args)) if !args.verbose => CliLogLevel::Warn,
+        // `ah threads` prints thread lists / conversation content to stdout; keep
+        // the browser-automation logs quiet so that output stays clean.
+        Some(Commands::Threads(_)) => CliLogLevel::Warn,
         _ => default_level,
     };
     let mut logging_args = config_result.config.logging().to_cli_logging_args();
@@ -376,7 +380,15 @@ async fn main() -> Result<()> {
             },
             AgentCommands::Status(ref args) => args.clone().run().await,
         },
-        Some(Commands::Ask(args)) => args.run(&config_result.config).await,
+        Some(Commands::Ask(mut args)) => {
+            // Apply the global `--non-interactive` flag so a headless caller
+            // never diverts into an interactive login surface.
+            if cli.non_interactive {
+                args.non_interactive = true;
+            }
+            args.run(&config_result.config).await
+        }
+        Some(Commands::Threads(args)) => args.run().await,
         Some(Commands::Research(args)) => args.run(&config_result.config, &ah_lib).await,
         Some(Commands::Spec(args)) => args.run(&config_result.config, &ah_lib).await,
         Some(Commands::Plan(args)) => args.run(&config_result.config, &ah_lib).await,

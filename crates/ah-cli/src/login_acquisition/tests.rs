@@ -141,6 +141,7 @@ fn orchestrator_short_circuits_when_session_is_already_authenticated() {
                     ChatService::Grok,
                     Path::new("/tmp/existing-profile"),
                     LoginAcquisitionTrigger::ManualReauth,
+                    false,
                     &mut reporter,
                 )
                 .await
@@ -213,6 +214,7 @@ fn orchestrator_sequence_prefers_import_before_interactive_fallback() {
                     ChatService::Claude,
                     profile_path.clone(),
                     LoginAcquisitionTrigger::SessionExpired,
+                    false,
                     &mut NoopProgressReporter,
                 )
                 .await
@@ -286,6 +288,7 @@ fn orchestrator_sequence_skips_interactive_when_import_restores_session() {
                     ChatService::ChatGpt,
                     Path::new("/tmp/default"),
                     LoginAcquisitionTrigger::InitialAuthentication,
+                    false,
                     &mut NoopProgressReporter,
                 )
                 .await
@@ -349,6 +352,7 @@ fn orchestrator_sequence_routes_oauth_gated_providers_to_real_browser_branch() {
                     ChatService::Gemini,
                     profile_path.clone(),
                     LoginAcquisitionTrigger::ManualReauth,
+                    false,
                     &mut NoopProgressReporter,
                 )
                 .await
@@ -424,6 +428,7 @@ fn orchestrator_requests_local_desktop_surface_when_runtime_selects_it() {
                     ChatService::ChatGpt,
                     profile_path.clone(),
                     LoginAcquisitionTrigger::ManualReauth,
+                    false,
                     &mut NoopProgressReporter,
                 )
                 .await
@@ -489,6 +494,7 @@ fn orchestrator_returns_error_when_interactive_login_does_not_restore_authentica
                     ChatService::Claude,
                     Path::new("/tmp/default"),
                     LoginAcquisitionTrigger::SessionExpired,
+                    false,
                     &mut reporter,
                 )
                 .await
@@ -621,6 +627,7 @@ fn orchestrator_returns_error_when_post_login_verification_still_fails() {
                     ChatService::Gemini,
                     Path::new("/tmp/default"),
                     LoginAcquisitionTrigger::ManualReauth,
+                    false,
                     &mut reporter,
                 )
                 .await
@@ -700,6 +707,7 @@ fn orchestrator_reports_successful_interactive_login_progress_sequence() {
                     ChatService::ChatGpt,
                     Path::new("/tmp/default"),
                     LoginAcquisitionTrigger::InitialAuthentication,
+                    false,
                     &mut reporter,
                 )
                 .await
@@ -821,6 +829,7 @@ fn orchestrator_uses_default_error_detail_when_interactive_login_returns_none() 
                     ChatService::Claude,
                     Path::new("/tmp/default"),
                     LoginAcquisitionTrigger::SessionExpired,
+                    false,
                     &mut reporter,
                 )
                 .await

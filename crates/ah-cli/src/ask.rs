@@ -125,6 +125,18 @@ pub struct AskArgs {
     #[arg(long, value_name = "NAME")]
     pub browser_profile: Option<String>,
 
+    /// Drive a REAL system Chromium (via Playwright) instead of the default
+    /// Electron-hosted automated browser. VALUE is either a known browser name
+    /// (`chromium`, `chrome`, `google-chrome`, `brave`, `edge`) resolved on
+    /// PATH, or an absolute path to a browser executable.
+    ///
+    /// A real Chromium has a normal fingerprint and reads the managed profile's
+    /// cookies natively, so it clears Cloudflare bot challenges that the Electron
+    /// browser trips on ChatGPT. Opt-in; the default remains the Electron
+    /// browser. The `--browser-executable` alias maps a bare path here.
+    #[arg(long, value_name = "NAME_OR_PATH", alias = "browser-executable")]
+    pub browser: Option<String>,
+
     /// Continue the MOST RECENT conversation for the chosen service/profile,
     /// instead of starting a fresh chat, so the model keeps its prior context.
     /// Use for multi-turn workflows (send a review, then ask "now propose
@@ -168,10 +180,6 @@ pub struct AskArgs {
     /// explicit `--log-level` always takes precedence over this flag.
     #[arg(short = 'v', long)]
     pub verbose: bool,
-
-    /// Deprecated and ignored. Browser automation always uses the Electron app browser.
-    #[arg(long, value_name = "PATH", hide = true)]
-    pub browser_executable: Option<std::path::PathBuf>,
 
     // Thinking level flags (mutually exclusive). These select the chat service's
     // native reasoning mode on every query; the exact mode is provider-specific.
@@ -218,6 +226,16 @@ pub struct AskArgs {
     /// Supports: {topic}, {provider}, {model}, {date}, {timestamp}
     #[arg(long, value_name = "TEMPLATE")]
     pub filename_template: Option<String>,
+
+    /// Non-interactive mode: never fall back to an interactive login surface.
+    ///
+    /// When a profile is not authenticated (and best-effort session import does
+    /// not restore it), `ah ask` fails fast with a `not_authenticated` error
+    /// instead of launching a noVNC / local-desktop login surface that no human
+    /// can complete in a headless run. Also settable via the global
+    /// `--non-interactive` flag.
+    #[arg(long)]
+    pub non_interactive: bool,
 }
 
 impl AskArgs {
@@ -332,6 +350,12 @@ impl AskArgs {
             continue_session: self.continue_session,
         };
 
+        // Resolve the browser engine (`--browser`). Absence keeps the default
+        // Electron-hosted automated browser; a name/path selects a real system
+        // Chromium driven via Playwright (opt-in Cloudflare-robust path).
+        let browser_engine =
+            crate::browser_engine::BrowserEngine::resolve(self.browser.as_deref())?;
+
         // Query providers
         let query_config = QueryConfig {
             timeout_secs: timeout,
@@ -339,6 +363,8 @@ impl AskArgs {
             deep_research,
             thinking_level,
             continuation,
+            browser_engine,
+            non_interactive: self.non_interactive,
         };
 
         let results = parallel_query::query_parallel(&question, &providers, &query_config).await;

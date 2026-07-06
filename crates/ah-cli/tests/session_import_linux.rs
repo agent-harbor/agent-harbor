@@ -37,6 +37,7 @@ fn import_linux_chromium_firefox_fixtures() {
                     ChatService::ChatGpt,
                     fixture.target_profile_root(),
                     LoginAcquisitionTrigger::InitialAuthentication,
+                    false,
                     &mut reporter,
                 )
                 .await
@@ -51,6 +52,7 @@ fn import_linux_chromium_firefox_fixtures() {
                     ChatService::Claude,
                     fixture.target_profile_root(),
                     LoginAcquisitionTrigger::InitialAuthentication,
+                    false,
                     &mut reporter,
                 )
                 .await

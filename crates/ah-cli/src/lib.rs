@@ -16,6 +16,7 @@ pub mod ask;
 pub mod auto_answer;
 pub mod branch;
 pub mod browser;
+pub(crate) mod browser_engine;
 pub mod browser_profiles;
 pub mod cloud_coding;
 pub mod code;
@@ -70,6 +71,7 @@ pub mod system;
 pub mod table_utils;
 pub mod task;
 pub mod test_config;
+pub mod threads;
 pub(crate) mod tmux_binary;
 pub mod transport;
 pub mod tui;
@@ -220,6 +222,8 @@ pub enum Commands {
     },
     /// Ask AI a question (quick answer from chat services or local agents)
     Ask(ask::AskArgs),
+    /// List and download existing chat/research threads from a provider profile
+    Threads(threads::ThreadsArgs),
     /// Discover features for a new project (or legacy deep research)
     Research(research_cmd::ResearchArgs),
     /// Generate a specification suite for a project
@@ -508,6 +512,7 @@ impl Cli {
             Some(Commands::ScheduledTask(_)) => {}
             Some(Commands::Agent { .. }) => {}
             Some(Commands::Ask(_)) => {}
+            Some(Commands::Threads(_)) => {}
             Some(Commands::Research(_)) => {}
             Some(Commands::Spec(_)) => {}
             Some(Commands::Plan(_)) => {}

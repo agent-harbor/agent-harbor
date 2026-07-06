@@ -234,6 +234,7 @@ impl ResearchArgs {
         );
 
         let ask_args = AskArgs {
+            non_interactive: false,
             question: self.question,
             prompt_file: self.prompt_file,
             service: self.service,
@@ -253,7 +254,8 @@ impl ResearchArgs {
             no_stream: self.no_stream,
             json: self.json,
             verbose: self.verbose,
-            browser_executable: self.browser_executable,
+            // `ah research`'s deprecated --browser-executable maps to --browser.
+            browser: self.browser_executable.as_ref().map(|p| p.to_string_lossy().to_string()),
             instant: self.instant,
             think: self.think,
             xthink: self.xthink,
@@ -378,11 +380,13 @@ impl ResearchArgs {
 
         // Query config is shared across all passes
         let query_config = QueryConfig {
+            non_interactive: false,
             timeout_secs: timeout,
             stream,
             deep_research: true,
             thinking_level: ah_config_types::ask::ThinkingLevel::DeepThink,
             continuation: Default::default(),
+            browser_engine: Default::default(),
         };
 
         // Create output directory upfront

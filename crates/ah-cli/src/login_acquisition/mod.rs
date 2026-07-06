@@ -212,6 +212,7 @@ where
         service: ChatService,
         profile_path: impl Into<PathBuf>,
         trigger: LoginAcquisitionTrigger,
+        non_interactive: bool,
         reporter: &mut dyn ProgressReporter,
     ) -> Result<AcquisitionOutcome> {
         let profile_path = profile_path.into();
@@ -300,6 +301,23 @@ where
             state: ProgressState::Skipped,
             message: Some(format!("status={}", post_import_status.status)),
         });
+
+        // Fail fast under `--non-interactive`: a headless caller cannot complete
+        // an interactive login surface (noVNC / local desktop), so bail with the
+        // provider's status instead of hanging on a surface no human drives.
+        if non_interactive {
+            reporter.report(LoginAcquisitionProgress {
+                step: AcquisitionStep::LoginSurface,
+                state: ProgressState::Skipped,
+                message: Some("non-interactive: skipping interactive login".to_string()),
+            });
+            bail!(
+                "not_authenticated: {} profile is not authenticated and \
+                 --non-interactive forbids an interactive login (status={})",
+                service,
+                post_import_status.status
+            );
+        }
 
         reporter.report(LoginAcquisitionProgress {
             step: AcquisitionStep::BrowserSelection,
@@ -418,11 +436,23 @@ pub fn browser_for_class(class: ProviderLoginClass) -> InteractiveBrowser {
 }
 
 #[derive(Default)]
-pub struct DefaultLoginAcquisitionRuntime;
+pub struct DefaultLoginAcquisitionRuntime {
+    /// Optional real-Chromium engine directive (`ah ask --browser`). When set,
+    /// the login-status/verify checks drive the same real system Chromium the
+    /// query uses, so the auth gate reads the managed profile's cookies
+    /// natively instead of the Electron browser (which Cloudflare challenges).
+    engine: Option<crate::cloud_coding::BrowserEngineDirective>,
+}
 
 impl DefaultLoginAcquisitionRuntime {
     pub fn new() -> Self {
-        Self
+        Self { engine: None }
+    }
+
+    /// Construct a runtime whose login-status/verify checks use the given
+    /// browser engine directive (the same one threaded into the query).
+    pub(crate) fn with_engine(engine: Option<crate::cloud_coding::BrowserEngineDirective>) -> Self {
+        Self { engine }
     }
 }
 
@@ -431,8 +461,9 @@ impl LoginAcquisitionRuntime for DefaultLoginAcquisitionRuntime {
     async fn verify_login(&self, service: ChatService, profile_path: &Path) -> Result<LoginCheck> {
         let service_name = service.to_string();
         let profile_path = profile_path.to_path_buf();
+        let engine = self.engine.clone();
         tokio::task::spawn_blocking(move || {
-            cloud_coding::verify_chat_service_login(service, &profile_path)
+            cloud_coding::verify_chat_service_login(service, &profile_path, engine.as_ref())
         })
         .await
         .context("verify login task join failed")?

@@ -813,11 +813,13 @@ impl PlanArgs {
         );
 
         let query_config = QueryConfig {
+            non_interactive: false,
             timeout_secs: timeout,
             stream,
             deep_research: true,
             thinking_level: ah_config_types::ask::ThinkingLevel::DeepThink,
             continuation: Default::default(),
+            browser_engine: Default::default(),
         };
 
         info!(
@@ -950,11 +952,13 @@ impl PlanArgs {
         }
 
         let query_config = QueryConfig {
+            non_interactive: false,
             timeout_secs: timeout,
             stream,
             deep_research: true,
             thinking_level: ah_config_types::ask::ThinkingLevel::DeepThink,
             continuation: Default::default(),
+            browser_engine: Default::default(),
         };
 
         info!("Fixing formatting in: {}", file_path.display());

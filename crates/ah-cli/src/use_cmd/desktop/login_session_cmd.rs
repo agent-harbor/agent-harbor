@@ -470,6 +470,9 @@ async fn run_real_chromium_login_with_display(
                 crate::cloud_coding::verify_chat_service_login_with_display_session(
                     provider,
                     &profile_dir,
+                    // The interactive login flow drives its own real browser;
+                    // its post-login verification uses the Electron path.
+                    None,
                     Some(&verify_display_session),
                 )
             }

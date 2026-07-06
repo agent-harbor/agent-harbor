@@ -5,6 +5,7 @@
 //!
 //! Fans out questions to multiple providers concurrently using tokio tasks.
 
+use crate::browser_engine::BrowserEngine;
 use crate::cloud_coding::{self, ChatContinuation, ProviderResult};
 use crate::display_session::DisplaySession;
 use crate::provider_discovery::Provider;
@@ -28,6 +29,14 @@ pub(crate) struct QueryConfig {
     /// instead of starting a fresh chat. Only meaningful for browser-automated
     /// chat services (ignored by local agent CLIs).
     pub continuation: ChatContinuation,
+    /// Which browser engine drives the automation (`--browser`). Defaults to the
+    /// Electron-hosted browser; `--browser <name|path>` selects a real system
+    /// Chromium driven via Playwright. Ignored by local agent CLIs.
+    pub browser_engine: BrowserEngine,
+    /// When true (`--non-interactive`), a login-acquisition retry never falls
+    /// back to an interactive login surface; it fails fast with
+    /// `not_authenticated`. Ignored by local agent CLIs.
+    pub non_interactive: bool,
 }
 
 /// Query multiple providers in parallel and collect results.
@@ -132,6 +141,8 @@ async fn query_single(
                     config.deep_research,
                     config.thinking_level,
                     &config.continuation,
+                    &config.browser_engine,
+                    config.non_interactive,
                     &display_session,
                 )
                 .unwrap_or_else(|e| ProviderResult {
