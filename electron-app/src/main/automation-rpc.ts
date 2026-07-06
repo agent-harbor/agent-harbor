@@ -39,7 +39,7 @@ import {
 } from 'fs';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'path';
 import vm from 'node:vm';
-import { chromium, type Browser, type Frame, type Page } from 'playwright';
+import { chromium, type Browser, type BrowserContext, type Frame, type Page } from 'playwright';
 import { type AutomationShell } from './browser-automation/automation-shell';
 import {
   ChatServiceAdapter,
@@ -50,6 +50,8 @@ import {
   GrokAdapter,
   SUPPORTED_CHROMIUM_MAJOR_RANGE,
   chatStreamEventToJson,
+  chatSummaryToJson,
+  type ChatSummaryJson,
   detectAutomationBrowserRuntime,
   isSupportedAutomationBrowserRuntime,
 } from './browser-automation/adapters';
@@ -473,7 +475,31 @@ export interface SubmitResearchBriefRequest {
      * automation opens the top thread from the sidebar before submitting.
      */
     continueSession?: boolean;
+    /**
+     * Browser engine directive (`ah ask --browser`). When omitted, the default
+     * Electron-hosted automated browser drives the automation. When set to a
+     * `chromium` engine, the server launches a REAL system Chromium (via
+     * Playwright) that reads the managed profile's cookies natively — a normal
+     * fingerprint clears Cloudflare bot challenges the Electron browser trips.
+     */
+    engine?: BrowserEngineDirective;
   };
+}
+
+/**
+ * Engine directive for {@link SubmitResearchBriefRequest}. Only the real
+ * `chromium` engine is represented explicitly; the Electron default is the
+ * absence of this field (backward compatible with older CLIs).
+ */
+export interface BrowserEngineDirective {
+  engine: 'chromium';
+  /** Absolute path to the real Chromium-family executable to launch. */
+  executablePath: string;
+  /**
+   * The managed chromium `--user-data-dir` (the same profile the login flow
+   * populates). The real Chromium reads its own cookies from here.
+   */
+  userDataDir: string;
 }
 
 /**
@@ -539,6 +565,12 @@ interface AutomationSession {
   browserInstanceId?: string;
   /** Playwright Page attached over CDP to the Electron BrowserWindow. */
   page?: Page;
+  /**
+   * Persistent Playwright context for a real system Chromium launched by the
+   * `chromium` engine directive (instead of an Electron BrowserWindow). Closed
+   * on session teardown, which also terminates the launched browser process.
+   */
+  launchedContext?: BrowserContext;
 }
 
 interface BrowserAutomationInstance {
@@ -622,6 +654,8 @@ export class AutomationRpcServer {
       ['continueResearchBrief', this.handleContinueResearchBrief.bind(this)],
       ['verifyLoginStatus', this.handleVerifyLoginStatus.bind(this)],
       ['awaitLogin', this.handleAwaitLogin.bind(this)],
+      ['listThreads', this.handleListThreads.bind(this)],
+      ['getThread', this.handleGetThread.bind(this)],
     ]);
   }
 
@@ -1027,6 +1061,35 @@ export class AutomationRpcServer {
     const timeoutMs = Math.max(5000, (options.timeout ?? 30) * 1000);
     const adapter = this.createAdapter(req.provider);
     const startUrl = providerUrlFor(req.provider);
+
+    // Real system Chromium engine (`ah ask --browser`). The auth check MUST run
+    // on the same engine as the query, otherwise the Electron BrowserWindow path
+    // trips Cloudflare and reports not-authenticated even though the managed
+    // chromium profile is logged in. Launch the real Chromium (native cookies,
+    // normal fingerprint), verify, and tear the context down afterwards.
+    if (options.engine?.engine === 'chromium') {
+      const launched = await this.launchRealChromium(options.engine, startUrl, timeoutMs);
+      try {
+        const frame = launched.page.mainFrame();
+        let loginStatus = await adapter
+          .verifyLogin(frame)
+          .catch(() => ({ status: 'unknown' as const }));
+        const deadline = Date.now() + Math.min(timeoutMs, 25000);
+        while (loginStatus.status === 'unknown' && Date.now() < deadline) {
+          await new Promise(resolve => setTimeout(resolve, 1500));
+          loginStatus = await adapter
+            .verifyLogin(frame)
+            .catch(() => ({ status: 'unknown' as const }));
+        }
+        return {
+          status: loginStatus.status,
+          username: 'username' in loginStatus ? loginStatus.username : undefined,
+        };
+      } finally {
+        await launched.context.close().catch(() => undefined);
+      }
+    }
+
     const instance = await this.openBrowserAutomationInstance(req.profilePath, {
       closeOnTimeout: false,
       headless: true,
@@ -1059,6 +1122,234 @@ export class AutomationRpcServer {
     } finally {
       await this.closeBrowserInstanceById(instance.id).catch(() => undefined);
     }
+  }
+
+  // ==========================================================================
+  // Thread listing / retrieval (`ah threads list` / `ah threads get`)
+  // ==========================================================================
+
+  /**
+   * List the existing conversation threads for a provider profile.
+   *
+   * Opens a headless authenticated browser at the provider's chat URL, verifies
+   * the profile is logged in (failing fast with AuthenticationFailed otherwise —
+   * `ah threads` never falls into interactive login), reveals + scrapes the
+   * history sidebar via the adapter, and returns the threads (id, title, url,
+   * last-updated when available).
+   */
+  private async handleListThreads(
+    params: unknown,
+  ): Promise<{ provider: string; threads: ChatSummaryJson[] }> {
+    const req = this.validateThreadsRequest(params, 'listThreads', false);
+    const timeoutMs = Math.max(15000, (req.timeout ?? 60) * 1000);
+    const adapter = this.createAdapter(req.provider);
+    const instance = await this.openBrowserAutomationInstance(req.profilePath, {
+      closeOnTimeout: false,
+      headless: true,
+      startUrl: providerUrlFor(req.provider),
+      timeout: timeoutMs,
+      // A wide viewport keeps provider history a persistent side rail rather
+      // than an auto-collapsing mobile drawer, so the thread list is scrapable.
+      width: 1600,
+      height: 1000,
+    });
+
+    try {
+      const page = await this.attachPlaywrightToBrowserInstance(instance, timeoutMs);
+      this.defeatBackgroundThrottling(instance, page);
+      await preparePageForProviderChecks(page, timeoutMs);
+      const frame = page.mainFrame();
+
+      await this.requireAuthenticated(adapter, frame, req.provider);
+
+      const threads = await adapter.listThreads(
+        frame,
+        req.limit !== undefined ? { limit: req.limit } : undefined,
+      );
+      return {
+        provider: req.provider,
+        threads: threads.map(chatSummaryToJson),
+      };
+    } finally {
+      await this.closeBrowserInstanceById(instance.id).catch(() => undefined);
+    }
+  }
+
+  /**
+   * Fetch the full content of a single conversation thread as Markdown.
+   *
+   * Opens the conversation's own URL (`/c/{id}`, `/app/{id}`, …) in a headless
+   * authenticated browser, verifies login, and extracts every turn via the
+   * adapter's conversation extractor.
+   */
+  private async handleGetThread(params: unknown): Promise<{
+    provider: string;
+    sessionId: string;
+    title?: string;
+    url: string;
+    content: string;
+  }> {
+    const req = this.validateThreadsRequest(params, 'getThread', true);
+    const sessionId = req.sessionId as string;
+    const timeoutMs = Math.max(15000, (req.timeout ?? 120) * 1000);
+    const adapter = this.createAdapter(req.provider);
+
+    const startUrl = adapter.conversationUrl(sessionId);
+    const instance = await this.openBrowserAutomationInstance(req.profilePath, {
+      closeOnTimeout: false,
+      headless: true,
+      startUrl,
+      timeout: timeoutMs,
+      width: 1600,
+      height: 1000,
+    });
+
+    try {
+      const page = await this.attachPlaywrightToBrowserInstance(instance, timeoutMs);
+      // The automation window renders offscreen, so the tab reports
+      // `visibilityState === 'hidden'` and Chromium throttles it — Gemini (and
+      // other SPAs) then never fetch/render an opened conversation's turns. Stop
+      // background throttling and spoof a visible, focused tab (same defeat the
+      // submit path uses) so the conversation content actually loads.
+      this.defeatBackgroundThrottling(instance, page);
+      await preparePageForProviderChecks(page, timeoutMs);
+      const frame = page.mainFrame();
+
+      await this.requireAuthenticated(adapter, frame, req.provider);
+
+      // Open the conversation through the adapter (which may route via the app
+      // shell rather than a cold direct-URL load) and let the SPA fetch and
+      // render the conversation history.
+      await adapter.openConversation(frame, sessionId);
+      await page.waitForLoadState('networkidle', { timeout: 20000 }).catch(() => undefined);
+
+      const content = await adapter.extractConversationMarkdown(frame);
+      let title: string | undefined;
+      try {
+        const pageTitle = await frame.title();
+        if (pageTitle) {
+          title = pageTitle.replace(/\s*[|\-–]\s*(ChatGPT|Gemini|Claude|Grok).*$/i, '').trim();
+          if (!title) title = undefined;
+        }
+      } catch {
+        /* best effort */
+      }
+
+      return {
+        provider: req.provider,
+        sessionId,
+        title,
+        url: frame.url(),
+        content,
+      };
+    } finally {
+      await this.closeBrowserInstanceById(instance.id).catch(() => undefined);
+    }
+  }
+
+  /**
+   * Stop Chromium from throttling the offscreen automation tab and spoof a
+   * visible, focused document. Without this the tab reports
+   * `visibilityState === 'hidden'`, so provider SPAs pause data fetching and an
+   * opened conversation never renders its turns. Mirrors the defeat applied on
+   * the submit path.
+   */
+  private defeatBackgroundThrottling(instance: BrowserAutomationInstance, page: Page): void {
+    try {
+      instance.window.webContents.setBackgroundThrottling(false);
+    } catch {
+      /* best effort */
+    }
+    page
+      .evaluate(() => {
+        document.dispatchEvent(new Event('visibilitychange'));
+        window.dispatchEvent(new Event('focus'));
+      })
+      .catch(() => undefined);
+  }
+
+  /**
+   * Poll `verifyLogin` and throw AuthenticationFailed if the profile is not
+   * authenticated within the deadline. Shared by the thread handlers so
+   * `ah threads` fails fast on a not-authenticated profile instead of ever
+   * entering an interactive login.
+   */
+  private async requireAuthenticated(
+    adapter: ChatServiceAdapter,
+    frame: Frame,
+    provider: string,
+  ): Promise<void> {
+    let loginStatus = await adapter
+      .verifyLogin(frame)
+      .catch(() => ({ status: 'unknown' as const }));
+    const deadline = Date.now() + 25000;
+    while (loginStatus.status !== 'authenticated' && Date.now() < deadline) {
+      await new Promise(resolve => setTimeout(resolve, 1500));
+      loginStatus = await adapter.verifyLogin(frame).catch(() => ({ status: 'unknown' as const }));
+    }
+    if (loginStatus.status !== 'authenticated') {
+      throw new RpcError(
+        JsonRpcErrorCode.AuthenticationFailed,
+        `Not authenticated with ${provider}. Run 'ah desktop login-session --service ${provider}' to sign in. (url=${frame.url()}, status=${loginStatus.status})`,
+        { provider, loginStatus },
+      );
+    }
+  }
+
+  /**
+   * Validate `listThreads` / `getThread` request params.
+   * `requireSession` enforces a non-empty `sessionId` (getThread).
+   */
+  private validateThreadsRequest(
+    params: unknown,
+    methodName: string,
+    requireSession: boolean,
+  ): {
+    provider: ProviderType;
+    profilePath: string;
+    sessionId?: string;
+    limit?: number;
+    timeout?: number;
+  } {
+    if (typeof params !== 'object' || params === null) {
+      throw new RpcError(JsonRpcErrorCode.InvalidParams, `${methodName} requires an object`);
+    }
+    const obj = params as Record<string, unknown>;
+    if (typeof obj.provider !== 'string' || !isValidProvider(obj.provider)) {
+      throw new RpcError(
+        JsonRpcErrorCode.InvalidParams,
+        `Invalid provider. Valid providers: ${Object.keys(PROVIDER_URLS).join(', ')}`,
+      );
+    }
+    if (typeof obj.profilePath !== 'string') {
+      throw new RpcError(JsonRpcErrorCode.InvalidParams, 'profilePath must be a string');
+    }
+    const profilePath = resolveAgentBrowserProfilePath(obj.profilePath);
+
+    let sessionId: string | undefined;
+    if (requireSession) {
+      if (typeof obj.sessionId !== 'string' || obj.sessionId.trim() === '') {
+        throw new RpcError(JsonRpcErrorCode.InvalidParams, 'sessionId must be a non-empty string');
+      }
+      sessionId = obj.sessionId.trim();
+    }
+
+    let limit: number | undefined;
+    if (obj.limit !== undefined) {
+      if (typeof obj.limit !== 'number' || obj.limit < 0) {
+        throw new RpcError(JsonRpcErrorCode.InvalidParams, 'limit must be a non-negative number');
+      }
+      limit = obj.limit;
+    }
+    let timeout: number | undefined;
+    if (obj.timeout !== undefined) {
+      if (typeof obj.timeout !== 'number' || obj.timeout <= 0) {
+        throw new RpcError(JsonRpcErrorCode.InvalidParams, 'timeout must be a positive number');
+      }
+      timeout = obj.timeout;
+    }
+
+    return { provider: obj.provider, profilePath, sessionId, limit, timeout };
   }
 
   private async openBrowserAutomationInstance(
@@ -1783,6 +2074,72 @@ export class AutomationRpcServer {
     return this.cdpBrowser;
   }
 
+  /**
+   * Launch a REAL system Chromium (the `chromium` engine directive) via
+   * Playwright's `launchPersistentContext` and open the given start URL.
+   *
+   * Chosen over the spawn+connectOverCDP path because the persistent context
+   * owns the browser process directly: `context.close()` is a clean, single-call
+   * teardown, and `context.pages()` gives the Page/Frame with no DevToolsActivePort
+   * polling. Auth is native — the persistent context points at the SAME managed
+   * chromium `--user-data-dir` the login flow populated, so the real Chromium
+   * reads its own cookies. No cookie priming is performed for this engine.
+   *
+   * Cloudflare robustness: headless is tried first (env `AH_BROWSER_HEADED=1`
+   * forces headed). The real Chromium's normal fingerprint is what clears the
+   * challenge; if a headless run still trips Cloudflare, set `AH_BROWSER_HEADED=1`
+   * to run headed on the nested display the automation process already inherits
+   * (WAYLAND_DISPLAY / XDG_RUNTIME_DIR are passed through from the CLI).
+   */
+  private async launchRealChromium(
+    directive: BrowserEngineDirective,
+    startUrl: string,
+    timeoutMs: number,
+  ): Promise<{ context: BrowserContext; page: Page }> {
+    const validatedStartUrl = validateAutomationNavigationUrl(startUrl ?? 'about:blank');
+    // Headed clears the strongest Cloudflare (Turnstile) challenges best because
+    // headless Chromium is fingerprinted regardless of profile; opt into headed
+    // via `AH_BROWSER_HEADED=1` to run on the nested display the automation
+    // process already inherits (WAYLAND_DISPLAY / XDG_RUNTIME_DIR). Default stays
+    // headless so a normal invocation needs no display.
+    const headed = process.env.AH_BROWSER_HEADED === '1';
+
+    // `--password-store=basic` matches the login flow so Chromium does not block
+    // on a system keyring; the next two suppress first-run/default-browser
+    // interstitials. Headed on Wayland needs the Ozone platform explicitly,
+    // otherwise Chromium tries X11 and aborts with "Missing X server".
+    const args = ['--password-store=basic', '--no-first-run', '--no-default-browser-check'];
+    if (headed) {
+      args.push('--ozone-platform=wayland', '--enable-features=UseOzonePlatform');
+    }
+
+    const context = await chromium.launchPersistentContext(directive.userDataDir, {
+      executablePath: directive.executablePath,
+      headless: !headed,
+      timeout: timeoutMs,
+      viewport: { width: DEFAULT_BROWSER_VIEWPORT_WIDTH, height: DEFAULT_BROWSER_VIEWPORT_HEIGHT },
+      // Strip Playwright's `--enable-automation`: it flips navigator.webdriver
+      // and other automation tells that Cloudflare's bot detection keys on.
+      ignoreDefaultArgs: ['--enable-automation'],
+      args,
+    });
+
+    try {
+      const page = context.pages()[0] ?? (await context.newPage());
+      // Apply the same stealth/visibility init script the Electron path uses so
+      // navigator.webdriver stealth and Page Visibility spoofing are consistent.
+      await preparePageForProviderChecks(page, timeoutMs);
+      await page.goto(validatedStartUrl, {
+        waitUntil: 'domcontentloaded',
+        timeout: timeoutMs,
+      });
+      return { context, page };
+    } catch (error) {
+      await context.close().catch(() => undefined);
+      throw error;
+    }
+  }
+
   private async resolveDevToolsEndpoint(): Promise<string> {
     const activePortPath = join(app.getPath('userData'), 'DevToolsActivePort');
     const deadline = Date.now() + 10000;
@@ -2139,35 +2496,48 @@ export class AutomationRpcServer {
         ? adapter.conversationUrl(continueConversationId)
         : providerUrlFor(request.provider);
 
-      const instance = await this.openBrowserAutomationInstance(profilePath, {
-        startUrl,
-        timeout: timeoutMs,
-        width: request.options?.width,
-        height: request.options?.height,
-      });
-      session.browserInstanceId = instance.id;
-      session.window = instance.window;
+      const engineDirective = request.options?.engine;
+      let page: Page;
+      if (engineDirective?.engine === 'chromium') {
+        // Real system Chromium engine (`ah ask --browser`). Launch it directly
+        // and attach Playwright; auth is native (reads the managed profile's
+        // cookies), so there is no Electron BrowserWindow and no cookie priming.
+        const launched = await this.launchRealChromium(engineDirective, startUrl, timeoutMs);
+        session.launchedContext = launched.context;
+        page = launched.page;
+        session.page = page;
+      } else {
+        // Default: Electron-hosted automated browser (BrowserWindow + CDP).
+        const instance = await this.openBrowserAutomationInstance(profilePath, {
+          startUrl,
+          timeout: timeoutMs,
+          width: request.options?.width,
+          height: request.options?.height,
+        });
+        session.browserInstanceId = instance.id;
+        session.window = instance.window;
 
-      const page = await this.attachPlaywrightToBrowserInstance(instance, timeoutMs);
-      session.page = page;
+        page = await this.attachPlaywrightToBrowserInstance(instance, timeoutMs);
+        session.page = page;
 
-      // The automation window is hidden / offscreen, so the page reports
-      // `document.visibilityState === 'hidden'`. ChatGPT (and many SPAs) pause
-      // or never start response streaming for a backgrounded tab — the assistant
-      // turn appears but no tokens arrive. Defeat that: stop Electron's
-      // background throttling and spoof the Page Visibility API to always report
-      // a visible, focused tab (applied to the current document and re-applied on
-      // every future navigation).
-      try {
-        instance.window.webContents.setBackgroundThrottling(false);
-      } catch {
-        /* best effort */
+        // The automation window is hidden / offscreen, so the page reports
+        // `document.visibilityState === 'hidden'`. ChatGPT (and many SPAs) pause
+        // or never start response streaming for a backgrounded tab — the assistant
+        // turn appears but no tokens arrive. Defeat that: stop Electron's
+        // background throttling and spoof the Page Visibility API to always report
+        // a visible, focused tab (applied to the current document and re-applied on
+        // every future navigation).
+        try {
+          instance.window.webContents.setBackgroundThrottling(false);
+        } catch {
+          /* best effort */
+        }
+        // Stealth + visibility init script, applied before any page script runs
+        // (see STEALTH_INIT_SCRIPT). chatgpt.com's edge returns 403 to every
+        // /backend-api/* call when `navigator.webdriver` is set, so the UI renders but
+        // no conversation can start.
+        await preparePageForProviderChecks(page, timeoutMs);
       }
-      // Stealth + visibility init script, applied before any page script runs
-      // (see STEALTH_INIT_SCRIPT). chatgpt.com's edge returns 403 to every
-      // /backend-api/* call when `navigator.webdriver` is set, so the UI renders but
-      // no conversation can start.
-      await preparePageForProviderChecks(page, timeoutMs);
       await page
         .evaluate(() => {
           document.dispatchEvent(new Event('visibilitychange'));
@@ -2670,6 +3040,8 @@ export class AutomationRpcServer {
           'options.continueSession must be a boolean',
         );
       }
+
+      validateEngineDirective(options.engine);
     }
 
     return params as SubmitResearchBriefRequest;
@@ -2749,6 +3121,17 @@ export class AutomationRpcServer {
 
     // Update state
     session.state = 'closed';
+
+    // Tear down a real-Chromium engine context (closes the launched browser
+    // process), mirroring the Electron BrowserWindow teardown below.
+    if (session.launchedContext) {
+      try {
+        await session.launchedContext.close();
+      } catch (error) {
+        console.error('[AutomationRpcServer] Error closing launched Chromium context:', error);
+      }
+      session.launchedContext = undefined;
+    }
 
     if (session.browserInstanceId) {
       await this.closeBrowserInstanceById(session.browserInstanceId);
@@ -3328,11 +3711,50 @@ export function readFreshDevToolsActivePortWithFs(
   );
 }
 
+/**
+ * Validate an optional `options.engine` browser-engine directive (shared by the
+ * `sessionOpen`/`submitResearchBrief` and `verifyLoginStatus` paths). Returns
+ * the parsed directive (or `undefined` for the Electron default) so callers can
+ * launch a real system Chromium via {@link launchRealChromium}.
+ */
+function validateEngineDirective(engine: unknown): BrowserEngineDirective | undefined {
+  if (engine === undefined) {
+    return undefined;
+  }
+  if (typeof engine !== 'object' || engine === null) {
+    throw new RpcError(JsonRpcErrorCode.InvalidParams, 'options.engine must be an object');
+  }
+  const record = engine as Record<string, unknown>;
+  if (record.engine !== 'chromium') {
+    throw new RpcError(
+      JsonRpcErrorCode.InvalidParams,
+      "options.engine.engine must be 'chromium' (the Electron default omits options.engine)",
+    );
+  }
+  if (typeof record.executablePath !== 'string' || record.executablePath.trim() === '') {
+    throw new RpcError(
+      JsonRpcErrorCode.InvalidParams,
+      'options.engine.executablePath must be a non-empty string',
+    );
+  }
+  if (typeof record.userDataDir !== 'string' || record.userDataDir.trim() === '') {
+    throw new RpcError(
+      JsonRpcErrorCode.InvalidParams,
+      'options.engine.userDataDir must be a non-empty string',
+    );
+  }
+  return {
+    engine: 'chromium',
+    executablePath: record.executablePath,
+    userDataDir: record.userDataDir,
+  };
+}
+
 function validateLoginRpcOptions(
   options: unknown,
   allowZeroTimeout: boolean,
   maxTimeoutSecs: number,
-): { timeout?: number; width?: number; height?: number } {
+): { timeout?: number; width?: number; height?: number; engine?: BrowserEngineDirective } {
   if (options === undefined) {
     return {};
   }
@@ -3360,6 +3782,7 @@ function validateLoginRpcOptions(
     timeout: record.timeout as number | undefined,
     width: record.width as number | undefined,
     height: record.height as number | undefined,
+    engine: validateEngineDirective(record.engine),
   };
 }
 
@@ -3371,7 +3794,7 @@ function validateProviderLoginRequest(
 ): {
   provider: ProviderType;
   profilePath: string;
-  options: { timeout?: number; width?: number; height?: number };
+  options: { timeout?: number; width?: number; height?: number; engine?: BrowserEngineDirective };
 } {
   const req = params as {
     provider: ProviderType;
