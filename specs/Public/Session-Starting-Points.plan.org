@@ -3772,6 +3772,17 @@
        - Partial: REST devcontainer/OCI launch can materialize an image workspace behind a retained devcontainer REST access point for a single session.
        - Missing: live end-to-end multi-agent verification proving one concrete built artifact is shared while each agent receives an isolated provider-native writable workspace remains outstanding.
 
+    Live validation note (2026-07-06): a real
+    `ah vm starting-point --from-recipe .ah/vm-recipe-linux.toml --backend qemu --clean --json`
+    run booted the AH Linux NixOS QEMU base, mounted the read-only source
+    share, installed host-built `ah` and `agentfs-daemon`, and reached healthy
+    `agentfs-daemon` / `ah-enrollment-daemon` services. Finalization then
+    failed because QEMU `system_powerdown` did not trigger graceful guest
+    shutdown, so image capture was correctly refused after forced stop. The AH
+    Linux NixOS base now explicitly enables ACPI power-button handling and pins
+    logind power-key behavior to `poweroff`; full starting-point materialization
+    still needs verifier rerun before this is counted as live QEMU success.
+
 *** Verification
      - test_name: test_launch_auto_selects_tracked_branch_image
        description: Launching a task on a tracked ref uses the warmed Layer-4 image instead of rebuilding

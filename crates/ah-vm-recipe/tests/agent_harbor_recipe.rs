@@ -3565,6 +3565,69 @@ fn nixos_qemu_base_evaluates_enrollment_daemon_runtime_path() {
 }
 
 #[test]
+fn nixos_qemu_base_handles_acpi_powerdown() {
+    let repo = repo_root();
+    let output = Command::new("nix")
+        .arg("eval")
+        .arg("--json")
+        .arg("--apply")
+        .arg(
+            r#"cfg: {
+  acpidEnable = cfg.services.acpid.enable;
+  acpidPowerEventCommands = cfg.services.acpid.powerEventCommands;
+  logindEnable = cfg.services.logind.enable;
+  handlePowerKey = cfg.services.logind.settings.Login.HandlePowerKey or null;
+  handlePowerKeyLongPress = cfg.services.logind.settings.Login.HandlePowerKeyLongPress or null;
+  logindConf = cfg.environment.etc."systemd/logind.conf".text;
+}"#,
+        )
+        .arg(".#nixosConfigurations.ah-linux-nixos-base-qemu-x86_64-linux.config")
+        .current_dir(&repo)
+        .output()
+        .expect("run nix eval for ah-linux-nixos-base-qemu-x86_64-linux powerdown config");
+
+    if !output.status.success() {
+        let log = write_test_log("nixos_qemu_base_handles_acpi_powerdown", &output);
+        panic!(
+            "QEMU NixOS base powerdown config failed to evaluate; full output written to {}",
+            log.display()
+        );
+    }
+
+    let config: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("nix eval powerdown output is JSON");
+    assert_eq!(
+        config["acpidEnable"], true,
+        "QEMU NixOS base must enable acpid so QEMU system_powerdown has an ACPI event listener"
+    );
+    let acpid_command = config["acpidPowerEventCommands"]
+        .as_str()
+        .expect("acpid power event command is a string");
+    assert!(
+        acpid_command.contains("/bin/systemctl poweroff"),
+        "QEMU NixOS base must turn ACPI power-button events into a clean poweroff; evaluated command={acpid_command:?}"
+    );
+    assert_eq!(
+        config["logindEnable"], true,
+        "QEMU NixOS base must keep systemd-logind enabled for power-key policy"
+    );
+    assert_eq!(
+        config["handlePowerKey"], "poweroff",
+        "QEMU NixOS base must pin logind HandlePowerKey=poweroff"
+    );
+    assert_eq!(
+        config["handlePowerKeyLongPress"], "poweroff",
+        "QEMU NixOS base must pin logind HandlePowerKeyLongPress=poweroff"
+    );
+    let logind_conf = config["logindConf"].as_str().expect("generated logind.conf is a string");
+    assert!(
+        logind_conf.contains("HandlePowerKey=poweroff")
+            && logind_conf.contains("HandlePowerKeyLongPress=poweroff"),
+        "generated logind.conf must carry the evaluated power-key policy; got {logind_conf:?}"
+    );
+}
+
+#[test]
 fn agent_harbor_project_common_rewrites_all_available_submodules_from_source() {
     let repo = repo_root();
     let common_script = repo

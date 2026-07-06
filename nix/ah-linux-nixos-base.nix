@@ -164,6 +164,25 @@ in
   };
 
   # --------------------------------------------------------------------
+  # VM powerdown
+  # --------------------------------------------------------------------
+  # Recipe finalization asks QEMU to shut down the guest with the ACPI power
+  # button (`system_powerdown`) before capturing the resulting disk image. Make
+  # that path explicit in the base image so a clean shutdown does not depend on
+  # backend defaults.
+  services.acpid = {
+    enable = true;
+    powerEventCommands = ''
+      ${pkgs.systemd}/bin/systemctl poweroff
+    '';
+  };
+
+  services.logind.settings.Login = {
+    HandlePowerKey = "poweroff";
+    HandlePowerKeyLongPress = "poweroff";
+  };
+
+  # --------------------------------------------------------------------
   # System packages
   # --------------------------------------------------------------------
   environment.systemPackages = [
