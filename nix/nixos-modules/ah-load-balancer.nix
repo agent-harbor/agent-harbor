@@ -118,10 +118,6 @@ let
     proxy_buffering off;  # Disable buffering for SSE
     proxy_cache off;
     proxy_request_buffering off;
-
-    # Connection reuse with backend
-    proxy_http_version 1.1;
-    proxy_set_header Connection "";
   '';
 
   # Generate nginx configuration file
@@ -192,8 +188,8 @@ let
       # Health check endpoint (bypasses rate limiting)
       location /healthz {
         access_log off;
+        default_type text/plain;
         return 200 "healthy\n";
-        add_header Content-Type text/plain;
       }
 
       # Metrics endpoint (if monitoring is enabled)
@@ -836,8 +832,8 @@ in
           "/healthz" = {
             extraConfig = ''
               access_log off;
+              default_type text/plain;
               return 200 "healthy\n";
-              add_header Content-Type text/plain;
             '';
           };
 
@@ -856,7 +852,6 @@ in
           # Proxy all other requests to backend
           "/" = {
             proxyPass = "http://agent_harbor_backend";
-            proxyWebsockets = true;
 
             extraConfig = ''
               ${proxyConfig}
@@ -880,7 +875,9 @@ in
       # Recommended settings
       recommendedGzipSettings = true;
       recommendedOptimisation = true;
-      recommendedProxySettings = true;
+      # Proxy headers and WebSocket/SSE settings are generated explicitly in
+      # proxyConfig above; enabling this would duplicate location directives.
+      recommendedProxySettings = false;
       recommendedTlsSettings = true;
     };
 
