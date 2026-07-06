@@ -3,7 +3,8 @@
 * Document
   :PROPERTIES:
   :current_milestone: M34
-  :next_steps: Deploy to production using Kubernetes Helm chart
+  :next_steps: Production deployment (Kubernetes Helm chart, M34) is gated on wiring the AUTHORITATIVE identity/RLS/admin-plane/billing/durable-execution contracts — NOT the superseded JWT-tenant-claim / single-tenant-executor milestones below. See the SUPERSEDED MODELS banner.
+  :status: Milestones that assert authoritative JWT tenant claims, TenantContext-from-claims, or single-tenant executor binding are HISTORICAL/superseded (see banner); the tenant-isolation goal and the forced-RLS + membership-checked-org model are authoritative.
   :last_updated: 2026-02-10
   :security_reviews: Every milestone has a security review checkpoint
   :END:

@@ -214,6 +214,28 @@ the platform's normal user-management tools. No group membership
 changes are required to _re-enroll_ — only the initial
 post-install setup needs it.
 
+**Per-session authentication over the shared sockets (no `session_id`
+spoofing).** OS-group membership on `ah-enroll-client` is a coarse
+*connect* gate, not a per-session authorization: every process in the
+group can open `task_manager.sock` / `notification.sock`, and the daemon
+must **never** route or trust a message solely on the client-supplied
+`session_id`/enrollment selector in the payload. On a host shared by
+mutually-untrusted tenants (the M10 "relaxed sharing" deployment), a
+process in the group could otherwise craft a `SessionEvent` naming
+**another tenant's** `session_id` and the daemon would forward it under
+its single SVID — injecting forged terminal output, intercepting `pull`
+RPCs, or hijacking tool executions across the tenant boundary. Therefore
+every event or RPC for a `session_id` **MUST present that session's
+`stream_tokens`** — the per-channel bearer tokens minted by the server
+and injected into the agent's environment at `LaunchSession` (see §6,
+`stream_tokens`) — and the daemon rejects any message whose token does not
+match the claimed `session_id`. Equivalently (and required whenever
+untrusted tenants share the host), the daemon **binds an isolated
+per-session UNIX socket** owned by the session's own OS UID with `0600`
+permissions, so the kernel — not a payload field — proves which session a
+connection belongs to. `SO_PEERCRED` UID checks back the token check as
+defense in depth. A `session_id` alone is never an authorization.
+
 #### 2.3.2 NixOS-specific notes
 
 The Nix package ships:
@@ -830,9 +852,19 @@ Executor-side reconnect (the `ah-enrollment-daemon.service` unit):
 - On reconnect the daemon sends `Hello` first to let the server
   match it to its remembered executor row, then resumes Heartbeat.
 - If reconnect fails because the SVID was revoked (server reaped
-  the executor's identity) the daemon shuts down systemd-cleanly
-  (`exit 0` with a "svid revoked" reason); the unit's `Restart=`
-  policy applies.
+  the executor's identity) the daemon marks **that specific enrollment**
+  terminal and stops its reconnect loop — but the **parent daemon process
+  keeps running** to service every other multiplexed enrollment. Because
+  §2.2 mandates that all enrollments share one process (one SVID/identity
+  per _(executor, server)_ pair, multiplexed), tearing down the whole
+  process on one server's revocation would sever the daemon's healthy,
+  active connections to _other_ servers and abort their running tasks — e.g.
+  a Staging cluster reaping a slept executor must not kill the same laptop's
+  live Prod connection. Revocation handling is therefore **scoped to the
+  affected connection loop**: mark that enrollment `Revoked`, surface it in
+  status, and leave the rest untouched. The process exits `0`
+  systemd-cleanly **only when its last remaining enrollment becomes
+  terminal**; the unit's `Restart=` policy then applies.
 
 Boundary with Phase 1-2 (bootstrap/enroll): once the in-VM
 enrollment-agent daemon has its SVID, presence is the daemon's

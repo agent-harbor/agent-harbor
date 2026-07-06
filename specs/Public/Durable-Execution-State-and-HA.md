@@ -203,6 +203,20 @@ A control loop — running on each replica **for the team shards it owns**
 - **Startup pass.** On boot (cold start, crash restart, or post-upgrade),
   before serving new launches, each replica runs reconciliation so the
   fleet's durable state is re-established.
+- **Boot reconnect-grace (protects against mass-reaping after an outage).** A
+  prolonged Postgres/replica outage (longer than the salvage window) expires
+  every durable `last_seen_at` at once even though the cloud VMs are healthy and
+  their executors are merely mid-backoff. If the startup pass reaped on that
+  signal it would mass-terminate healthy customer workloads the instant the DB
+  came back. So on boot the reconciler enters a **reconnect-grace window of
+  `salvage_window + max_executor_backoff`** measured **from replica start** (not
+  from `last_seen_at`): during it, it **adopts** `running` leases and renews
+  presence as executors reconnect, but **suppresses destructive reaping of
+  otherwise-healthy `running` leases** whose only defect is a stale heartbeat.
+  Reaping of leases explicitly `desired=terminated`, and quarantine of unknown
+  resources, continue normally; only the "stale heartbeat ⇒ abandoned" reap is
+  deferred until the grace window closes and executors have had a full backoff
+  cycle to refresh their presence.
 - **Periodic pass.** On an interval, and on adapter-protocol exit `47`
   ("state unknown — reconcile via `list`").
 
@@ -401,6 +415,20 @@ at the provider via a provider-native idempotency token plus reconciliation:
   keyed by `(cell_id, shard_id)` — never by team and never as one global
   value — so a buffered command from an old owner of shard A cannot execute,
   while shard B's independent epoch is unaffected.
+- **Shard split/merge retires the old `shard_id` (Finding from review).** Because
+  the executor's accepted-epoch counter is keyed by `(cell_id, shard_id)`, a
+  split — which creates **new** `shard_id`s (partition 0 → partitions 1 and 2) —
+  would otherwise leave the retiring `shard_id`'s counter frozen: a paused
+  ex-owner of partition 0 could later dispatch a non-idempotent command under the
+  **old** `shard_id`, and the executor, having seen no newer epoch for that
+  now-defunct shard, would accept it — split-brain against a session the new
+  partition owner now safely holds. So the split/merge state machine, gated by
+  `shards.split_state` / `split_cutover_epoch`, **broadcasts an explicit
+  `RetireShard` (a tombstone epoch bump to `MAX_INT`) for every retiring
+  `shard_id` to all executors that ever accepted it, and confirms retirement,
+  BEFORE the new partition owners begin dispatching.** A retired `shard_id` is
+  permanently fenced: any later command under it is rejected as below-epoch, and
+  the session's authority lives only under the new `(cell_id, shard_id)`.
 
 **Command delivery — durable queue between session workflows and gateways.** A
 session workflow enqueues a `commands` row (idempotent on `command_id`); the
@@ -554,6 +582,19 @@ SKIP LOCKED`, setting `claim_owner` + a DB-time `claim_deadline`. If a
   delivery: cancelling a `queued`/`claimed` command stops it; a command
   already `sent` is cancelled by a follow-up command, never by mutating the
   in-flight one.
+- **Out-of-order cancel/launch (executor-side tombstone cache).** Each RPC
+  dispatches on its own independent, unordered QUIC stream (see
+  [Executor-Enrollment.md](./Executor-Enrollment.md)), so a `CancelSession`
+  issued right after a `LaunchSession` can arrive on the wire **first**. Without
+  protection the executor would reject the early cancel ("session not found") and
+  then honor the late launch, leaving a session **billing on the executor while
+  the server believes it cancelled**. The executor therefore keeps a **bounded
+  tombstone cache of cancelled/terminated `session_id`s** and **rejects any
+  late-arriving `LaunchSession` whose `session_id` is tombstoned**. The tombstone
+  is retained for the command-retention window (long enough to outlive any
+  in-flight launch) and is fenced by `(cell_id, shard_id, shard_epoch)` like every
+  other command so it cannot suppress a legitimate future relaunch under a newer
+  epoch.
 - **Backpressure.** While an executor is disconnected its commands stay
   `queued` (not spun on); they fail to `expires_at`, then `dead_letter`.
 - **Poison/dead-letter.** `error_class` separates retryable from terminal
@@ -696,11 +737,22 @@ A new emergency stop/terminate proceeds **only when all four hold**, else only
 already-persisted stop/terminate workflows continue (no provider mutation
 without a durable record):
 
-1. a valid server-signed **`CostControlCapability`** (minted only _after_ the
-   normal live-membership + named-permission check; ≤5-min TTL; carries
+1. a valid server-signed **`CostControlCapability`** (≤5-min TTL; carries
    `user_id`/`org_id`/perms/`session_id`/JTI; grants **only**
    `executor.stop`/`executor.terminate` — never start/resize/restore/provision/
-   billing; rotated on acting-org change);
+   billing; rotated on acting-org change). Normally minted _after_ the live
+   membership + named-permission check. **During a primary-DB outage the check
+   itself must degrade, or the emergency stop it gates becomes unreachable exactly
+   when it is most needed** (the ≤5-min TTL means a pre-outage capability has
+   usually expired by the time a runaway session is noticed). So under a confirmed
+   primary outage the mint falls back to (a) a **stale read from a Postgres
+   read-replica** for the membership/permission join, or, if no replica is
+   reachable, (b) **cryptographically verifiable claims in the user's OIDC/session
+   JWT** (membership + `executor.stop`/`terminate` permission asserted in the
+   signed token) with **no live DB join**. Because the capability grants only
+   cost-reducing stop/terminate — never anything that creates cost or moves
+   billing — this bounded, audited relaxation is safe; it is recorded as a
+   `degraded_mint` for reconciliation on recovery;
 2. a current **safety resource descriptor** in the store (encrypted+signed
    projection carrying `resource_generation` + encrypted provider URI);
 3. a successful **conditional write** to the `SafetyActionStore`;

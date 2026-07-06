@@ -120,14 +120,27 @@ ah login [--server <NAME|URL>] [--device-name <NAME>]
    and the chosen unlock path. On a subsequent login from a **new** device, the
    device generates its own keypair and requests enrollment (see
    [Device Enrollment](#device-enrollment-and-trust)).
-3. **Enroll this machine as a device** and publish its public keys. For the
-   device-flow path this is _fused with the approval step_: the verification page
-   the human approves on their trusted device displays the new device's name and
-   key fingerprint and, on approval, that already-trusted device **wraps the UMK
-   to the new device's public key**. A single human approval therefore both
-   grants the platform session and authorizes vault enrollment — no second
-   round-trip and no need for the headless box to ever hold an unlock secret
-   interactively.
+3. **Enroll this machine as a device** and publish its public keys. Platform
+   **JWT issuance and vault enrollment are decoupled**, because the UMK wrap can
+   only be performed by a device that actually holds the unwrapped UMK — and the
+   `agent-harbor.com` web app is a **blind relay that never possesses the
+   plaintext UMK**, so a browser (e.g. an SSO login on a phone that has never run
+   `ah`) **cannot** wrap it. The browser approval therefore does two things: it
+   grants the **platform session** (the JWT), and it records a **pending
+   device-enrollment request** carrying the new device's name, public key, and
+   verification fingerprint. The UMK wrap is completed by an **already-enrolled
+   `ah` instance that holds the unwrapped UMK**:
+   - If the human approves on a device that is itself running an enrolled `ah`
+     (the common laptop case), that CLI performs the wrap immediately after the
+     approval — the experience is still a single approval.
+   - Otherwise (approval on a browser-only phone, or a headless box whose only
+     other enrolled device is elsewhere), the pending request waits until the
+     user runs **`ah credentials device approve <fingerprint>`** on any enrolled
+     device, which wraps the UMK to the new device's public key and signs it.
+   The new device polls, receives its wrapped UMK once the request is approved,
+   and only then proceeds to sync. The headless box still never types an unlock
+   secret interactively; it simply waits for the wrap from a device that can
+   actually produce it.
 4. **Sync** the user's and teams' encrypted credential objects to the local
    registry, then verify they decrypt under the unlocked key.
 
@@ -143,7 +156,9 @@ changed later with `ah credentials unlock-method`.
 > therefore adds an **OAuth 2.0 Device Authorization Grant (RFC 8628)** to the
 > platform: `POST /api/v1/auth/device/code` (issue `device_code` +
 > `user_code` + `verification_uri`), a `verification_uri` approval page reusing
-> the existing browser sign-in + the device/UMK-rewrap consent, and
+> the existing browser sign-in plus the device-enrollment **consent** (the page
+> records the pending enrollment request; it never handles UMK plaintext — the
+> wrap is done by an enrolled `ah` instance, step 3), and
 > `POST /api/v1/auth/device/token` (poll, returning the same JWT
 > `TokenPair` `ah-auth` already issues). This reuses `ah-auth`'s existing token
 > machinery; only the grant + approval UI are new. See milestone M2.
@@ -154,9 +169,12 @@ A headless executor reached only over SSH cannot open a browser, cannot show a
 system passkey prompt, and has no interactive OS keychain. The supported paths:
 
 - **Interactive enrollment via device flow (recommended).** Run `ah login` over
-  SSH; approve on a laptop/phone. The fused approval (step 3) delivers the UMK
-  wrapped to the headless device's keypair, so the box never needs a human to
-  type an unlock secret. The device keypair at rest is sealed with **`--unlock
+  SSH; approve on a laptop/phone. The browser approval grants the platform JWT and
+  queues the pending device-enrollment request; the UMK is wrapped to the headless
+  device's keypair by an already-enrolled `ah` instance (automatically if the
+  approving laptop runs `ah`, otherwise via `ah credentials device approve
+  <fingerprint>`, step 3). The box never needs a human to type an unlock secret.
+  The device keypair at rest is sealed with **`--unlock
 tpm`** (TPM 2.0) where available, so subsequent unlocks are non-interactive and
   bound to that host; absent a TPM, a passphrase is read from a prompt or
   `AH_VAULT_PASSPHRASE`/a file referenced by `--passphrase-file`.
@@ -320,6 +338,17 @@ _wrapping of the UMK_, so a user may enroll several and any one unlocks the vaul
   separated `salt`/`info` labels are not by themselves a boundary. See
   [Third-Party-Web-Integration.md](../../platform/specs/Third-Party-Web-Integration.md)
   (Transport B PRF separation).
+  **Passkey-PRF unlock is strictly device-bound and cannot bootstrap a new
+  device.** Because the RUK combines the PRF output with a **non-exportable,
+  per-device `local_device_secret`**, a freshly added device — even one using an
+  iCloud/Google-synced passkey that reproduces the same PRF output — lacks the
+  original device's `local_device_secret` and therefore cannot derive the RUK to
+  unwrap a server-downloaded UMK. A new device is enrolled the same way as every
+  other addition (see [Device Enrollment](#device-enrollment-and-trust)): an
+  already-enrolled device wraps the UMK to the new device's keypair, **or** the
+  user bootstraps from the portable **2SKD passphrase + Secret Key** or the
+  **Emergency Recovery Key**. Passkey-PRF is a fast per-device unlock, never a
+  cross-device recovery path.
 
 ### Device Enrollment and Trust
 
@@ -447,8 +476,18 @@ membership/device metadata layer.
   version; the server orders writes and rejects stale-version writes
   (optimistic concurrency). Credentials are last-writer-wins keyed on the
   [AH-Managed Agent Homes freshness rules](./Credentials-Management.md#ah-managed-agent-homes-and-subscription-token-refresh)
-  (`expiresAt` / `last_refresh` / mtime), so a token refreshed on one executor
-  propagates as the authoritative copy.
+  (`expiresAt` / `last_refresh`), so a token refreshed on one executor propagates
+  as the authoritative copy. **The freshness fields live inside the encrypted
+  payload the blind server cannot read, so LWW is NOT resolved from HTTP `mtime`
+  or any server clock** (clock skew between executors could let an older token
+  overwrite a newer one). Instead every write carries a small **plaintext,
+  authenticated freshness envelope** — `{object_id, expiresAt, last_refresh,
+  writer_version}` — that the `authorized_refresher` **Ed25519-signs** alongside
+  the ciphertext. The server resolves the last-writer-wins comparison **blindly
+  from the signed envelope** (rejecting a write whose `last_refresh` is older than
+  the stored one), and clients re-verify the signature against the
+  admin-signed membership chain before accepting the winner. The envelope reveals
+  only expiry/refresh timestamps, never credential contents.
 - **Transport.** `ah-rest-client` with `AuthMethod::Bearer`; sync runs on `ah
 login`, on demand via `ah credentials sync`, and on a background interval in the
   daemon. SSE pushes invalidations so executors pick up refreshed tokens promptly.
