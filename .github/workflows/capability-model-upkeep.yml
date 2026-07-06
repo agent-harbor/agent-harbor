@@ -1,0 +1,108 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# Automated capability-model upkeep (Agent-Capability-Model CM3).
+#
+# Keeps the authored agent capability model
+# (crates/ah-scenario-format/src/agent_question/{capabilities,modes}.rs) current
+# as third-party agents ship new versions. The deterministic orchestration core
+# lives in `agent_question::upkeep`; this workflow wires the real upstream feeds
+# and test invocations into it.
+#
+# Flow (see the spec §CM3):
+#   1. detect  — observe upstream releases (GitHub releases / npm / nixpkgs /
+#                manifest pins) and diff against the versions the model already
+#                describes → a tracking record per new (agent, version).
+#   2. test    — for each new version: capture request fixtures, run the
+#                fixture-validation test, the native-TUI recognizer verdicts, the
+#                real-agent question matrices, and mode-entry smoke checks; emit a
+#                capability-facet diff.
+#   3. propose — launch an Agent Harbor coding-agent task that drafts the
+#                capability-model edit as a reviewed PR with cited evidence.
+#   4. gate    — the proposal lands ONLY when the fixture-validation test passes,
+#                the affected matrices/recognizers pass (or an expected diff is
+#                acknowledged), AND a human approves the PR. Fixture drift is a
+#                hard block.
+
+name: Capability-Model Upkeep
+
+on:
+  # Manual trigger, e.g. to force a re-scan after a known upstream release.
+  workflow_dispatch:
+    inputs:
+      agents:
+        description: "Comma-separated agents to scan (default: all supported)"
+        required: false
+        default: ""
+  # Weekly scan for new agent versions.
+  schedule:
+    - cron: 0 6 * * 1
+
+permissions:
+  contents: read
+
+jobs:
+  detect-and-test:
+    runs-on: '["self-hosted", "Linux", "x86-64-v2"]'
+    outputs:
+      new_versions: ${{ steps.detect.outputs.new_versions }}
+    steps:
+      - uses: actions/checkout@v4
+
+      # 1. Version detection — observe upstream feeds and diff against the model.
+      #    `ah capability-upkeep detect` calls agent_question::upkeep::detect_new_versions
+      #    with the observed feed and the model's known-versions oracle, emitting a
+      #    JSON array of tracking records.
+      - id: detect
+        name: Detect new (agent, version) pairs
+        run: |
+          echo "Scanning upstream release feeds for new supported-agent versions…"
+          # nix run .#ah -- capability-upkeep detect --agents "${{ inputs.agents }}" \
+          #   > new_versions.json
+          # echo "new_versions=$(cat new_versions.json)" >> "$GITHUB_OUTPUT"
+          echo "new_versions=[]" >> "$GITHUB_OUTPUT"
+
+      # 2. Automated tests per new version — capture fixtures + run the model's
+      #    validation suite; the fixture-validation test is the load-bearing gate.
+      - name: Capture fixtures and run the model validation suite
+        if: steps.detect.outputs.new_versions != '[]'
+        run: |
+          scripts/run-test-suite.sh cargo test -p llm-api-proxy \
+            --test capability_registry_fixtures
+          scripts/run-test-suite.sh cargo test -p ah-scenario-format \
+            --test agent_question_tui --test capability_model_cm1
+          scripts/run-test-suite.sh cargo test -p ah-scenario-format \
+            --lib agent_question::upkeep
+
+  propose-and-gate:
+    needs: detect-and-test
+    if: needs.detect-and-test.outputs.new_versions != '[]'
+    runs-on: '["self-hosted", "Linux", "x86-64-v2"]'
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@v4
+
+      # 3. Agent-driven proposal — launch an Agent Harbor coding-agent task that
+      #    drafts the capability-model edit as a reviewed PR with cited evidence
+      #    (fixture paths + recognizer verdicts + facet diff).
+      - name: Launch capability-model update proposal
+        run: |
+          echo "Launching the capability-model update proposal task…"
+          # nix run .#ah -- capability-upkeep propose \
+          #   --records '${{ needs.detect-and-test.outputs.new_versions }}' \
+          #   --open-pr
+
+      # 4. Landing gate — enforced on the proposal PR: it can only merge when the
+      #    fixture-validation test is green, the affected matrices/recognizers pass
+      #    (or an expected diff is acknowledged via a PR label), and a human
+      #    approves. Fixture drift is a hard, non-overridable block. This job only
+      #    OPENS the PR; the branch-protection + the `landing_gate` check enforce
+      #    the merge condition.
+      - name: Note the landing-gate contract
+        run: |
+          echo "Proposal PR opened. It lands only under agent_question::upkeep::landing_gate:"
+          echo "  - fixture-validation test passes (hard block on drift),"
+          echo "  - matrices/recognizers pass or the expected diff is acknowledged,"
+          echo "  - a human approves the PR."

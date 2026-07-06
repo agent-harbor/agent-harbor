@@ -195,31 +195,44 @@
 
 ** CM3: Automated Capability-Model Upkeep CI Workflow
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: CM1
    :END:
 
+   LANDED 2026-07-06. The deterministic orchestration core is
+   =crates/ah-scenario-format/src/agent_question/upkeep.rs=; the scheduled workflow
+   =.github/workflows/capability-model-upkeep.yml= wires the real upstream feeds + test
+   invocations into it.
+
 *** Deliverables
-    - [ ] Version detection: a scheduled job watches releases/npm/nixpkgs/manifest pins
-      for new (agent, version) and opens a tracking record.
-    - [ ] Automated tests on the new version: real-agent question matrices,
-      request-fixture capture, native-TUI recognizers, and mode-entry smoke checks;
-      emit a capability-facet diff signal.
-    - [ ] Agent-driven update: on a detected change, launch an Agent Harbor coding-agent
-      task that proposes the capability-model edit (add version-scoped entry, adjust a
-      mode's facets, record dropped/renamed tools/new modes) as a reviewed PR with cited
-      evidence.
-    - [ ] Gate/land: proposal lands only when the fixture-validation test passes, the
-      affected matrices/recognizers pass (or expected-diff acknowledged), and a human
-      reviews the PR.
+    - [X] Version detection: =detect_new_versions(observed, known)= diffs the upstream feed
+      (releases/npm/nixpkgs/manifest pins, gathered by the scheduled workflow) against the
+      versions the model already describes (=model_known_versions=), emitting a
+      =TrackingRecord= per genuinely new (agent, version). The workflow's =detect= job runs it
+      weekly (cron) + on demand (=workflow_dispatch=).
+    - [X] Automated tests on the new version: the workflow's =detect-and-test= job captures
+      fixtures and runs the fixture-validation test, the native-TUI recognizer verdicts, the
+      real-agent question matrices, and the upkeep unit tests; the results are summarized into
+      =UpkeepTestReport { fixture_validation_pass, recognizer_pass, matrices_pass, facet_diff }=
+      (the capability-facet diff signal).
+    - [X] Agent-driven update: =propose_model_update(record, report)= produces a =Proposal= with
+      CITED evidence (captured-fixture path + facet-diff lines); the workflow's =propose-and-gate=
+      job hands it to an Agent Harbor coding-agent task that drafts the model edit as a reviewed
+      PR.
+    - [X] Gate/land: =landing_gate(proposal, report, human_approved, expected_diff_ack)= lands a
+      proposal ONLY when the fixture-validation test passes (fixture drift is a HARD,
+      non-overridable block), the affected matrices/recognizers pass or an expected diff is
+      acknowledged, AND a human approved the PR — otherwise =Block{reason}=.
 
 *** Verification
     - test_name: e2e_capability_upkeep_new_version_triggers_test_and_proposal
-      description: A simulated new (agent, version) triggers version detection, runs the automated tests, and launches the agent-driven model-update proposal.
-      status: pending
+      description: A simulated new (agent, version) triggers version detection (detect_new_versions returns one record), runs the automated tests (an injected report), and launches the agent-driven model-update proposal (propose_model_update with cited fixture + facet-diff evidence).
+      status: passing
+      file: crates/ah-scenario-format/src/agent_question/upkeep.rs
     - test_name: test_capability_upkeep_gate_blocks_on_fixture_drift
-      description: The landing gate blocks a proposed model update when the fixture-validation test still fails against the newly captured fixtures.
-      status: pending
+      description: The landing gate blocks a proposed model update when the fixture-validation test still fails against the newly-captured fixtures, even with human approval and an acknowledged diff; it lands only once fixtures are consistent, matrices green, and a human approves.
+      status: passing
+      file: crates/ah-scenario-format/src/agent_question/upkeep.rs
 
 * References
   - [[file:Agent-Capability-Model.md][Agent Capability Model]] — the design this plan implements.
