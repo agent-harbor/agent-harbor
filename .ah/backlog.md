@@ -1611,7 +1611,7 @@ STATUS: Preserve unrelated user or generated working-tree changes.
    - Remaining failures: expected unresolved is 4 failed JUnit entries before focused fixes, plus the 1 passing leak marker.
 
 1.117 completed - Unified E2E database startup and replay verification:
-   - Commit SHA(s): `PENDING`.
+   - Commit SHA(s): `5e23a348c`.
    - Closed: Section 5 item 1. Focused reruns of `tests/unified-e2e/tests/full_e2e.rs` and `tests/unified-e2e/tests/recording_replay_e2e.rs` both pass in the current in-place worktree; no product code changes were needed in this pass.
    - Before/after counts: expected unresolved drops from 4 to 2 failed JUnit entries before a fresh `just test-rust`; Section 5 open items drop from 4 to 3. Focused item-1 checks went from 2 baseline failed entries to 2 passing focused reruns. No fresh full baseline was run.
    - Tests run:
