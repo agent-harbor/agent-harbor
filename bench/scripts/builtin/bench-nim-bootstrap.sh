@@ -37,26 +37,15 @@ echo "Nim bootstrap benchmark in: $repo_root"
 # Keep compiler caches inside the measured workspace. The macOS sandbox permits
 # workspace writes but intentionally does not grant broad write access to the
 # user's home cache; Nim otherwise writes koch artifacts under ~/.cache/nim.
-# Under AgentFS interpose, macOS compiler processes may not see overlay-only
-# cache files, so place cache artifacts in the native prepared backstore.
+# Keep the Nim cache on the logical workspace path so bootstrapped compiler
+# artifacts record stable source identities instead of ephemeral AgentFS
+# backstore paths.
 export HOME="$repo_root/.bench-home"
-cache_in_backstore=0
-if [ -n "${AGENTFS_INTERPOSE_BACKSTORE_ROOT:-}" ]; then
-  export XDG_CACHE_HOME="$AGENTFS_INTERPOSE_BACKSTORE_ROOT/.bench-cache"
-  cache_in_backstore=1
-else
-  export XDG_CACHE_HOME="$repo_root/.bench-cache"
-fi
-nimcache_dir="$XDG_CACHE_HOME/nimcache"
+export XDG_CACHE_HOME="$repo_root/.bench-cache"
 mkdir -p "$HOME"
-if [ "$cache_in_backstore" = "1" ]; then
-  nimcache_dir="$XDG_CACHE_HOME/nimcache-$$-$(date +%s)"
-  env AGENTFS_INTERPOSE_ENABLED=0 AGENTFS_INTERPOSE_SOCKET= DYLD_INSERT_LIBRARIES= \
-    bash -c 'mkdir -p "$1"' bash "$nimcache_dir"
-else
-  rm -rf "$XDG_CACHE_HOME"
-  mkdir -p "$nimcache_dir"
-fi
+rm -rf "$repo_root/.bench-cache"
+nimcache_dir="$repo_root/.bench-cache/nimcache"
+mkdir -p "$nimcache_dir"
 
 # The nix dev shell exports BASH_ENV to the repository's nix override shim.
 # Compiler wrappers may spawn bash while this benchmark runs inside an AgentFS
@@ -222,6 +211,27 @@ ah_remove_nested_git_dir() {
   fi
 }
 
+ah_materialize_interpose_sources() {
+  if [ -z "${AGENTFS_INTERPOSE_BACKSTORE_ROOT:-}" ]; then
+    return
+  fi
+
+  # Bootstrapped Nim binaries can later resolve compiler support modules through
+  # source paths captured while AgentFS has promoted writes into the HostFs
+  # upper. Mirror the read-only source directories there so those paths remain
+  # valid without switching the build itself to native backstore paths.
+  env AGENTFS_INTERPOSE_ENABLED=0 AGENTFS_INTERPOSE_SOCKET= DYLD_INSERT_LIBRARIES= \
+    bash -c '
+      set -euo pipefail
+      repo_root="$1"
+      backstore="$2"
+      for rel in compiler lib; do
+        mkdir -p "$backstore/$rel"
+        tar -C "$repo_root/$rel" -cf - . | tar -C "$backstore/$rel" -xf -
+      done
+    ' bash "$repo_root" "$AGENTFS_INTERPOSE_BACKSTORE_ROOT"
+}
+
 ah_preseed_koch_boot_dependencies() {
   # checksums is treated as bundled by koch when a non-git dist/checksums tree
   # already exists. Plain `git clone` leaves broken metadata under AgentFS
@@ -253,8 +263,11 @@ ah_preseed_koch_boot_dependencies() {
 ah_preseed_koch_tools_dependencies() {
   ah_git_init_fetch_checkout dist/c2nim https://github.com/nim-lang/c2nim.git HEAD
   ah_git_init_fetch_checkout dist/nimble https://github.com/nim-lang/nimble.git "$nimble_hash"
+  ah_remove_nested_git_dir dist/nimble
   ah_git_init_fetch_checkout dist/atlas https://github.com/nim-lang/atlas.git "$atlas_hash"
   ah_git_init_fetch_checkout dist/atlas/dist/sat https://github.com/nim-lang/sat.git "$sat_hash"
+  ah_remove_nested_git_dir dist/atlas/dist/sat
+  ah_remove_nested_git_dir dist/atlas
 }
 
 # Pick the right C compiler / build entrypoint for this host. The Nim
@@ -348,6 +361,7 @@ rm -rf "$csources_dir"
 # AgentFS interpose mode the helper seeds the repository inside the native
 # HostFs backstore, avoiding checkout-time collisions on lower-dir files.
 ah_git_init_fetch_checkout "$csources_dir" "$csources_url" "$csources_hash"
+mkdir -p "$csources_dir"
 ah_phase_end
 
 # --- Phase 2: csources build (stage0 nim.exe) -----------------------------
@@ -355,14 +369,8 @@ ah_phase_end
 ah_phase_begin csources-build
 (
   csources_build_dir="$csources_dir"
-  if [ -n "${AGENTFS_INTERPOSE_BACKSTORE_ROOT:-}" ]; then
-    csources_build_dir=$(cd "$AGENTFS_INTERPOSE_BACKSTORE_ROOT/$csources_dir" && pwd -P)
-    env AGENTFS_INTERPOSE_ENABLED=0 AGENTFS_INTERPOSE_SOCKET= DYLD_INSERT_LIBRARIES= \
-      bash -c 'cd "$1" && eval "$2"' bash "$csources_build_dir" "$csources_build_cmd"
-  else
-    cd "$csources_build_dir"
-    eval "$csources_build_cmd"
-  fi
+  cd "$csources_build_dir"
+  eval "$csources_build_cmd"
 )
 # The build.sh entrypoint writes `../bin/nim` even under Git Bash/Windows.
 # MSYS2 also exposes a `bin/nim.exe` view for executable probing, but launching
@@ -431,6 +439,8 @@ ah_preseed_koch_tools_dependencies
 ah_phase_begin koch-tools
 "$koch_bin" tools --skipUserCfg --skipParentCfg --hints:off "${nim_cc_flags[@]}"
 ah_phase_end
+
+ah_materialize_interpose_sources
 
 # --- Sanity probe: does the freshly built compiler actually compile? ------
 # Nim's module name rules forbid leading underscores, so the smoke file
