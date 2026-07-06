@@ -105,7 +105,12 @@ pub const MODES: &[AgentModeDescriptor] = &[
         entry: None,
         facets: ModeFacets {
             question_available: false,
-            tools: &["exec_command", "apply_patch"],
+            // `goal`/`loop` are the Agent-Harbor loop-driver persistent-objective /
+            // loop features (Long-Horizon-Task-Execution), available for agents the
+            // AH engine can sustain in a loop (the resume-capable set — see
+            // AgentSoftware::supports_resume). They are AH-orchestrated, not native
+            // agent slash-commands, and drive over the active session transport.
+            tools: &["exec_command", "apply_patch", "goal", "loop"],
             approval: ApprovalBehavior::PromptsForApproval,
             transports: &[QuestionTransport::Native, QuestionTransport::Acp],
         },
@@ -142,7 +147,8 @@ pub const MODES: &[AgentModeDescriptor] = &[
         entry: None,
         facets: ModeFacets {
             question_available: true,
-            tools: &["AskUserQuestion"],
+            // + AH loop-driver features (resume-capable agent).
+            tools: &["AskUserQuestion", "goal", "loop"],
             approval: ApprovalBehavior::PromptsForApproval,
             transports: &[QuestionTransport::Native, QuestionTransport::Acp],
         },
@@ -199,7 +205,7 @@ pub const MODES: &[AgentModeDescriptor] = &[
         entry: None,
         facets: ModeFacets {
             question_available: true,
-            tools: &["ask_user_question"],
+            tools: &["ask_user_question", "goal", "loop"],
             approval: ApprovalBehavior::PromptsForApproval,
             transports: &[QuestionTransport::Native, QuestionTransport::Acp],
         },
@@ -212,7 +218,7 @@ pub const MODES: &[AgentModeDescriptor] = &[
         entry: None,
         facets: ModeFacets {
             question_available: true,
-            tools: &["question"],
+            tools: &["question", "goal", "loop"],
             approval: ApprovalBehavior::PromptsForApproval,
             transports: &[QuestionTransport::Native, QuestionTransport::Acp],
         },
@@ -226,7 +232,7 @@ pub const MODES: &[AgentModeDescriptor] = &[
         entry: None,
         facets: ModeFacets {
             question_available: true,
-            tools: &[],
+            tools: &["goal", "loop"],
             approval: ApprovalBehavior::PromptsForApproval,
             transports: &[QuestionTransport::Native, QuestionTransport::Acp],
         },

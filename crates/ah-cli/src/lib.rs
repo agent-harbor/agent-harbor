@@ -59,6 +59,7 @@ pub mod scheduled_task;
 pub mod search;
 pub mod server;
 pub mod session_cmd;
+pub mod session_feature;
 pub mod session_file_cmd;
 pub mod show_execution;
 pub mod snapshot_cmd;

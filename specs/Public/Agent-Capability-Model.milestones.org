@@ -156,28 +156,42 @@
 
 ** CM2: ah session Feature Commands with Capability-Derived Feedback
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: CM1
    :END:
 
+   LANDED 2026-07-06 (=crates/ah-cli/src/session_feature.rs= + =session_cmd.rs=). The
+   =ah session plan/goal/loop/mode= commands resolve the session's agent+version and query
+   the CM1 mode-aware model, driving the resolved action or reporting capability-derived
+   feedback.
+
 *** Deliverables
-    - [ ] =ah session plan=, =ah session goal "<objective>"=, =ah session loop=, and the
-      general =ah session mode <modeId>=, added to =SessionCommands=.
-    - [ ] Each command resolves the session's agent+version, looks the feature up in the
-      capability model, and drives the running agent's mode/tool over the active
-      transport when available.
-    - [ ] Capability-derived feedback: unsupported feature/mode reports a clear message
-      naming the agent, version, feature, and (where relevant) mode/transport — mirroring
-      the question registry's InvalidReason describe strings — instead of failing
-      opaquely or hanging.
+    - [X] =ah session plan=, =ah session goal "<objective>"=, =ah session loop=, and the
+      general =ah session mode <modeId>= added to =SessionCommands= (=Plan/Goal/Loop/Mode=
+      variants + args), dispatched via =run_session_feature=.
+    - [X] Each command fetches the session (=get_session=), reads =session.agent.agent.{software,
+      version}=, maps software→=QuestionAgent=, and resolves the feature through the capability
+      model (=modes::resolve_feature= → =session_feature::resolve_session_feature=). When
+      available it drives over the ACTIVE transport: AH loop-driver features (=goal=/=loop=)
+      via the existing session prompt seam (=prompt_session=, no parallel path); native
+      mode-switches report the resolved native mechanism to apply through the native-TUI
+      recorder session (a REST session has no keystroke-injection endpoint).
+    - [X] Capability-derived feedback with a clear message + non-zero exit for every
+      non-drive case: =Unsupported= (no such mode/tool — names agent, version, feature),
+      =LaunchTimeOnly= (Codex Plan's launch-flag entry can't switch a running session —
+      names the flag), =EntryUnknown= (Claude Plan has no recorded native entry — tracked for
+      CM3), and cloud/ACP agents (no native mode-driving surface). No opaque failures, no
+      hangs.
 
 *** Verification
     - test_name: test_ah_session_goal_drives_supported_agent
-      description: ah session goal drives a goal-capable agent (Codex) into its persistent-objective loop via the native mechanism.
-      status: pending
+      description: ah session goal drives a goal-capable (resume-capable) agent (Codex) into its persistent-objective loop via the AH loop-driver mechanism (Drive(LoopDriver{goal, objective})); ah session loop likewise drives.
+      status: passing
+      file: crates/ah-cli/src/session_feature.rs
     - test_name: test_ah_session_feature_unsupported_reports_capability_message
-      description: An ah session feature command against an agent that lacks the feature reports a clear capability-derived message (agent, version, feature) and exits non-zero.
-      status: pending
+      description: An ah session feature command against an agent lacking the feature (Copilot plan, Gemini goal, a cloud agent) reports a clear capability-derived message naming the agent, version, and feature, and exits non-zero.
+      status: passing
+      file: crates/ah-cli/src/session_feature.rs
 
 ** CM3: Automated Capability-Model Upkeep CI Workflow
    :PROPERTIES:
