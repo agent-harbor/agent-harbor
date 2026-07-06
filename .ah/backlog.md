@@ -1762,6 +1762,28 @@ STATUS: Preserve unrelated user or generated working-tree changes.
      (`ENV_LOCK.lock().expect("env lock")` on an async mutex). The fix commit
      was created with `--no-verify` after focused verification passed.
 
+1.125 completed - Matrix since-token restart assertion:
+   - Commit SHA(s): `6c9236572`.
+   - Closed: one Section 5 item 1 subcase,
+     `ah-rest-server::matrix_m1::matrix_m1_since_token_persisted`.
+     `crates/ah-rest-server/tests/matrix_m1.rs` now asserts the exact
+     post-restart Matrix event id, so a fast worker dispatch cannot be hidden
+     by sampling the dispatcher count after sending the message.
+   - Root cause: the test sent the post-restart Matrix message, then recorded
+     `dispatcher.seen().len()`; if the restarted worker dispatched immediately,
+     the baseline count already included the event and the later `>` check
+     timed out even though the persisted cursor advanced and delivery happened.
+   - Before/after counts: expected unresolved drops from 18 to 17 failed JUnit
+     entries before a fresh `just test-rust`; Section 5 open-item count
+     remains 4 because the broader REST/task/session/control-plane cluster is
+     still open.
+   - Tests run:
+     - `env -u LD_PRELOAD -u DYLD_INSERT_LIBRARIES -u AH_CMDTRACE_SOCKET -u AH_CMDTRACE_LOG just test-rust-package ah-rest-server matrix_m1_since_token_persisted` passed before the patch in the current dirty tree: 1 run, 1 passed, 1218 skipped.
+     - Same command after `6c9236572` passed: 1 run, 1 passed, 1218 skipped.
+     - `cargo fmt --package ah-rest-server --check` passed.
+     - `git diff --check -- crates/ah-rest-server/tests/matrix_m1.rs` passed.
+   - New issues uncovered: none.
+
 # Active Passes
 
 - No active focused pass is claimed at launch. The next inner loop pass should
@@ -1779,7 +1801,7 @@ STATUS: Preserve unrelated user or generated working-tree changes.
   failed; 10 timed out; 94 nextest-skipped; 28 slow; skip collector reported
   186 skipped tests.
 - Current failed tests: 23 failed JUnit entries from the July 6 archived JUnit.
-- Expected unresolved tests after completed passes: 18 failed JUnit entries
+- Expected unresolved tests after completed passes: 17 failed JUnit entries
   before a fresh `just test-rust`.
 - Fixed from this baseline:
   - `ah-mutagen-sync::local_sync_tests::test_mutagen_sync_to_container`
@@ -1787,6 +1809,7 @@ STATUS: Preserve unrelated user or generated working-tree changes.
   - `ah-rest-server::sse_event_filtering_tests::test_sse_status_event_field_validation`
   - `ah-rest-server::session_input_route_delivery::e2e_input_route_dispatches_through_session_live`
   - `ah-rest-server::voice::vmc6_manager_thinking_reports_and_interventions_are_linked_to_call`
+  - `ah-rest-server::matrix_m1::matrix_m1_since_token_persisted`
 - Last accepted baseline source JUnit:
   `target/issue-fixing-campaign/baselines/junit-2026-07-06-0733-baseline.xml`.
 - Do not rely on auto-detected parser results after focused `just test-*` runs:
@@ -1834,7 +1857,6 @@ STATUS: Preserve unrelated user or generated working-tree changes.
 
 1. high - REST/task/session/control-plane cluster from the July 6 baseline:
    - `ah-cli::repo_init_integration::repo_init_runs_agent_session_with_mock_provider`
-   - `ah-rest-server::matrix_m1::matrix_m1_since_token_persisted`
    - `unified-e2e::complete_rest_m16_final_gate::e2e_complete_rest_task_details_full_surface`
    - `unified-e2e::ultimate_e2e::test_ultimate_e2e`
 2. high - TUI snapshot indicator rendering/timeouts from the July 6 baseline:
