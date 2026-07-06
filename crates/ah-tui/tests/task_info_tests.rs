@@ -283,6 +283,14 @@ fn task_info_modal_scrolling_wraps_around() {
 fn pressing_c_in_task_info_sets_status_message() {
     let (mut _log, _log_path) = create_test_log("pressing_c_in_task_info_sets_status_message");
     let mut vm = new_view_model();
+    let copied_paths = Arc::new(Mutex::new(Vec::new()));
+    let copied_paths_for_writer = Arc::clone(&copied_paths);
+    vm.set_clipboard_writer(move |text| {
+        copied_paths_for_writer
+            .lock()
+            .expect("clipboard writes lock")
+            .push(text.to_string());
+    });
 
     vm.task_cards.push(Arc::new(Mutex::new(make_sample_task_card())));
 
@@ -296,6 +304,10 @@ fn pressing_c_in_task_info_sets_status_message() {
 
     assert!(handled, "Key event should be handled by Task Info modal");
     assert!(vm.status_bar.status_message.as_deref().unwrap_or("").contains("clipboard"));
+    assert_eq!(
+        copied_paths.lock().expect("clipboard writes lock").as_slice(),
+        ["/workspaces/myrepo".to_string()]
+    );
 }
 
 #[test]
