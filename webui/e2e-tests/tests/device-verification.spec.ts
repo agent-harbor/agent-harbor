@@ -67,6 +67,38 @@ interface DeviceGrantMock {
 }
 
 /**
+ * Enable the `auth` capability so the commercial device-approval route renders
+ * the real page rather than the local-mode UpgradeCTA.
+ */
+async function enableAuthCapability(page: Page): Promise<void> {
+  await page.route('**/api/v1/platform/capabilities', async route => {
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({
+        mode: 'hosted',
+        auth: true,
+        billing: true,
+        teams: true,
+        managedExecutors: true,
+        pdfExport: true,
+      }),
+    });
+  });
+  await page.route('**/api/v1/user/me', async route => {
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({
+        id: 'u-device-approver',
+        email: 'operator@agent-harbor.test',
+        name: 'Operator',
+      }),
+    });
+  });
+}
+
+/**
  * Intercept the RFC 8628 device-grant endpoints and serve them from an in-test
  * stateful mock, so the view + the polling device exercise the real wire shapes
  * without a live platform. Returns the shared mutable state for assertions.
@@ -191,24 +223,23 @@ async function addVirtualAuthenticator(context: BrowserContext, page: Page): Pro
  */
 async function performPasskeyCeremony(page: Page): Promise<void> {
   const assertionOk = await page.evaluate(async () => {
-    function toBuf(s: string): ArrayBuffer {
+    function toArrayBuffer(s: string): ArrayBuffer {
       const encoded = new TextEncoder().encode(s);
-      return encoded.buffer.slice(
-        encoded.byteOffset,
-        encoded.byteOffset + encoded.byteLength,
-      ) as ArrayBuffer;
+      const buffer = new ArrayBuffer(encoded.byteLength);
+      new Uint8Array(buffer).set(encoded);
+      return buffer;
     }
     if (!navigator.credentials || !navigator.credentials.create) {
       return false;
     }
     const rp = { name: 'Agent Harbor', id: window.location.hostname };
-    const userId = toBuf('ah-user-m17');
+    const userId = toArrayBuffer('ah-user-m17');
 
     const cred = (await navigator.credentials.create({
       publicKey: {
         rp,
         user: { id: userId, name: 'operator@agent-harbor.test', displayName: 'Operator' },
-        challenge: toBuf('reg-challenge-m17'),
+        challenge: toArrayBuffer('reg-challenge-m17'),
         pubKeyCredParams: [
           { type: 'public-key', alg: -7 }, // ES256
           { type: 'public-key', alg: -257 }, // RS256
@@ -225,11 +256,11 @@ async function performPasskeyCeremony(page: Page): Promise<void> {
 
     const assertion = (await navigator.credentials.get({
       publicKey: {
-        challenge: toBuf('auth-challenge-m17'),
+        challenge: toArrayBuffer('auth-challenge-m17'),
         rpId: window.location.hostname,
         userVerification: 'required',
         timeout: 20000,
-        allowCredentials: [{ type: 'public-key', id: new Uint8Array(cred.rawId) }],
+        allowCredentials: [{ type: 'public-key', id: cred.rawId }],
       },
     })) as PublicKeyCredential | null;
     return assertion != null;
@@ -264,6 +295,7 @@ test.describe('e2e_device_verification_view_approves', () => {
     }, BEARER);
 
     // --- 2. Stand up the stateful device-grant mock. ------------------------
+    await enableAuthCapability(page);
     const mock = await installDeviceGrantMock(page);
 
     // The view's POST /device/approve must carry the session bearer. The route

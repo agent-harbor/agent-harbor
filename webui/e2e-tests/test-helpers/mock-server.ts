@@ -70,6 +70,13 @@ export interface MockSessionInput {
   continuesFrom?: string;
   agentfsBranchId?: string;
   baseSnapshot?: { kind: string; id: string; contentId?: string };
+  startingPointSelection?: {
+    kind?: string;
+    startingPointId?: string;
+    selectedArtifactIdentity?: string;
+    fallbackReason?: string;
+  };
+  startingPointFallbackReason?: string;
   headSnapshot?: { kind: string; id: string; contentId?: string };
 }
 
@@ -378,6 +385,12 @@ export class TestContext {
         ...(session.continuesFrom ? { continuesFrom: session.continuesFrom } : {}),
         ...(session.agentfsBranchId ? { agentfsBranchId: session.agentfsBranchId } : {}),
         ...(session.baseSnapshot ? { baseSnapshot: session.baseSnapshot } : {}),
+        ...(session.startingPointSelection
+          ? { startingPointSelection: session.startingPointSelection }
+          : {}),
+        ...(session.startingPointFallbackReason
+          ? { startingPointFallbackReason: session.startingPointFallbackReason }
+          : {}),
         ...(session.headSnapshot ? { headSnapshot: session.headSnapshot } : {}),
         links: session.links || {
           self: `/api/v1/sessions/${sessionId}`,
