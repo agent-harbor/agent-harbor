@@ -38,6 +38,16 @@ timeline:
   - sessionStart:
       sessionId: 'aqa-m12-native-ruinput-001'
 
+  # Agent-Capability-Model CM0: drive the agent into Plan mode via its NATIVE
+  # mechanism BEFORE the scripted question turn. Codex `request_user_input` is
+  # Plan-mode-only, so real Codex must be in Plan mode to render the selection
+  # list. The event is agent-restricted to codex (an agent that lacks the mode,
+  # or is not codex, skips this as a benign no-op). During native-TUI playback
+  # the harness resolves this against the capability model and injects Codex's
+  # native Plan-mode entry (the `/plan` slash command) into the recorder PTY.
+  - enterPlanMode:
+      agents: [codex]
+
   # Genuine agent-initiated question: single_choice, 2 options each with a
   # description; the client auto-adds a free-form "Other". Shaped by the proxy
   # into a real Codex `request_user_input` function-call rendered on the terminal.

@@ -1117,6 +1117,28 @@ impl ScenarioSessionStore {
                     ),
                 )?;
             }
+            PlaybackEventKind::EnterMode {
+                data,
+                is_plan_sugar,
+                meta: _,
+            } => {
+                // Native mode-transition (Agent-Capability-Model CM0). The mock
+                // playback backend has no native TUI to drive; record it for
+                // visibility. The native-TUI recorder path resolves + executes the
+                // agent-restricted native entry via EnterModeData::dispatch.
+                self.push_event(
+                    session_id,
+                    SessionEvent::log(
+                        SessionLogLevel::Info,
+                        format!(
+                            "enter mode: {:?} (plan_sugar={})",
+                            data.mode_id, is_plan_sugar
+                        ),
+                        None,
+                        timestamp_ms,
+                    ),
+                )?;
+            }
             PlaybackEventKind::Cancel => {
                 self.push_event(
                     session_id,

@@ -1536,7 +1536,14 @@ fn push_actions_for_event(
                 meta: meta.clone(),
             });
         }
-        TimelineEvent::AdvanceMs { .. }
+        // Native mode-transition events (Agent-Capability-Model CM0) drive an
+        // agent into a mode through its NATIVE TUI mechanism; the mock reference
+        // agent runs over ACP and has no native TUI, so it is a no-op here (the
+        // native-TUI recorder path executes the transition — see
+        // ah-tui native_tui_question pipe / harness).
+        TimelineEvent::EnterPlanMode { .. }
+        | TimelineEvent::EnterMode { .. }
+        | TimelineEvent::AdvanceMs { .. }
         | TimelineEvent::Complete { .. }
         | TimelineEvent::Merge { .. }
         | TimelineEvent::Assert { .. }

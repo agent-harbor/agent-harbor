@@ -89,6 +89,31 @@ impl QuestionAgent {
         }
     }
 
+    /// Resolve a [`QuestionAgent`] from an agent name / binary name / software
+    /// identifier (case-insensitive, path-stripped). Mirrors the recorder's
+    /// `question_agent_from_software` sniffing and is the parser used to match a
+    /// mode-event's `agents` / `exceptAgents` restriction list against the agent
+    /// actually being driven (Agent-Capability-Model CM0). Returns `None` when
+    /// the name is not a known agent.
+    pub fn from_name(name: &str) -> Option<QuestionAgent> {
+        let normalized = name.trim().to_ascii_lowercase();
+        let key = normalized.rsplit(['/', '\\']).next().unwrap_or(&normalized);
+        Some(match key {
+            "claude" | "claude-code" | "claudecode" | "claude-agent-acp" | "claude-code-acp" => {
+                QuestionAgent::Claude
+            }
+            "codex" | "codex-cli" | "codex-acp" => QuestionAgent::Codex,
+            "gemini" | "gemini-cli" => QuestionAgent::Gemini,
+            "cline" => QuestionAgent::Cline,
+            "aider" => QuestionAgent::Aider,
+            "grok" => QuestionAgent::Grok,
+            "opencode" | "opencode-local" => QuestionAgent::OpenCode,
+            "goose" | "goose-local" => QuestionAgent::Goose,
+            "continue" => QuestionAgent::Continue,
+            _ => return None,
+        })
+    }
+
     /// The fixture-directory key under `agent-requests/`, matching the captured
     /// corpus (and `question_tools::TRACKED_QUESTION_TOOLS` where applicable).
     /// `None` for agents with no captured fixtures under a stable key.
@@ -816,6 +841,131 @@ pub fn classify_native(
     mode: AgentMode,
 ) -> QuestionValidity {
     classify(event, agent, version, mode, QuestionTransport::Native)
+}
+
+// ---------------------------------------------------------------------------
+// Mode-transition resolution (Agent-Capability-Model CM0)
+// ---------------------------------------------------------------------------
+
+/// The native mechanism by which an agent enters a mode.
+///
+/// A scenario `enterMode` / `enterPlanMode` event drives the agent into a mode
+/// through that agent's OWN native mechanism (spec §mode-events). CM0 records
+/// the mechanism as data so playback can execute it (inject the slash command /
+/// pass the launch flag / send the key chord / issue the ACP request); CM1 will
+/// generalize this into the full per-mode entry table.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ModeEntryMechanism {
+    /// Type a slash command into the native TUI composer (e.g. `/plan`), followed
+    /// by Enter. The `&str` is the command text WITHOUT the trailing newline.
+    SlashCommand(&'static str),
+    /// Pass a launch flag when spawning the agent (e.g. `--plan`).
+    LaunchFlag(&'static str),
+    /// Send a raw key-chord escape sequence into the PTY (e.g. Shift+Tab to
+    /// cycle a mode selector).
+    KeyChord(&'static [u8]),
+    /// Switch mode via the ACP `session/set_mode` request carrying this mode id.
+    AcpSetMode(&'static str),
+}
+
+/// The result of resolving a target mode against an `(agent, version)` using the
+/// capability model — the core of CM0's skip-vs-fail semantics.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ModeResolution {
+    /// The agent HAS this mode; drive its native `mechanism` to enter it.
+    Enter {
+        /// The resolved (lower-cased) mode id.
+        mode_id: String,
+        /// The native entry mechanism to execute.
+        mechanism: ModeEntryMechanism,
+    },
+    /// The agent genuinely LACKS this mode → a benign recorded no-op (NOT an
+    /// error). The agent simply does not offer the mode.
+    NoSuchMode {
+        /// The agent label for diagnostics.
+        agent: &'static str,
+        /// The requested (lower-cased) mode id.
+        mode_id: String,
+    },
+    /// The agent SHOULD have this mode (the capability model gates a facet on it)
+    /// but no native entry mechanism is known/recorded → an explicit HARD FAILURE
+    /// carrying the capability reason (never silently skipped).
+    EntryUnknown {
+        /// The agent label for diagnostics.
+        agent: &'static str,
+        /// The requested (lower-cased) mode id.
+        mode_id: String,
+    },
+}
+
+impl ModeResolution {
+    /// Whether the agent has the mode (an [`Enter`](ModeResolution::Enter)).
+    pub fn has_mode(&self) -> bool {
+        matches!(self, ModeResolution::Enter { .. })
+    }
+}
+
+/// Resolve the native entry for `mode_id` on `(agent, version)` against the
+/// capability model (Agent-Capability-Model CM0).
+///
+/// Semantics:
+/// - The agent offers the mode and a native entry is known → [`ModeResolution::Enter`].
+/// - The agent genuinely does not offer the mode → [`ModeResolution::NoSuchMode`]
+///   (benign skip).
+/// - The capability model gates a facet on the mode for this agent (so the mode
+///   SHOULD exist) but no entry mechanism is recorded → [`ModeResolution::EntryUnknown`]
+///   (hard fail).
+pub fn resolve_mode_entry(
+    agent: QuestionAgent,
+    version: Option<&str>,
+    mode_id: &str,
+) -> ModeResolution {
+    let mode = mode_id.trim().to_ascii_lowercase();
+    match mode.as_str() {
+        "plan" => resolve_plan_mode(agent, version, mode),
+        // CM0 only bootstraps the Plan mode axis (the immediate M12 unblocker);
+        // CM1 generalizes the model to the full per-agent modes table. Any other
+        // mode is treated as "the agent does not offer it" so a multi-agent
+        // scenario skips benignly rather than failing on an unmodeled mode.
+        _ => ModeResolution::NoSuchMode {
+            agent: agent.label(),
+            mode_id: mode,
+        },
+    }
+}
+
+/// Resolve Plan-mode entry for an agent using the capability model's
+/// `plan_mode_only` facet as the "has plan mode" signal.
+fn resolve_plan_mode(agent: QuestionAgent, version: Option<&str>, mode: String) -> ModeResolution {
+    match agent {
+        // Native Codex enters Plan mode from the TUI via the `/plan` slash command
+        // typed into the composer. The captured `codex --help` exposes no Plan
+        // launch flag, and Shift+Tab cycles approval presets (Read Only / Auto /
+        // Full Access), NOT Plan — so the slash command is the established native
+        // entry. `request_user_input` is Plan-mode-only, so this is load-bearing.
+        QuestionAgent::Codex => ModeResolution::Enter {
+            mode_id: mode,
+            mechanism: ModeEntryMechanism::SlashCommand("/plan"),
+        },
+        _ => {
+            // Does the capability model gate a facet on Plan mode for this agent?
+            // Today only Codex is `plan_mode_only`; any other agent whose resolved
+            // descriptor were Plan-gated but lacked a recorded entry would be a
+            // hard failure (never a silent skip).
+            if let Some(cap) = capability_for(agent, version) {
+                if cap.plan_mode_only {
+                    return ModeResolution::EntryUnknown {
+                        agent: agent.label(),
+                        mode_id: mode,
+                    };
+                }
+            }
+            ModeResolution::NoSuchMode {
+                agent: agent.label(),
+                mode_id: mode,
+            }
+        }
+    }
 }
 
 /// The evidence citation for a [`InvalidReason::TransportUnsupported`] cell.

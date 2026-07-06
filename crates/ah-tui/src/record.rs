@@ -3861,19 +3861,11 @@ fn question_agent_from_software(
         }
     })?;
 
-    let normalized = candidate.trim().to_ascii_lowercase();
-    let key = normalized.rsplit(['/', '\\']).next().unwrap_or(&normalized);
-    match key {
-        "claude" | "claude-code" | "claudecode" => Some(QuestionAgent::Claude),
-        "codex" | "codex-cli" => Some(QuestionAgent::Codex),
-        "gemini" | "gemini-cli" => Some(QuestionAgent::Gemini),
-        "cline" => Some(QuestionAgent::Cline),
-        "aider" => Some(QuestionAgent::Aider),
-        "grok" => Some(QuestionAgent::Grok),
-        "opencode" => Some(QuestionAgent::OpenCode),
-        "goose" => Some(QuestionAgent::Goose),
-        _ => None,
-    }
+    // Delegate to the shared name resolver (handles the ACP-wrapper binary names
+    // like `codex-acp` / `claude-agent-acp` too), so the recorder's native-TUI
+    // question pipe selects the right recognizer regardless of whether the wrapped
+    // command is the native or ACP binary.
+    QuestionAgent::from_name(&candidate)
 }
 
 /// Execute the record command

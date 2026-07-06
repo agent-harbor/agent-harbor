@@ -353,6 +353,21 @@ impl Scenario {
                     validate_meta_field(meta)?;
                 }
                 TimelineEvent::SetMode { .. } => {}
+                TimelineEvent::EnterPlanMode {
+                    enter_plan_mode,
+                    meta,
+                } => {
+                    enter_plan_mode.validate()?;
+                    if let Some(meta) = meta {
+                        validate_meta_field(meta)?;
+                    }
+                }
+                TimelineEvent::EnterMode { enter_mode, meta } => {
+                    enter_mode.validate()?;
+                    if let Some(meta) = meta {
+                        validate_meta_field(meta)?;
+                    }
+                }
                 _ => {} // Other events don't have content blocks to validate
             }
         }
@@ -735,6 +750,26 @@ pub enum TimelineEvent {
     SetMode {
         #[serde(rename = "setMode")]
         set_mode: SetModeData,
+        #[serde(rename = "_meta")]
+        meta: Option<serde_yaml::Value>,
+    },
+    /// Drive the agent into its Plan mode via that agent's NATIVE mechanism
+    /// (Agent-Capability-Model CM0). Sugar for `enterMode { modeId: plan,
+    /// requiresMode: plan }`: carries the same agent-restriction metadata and,
+    /// unless overridden, targets and predicates on the `plan` mode.
+    EnterPlanMode {
+        #[serde(rename = "enterPlanMode")]
+        enter_plan_mode: EnterModeData,
+        #[serde(rename = "_meta")]
+        meta: Option<serde_yaml::Value>,
+    },
+    /// Drive the agent into a named mode via that agent's NATIVE mechanism
+    /// (Agent-Capability-Model CM0). Carries agent-restriction metadata so ONE
+    /// scenario serves multiple agents: agents that do not match the restriction,
+    /// or genuinely lack the mode, SKIP it as a benign no-op (not an error).
+    EnterMode {
+        #[serde(rename = "enterMode")]
+        enter_mode: EnterModeData,
         #[serde(rename = "_meta")]
         meta: Option<serde_yaml::Value>,
     },
@@ -1727,6 +1762,199 @@ pub struct PlanEntry {
 #[serde(rename_all = "camelCase")]
 pub struct SetModeData {
     pub mode_id: String,
+}
+
+/// The payload of an `enterMode` / `enterPlanMode` timeline event
+/// (Agent-Capability-Model CM0).
+///
+/// The event drives the agent into a mode via that agent's OWN native mechanism
+/// during playback; the fields here restrict WHICH agents execute it so one
+/// scenario serves multiple agents without per-agent duplication. An agent that
+/// does not match the restriction, or genuinely lacks the mode, SKIPS the event
+/// as a benign recorded no-op (never an error). See [`EnterModeData::dispatch`].
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EnterModeData {
+    /// The target mode id (e.g. `plan`). For `enterPlanMode` this defaults to
+    /// `plan` when omitted.
+    #[serde(default)]
+    pub mode_id: Option<String>,
+    /// Explicit allow-list restriction: only these agents (by name / binary /
+    /// software id) execute the event. Mutually exclusive with `except_agents`.
+    #[serde(default)]
+    pub agents: Option<Vec<String>>,
+    /// Explicit deny-list restriction: every agent EXCEPT these executes the
+    /// event. Mutually exclusive with `agents`.
+    #[serde(default)]
+    pub except_agents: Option<Vec<String>>,
+    /// Capability-predicate restriction: only agents whose `(agent, version)`
+    /// resolves — against the capability model — to genuinely offering this mode
+    /// execute the event. For `enterPlanMode` this defaults to `plan`.
+    #[serde(default)]
+    pub requires_mode: Option<String>,
+}
+
+/// The playback decision for an `enterMode` / `enterPlanMode` event against one
+/// concrete agent (Agent-Capability-Model CM0).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EnterModeDispatch {
+    /// The agent matches the restriction AND offers the mode: drive its native
+    /// `mechanism` to enter `mode_id`.
+    Drive {
+        /// The resolved (lower-cased) target mode id.
+        mode_id: String,
+        /// The native entry mechanism to execute.
+        mechanism: crate::agent_question::ModeEntryMechanism,
+    },
+    /// Skip as a benign recorded no-op: either the restriction excludes this
+    /// agent, or the agent genuinely lacks the mode. `reason` is human-readable.
+    Skip {
+        /// Why the event was skipped for this agent.
+        reason: String,
+    },
+    /// Hard failure: the agent matched the restriction and should have the mode,
+    /// but no native entry mechanism is known. `reason` carries the capability
+    /// cause (never a silent skip).
+    Fail {
+        /// The capability reason for the failure.
+        reason: String,
+    },
+}
+
+impl EnterModeDispatch {
+    /// Whether this dispatch drives the agent into the mode.
+    pub fn is_drive(&self) -> bool {
+        matches!(self, EnterModeDispatch::Drive { .. })
+    }
+    /// Whether this dispatch is a benign skip.
+    pub fn is_skip(&self) -> bool {
+        matches!(self, EnterModeDispatch::Skip { .. })
+    }
+    /// Whether this dispatch is a hard failure.
+    pub fn is_fail(&self) -> bool {
+        matches!(self, EnterModeDispatch::Fail { .. })
+    }
+}
+
+impl EnterModeData {
+    /// Validate the restriction metadata: `agents` and `exceptAgents` are
+    /// mutually exclusive.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.agents.is_some() && self.except_agents.is_some() {
+            return Err(
+                "enterMode/enterPlanMode: `agents` and `exceptAgents` are mutually exclusive"
+                    .to_string(),
+            );
+        }
+        Ok(())
+    }
+
+    /// The effective target mode id, applying the `enterPlanMode` sugar default.
+    fn effective_mode_id(&self, is_plan_sugar: bool) -> Option<String> {
+        self.mode_id
+            .as_ref()
+            .map(|m| m.trim().to_ascii_lowercase())
+            .or_else(|| is_plan_sugar.then(|| "plan".to_string()))
+    }
+
+    /// The effective capability predicate, applying the `enterPlanMode` sugar
+    /// default (`requiresMode: plan`).
+    fn effective_requires_mode(&self, is_plan_sugar: bool) -> Option<String> {
+        self.requires_mode
+            .as_ref()
+            .map(|m| m.trim().to_ascii_lowercase())
+            .or_else(|| is_plan_sugar.then(|| "plan".to_string()))
+    }
+
+    /// Resolve the playback decision for this event against a concrete
+    /// `(agent, version)` (Agent-Capability-Model CM0).
+    ///
+    /// `is_plan_sugar` is `true` for an `enterPlanMode` event (applying the
+    /// `modeId: plan` / `requiresMode: plan` defaults) and `false` for a general
+    /// `enterMode`. The resolution order:
+    /// 1. Explicit `agents` / `exceptAgents` list restriction.
+    /// 2. The `requiresMode` capability predicate (resolved against the model).
+    /// 3. The target mode's native entry resolution (drive / skip / fail).
+    pub fn dispatch(
+        &self,
+        is_plan_sugar: bool,
+        agent: crate::agent_question::QuestionAgent,
+        version: Option<&str>,
+    ) -> EnterModeDispatch {
+        use crate::agent_question::{ModeResolution, resolve_mode_entry};
+
+        // (1) Explicit allow/deny list restriction.
+        if let Some(allow) = &self.agents {
+            let included = allow
+                .iter()
+                .filter_map(|n| crate::agent_question::QuestionAgent::from_name(n))
+                .any(|a| a == agent);
+            if !included {
+                return EnterModeDispatch::Skip {
+                    reason: format!(
+                        "{} is not in the event's `agents` restriction",
+                        agent.label()
+                    ),
+                };
+            }
+        }
+        if let Some(deny) = &self.except_agents {
+            let excluded = deny
+                .iter()
+                .filter_map(|n| crate::agent_question::QuestionAgent::from_name(n))
+                .any(|a| a == agent);
+            if excluded {
+                return EnterModeDispatch::Skip {
+                    reason: format!(
+                        "{} is excluded by the event's `exceptAgents` restriction",
+                        agent.label()
+                    ),
+                };
+            }
+        }
+
+        // (2) Capability predicate: only agents that genuinely offer `requiresMode`.
+        if let Some(required) = self.effective_requires_mode(is_plan_sugar) {
+            match resolve_mode_entry(agent, version, &required) {
+                ModeResolution::Enter { .. } => {} // predicate satisfied
+                ModeResolution::NoSuchMode { agent, mode_id } => {
+                    return EnterModeDispatch::Skip {
+                        reason: format!(
+                            "{agent} does not offer the `{mode_id}` mode (requiresMode predicate)"
+                        ),
+                    };
+                }
+                ModeResolution::EntryUnknown { agent, mode_id } => {
+                    return EnterModeDispatch::Fail {
+                        reason: format!(
+                            "{agent} should offer the `{mode_id}` mode but no native entry \
+                             mechanism is known (requiresMode predicate)"
+                        ),
+                    };
+                }
+            }
+        }
+
+        // (3) Resolve the native entry for the target mode.
+        let Some(mode_id) = self.effective_mode_id(is_plan_sugar) else {
+            return EnterModeDispatch::Fail {
+                reason: "enterMode event has no `modeId` and is not `enterPlanMode`".to_string(),
+            };
+        };
+        match resolve_mode_entry(agent, version, &mode_id) {
+            ModeResolution::Enter { mode_id, mechanism } => {
+                EnterModeDispatch::Drive { mode_id, mechanism }
+            }
+            ModeResolution::NoSuchMode { agent, mode_id } => EnterModeDispatch::Skip {
+                reason: format!("{agent} genuinely lacks the `{mode_id}` mode"),
+            },
+            ModeResolution::EntryUnknown { agent, mode_id } => EnterModeDispatch::Fail {
+                reason: format!(
+                    "{agent} should have the `{mode_id}` mode but no native entry mechanism is known"
+                ),
+            },
+        }
+    }
 }
 
 /// Model switching (unstable)

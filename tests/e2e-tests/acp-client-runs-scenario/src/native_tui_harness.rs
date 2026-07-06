@@ -647,8 +647,15 @@ impl NativeTuiHarness {
             self.scenario_path.display()
         );
 
-        // Convert tokio::process::Command to a std Command for ProxyHandle
-        let mut std_cmd = tokio::process::Command::new("llm-api-proxy");
+        // Resolve the FRESHLY-BUILT workspace `llm-api-proxy` (target/debug),
+        // NOT a bare `$PATH` lookup: a stale PATH proxy predates newer scenario
+        // events (e.g. the Agent-Capability-Model CM0 `enterPlanMode` event) and
+        // fails scenario parsing with "data did not match any variant of untagged
+        // enum TimelineEvent". `resolve_or_build_binary` prefers/builds the
+        // workspace binary from this checkout.
+        let proxy_bin = crate::workspace_binaries::resolve_or_build_binary("llm-api-proxy")
+            .context("resolve/build the workspace llm-api-proxy binary")?;
+        let mut std_cmd = tokio::process::Command::new(&proxy_bin);
         std_cmd
             .arg("test-server")
             .arg("--port")
@@ -1070,13 +1077,44 @@ impl NativeTuiHarness {
                 Ok(cmd)
             }
             AgentType::Codex => {
-                // Codex needs OpenAI API environment
                 let base_url = format!("http://localhost:{}/v1", self.proxy_port);
-                Ok(format!(
-                    "OPENAI_BASE_URL={} CODEX_API_KEY=test-session {}",
-                    shell_escape::escape(base_url.into()),
-                    self.agent_type.binary_name()
-                ))
+                if self.native_tui_auto_answer {
+                    // Native-TUI question path (Agent-Question-Automation M12): launch
+                    // the REAL native `codex` interactive TUI (NOT `codex-acp`, which
+                    // is a stdio ACP JSON-RPC server with no terminal UI and therefore
+                    // can never render a question). Point it at the mock proxy via a
+                    // custom OpenAI-compatible model provider (the same shape
+                    // ah-agents::codex uses), and disable approvals/sandbox so it runs
+                    // unattended under the recorder. Plan-mode entry is driven
+                    // separately by the CM0 enterPlanMode event
+                    // (resolved_native_mode_entries / inject_mode_entry).
+                    let codex_home = self.working_dir.join(".codex");
+                    let _ = fs::create_dir_all(&codex_home);
+                    let home = self.working_dir.to_string_lossy().to_string();
+                    let provider = format!(
+                        "model_providers.aharbor={{ name = \"aharbor\", base_url = \"{base_url}\", \
+                         env_key = \"OPENAI_API_KEY\", wire_api = \"responses\" }}"
+                    );
+                    Ok(format!(
+                        "OPENAI_API_KEY=test-session CODEX_API_KEY=test-session \
+                         OPENAI_BASE_URL={base} CODEX_HOME={home_esc}/.codex HOME={home_esc} codex \
+                         -c {provider} \
+                         -c model_provider=\"aharbor\" \
+                         -c model=\"gpt-5.2-codex\" \
+                         -c approval_policy=\"never\" \
+                         -c sandbox_mode=\"danger-full-access\"",
+                        base = shell_escape::escape(base_url.clone().into()),
+                        home_esc = shell_escape::escape(home.clone().into()),
+                        provider = shell_escape::escape(provider.into()),
+                    ))
+                } else {
+                    // Non-question native path keeps the historical codex-acp wrapper.
+                    Ok(format!(
+                        "OPENAI_BASE_URL={} CODEX_API_KEY=test-session {}",
+                        shell_escape::escape(base_url.into()),
+                        self.agent_type.binary_name()
+                    ))
+                }
             }
             AgentType::Goose => {
                 // Goose needs OpenAI-style environment
@@ -1546,6 +1584,126 @@ impl NativeTuiHarness {
         }
     }
 
+    /// Resolve the scenario's native mode-transition events
+    /// (`enterPlanMode` / `enterMode`, Agent-Capability-Model CM0) against the
+    /// agent this harness is driving, returning the native entry mechanisms to
+    /// execute (in timeline order) BEFORE the scripted turn.
+    ///
+    /// Each event's agent-restriction metadata is resolved through the capability
+    /// model ([`EnterModeData::dispatch`]): an agent that matches AND offers the
+    /// mode yields its native entry mechanism; an agent that does not match the
+    /// restriction or genuinely lacks the mode is a benign SKIP (no-op); an agent
+    /// that should have the mode but has no known entry is a hard failure.
+    fn resolved_native_mode_entries(
+        &self,
+    ) -> Result<Vec<ah_scenario_format::agent_question::ModeEntryMechanism>> {
+        use ah_scenario_format::{EnterModeDispatch, TimelineEvent};
+
+        let Some((agent, version)) = self.agent_type.registry_agent() else {
+            return Ok(Vec::new());
+        };
+
+        let mut mechanisms = Vec::new();
+        for tagged in &self.scenario.timeline {
+            let (data, is_plan_sugar) = match &tagged.event {
+                TimelineEvent::EnterPlanMode {
+                    enter_plan_mode, ..
+                } => (enter_plan_mode, true),
+                TimelineEvent::EnterMode { enter_mode, .. } => (enter_mode, false),
+                _ => continue,
+            };
+            match data.dispatch(is_plan_sugar, agent, Some(version)) {
+                EnterModeDispatch::Drive { mode_id, mechanism } => {
+                    info!(
+                        "native-TUI mode entry (CM0): driving {:?} into `{}` via {:?}",
+                        self.agent_type, mode_id, mechanism
+                    );
+                    mechanisms.push(mechanism);
+                }
+                EnterModeDispatch::Skip { reason } => {
+                    info!(
+                        "native-TUI mode entry (CM0) skipped for {:?}: {}",
+                        self.agent_type, reason
+                    );
+                }
+                EnterModeDispatch::Fail { reason } => {
+                    anyhow::bail!(
+                        "native-TUI mode entry (CM0) failed for {:?}: {}",
+                        self.agent_type,
+                        reason
+                    );
+                }
+            }
+        }
+        Ok(mechanisms)
+    }
+
+    /// Execute a resolved native mode-entry mechanism by injecting it into the
+    /// agent's PTY (Agent-Capability-Model CM0 playback in the native-TUI path).
+    fn inject_mode_entry(
+        &self,
+        mechanism: &ah_scenario_format::agent_question::ModeEntryMechanism,
+    ) -> Result<()> {
+        use ah_scenario_format::agent_question::ModeEntryMechanism;
+        match mechanism {
+            // Type the slash command into the composer, followed by Enter
+            // (send_pty_input / recorder inject append the newline).
+            ModeEntryMechanism::SlashCommand(cmd) => {
+                info!("injecting native mode-entry slash command: {}", cmd);
+                self.send_pty_input(cmd)
+            }
+            // Raw key-chord escape sequence (e.g. Shift+Tab) — inject verbatim.
+            ModeEntryMechanism::KeyChord(bytes) => {
+                let seq = String::from_utf8_lossy(bytes).to_string();
+                info!(
+                    "injecting native mode-entry key chord ({} bytes)",
+                    bytes.len()
+                );
+                self.send_recorder_input_raw(&seq)
+            }
+            // A launch flag is applied at spawn time, not injected mid-session.
+            ModeEntryMechanism::LaunchFlag(flag) => {
+                warn!(
+                    "native mode-entry launch flag {:?} is applied at spawn, not injected; \
+                     ignoring at playback time",
+                    flag
+                );
+                Ok(())
+            }
+            // ACP set_mode has no native-TUI analogue.
+            ModeEntryMechanism::AcpSetMode(mode) => {
+                warn!(
+                    "native mode-entry via ACP set_mode ({:?}) is not applicable to the \
+                     native-TUI path; ignoring",
+                    mode
+                );
+                Ok(())
+            }
+        }
+    }
+
+    /// Inject raw bytes (no trailing newline) into the agent's PTY via the
+    /// recorder IPC (or the direct PTY writer when not using the recorder).
+    fn send_recorder_input_raw(&self, input: &str) -> Result<()> {
+        if self.use_recorder {
+            let mut recorder_guard = self.recorder.lock().unwrap();
+            let recorder = recorder_guard.as_mut().context("Recorder not available")?;
+            let handle = tokio::runtime::Handle::try_current()
+                .map_err(|_| anyhow::anyhow!("No tokio runtime available for recorder input"))?;
+            std::thread::scope(|_| handle.block_on(async { recorder.inject_input(input).await }))
+                .context("Failed to inject raw input via recorder")?;
+            return Ok(());
+        }
+        let mut writer_guard = self.pty_writer.lock().unwrap();
+        if let Some(ref mut writer) = *writer_guard {
+            writer.write_all(input.as_bytes()).context("Failed to write raw PTY input")?;
+            writer.flush().context("Failed to flush PTY")?;
+            Ok(())
+        } else {
+            anyhow::bail!("PTY writer not available for raw injection");
+        }
+    }
+
     /// Send input to the agent via the recorder's IPC socket.
     ///
     /// This injects input through the `ah agent record` IPC protocol, which
@@ -1935,6 +2093,18 @@ impl TestHarness for NativeTuiHarness {
 
         // Ensure harness is initialized
         self.initialize().await?;
+
+        // Agent-Capability-Model CM0: execute any native mode-transition events
+        // (enterPlanMode / enterMode) the scenario declares for THIS agent BEFORE
+        // the scripted turn, so e.g. real Codex is in Plan mode when the mocked
+        // LLM emits its Plan-mode-only request_user_input question. Non-matching
+        // agents resolve to a benign skip and inject nothing.
+        let mode_entries = self.resolved_native_mode_entries()?;
+        for mechanism in &mode_entries {
+            self.inject_mode_entry(mechanism)?;
+            // Give the agent time to switch modes / redraw before the next input.
+            tokio::time::sleep(Duration::from_millis(1200)).await;
+        }
 
         // Send the prompt to the agent via PTY
         self.send_pty_input(prompt)?;
