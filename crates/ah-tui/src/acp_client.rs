@@ -496,9 +496,9 @@ fn format_task_event_as_text(event: &CoreSessionEvent) -> Option<String> {
         CoreSessionEvent::AgentQuestion { kind, prompt, .. } => {
             Some(format!("[agent_question:{:?}] {}", kind, prompt))
         }
-        CoreSessionEvent::LoginRequired { provider, request, .. } => {
-            Some(format!("[login_required:{}] request={}", provider, request))
-        }
+        CoreSessionEvent::LoginRequired {
+            provider, request, ..
+        } => Some(format!("[login_required:{}] request={}", provider, request)),
     }
 }
 

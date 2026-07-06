@@ -51,28 +51,28 @@
 
 ** M1: Detection Raises The Request + Requester Park/Resume
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :complexity: large
    :depends_on: M0
    :END:
 
 *** Deliverables
-    - [ ] Add =SessionEvent::LoginRequired= (request id + provider + surface handle) mirroring =SessionEvent::AgentQuestion=
-    - [ ] Add =Session::await_login= park transition (Dormant + awaiting_input, emits =SessionAwaitingInput= + =LoginRequired=), released only by the existing =deliver= path
-    - [ ] =LoginAcquisitionOrchestrator::ensure_authenticated= keeps StatusCheck→BrowserSurvey→SessionImport→FinalStatusCheck and replaces the =acquire_interactively= tail with raising a =LoginRequest=
-    - [ ] =query_chat_service= (=crates/ah-cli/src/cloud_coding.rs=) replaces the synchronous =block_on= reacquire arm with raise-LoginRequest + durable wait + single retry of =query_chat_service_once=
-    - [ ] Task-less =ah ask= long-polls request status; task-backed callers park the =Session= via =LoginRequired=
+    - [X] Add =SessionEvent::LoginRequired= (request id + provider + surface handle) mirroring =SessionEvent::AgentQuestion=
+    - [X] Add =Session::await_login= park transition (Dormant + awaiting_input, emits =SessionAwaitingInput= + =LoginRequired=), released only by the existing =deliver= path
+    - [X] =LoginAcquisitionOrchestrator::ensure_authenticated= keeps StatusCheck→BrowserSurvey→SessionImport→FinalStatusCheck and replaces the =acquire_interactively= tail with raising a =LoginRequest=
+    - [X] =query_chat_service= (=crates/ah-cli/src/cloud_coding.rs=) replaces the synchronous =block_on= reacquire arm with raise-LoginRequest + durable wait + single retry of =query_chat_service_once=
+    - [X] Task-less =ah ask= long-polls request status; task-backed callers park the =Session= via =LoginRequired=
 
 *** Verification
     - test_name: test_session_await_login_parks_and_emits_login_required
       description: Session::await_login goes Dormant, sets awaiting_input, and emits SessionAwaitingInput plus LoginRequired correlated by request id
-      status: pending
+      status: passing
     - test_name: test_ensure_authenticated_raises_login_request_on_fallback
       description: When the fast path fails, ensure_authenticated raises a LoginRequest instead of driving the interactive tail
-      status: pending
+      status: passing
     - test_name: e2e_ah_ask_blocks_on_login_request_and_retries
       description: A task-less ah ask hitting an auth error raises a LoginRequest, blocks on it, and retries the provider query once the request completes
-      status: pending
+      status: passing
 
 ** M2: Request-Owned Surface Registry + Browser-Lifetime-Tied-To-Request
    :PROPERTIES:

@@ -9,7 +9,7 @@ use ah_browser_detect::{
 };
 use ah_cli::cloud_coding::ChatService;
 use ah_cli::login_acquisition::{
-    AcquisitionOutcome, ImportAttempt, InteractiveLoginRequest, InteractiveLoginResult,
+    EnsureAuthOutcome, ImportAttempt, InteractiveLoginRequest, InteractiveLoginResult,
     LoginAcquisitionOrchestrator, LoginAcquisitionRuntime, LoginAcquisitionTrigger, LoginCheck,
     LoginSurface, NoopProgressReporter, expected_session_domains, has_valid_imported_session,
 };
@@ -67,7 +67,15 @@ fn import_linux_chromium_firefox_fixtures() {
     assert!(has_valid_session(&target_cookies, ChatService::Claude));
 }
 
-fn assert_imported(outcome: AcquisitionOutcome, service: ChatService) {
+fn assert_imported(outcome: EnsureAuthOutcome, service: ChatService) {
+    // The fast path's session import must recover an authenticated session, so
+    // no LoginRequest is raised (the M1 fallback tail never runs).
+    let outcome = match outcome {
+        EnsureAuthOutcome::Authenticated(acq) => acq,
+        EnsureAuthOutcome::LoginRequestRaised(id) => {
+            panic!("expected {service} import to authenticate, but a login request {id} was raised")
+        }
+    };
     assert_eq!(outcome.service, service);
     assert!(
         outcome.imported,
@@ -133,6 +141,24 @@ impl LoginAcquisitionRuntime for ImportHarnessRuntime {
         survey: &BrowserSurvey,
     ) -> Result<ImportAttempt> {
         self.default_runtime.import_session(service, profile_path, survey).await
+    }
+
+    async fn raise_login_request(
+        &self,
+        _service: ChatService,
+        _profile_path: &Path,
+        _trigger: LoginAcquisitionTrigger,
+        _surface: LoginSurface,
+    ) -> Result<String> {
+        bail!("raising a login request should not be needed in this fixture test")
+    }
+
+    async fn poll_login_request_until_done(
+        &self,
+        _request_id: &str,
+        _timeout: std::time::Duration,
+    ) -> Result<()> {
+        bail!("polling a login request should not be needed in this fixture test")
     }
 
     async fn acquire_interactively(

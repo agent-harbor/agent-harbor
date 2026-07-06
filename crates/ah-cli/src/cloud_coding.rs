@@ -1994,6 +1994,21 @@ pub(crate) struct ProviderResult {
     pub conversation_id: Option<String>,
 }
 
+/// How long the task-less `ah ask` caller blocks on a raised `LoginRequest`
+/// before giving up. Unlike the retired `AH_LOGIN_TIMEOUT_SECS` child-exit race
+/// (which bounded the *browser window* lifetime — removed in M2), this only
+/// bounds how long *this* long-poll waits; the durable request itself lives on
+/// the server keyed by its own optional `expires_at`. Defaults to 30 minutes to
+/// comfortably cover an interactive login without hanging a CLI forever.
+fn login_request_wait_timeout_secs() -> u64 {
+    const DEFAULT_LOGIN_REQUEST_WAIT_SECS: u64 = 30 * 60;
+    std::env::var("AH_LOGIN_REQUEST_WAIT_SECS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|v| *v > 0)
+        .unwrap_or(DEFAULT_LOGIN_REQUEST_WAIT_SECS)
+}
+
 /// Query a chat service via browser automation and return the result.
 ///
 /// This encapsulates the full spawn→ready→submit→collect pattern.
@@ -2034,21 +2049,41 @@ pub(crate) fn query_chat_service(
             conversation_id: response.conversation_id,
         }),
         Err(error) if is_authentication_error(&error) => {
+            use crate::login_acquisition::EnsureAuthOutcome;
+
             let runtime = crate::login_acquisition::DefaultLoginAcquisitionRuntime::new();
             let orchestrator = crate::login_acquisition::LoginAcquisitionOrchestrator::new(runtime);
+            // Task-less `ah ask` path (Interactive-Login-Requests M1): run the
+            // acquisition fast path; if it can't recover a session it raises a
+            // durable `LoginRequest`. We then block on that request until it
+            // completes (the user finishes login in the Inbox surface) and retry
+            // the provider query exactly once. This replaces the old synchronous
+            // in-line interactive reacquire.
             let reacquire = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()?
                 .block_on(async {
                     let mut reporter = crate::login_acquisition::StderrProgressReporter;
-                    orchestrator
+                    let outcome = orchestrator
                         .ensure_authenticated(
                             service,
                             profile_path.to_path_buf(),
                             crate::login_acquisition::LoginAcquisitionTrigger::SessionExpired,
                             &mut reporter,
                         )
-                        .await
+                        .await?;
+                    if let EnsureAuthOutcome::LoginRequestRaised(request_id) = &outcome {
+                        // Durable wait: block until the raised LoginRequest reaches
+                        // a terminal state. Completion means the user finished the
+                        // interactive login; the retry below then succeeds.
+                        orchestrator
+                            .poll_login_request_until_done(
+                                request_id,
+                                std::time::Duration::from_secs(login_request_wait_timeout_secs()),
+                            )
+                            .await?;
+                    }
+                    anyhow::Ok(outcome)
                 });
             match reacquire {
                 Ok(_) => match query_chat_service_once(

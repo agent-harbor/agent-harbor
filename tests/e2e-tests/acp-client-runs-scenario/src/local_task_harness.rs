@@ -712,6 +712,10 @@ impl LocalTaskHarness {
             // not surfaced as a TestEvent (the harness asserts on the scenario
             // TimelineEvent stream, not this bridged event).
             SessionEvent::AgentQuestion { .. } => None,
+            // Login-required park event (Interactive-Login-Requests M1): not
+            // surfaced as a TestEvent (the harness asserts on the scenario
+            // TimelineEvent stream, not this bridged event).
+            SessionEvent::LoginRequired { .. } => None,
         }
     }
 

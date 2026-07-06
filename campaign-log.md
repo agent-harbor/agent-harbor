@@ -6,22 +6,26 @@ Base: `agent-harbor-product/main` @ `e918a0d6d` (spec + milestones present)
 Isolation: single outer git worktree; agentic loop runs `--working-copy in-place --no-sandbox` inside it.
 
 ## Phase 0 — Setup
+
 - [x] Worktree created off `agent-harbor-product/main` (`git worktree add --detach`).
 - [x] `platform` submodule initialized (`2aac1a794`).
 - [ ] Build `ah` (in progress).
 
 ## Isolation finding (code review)
+
 - `run_agentic` runs the supervisor in-place on `repo_root.canonicalize()` (implement.rs:382); no worktree created by the agentic outer loop itself.
 - Supervisor spawns inner `ah implement <file> <milestone>` with default `--working-copy in-place` (default at implement.rs:151-157; driver workflow forbids worktrees/sandbox, ah-lib/workflows/subagent-milestone-execution.md:104-105).
 - `prepare_writable_workspace(InPlace)` returns the repo path directly (git.rs:848-856) — no per-session worktree. `Worktree` mode (git.rs:857+) is the only arm that generates per-session worktrees, and it is not used.
 - Conclusion: agentic + in-place inside a pre-created worktree => single-shared-worktree model. Verified empirically below.
 
 ## Phase 1 — Session listing / by-campaign gap
+
 - Each inner `ah implement <milestone>` runs the loop-driver one-off strategy -> `createTask` (POST /tasks) — one task per milestone invocation. A campaign therefore spans MULTIPLE tasks.
 - No campaign entity/id exists (Glossary: campaign is not persisted). Sessions are unified by sharing ONE campaign REST server (implement.rs:431-461).
 - Working hypothesis: `ah session list` against the shared campaign server (`AH_REMOTE_SERVER`) enumerates ALL campaign sessions across milestone tasks. To be verified empirically.
 
-## Phase 1 — VERIFIED (live, against campaign server http://127.0.0.1:43107)
+## Phase 1 — VERIFIED (live, against campaign server <http://127.0.0.1:43107>)
+
 - `ah task sessions <task_id>` -> returns the milestone's session. WORKS.
 - `ah session list --task <task_id>` -> returns the session. WORKS.
 - `ah session list` (no `--task`) against the campaign server -> ALL campaign sessions. WORKS.
@@ -29,18 +33,20 @@ Isolation: single outer git worktree; agentic loop runs `--working-copy in-place
   creates its own loop -> its own task (POST /tasks, one-off/PLANNING strategy). The campaign
   spans MULTIPLE tasks, unified ONLY by the shared campaign REST server. Therefore the
   "enumerate all campaign sessions" need is already met by `ah session list --remote-server
-  <campaign-url>` (DRY, no new surface required). The campaign server URL is printed at launch
+<campaign-url>` (DRY, no new surface required). The campaign server URL is printed at launch
   ("Agentic campaign REST server: <url>") and exported as AH_REMOTE_SERVER to the supervisor +
   every inner `ah implement`. Minor ergonomic gap: discovering that URL as an outside observer
   (it is only on stdout). No `--campaign` filter exists in FilterQuery and none is needed.
 
 ## Phase 2 — Campaign run (M0–M6)
+
 - Launched: `ah implement <milestones> --loop agentic --working-copy in-place --no-sandbox --agent claude`
 - Supervisor: `claude --print --model sonnet` reading the agentic driver prompt.
-- Campaign REST server: http://127.0.0.1:43107 (my worktree's ah-rest-server).
+- Campaign REST server: <http://127.0.0.1:43107> (my worktree's ah-rest-server).
 - M0 implementer session 3839aef8-... Running; creating LoginRequest migrations + handlers + types.
 
 ## Phase 3 — Observability verification (live)
+
 - `ah session files <id>` -> real changed-files list (LoginRequest migrations, handlers/login_request.rs,
   types.rs, ...). Reflects in-place worktree edits. CORRECT.
 - `ah session diff <id>` -> real patch content. CORRECT.
@@ -50,6 +56,7 @@ Isolation: single outer git worktree; agentic loop runs `--working-copy in-place
   unrelated); no per-milestone worktrees spawned.
 
 ## Phase 4 — DRY threads/export refactor
+
 - NOTE: on this base, `crates/ah-rest-server/src/conversation_export.rs` is SESSION-EVENT export
   (render_markdown/render_html of a Session's events) — unrelated to provider-chat export. The
   Phase-4 primitives live on the Electron side.
@@ -65,3 +72,60 @@ Isolation: single outer git worktree; agentic loop runs `--working-copy in-place
   DOM-extraction primitive `exportChat` uses (share, don't duplicate). Add tests.
 - Sequencing: Phase 4 edits happen AFTER M0-M6 (one-editor-at-a-time rule; the campaign is
   actively editing the worktree).
+
+---
+
+# RESUMED RUN (direct implementation, autonomous)
+
+The prior agentic run stalled at the M1 boundary without committing. This run
+implements milestones directly and commits after each. HEAD at resume:
+`f048c648e wip(login-requests): M0 complete + M1 in progress (checkpoint)`.
+
+## M0 — LoginRequest Record + REST Resource + Status Lifecycle
+
+Status: **completed** (pre-existing; verified this run).
+Tests: `test_login_status_lifecycle_transitions`, `test_create_login_request_record`,
+`e2e_login_request_rest_resource`.
+
+## M1 — Detection Raises The Request + Requester Park/Resume
+
+Status: **in progress** (fixing the non-building checkpoint).
+
+Work done:
+
+- Rewrote `crates/ah-cli/src/login_acquisition/tests.rs` for the `EnsureAuthOutcome`
+  enum + M1 raise-LoginRequest behavior. `MockRuntime` now implements
+  `raise_login_request` + `poll_login_request_until_done`; its `acquire_interactively`
+  asserts it is NEVER called by `ensure_authenticated`. New named tests:
+  `test_ensure_authenticated_raises_login_request_on_fallback`,
+  `e2e_ah_ask_blocks_on_login_request_and_retries`.
+- Added `crates/ah-running-agent/tests/login_required_park_release.rs` with
+  `test_session_await_login_parks_and_emits_login_required`.
+- Wired the task-less `ah ask` durable wait in
+  `cloud_coding.rs::query_chat_service`: on `LoginRequestRaised` it blocks via
+  `poll_login_request_until_done` before the single retry. Added
+  `login_request_wait_timeout_secs()` (`AH_LOGIN_REQUEST_WAIT_SECS`, default 30m).
+- Exported `SessionLoginRequiredEvent` from `ah-rest-api-contract`.
+- Fixed non-exhaustive `SessionEvent::LoginRequired` match arms:
+  `local_task_harness.rs`, `rest_task_harness.rs`; fixed the `EnsureAuthOutcome`
+  return-type + trait-impl mismatches in `session_import_linux.rs`.
+
+Build/test results:
+
+- Full workspace `just test-rust-single` built all 1217 test binaries cleanly
+  with every M1 change in place (equivalent to `cargo check --workspace
+--all-targets` passing).
+- M0 `test_login_status_lifecycle_transitions` — **PASS** (1 passed, 0 failed).
+- M1 `test_session_await_login_parks_and_emits_login_required` — **PASS**
+  (1 passed, 0 failed).
+- M1 ah-cli batch — **8 tests run: 8 PASSED, 0 failed**:
+  `test_ensure_authenticated_raises_login_request_on_fallback`,
+  `e2e_ah_ask_blocks_on_login_request_and_retries`,
+  `orchestrator_short_circuits_when_session_is_already_authenticated`,
+  `orchestrator_skips_login_request_when_import_restores_session`,
+  `orchestrator_raises_login_request_for_oauth_gated_provider`,
+  `orchestrator_reports_raise_login_request_progress_on_fallback`,
+  `blocking_caller_errors_when_login_request_is_withdrawn`,
+  `import_linux_chromium_firefox_fixtures`.
+
+**M1 COMPLETE** — status set to `completed`; committed.

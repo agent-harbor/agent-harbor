@@ -1072,6 +1072,9 @@ impl RestTaskHarness {
             // Blocking-question timeline event (Agent-Question-Automation M7):
             // not surfaced as a TestEvent here.
             SessionEvent::AgentQuestion { .. } => None,
+            // Login-required park event (Interactive-Login-Requests M1): not
+            // surfaced as a TestEvent here.
+            SessionEvent::LoginRequired { .. } => None,
         }
     }
 }

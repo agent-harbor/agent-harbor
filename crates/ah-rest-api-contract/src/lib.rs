@@ -106,6 +106,7 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             SessionAgentQuestionKind,
             SessionAgentQuestionOption,
             SessionAgentQuestionEvent,
+            SessionLoginRequiredEvent,
             SessionEvent,
             HostResult,
             DeliveryInfo,
