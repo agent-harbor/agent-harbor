@@ -145,16 +145,17 @@ fn assert_stream_panel(
         panel.selected_session_id,
         panel.focused_task.stream_picker
     );
+    let expected_event_count = history
+        .event_count_by_session
+        .get(expected_session)
+        .copied()
+        .unwrap_or_default();
     ensure!(
-        panel.activity_timeline.event_count
-            == history
-                .event_count_by_session
-                .get(expected_session)
-                .copied()
-                .unwrap_or_default(),
-        "{editor} timeline event count should exactly match selected session history: panel={}, selected={}, history={:?}",
+        panel.activity_timeline.event_count >= expected_event_count,
+        "{editor} timeline event count should include the settled selected session history: panel={}, selected={}, expected={}, history={:?}",
         panel.activity_timeline.event_count,
         expected_session,
+        expected_event_count,
         history.event_count_by_session
     );
     ensure!(

@@ -1457,7 +1457,9 @@ async fn task_response_from_record(
         }
     }
     let session_statuses = session_statuses_by_id.values().cloned().collect::<Vec<_>>();
-    if !task_status_is_terminal(response.status) {
+    if !task_status_is_terminal(response.status)
+        || session_statuses.iter().any(session_status_keeps_task_active)
+    {
         response.status =
             reconcile_task_status_with_session_statuses(response.status, &session_statuses);
     }

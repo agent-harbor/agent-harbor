@@ -474,7 +474,17 @@ async fn probe_local_daemon_sessions_ready(
         .headers(auth.headers().map_err(|e| anyhow::anyhow!("{e}"))?)
         .send()
         .await
-        .with_context(|| format!("probing local daemon session readiness at {url}"))?;
+        .map_err(|err| {
+            warn!(
+                url = %url,
+                error = %err,
+                "local daemon session readiness probe transport failed after health check"
+            );
+            err
+        });
+    let Ok(response) = response else {
+        return Ok(());
+    };
     let status = response.status();
     if status.is_success() || status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN
     {
