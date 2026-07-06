@@ -177,7 +177,15 @@ fn should_use_acp_socket_forwarding(
     has_task_manager_socket: bool,
     sandbox_enabled: bool,
 ) -> bool {
-    agent_software == AgentSoftware::Acp && has_task_manager_socket && !sandbox_enabled
+    let prefer_direct_socket = std::env::var("AH_TASK_MANAGER_DIRECT_SOCKET")
+        .ok()
+        .map(|value| value == "1" || value.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+
+    agent_software == AgentSoftware::Acp
+        && has_task_manager_socket
+        && !sandbox_enabled
+        && prefer_direct_socket
 }
 
 async fn resolve_devcontainer_starting_point_image_with<F, Fut>(
@@ -2347,17 +2355,10 @@ impl AgentStartArgs {
             AgentSoftware::Grok => Box::new(ah_agents::grok()),
         };
 
-        // Check if we need to run an ACP agent with task manager socket forwarding.
-        // When a task manager socket is provided, we cannot use exec() because we need
-        // to forward ACP events to the socket. Instead, we spawn an AcpAgentSession.
-        //
-        // This applies even when the socket came from the outer recorder's
-        // AH_TASK_MANAGER_SOCKET environment. The direct AcpAgentSession path is the
-        // structured-event connection for the ACP child; the recorder keeps its own
-        // connection for terminal lifecycle. Falling back to `ah tui acp-client` here
-        // adds nested PTY behavior and extra side-channel sockets before the ACP agent
-        // is spawned, which can leave recorded ACP sessions running without delivering
-        // any scenario events.
+        // Check if this ACP launch explicitly requested direct local socket
+        // forwarding. Recorded sessions usually inherit AH_TASK_MANAGER_SOCKET
+        // from the outer recorder; those should keep the daemon-mediated event
+        // path unless a harness opts into direct forwarding.
         let is_acp_with_socket = should_use_acp_socket_forwarding(
             agent_software,
             self.task_manager_socket.is_some(),
@@ -11864,10 +11865,17 @@ trust_level = "trusted"
     }
 
     #[test]
-    fn acp_recorder_env_socket_still_uses_direct_forwarding() {
+    fn acp_socket_forwarding_requires_direct_socket_opt_in() {
+        let _direct = EnvVarGuard::remove("AH_TASK_MANAGER_DIRECT_SOCKET");
+        assert!(
+            !should_use_acp_socket_forwarding(AgentSoftware::Acp, true, false),
+            "recorded ACP launches inherit AH_TASK_MANAGER_SOCKET but route through the daemon unless direct socket mode is requested"
+        );
+
+        let _direct = EnvVarGuard::set("AH_TASK_MANAGER_DIRECT_SOCKET", "1");
         assert!(
             should_use_acp_socket_forwarding(AgentSoftware::Acp, true, false),
-            "recorded ACP launches inherit AH_TASK_MANAGER_SOCKET and must still use the direct AcpAgentSession forwarder"
+            "LocalTaskHarness-style ACP launches can still opt into the direct socket forwarder"
         );
         assert!(
             !should_use_acp_socket_forwarding(AgentSoftware::Acp, true, true),

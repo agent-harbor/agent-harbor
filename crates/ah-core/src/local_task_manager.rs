@@ -2879,6 +2879,15 @@ impl TaskManager for GenericLocalTaskManager {
 
         let workspace_path = workspace_prepare_output.as_ref().map(|w| w.exec_path.clone());
 
+        if params.record() {
+            self.ensure_session_channels(&session_id).await.map_err(|e| {
+                format!(
+                    "Failed to set up recording channels for prepared session {}: {}",
+                    session_id, e
+                )
+            })?;
+        }
+
         Ok(PreparedSession {
             session_id,
             recorder_socket_path: self.task_manager_socket_path.clone(),
@@ -6381,6 +6390,11 @@ mod tests {
         assert_eq!(
             prepared.recorder_socket_path,
             manager.task_manager_socket_path
+        );
+        #[cfg(unix)]
+        assert!(
+            manager.task_manager_socket_path.exists(),
+            "prepare_session must bind the recorder socket before returning launch argv"
         );
         assert!(
             !prepared.agent_argv.is_empty(),
