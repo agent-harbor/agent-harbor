@@ -549,7 +549,7 @@ actual work the agent does in response to LLM instructions.
     execute the event. Defaults to `plan` for `enterPlanMode`.
   - **Skip-vs-fail semantics** during playback: an agent that does not match the
     restriction, or that genuinely LACKS the mode, SKIPS the event as a benign
-    recorded no-op (NOT an error). An agent that *should* offer the mode (the
+    recorded no-op (NOT an error). An agent that should offer the mode (the
     capability model gates a facet on it) but has no known native entry mechanism
     is an explicit HARD FAILURE carrying the capability reason. In the native-TUI
     recorder path the resolved native entry (e.g. Codex's Plan-mode entry) is
@@ -630,7 +630,7 @@ Simulated user interactions that drive the scenario forward.
   - `target`: optional `tui|webui|cli` (defaults to all)
     This is the **only** way to send ACP `session/prompt` messages; the runner converts each entry to a `session/prompt` call in relativeTime order. Can run concurrently with agent events.
 
-  Response assertions for the _first_ prompt after a boundary belong on `sessionStart.expectedPromptResponse` (see below); per-entry `expectedResponse` covers subsequent prompts.
+  Response assertions for the first prompt after a boundary belong on `sessionStart.expectedPromptResponse` (see below); per-entry `expectedResponse` covers subsequent prompts.
 
 - `userEdits`: Simulate user editing files. Fields:
   - `patch`: Path to unified diff or patch file relative to the scenario folder.
