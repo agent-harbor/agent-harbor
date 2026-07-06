@@ -162,7 +162,7 @@
     # package builds can produce an empty `platform/` directory and fail while
     # compiling ah-rest-server's platform path dependencies.
     platform = {
-      url = "github:agent-harbor/platform";
+      url = "github:agent-harbor/platform?ref=dev";
       flake = false;
     };
 
