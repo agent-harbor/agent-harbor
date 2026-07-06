@@ -4904,6 +4904,16 @@
          message plus successful startup reconciliation metadata from those
          REST responses. Full live AH-session/`ah browser` WebUI inspection
          and TUI inspection remain outstanding.
+       - Completed bounded live session-monitoring slice: a deterministic
+         review-like ACP scenario now runs through a production local REST
+         server with an owned SQLite DB and recordings directory, keeps the
+         session in `running` state, and proves the live REST session surfaces
+         `list/show/logs/files/diff/timeline/recording` plus the production
+         `ah session` CLI `list/show/logs/files/file/diff/timeline/recording`
+         and local AHR `export` paths against that same running session. This
+         validates the monitoring/API/CLI surfaces without real `ah review`
+         credentials or external agent cost. Full live `ah review`, `ah
+         browser` WebUI inspection, and TUI inspection remain outstanding.
 
 *** Verification
      - test_name: e2e_image_backed_starting_points_devcontainer
@@ -5074,8 +5084,16 @@
        command: yarn test:run tests/types.test.ts
        status: passed
 
-     - check_name: rustfmt
-       command: cargo fmt --check
+     - test_name: m66_live_session_monitoring_surfaces_rest_and_cli
+       description: Production local REST server launches a deterministic review-like ACP session, verifies files/diff/timeline/recording/logs/list/show REST monitoring surfaces while the session is running, then drives the production `ah session` CLI list/show/logs/files/file/diff/timeline/recording and AHR export paths against the same live session
+       test_type: package-scoped live local REST/session integration
+       mocks: deterministic ACP mock-agent scenario only; real REST server, SQLite session store, task/session executor, AHR recording, git worktree diff fallback, and `ah` CLI binary
+       command: timeout 900s just test-rust-package acp-client-runs-scenario m66_live_session_monitoring_surfaces_rest_and_cli
+       status: passed
+
+     - test_name: rustfmt_acp_client_runs_scenario
+       description: Package-scoped rustfmt check for the ACP scenario E2E test target changed in this slice
+       command: cargo fmt --check --package acp-client-runs-scenario
        status: passed
 
 *** Key Source Files

@@ -186,6 +186,11 @@ path = "tests/rest_task_harness_tests.rs"
 harness = true
 
 [[test]]
+name = "m66_live_session_monitoring"
+path = "tests/m66_live_session_monitoring.rs"
+harness = true
+
+[[test]]
 name = "native_tui_harness_tests"
 path = "tests/native_tui_harness_tests.rs"
 harness = true

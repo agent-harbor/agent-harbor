@@ -1,0 +1,60 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+name: M66 Live Review Monitoring
+description: >
+  Deterministic review-like live session for M66 monitoring validation. The
+  agent writes a tracked review file and then remains in-turn long enough for
+  REST and ah session CLI monitoring surfaces to inspect the running session.
+tags: [e2e, rest, session_monitoring, m66, review]
+acp:
+  capabilities:
+    loadSession: true
+
+timeline:
+  - userInputs:
+      - relativeTime: 0
+        input: 'Review the current change, write a short finding summary, and keep the session open for live monitoring.'
+        expectedResponse:
+          sessionId: 'm66-live-review-monitoring'
+          stopReason: end_turn
+
+  - sessionStart:
+      sessionId: 'm66-live-review-monitoring'
+
+  - llmResponse:
+      - think:
+          - relativeTime: 25
+            content: 'I need to inspect the review context and produce a concise finding note.'
+      - assistant:
+          - relativeTime: 25
+            content: 'I am checking the review surface and writing a live-monitoring note.'
+
+  - agentToolUse:
+      toolName: writeFile
+      toolCallId: m66-write-review-note
+      args:
+        path: 'src/review.txt'
+        content: |
+          M66 live review monitoring evidence
+          finding: session surfaces remain inspectable while running
+      result: 'File written successfully'
+      status: ok
+
+  - log: 'm66 live review monitoring note written'
+
+  - agentToolUse:
+      toolName: runCmd
+      toolCallId: m66-live-monitoring-hold
+      args:
+        cmd: 'printf "m66 live monitoring hold\n"; sleep 9'
+      result: 'M66 live monitoring hold completed'
+      status: ok
+
+  - llmResponse:
+      - assistant:
+          - relativeTime: 50
+            content: 'The review note is written and the live monitoring window is complete.'
+
+expect:
+  stopReason: end_turn
