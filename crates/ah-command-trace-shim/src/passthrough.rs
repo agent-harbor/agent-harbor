@@ -270,12 +270,31 @@ impl PassthroughConfig {
     /// pointers are walked to construct the `--cmd` payload while preserving
     /// the existing environment (plus a skip guard to avoid recursion).
     ///
+    /// `exec_path` is the real exec TARGET — the `pathname`/`file` argument the
+    /// caller passed to `execve`/`execvp`/`posix_spawn` — which is the source of
+    /// truth for WHICH program runs. It is used as the reconstructed command's
+    /// program (argv[0] slot) instead of the intercepted `argv[0]`, because an
+    /// `exec -a`/argv[0]-spoofing wrapper deliberately sets `argv[0]` to a
+    /// DIFFERENT name than the real program. cursor-cli's launcher is exactly
+    /// this shape: `exec -a "$0" "$NODE_BIN" --use-system-ca "$SCRIPT_DIR/index.js"
+    /// "$@"` — i.e. `execve(<node_bin>, ["cursor-agent", "--use-system-ca", …])`.
+    /// Reconstructing from `argv[0]` would route `cursor-agent --use-system-ca …`
+    /// (cursor's own CLI rejects `--use-system-ca`); reconstructing from
+    /// `exec_path` correctly routes `<node_bin> --use-system-ca …`. The routing
+    /// protocol renders a single shell command (`--cmd` + the trailing `-- argv`
+    /// that becomes the recorder's program/args), so there is no separate slot to
+    /// re-spoof argv[0]; the real exec target as program + `argv[1..]` as args is
+    /// the correct, general reconstruction for any argv[0]-spoofing launcher.
+    /// A null `exec_path` falls back to the intercepted `argv[0]`.
+    ///
     /// # Safety
-    /// Caller must ensure `argv`/`envp` remain valid null-terminated arrays
-    /// for the duration of this call and that the resulting buffers are used
-    /// immediately in an exec/posix_spawn path without being freed.
+    /// Caller must ensure `exec_path` (when non-null), `argv` and `envp` remain
+    /// valid null-terminated C strings/arrays for the duration of this call and
+    /// that the resulting buffers are used immediately in an exec/posix_spawn
+    /// path without being freed.
     pub unsafe fn rewrite(
         &self,
+        exec_path: *const c_char,
         argv: *const *mut c_char,
         envp: *const *mut c_char,
     ) -> Option<RewriteBuffers> {
@@ -284,7 +303,25 @@ impl PassthroughConfig {
             return None;
         }
 
-        let cmd_string = render_cmd_string(&original_args);
+        // Real program = the exec TARGET, not the possibly-spoofed argv[0].
+        let program: Vec<u8> = if !exec_path.is_null() {
+            CStr::from_ptr(exec_path).to_bytes().to_vec()
+        } else if let Some(first) = original_args.first() {
+            first.clone()
+        } else {
+            // No program to run and no argv[0] to fall back to: fail open.
+            return None;
+        };
+
+        // Effective argv used for BOTH the telemetry `--cmd` string and the
+        // executed trailing `-- argv`: the real program in slot 0, followed by
+        // the original argv[1..]. This preserves the arguments the launcher
+        // passed while replacing only the spoofed argv[0] with the real target.
+        let mut effective_args: Vec<Vec<u8>> = Vec::with_capacity(original_args.len().max(1));
+        effective_args.push(program);
+        effective_args.extend(original_args.iter().skip(1).cloned());
+
+        let cmd_string = render_cmd_string(&effective_args);
 
         // Allowlist gate (SSH-Remote-Sessions self-exec agents): when allowlist
         // mode is active, only the agent's DECLARED tool command routes to the
@@ -324,12 +361,12 @@ impl PassthroughConfig {
             argv_storage.push(CString::new("--parent-recorder-socket").ok()?);
             argv_storage.push(parent.clone());
         }
-        // Separator to preserve the original argv (useful for debugging/telemetry).
+        // Separator followed by the effective argv (real program + original
+        // argv[1..]). This is what `ah agent record` runs as the recorder's
+        // program/args (`config.command`/`config.args`) — so the real exec
+        // target, not the spoofed argv[0], is what actually executes.
         argv_storage.push(CString::new("--").ok()?);
-        if let Some(first) = original_args.first() {
-            argv_storage.push(CString::new(first.as_slice()).ok()?);
-        }
-        for arg in original_args.iter().skip(1) {
+        for arg in &effective_args {
             argv_storage.push(CString::new(arg.as_slice()).ok()?);
         }
 
@@ -991,7 +1028,9 @@ mod tests {
             headless: false,
             allowlist: None,
         };
-        let buffers = unsafe { local.rewrite(argv_ptrs.as_ptr(), env_ptrs.as_ptr()) }.expect("rw");
+        let buffers =
+            unsafe { local.rewrite(std::ptr::null(), argv_ptrs.as_ptr(), env_ptrs.as_ptr()) }
+                .expect("rw");
         let rendered = unsafe { collect_args(buffers.argv_ptr()) };
         assert!(
             !rendered.iter().any(|a| a == b"--headless"),
@@ -1006,7 +1045,9 @@ mod tests {
             headless: true,
             allowlist: None,
         };
-        let buffers = unsafe { remote.rewrite(argv_ptrs.as_ptr(), env_ptrs.as_ptr()) }.expect("rw");
+        let buffers =
+            unsafe { remote.rewrite(std::ptr::null(), argv_ptrs.as_ptr(), env_ptrs.as_ptr()) }
+                .expect("rw");
         let rendered = unsafe { collect_args(buffers.argv_ptr()) };
         assert!(
             rendered.iter().any(|a| a == b"--headless"),
@@ -1080,8 +1121,95 @@ mod tests {
         };
 
         unsafe {
-            assert!(cfg.rewrite(argv_ptrs.as_ptr(), env_ptrs.as_ptr()).is_none());
+            assert!(cfg.rewrite(std::ptr::null(), argv_ptrs.as_ptr(), env_ptrs.as_ptr()).is_none());
         }
+    }
+
+    /// The routed command must be reconstructed from the real exec TARGET
+    /// (`exec_path`), NOT the intercepted `argv[0]`. This is the cursor-cli
+    /// launcher shape: `exec -a "$0" "$NODE_BIN" --use-system-ca …` produces
+    /// `execve(<node_bin>, ["cursor-agent", "--use-system-ca", …])`. Rebuilding
+    /// from argv[0] would route `cursor-agent --use-system-ca …` (cursor's own
+    /// CLI rejects `--use-system-ca`); rebuilding from `exec_path` correctly
+    /// routes `<node_bin> --use-system-ca …`. The real program must appear both
+    /// in the telemetry `--cmd` string and, load-bearingly, as the recorder's
+    /// program in the trailing `-- argv` (`ah agent record … -- <program> …`).
+    #[test]
+    fn rewrite_uses_exec_path_not_spoofed_argv0() {
+        // execve(path=<node_bin>, argv=["cursor-agent", "--use-system-ca", "<index.js>"]).
+        let exec_path = CString::new("/nix/store/abc/bin/node").unwrap();
+        let (_argv_store, argv_ptrs) =
+            make_argv(&["cursor-agent", "--use-system-ca", "/opt/cursor/index.js"]);
+        let env = CString::new("PATH=/usr/bin").unwrap();
+        let env_ptrs: Vec<*mut c_char> = vec![env.as_ptr() as *mut c_char, std::ptr::null_mut()];
+
+        let cfg = PassthroughConfig {
+            ah_path: CString::new("ah").unwrap(),
+            session_socket: CString::new("/tmp/session.sock").unwrap(),
+            parent_socket: None,
+            headless: true,
+            allowlist: None,
+        };
+
+        let buffers =
+            unsafe { cfg.rewrite(exec_path.as_ptr(), argv_ptrs.as_ptr(), env_ptrs.as_ptr()) }
+                .expect("spoofed-argv0 exec must still rewrite");
+        let rendered = unsafe { collect_args(buffers.argv_ptr()) };
+        let rendered_str: Vec<String> =
+            rendered.iter().map(|a| String::from_utf8_lossy(a).into_owned()).collect();
+
+        // Locate the trailing `--`; everything after it is the recorder's
+        // program + args (config.command / config.args), which actually runs.
+        let sep = rendered_str.iter().position(|a| a == "--").expect("trailing -- present");
+        let trailing = &rendered_str[sep + 1..];
+        assert_eq!(
+            trailing,
+            &[
+                "/nix/store/abc/bin/node".to_string(),
+                "--use-system-ca".to_string(),
+                "/opt/cursor/index.js".to_string(),
+            ],
+            "recorder program must be the real exec target, not the spoofed argv[0]"
+        );
+
+        // The telemetry `--cmd` payload must also use the real program.
+        let cmd_idx = rendered_str.iter().position(|a| a == "--cmd").expect("--cmd present");
+        let cmd = &rendered_str[cmd_idx + 1];
+        assert!(
+            cmd.starts_with("/nix/store/abc/bin/node --use-system-ca /opt/cursor/index.js"),
+            "--cmd must render the real exec target as program, got: {cmd}"
+        );
+        assert!(
+            !cmd.contains("cursor-agent"),
+            "the spoofed argv[0] must not appear as the program: {cmd}"
+        );
+    }
+
+    /// A null `exec_path` falls back to the intercepted `argv[0]` (defensive:
+    /// every real hook passes a non-null path/file, but the method must not
+    /// panic or drop the command if a caller passes null).
+    #[test]
+    fn rewrite_falls_back_to_argv0_when_exec_path_null() {
+        let (_argv_store, argv_ptrs) = make_argv(&["/usr/bin/python3", "main.py"]);
+        let env = CString::new("PATH=/usr/bin").unwrap();
+        let env_ptrs: Vec<*mut c_char> = vec![env.as_ptr() as *mut c_char, std::ptr::null_mut()];
+
+        let cfg = PassthroughConfig {
+            ah_path: CString::new("ah").unwrap(),
+            session_socket: CString::new("/tmp/session.sock").unwrap(),
+            parent_socket: None,
+            headless: false,
+            allowlist: None,
+        };
+
+        let buffers =
+            unsafe { cfg.rewrite(std::ptr::null(), argv_ptrs.as_ptr(), env_ptrs.as_ptr()) }
+                .expect("null exec_path must fall back to argv[0]");
+        let rendered = unsafe { collect_args(buffers.argv_ptr()) };
+        let rendered_str: Vec<String> =
+            rendered.iter().map(|a| String::from_utf8_lossy(a).into_owned()).collect();
+        let sep = rendered_str.iter().position(|a| a == "--").expect("trailing -- present");
+        assert_eq!(&rendered_str[sep + 1..], &["/usr/bin/python3".to_string(), "main.py".to_string()]);
     }
 
     /// Helper: build a null-terminated C argv from `&str`s.

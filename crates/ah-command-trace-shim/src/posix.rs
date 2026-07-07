@@ -640,7 +640,7 @@ stackable_hooks::hook! {
         }
         // Check passthrough mode (command recording)
         if let Some(cfg) = PassthroughConfig::from_env() {
-            if let Some(buffers) = unsafe { cfg.rewrite(argv, envp) } {
+            if let Some(buffers) = unsafe { cfg.rewrite(path, argv, envp) } {
                 // Send CommandStart before exec replaces the process image
                 unsafe { emit_exec_command_start(cfg.ah_path.as_ptr(), buffers.argv_ptr(), buffers.env_ptr()) };
                 return stackable_hooks::call_next!(
@@ -675,7 +675,7 @@ stackable_hooks::hook! {
         }
         // Check passthrough mode (command recording)
         if let Some(cfg) = PassthroughConfig::from_env() {
-            if let Some(buffers) = unsafe { cfg.rewrite(argv, envp_ptr) } {
+            if let Some(buffers) = unsafe { cfg.rewrite(file, argv, envp_ptr) } {
                 unsafe { emit_exec_command_start(cfg.ah_path.as_ptr(), buffers.argv_ptr(), buffers.env_ptr()) };
                 return libc::execve(
                     cfg.ah_path.as_ptr(),
@@ -706,7 +706,7 @@ stackable_hooks::hook! {
         }
         // Check passthrough mode (command recording)
         if let Some(cfg) = PassthroughConfig::from_env() {
-            if let Some(buffers) = unsafe { cfg.rewrite(argv, envp_ptr) } {
+            if let Some(buffers) = unsafe { cfg.rewrite(file, argv, envp_ptr) } {
                 unsafe { emit_exec_command_start(cfg.ah_path.as_ptr(), buffers.argv_ptr(), buffers.env_ptr()) };
                 return libc::execve(
                     cfg.ah_path.as_ptr(),
@@ -738,7 +738,7 @@ stackable_hooks::hook! {
             }
         }
         if let Some(cfg) = PassthroughConfig::from_env() {
-            if let Some(buffers) = unsafe { cfg.rewrite(argv, envp) } {
+            if let Some(buffers) = unsafe { cfg.rewrite(pathname, argv, envp) } {
                 unsafe { emit_exec_command_start(cfg.ah_path.as_ptr(), buffers.argv_ptr(), buffers.env_ptr()) };
                 return stackable_hooks::call_next!(
                     dirfd,
@@ -771,7 +771,7 @@ stackable_hooks::hook! {
             }
         }
         if let Some(cfg) = PassthroughConfig::from_env() {
-            if let Some(buffers) = unsafe { cfg.rewrite(argv, envp) } {
+            if let Some(buffers) = unsafe { cfg.rewrite(file, argv, envp) } {
                 unsafe { emit_exec_command_start(cfg.ah_path.as_ptr(), buffers.argv_ptr(), buffers.env_ptr()) };
                 return stackable_hooks::call_next!(
                     cfg.ah_path.as_ptr(),
@@ -811,7 +811,7 @@ stackable_hooks::hook! {
                 (path, argv, envp)
             }
         } else if let Some(cfg) = rewrite_cfg.as_ref() {
-            if let Some(buffers) = unsafe { cfg.rewrite(argv, envp) } {
+            if let Some(buffers) = unsafe { cfg.rewrite(path, argv, envp) } {
                 _rewrite_buffers = Some(buffers);
                 let buf_ref = _rewrite_buffers.as_ref().unwrap();
                 (cfg.ah_path.as_ptr(), buf_ref.argv_ptr(), buf_ref.env_ptr())
@@ -919,7 +919,7 @@ stackable_hooks::hook! {
                 (file, argv, envp)
             }
         } else if let Some(cfg) = rewrite_cfg.as_ref() {
-            if let Some(buffers) = unsafe { cfg.rewrite(argv, envp) } {
+            if let Some(buffers) = unsafe { cfg.rewrite(file, argv, envp) } {
                 _rewrite_buffers = Some(buffers);
                 let buf_ref = _rewrite_buffers.as_ref().unwrap();
                 (cfg.ah_path.as_ptr(), buf_ref.argv_ptr(), buf_ref.env_ptr())

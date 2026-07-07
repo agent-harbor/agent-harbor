@@ -4298,33 +4298,36 @@ async fn remote_agent_matrix_gemini_native_tui_lands_on_real_remote_fs() {
 /// @tag ah-cli ssh-remote-sessions m12 m19 native-tui loopback layer3
 /// @spec specs/Public/SSH-Remote-Sessions.md
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "Empirically verified 2026-07-07 (cursor-agent unstable-2026-04-08). ROUTING is the \
-            PRODUCTION connect-redirect path (M19): `ah agent start --agent cursor-cli` engages the \
-            `raw-tls-mitm-launch` wrapper via AH_REQUEST_CAPTURE + the Node connect shim to redirect \
-            cursor's api2.cursor.sh connect to the loopback MITM + inject the per-session CA — no \
-            base-URL override. The Cursor Connect/protobuf provider wire is SERVABLE, and the M17 \
-            SHELL-TOOL WIRE GAP IS NOW CLOSED on this branch: cursor_proto drives cursor's \
-            `agent.v1.ShellArgs` tool (reverse-engineered from the bundle: \
-            ExecServerMessage.shell_args = field 2, ShellArgs{1:command,4:tool_call_id,12:\
-            skip_approval}; ExecClientMessage.shell_result = field 2), and drive_cursor_run_sse's \
-            CursorToolDispatch translates the scenario `shell`/`runCmd` tool call into that exec so \
-            cursor self-execs the marker command (unit-tested in cursor_proto.rs). \
-            REMAINING BLOCKER — a native LAUNCH-PATH defect, NOT a protobuf gap and NOT a routing \
-            gap: cursor ships as a bash wrapper ending in `exec -a \"$0\" \"$NODE_BIN\" \
-            --use-system-ca \"$SCRIPT_DIR/index.js\" \"$@\"`. On the route-everything native path \
-            (allowlist mode OFF) the command-trace shim — injected into the wrapper for its children \
-            — intercepts EVERY wrapper exec (its basename/realpath/dirname helpers AND the node \
-            launch) and routes each to the remote command-exec daemon. The node launch is MANGLED \
-            because `exec -a \"$0\"` spoofs argv[0]=`cursor-agent` (≠ the real $NODE_BIN), so the \
-            shim reconstructs the routed command from argv[0] as `cursor-agent --use-system-ca \
-            /index.js …`, which cursor's OWN CLI rejects (`unknown option '--use-system-ca'`) -> \
-            cursor exits 1 at launch, before any LLM turn or shell tool. (Contrast qwen-native, \
-            which greens: its launch is not a shimmed bash-wrapper→node child exec, so \
-            route-everything never touches its runtime.) The fix is a LAUNCH-PATH change, out of \
-            scope for the proxy shell-tool wire: keep cursor's own launch chain LOCAL and route \
-            ONLY its declared tool command — i.e. run the native cursor cell in ALLOWLIST mode (as \
-            the ACP cells already do, seeding the marker command signature) OR exec cursor's node \
-            directly, bypassing the `exec -a` bash wrapper. Un-gate once that launch path lands."]
+#[ignore = "Empirically re-verified 2026-07-07 (cursor-agent unstable-2026-04-08) AFTER fixing the \
+            command-trace shim's argv[0]-spoofing reconstruction bug. THE ARGV0 BUG IS FIXED (this \
+            branch): the shim now reconstructs a routed exec from the REAL exec TARGET (the \
+            execve/posix_spawn `pathname`/`file` argument), not the possibly-spoofed argv[0] — see \
+            `crates/ah-command-trace-shim/src/passthrough.rs::PassthroughConfig::rewrite` (now takes \
+            `exec_path`) + the exec/posix_spawn hooks in `posix.rs`, plus the unit test \
+            `rewrite_uses_exec_path_not_spoofed_argv0`. cursor's `exec -a \"$0\" \"$NODE_BIN\" \
+            --use-system-ca \"$SCRIPT_DIR/index.js\" \"$@\"` is now routed as `<NODE_BIN> \
+            --use-system-ca <index.js> …` instead of the old `cursor-agent --use-system-ca …` (which \
+            cursor's own CLI rejected with `unknown option '--use-system-ca'`). \
+            REMAINING BLOCKER — a SECOND, independent native-route-everything defect the argv0 fix \
+            cannot cure (verified via the shim's rewrite-decision log): cursor ships as a bash \
+            wrapper that computes its own launch paths with COMMAND SUBSTITUTIONS — \
+            `SCRIPT_DIR=\"$(dirname \"$(realpath \"$0\")\")\"`, `NODE_BIN=\"$SCRIPT_DIR/node\"`. On \
+            the native path (allowlist mode OFF) the shim route-everything forwards those \
+            launch-internal helper execs (`realpath`, `dirname`, `basename`) to the remote \
+            command-exec daemon, which runs each under a PTY and CONSUMES its stdout — so the \
+            `$(…)` substitution in the LOCAL wrapper reads EMPTY. The log shows exactly this: \
+            `realpath …/bin/cursor-agent` routed, then `dirname ''` (empty!), then the node launch \
+            reconstructs to `/node --use-system-ca /index.js …` (SCRIPT_DIR collapsed to \"\", so \
+            NODE_BIN=`/node`) → the daemon spawns `/node` → ENOENT → `Failed to spawn command in \
+            PTY`, retried to exhaustion. cursor never launches, no LLM turn, no marker. This is the \
+            SAME architectural limitation as gemini-native: the native (non-ACP) path has no \
+            protocol to distinguish an agent's launch-internal helper commands (which MUST run \
+            locally and return their stdout to the agent's own `$( )`) from its DECLARED tool \
+            command (which must route to the remote FS). The ACP path solves this with a \
+            runtime-populated command allowlist seeded from `session/update` — the native TUI \
+            declares no commands before exec'ing them. Un-gate when the native path grows a \
+            runtime allowlist / launch-internal-helper carve-out (or cursor exposes an ACP server; \
+            see `remote_agent_matrix_cursor_real_agent_over_ssh`)."]
 async fn remote_agent_matrix_cursor_native_tui_lands_on_real_remote_fs() {
     assert_native_real_agent_lands_marker_on_remote(AgentType::CursorCli).await;
 }
