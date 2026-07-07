@@ -36,10 +36,15 @@ use tracing::{debug, info, warn};
 
 #[cfg(unix)]
 use super::serve::pin_daemon_runtime_root_if_configured;
+// `should_reconcile_stale_recordings_on_startup` is defined only under
+// `#[cfg(unix)]` in super::serve (activation-store platform bits are
+// unix-only), and the sole caller lives inside the unix-gated
+// `run_unified_server` below — gate the import to match so Windows builds.
+#[cfg(unix)]
+use super::serve::should_reconcile_stale_recordings_on_startup;
 use super::serve::{
     bind_rest_listener, handle_acp_connection, load_daemon_rendezvous_url,
     resolve_active_threshold, resolve_webui_shim_path,
-    should_reconcile_stale_recordings_on_startup,
 };
 use super::upgrade::signal_readiness_if_requested;
 #[cfg(unix)]
@@ -186,6 +191,18 @@ fn image_gc_reconciliation_counters(
     }
 }
 
+// `run_unified_server` calls out to helpers (`remove_daemon_pid_file_if_owned`,
+// `daemon_join_result`, `rest_join_result`, `should_reconcile_stale_recordings_on_startup`)
+// that are gated `#[cfg(unix)]` because the activation store / signal /
+// legacy-webui-shim plumbing they depend on is unix-only. Gate the whole
+// entry point on unix and provide a Windows stub that bails, matching the
+// existing pattern used for other unix-only server entry points.
+#[cfg(not(unix))]
+pub async fn run_unified_server(_config: UnifiedServerConfig) -> Result<()> {
+    bail!("ah server start is not yet supported on this platform");
+}
+
+#[cfg(unix)]
 pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
     // Install signal handlers FIRST, before any other work. The B5
     // `sigterm_triggers_graceful_shutdown` integration test can send

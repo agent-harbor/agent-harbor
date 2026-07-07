@@ -217,6 +217,13 @@ fn emit_daemon_serve_deprecation_banner() {
     warn!("{DAEMON_SERVE_DEPRECATION_BANNER}");
 }
 
+// On Windows the unified runtime bails before we get to any daemon work
+// (see runtime.rs's `#[cfg(not(unix))]` stub of `run_unified_server`), so
+// there is no user-visible daemon session for the deprecation banner to
+// warn about. Provide a no-op stub so this file still compiles on Windows.
+#[cfg(not(unix))]
+fn emit_daemon_serve_deprecation_banner() {}
+
 #[cfg(unix)]
 pub(super) fn should_reconcile_stale_recordings_on_startup(upgrade_from: Option<&Path>) -> bool {
     if upgrade_from.is_some() {

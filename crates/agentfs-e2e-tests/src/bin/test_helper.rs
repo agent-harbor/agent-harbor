@@ -70,7 +70,15 @@ fn main() {
         "m2-metadata-readdir" => m2_metadata_readdir(test_args),
         "m2-errno" => m2_errno(test_args),
         "m2-otrunc-rewrite" => m2_otrunc_rewrite(test_args),
+        // `m2-writev-readv` and `m2-unsupported-mmap` exercise POSIX-only
+        // `iovec`/`writev`/`readv`/`mmap` bindings that libc doesn't ship
+        // on Windows. Route them only on unix; on Windows the fallthrough
+        // arm prints the standard "not available on Windows (skipping)"
+        // notice so the M2 harness records a skip instead of failing to
+        // build the whole workspace.
+        #[cfg(unix)]
         "m2-writev-readv" => m2_writev_readv(test_args),
+        #[cfg(unix)]
         "m2-unsupported-mmap" => m2_unsupported_mmap(test_args),
         // SSH-Remote-Sessions M3 FS-consistency scenarios: a single managed
         // process writes / reads one path so the M3 Layer-2 harness can prove a
@@ -564,6 +572,7 @@ fn m2_otrunc_rewrite(args: &[String]) {
 /// than hitting the empty placeholder memfd.  Writes two iovec segments then
 /// reads them back with `readv`; the bytes must round-trip.  Compared against
 /// the local FD-passing oracle for parity.
+#[cfg(unix)]
 fn m2_writev_readv(args: &[String]) {
     let path = &args[0];
 
@@ -633,6 +642,7 @@ fn m2_writev_readv(args: &[String]) {
 /// empty placeholder memfd and serving zeroes.  In LOCAL FD-passing mode the
 /// fd is a real file so mmap succeeds; the test asserts the remote-mode errno
 /// directly (not via parity), so this scenario just reports the outcome.
+#[cfg(unix)]
 fn m2_unsupported_mmap(args: &[String]) {
     let path = &args[0];
     // Create a small file with content.
