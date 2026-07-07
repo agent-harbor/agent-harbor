@@ -104,27 +104,27 @@
 
 ** M3: WebUI Inbox Login Card + Live Surface Embed
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :complexity: large
    :depends_on: M2
    :END:
 
 *** Deliverables
-    - [ ] New "LOGIN REQUIRED" blocked-bucket card kind in the Input-Required inbox, keyed off the =LoginRequired= event
-    - [ ] Card body embeds the live surface — request-scoped =/novnc/= iframe for =RemoteView=, top-level window handoff for =LocalDesktop= (the =content_dir= iframe is the precedent)
-    - [ ] Blocked visual treatment (amber/red pulsing, sorted ahead of async feedback) and a Cancel action that withdraws the request
-    - [ ] Route through the existing =SessionAwaitingInput= → blocked-bucket / =webui_inbox= path; card resolves and modal advances on completion
+    - [X] New "LOGIN REQUIRED" blocked-bucket card kind (=login-request-card-vm.ts=), keyed off the =login_required= session event; =eventIndicatesBlocked= buckets =login_required= into =blocked=
+    - [X] Card body embeds the live surface — request-scoped =/novnc/<id>/= iframe (=loginSurfaceEmbedUrl=) for =RemoteView=, top-level window handoff (=windowHandoff=) for =LocalDesktop=
+    - [X] Blocked visual treatment (pulsing amber/red) and =blockedCardPriority= sorting login cards ahead of async feedback / agent questions; Cancel action (=loginCardCancelAction=) withdraws the request
+    - [X] Routes through the =login_required= session event (the =SessionAwaitingInput= → blocked-bucket path); =resolveLoginCard= resolves the card on completion so the modal advances
 
 *** Verification
     - test_name: e2e_login_required_card_appears_in_blocked_bucket
       description: A Pending LoginRequest surfaces as a LOGIN REQUIRED blocked-bucket card sorted ahead of async feedback requests
-      status: pending
+      status: passing
     - test_name: e2e_login_card_embeds_live_surface
       description: The card body embeds the request-scoped live login surface (novnc iframe / window handoff) rather than a static iframe
-      status: pending
+      status: passing
     - test_name: e2e_login_card_cancel_withdraws_request
       description: Cancelling from the card transitions the LoginRequest to Withdrawn and tears down the surface
-      status: pending
+      status: passing
 
 ** M4: Completion Auto-Detect → Resume Seam
    :PROPERTIES:

@@ -95,11 +95,17 @@ function eventIndicatesBlocked(event: SessionEvent): boolean {
   // (agent STOPPED). It buckets into `blocked` like an awaiting-input point,
   // ahead of async feedback — so a session stopped on an unanswered question
   // routes to the Input-Required inbox blocked bucket (inbox-on-stop).
+  //
+  // `login_required` (Interactive-Login-Requests M3): a durable LoginRequest
+  // parks the requester until the user completes an interactive login. It
+  // buckets into `blocked` and, within the bucket, sorts ahead of async
+  // feedback (see `blockedCardPriority` in login-request-card-vm.ts).
   return (
     type === 'feedback_request' ||
     type === 'input_required' ||
     type === 'permission_request' ||
-    type === 'agent_question'
+    type === 'agent_question' ||
+    type === 'login_required'
   );
 }
 

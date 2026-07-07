@@ -168,3 +168,27 @@ Build/tests:
   `test_surface_torn_down_on_terminal_transition`,
   `e2e_login_surface_outlives_arbitrary_timeout` (+ traversal-reject +
   round-trip guards).
+
+## M3 — WebUI Inbox Login Card + Live Surface Embed
+
+Status: **completed**; committed.
+
+Work done (WebUI, SolidJS/TS):
+
+- New `webui/shared/src/viewmodel/login-request-card-vm.ts`:
+  - `buildLoginRequiredCard(event)` derives a LOGIN REQUIRED card from a
+    `login_required` session event (requestId, provider, surfaceKind).
+  - `loginSurfaceEmbedUrl(id)` → same-origin request-scoped
+    `/novnc/<id>/vnc.html?path=novnc/<id>/websockify&...` for RemoteView;
+    LocalDesktop → `windowHandoff` (no iframe).
+  - `blockedCardPriority` sorts login_required ahead of agent_question ahead
+    of feedback_request/input_required.
+  - `loginCardCancelAction(card)` → `POST /api/v1/login-requests/<id>/withdraw`.
+  - `resolveLoginCard` marks a card resolved on terminal transition.
+- `active-tasks-accordion-vm.ts`: `eventIndicatesBlocked` now buckets
+  `login_required` into the blocked bucket.
+
+Tests (vitest, run with a node-environment config since the workspace's
+vite-plugin-solid isn't installed here): `login-request-card-vm.test.ts` —
+4 tests PASS incl. the 3 named e2e tests; `active-tasks-accordion-vm.test.ts`
+— 4 tests still PASS. 8/8 total.
