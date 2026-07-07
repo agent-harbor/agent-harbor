@@ -1209,7 +1209,10 @@ mod tests {
         let rendered_str: Vec<String> =
             rendered.iter().map(|a| String::from_utf8_lossy(a).into_owned()).collect();
         let sep = rendered_str.iter().position(|a| a == "--").expect("trailing -- present");
-        assert_eq!(&rendered_str[sep + 1..], &["/usr/bin/python3".to_string(), "main.py".to_string()]);
+        assert_eq!(
+            &rendered_str[sep + 1..],
+            &["/usr/bin/python3".to_string(), "main.py".to_string()]
+        );
     }
 
     /// Helper: build a null-terminated C argv from `&str`s.

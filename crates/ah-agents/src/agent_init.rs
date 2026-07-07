@@ -397,7 +397,10 @@ pub fn agent_uses_command_allowlist(binary: &std::path::Path) -> bool {
 /// [`agent_uses_command_allowlist`] so we do not write an irrelevant Claude hook
 /// file for qwen. @spec specs/Public/SSH-Remote-Sessions.md §4.5
 pub fn agent_uses_claude_bash_hook(binary: &std::path::Path) -> bool {
-    binary.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.contains("claude"))
+    binary
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.contains("claude"))
 }
 
 #[cfg(test)]

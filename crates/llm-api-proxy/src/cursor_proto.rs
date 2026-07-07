@@ -975,8 +975,7 @@ mod tests {
             }
         });
 
-        let command =
-            cursor_shell_from_openai_tool_call(&tool_call, 5).expect("shell command");
+        let command = cursor_shell_from_openai_tool_call(&tool_call, 5).expect("shell command");
         assert_eq!(command.exec_id, 5);
         assert_eq!(command.tool_call_id, "cursor-shell-test");
         assert_eq!(command.command, "printf hi > m.txt");
@@ -1008,14 +1007,18 @@ mod tests {
         let exec = length_field(&frame, 2).expect("exec server message");
         let exec_fields = parse_proto_fields(exec).expect("exec fields");
         // id (field 1) = exec_id
-        assert!(exec_fields.iter().any(|f| matches!(
-            (f.number, f.value),
-            (1, ProtoValue::Varint(9))
-        )));
+        assert!(
+            exec_fields
+                .iter()
+                .any(|f| matches!((f.number, f.value), (1, ProtoValue::Varint(9))))
+        );
         // shell_args at field 2 (NOT write_args at field 3)
         let shell_args = length_field(exec, 2).expect("shell_args field 2");
         assert!(length_field(exec, 3).is_none(), "must not set write_args");
-        assert_eq!(string_field(shell_args, 1).as_deref(), Some(command.command.as_str()));
+        assert_eq!(
+            string_field(shell_args, 1).as_deref(),
+            Some(command.command.as_str())
+        );
         assert_eq!(string_field(shell_args, 4).as_deref(), Some("cursor-shell"));
     }
 

@@ -1049,8 +1049,10 @@ fn acp_wrapped_command_is_grok(args: &[String]) -> bool {
         };
         if let Some(cmd_str) = cmd_str {
             if let Some(program) = cmd_str.split_whitespace().next() {
-                let basename =
-                    std::path::Path::new(program).file_name().and_then(|n| n.to_str()).unwrap_or("");
+                let basename = std::path::Path::new(program)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("");
                 return matches!(basename, "grok" | "grok.exe");
             }
         }

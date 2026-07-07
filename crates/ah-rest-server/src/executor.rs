@@ -7215,7 +7215,7 @@ mod tests {
             create_executor_session_with_status(SessionStatus::Running).await?;
         let cleanup_launcher = RecordingCleanupImageLauncher::new();
         let executor = executor.with_provider_native_image_launcher(cleanup_launcher.clone());
-        let handle = tokio::spawn(async {});
+        let handle = tokio::spawn(async { AgentProcessOutcome::success(Some(0)) });
         while !handle.is_finished() {
             tokio::task::yield_now().await;
         }

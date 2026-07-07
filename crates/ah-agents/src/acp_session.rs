@@ -815,7 +815,8 @@ impl AcpAgentSession {
             // Claude hook for them (qwen would ignore the `_meta.claudeCode`
             // field regardless). @spec specs/Public/SSH-Remote-Sessions.md §4.5
             if crate::agent_init::agent_uses_claude_bash_hook(&self.config.agent_command.binary) {
-                match write_claude_remote_bash_hook(&std::env::temp_dir(), self.entry.session_id()) {
+                match write_claude_remote_bash_hook(&std::env::temp_dir(), self.entry.session_id())
+                {
                     Ok(hook_path) => {
                         debug!(
                             session_id = %self.entry.session_id(),
