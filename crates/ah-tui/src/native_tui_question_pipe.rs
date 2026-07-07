@@ -324,6 +324,7 @@ impl RecorderQuestionPipe {
         debug!(
             request = %request,
             prompt = %prompt,
+            auto_answer = self.auto_answer,
             "native-TUI question rendered on settled screen; parking"
         );
 

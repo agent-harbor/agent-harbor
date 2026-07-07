@@ -171,6 +171,26 @@ pub fn resolve_or_build_binary(name: &str) -> Result<PathBuf> {
         return Ok(path);
     }
 
+    // Workspace-owned binaries are ALWAYS (re)built before use. `cargo build` is
+    // a near-instant no-op when nothing changed, but when the source moved (the
+    // common case during iterative local dev) an existing `target/debug/<bin>`
+    // is STALE — spawning it silently runs old code, so an e2e test can "pass"
+    // or "fail" against a binary that predates the change under test. Rebuilding
+    // unconditionally removes that footgun; freshness is guaranteed, not assumed.
+    if let Some(spec) = workspace_binary_spec(name) {
+        build_workspace_binary(spec)?;
+        let path = target_binary_path(spec.bin);
+        anyhow::ensure!(
+            is_executable_file(&path),
+            "cargo build completed but required binary `{}` was not found at {}",
+            spec.bin,
+            path.display()
+        );
+        return Ok(path);
+    }
+
+    // External binaries we cannot build (agent CLIs provided by the dev shell,
+    // etc.): resolve from the target dir or PATH.
     match resolution_plan(name, find_target_binary, which::which(name).ok()) {
         BinaryResolutionPlan::UsePath(path) => Ok(path),
         BinaryResolutionPlan::BuildWorkspace(spec) => {

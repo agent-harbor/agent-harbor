@@ -396,6 +396,13 @@ async fn e2e_native_tui_question_real_agent_mock_llm_only() -> Result<()> {
     tokio::time::sleep(Duration::from_secs(2)).await;
     harness.cleanup().await.ok();
 
+    // RA-Codex debug hook: persist the .ahr for byte-for-byte inspection of the
+    // real Codex request_user_input TUI (set AH_DEBUG_AHR to a path).
+    if let Ok(dest) = std::env::var("AH_DEBUG_AHR") {
+        let _ = std::fs::copy(&ahr_path, &dest);
+        info!("RA-Codex: copied .ahr to {dest}");
+    }
+
     if let Err(error) = drive_result {
         skip!(&format!(
             "real Codex native-TUI spawn/drive under `ah agent record` did not complete \

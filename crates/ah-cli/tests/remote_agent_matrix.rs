@@ -1974,7 +1974,9 @@ fn run_real_agent_recorded(
     // agent's REAL provider origins, injects the per-session CA, and routes the
     // agent's inference endpoints to the scripted scenario backend on
     // `proxy_port`. This REPLACES the old base-URL-override wiring.
-    child_env.extend(request_capture_process_env(agent, proxy_port, &out_dir, session_id));
+    child_env.extend(request_capture_process_env(
+        agent, proxy_port, &out_dir, session_id,
+    ));
     child_env.extend(interpose_env.iter().cloned());
 
     // A task-manager socket path. Setting it (CLI + `AH_TASK_MANAGER_SOCKET`
@@ -3809,7 +3811,9 @@ fn run_native_real_agent_recorded(
     // REAL agent here, its launcher applies the per-agent routes/CA/proxy-env
     // (e.g. grok's HTTP(S)_PROXY, the Node connect shim for cursor/gemini) and
     // wraps the agent in `raw-tls-mitm-launch`. No base-URL override is used.
-    child_env.extend(request_capture_process_env(agent, proxy_port, out_dir, session_id));
+    child_env.extend(request_capture_process_env(
+        agent, proxy_port, out_dir, session_id,
+    ));
     child_env.extend(interpose_env.iter().cloned());
 
     let mut cmd = Command::new(&ah);
