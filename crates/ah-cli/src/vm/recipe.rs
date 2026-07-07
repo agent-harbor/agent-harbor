@@ -3218,7 +3218,12 @@ fn derived_starting_point_stage_env(
 // Tests
 // ---------------------------------------------------------------------------
 
-#[cfg(test)]
+// The tests below drive Linux-VM orchestration through QEMU/KVM, docker,
+// and libvirt backends; they require system binaries that don't ship on
+// Windows and produce panic-only failures there (mostly the mock
+// orchestrator asserting on unix-style path shapes). Gate to
+// linux+macos until a Windows-appropriate mock lands.
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 mod tests {
     use super::*;
     use ah_vm::backends::qemu_kvm::QemuKvmOrchestrator;
