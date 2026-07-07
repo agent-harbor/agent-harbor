@@ -4,9 +4,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Complete focused M7 verification, then decide whether NixOS system-level module activation should share the Home Manager command contract or use systemd socket activation first.
-  :last_updated: 2026-05-25
-  :current_milestone: M7
+  :next_steps: Land the round-3 upgrade-safety hardening — upgrade-adoptability classification gate (M8), mandatory control-command idempotency with REST parity (M9), and the durable upgrade-transaction record with PID/generation CAS (M10).
+  :last_updated: 2026-07-07
+  :current_milestone: M8
   :executive_summary: M7 implements the simple Nix flake/Home Manager upgrade path: current roots may be immutable package roots, Nix wrappers create GC roots, `ah daemon activate-installed-version` performs package-manager-neutral handoff, and the Linux Home Manager module avoids package-path-triggered daemon restarts.
   :END:
 
@@ -821,3 +821,145 @@
     - [ ] Add a NixOS user-service/module variant once the desired NixOS socket/service manager boundary is settled.
     - [ ] Add Darwin LaunchAgent support for Nix-on-Darwin before claiming managed daemon handoff there.
     - [ ] Decide whether Nix activation should wait for successor daemon readiness or remain spawn-and-return for Home Manager activation latency.
+
+** M8: Upgrade-adoptability classification gate
+   :PROPERTIES:
+   :status: planned
+   :complexity: large
+   :depends_on: M7
+   :END:
+
+   "Direct ACP is not hot-upgrade-safe" must be enforced, not merely stated.
+   Every live session carries an `upgrade_adoptability` class the daemon
+   enumerates during Phase 2 before it agrees to a handoff, and a
+   `daemon_owned_unsafe` session blocks a hot upgrade. To keep that set empty by
+   construction, the daemon refuses new un-wrapped direct-ACP launches.
+
+*** Deliverables
+    - [ ] `upgrade_adoptability` class on every live session: `runner_adoptable`
+      (survivable runner + control socket + sequenced frames → adopted in
+      Phase 4), `legacy_event_only` (pre-runner recorder → events survive,
+      best-effort adoption), `remote_lease_salvageable` (remote substrate carried
+      by the instance-lease salvage window → re-adopted by reconcile), and
+      `daemon_owned_unsafe` (direct `AcpAgentSession` / daemon-thread
+      `PassthroughRecorder` → blocks a hot upgrade).
+    - [ ] The upgrade command enumerates every live session's class during
+      Phase 2; if any is `daemon_owned_unsafe` it blocks the hot upgrade by
+      default with a diagnostic naming the offending sessions.
+    - [ ] `--force` / `--allow-disruptive` downgrades to a disruptive restart only
+      with explicit operator consent, recorded as an interrupted-session event;
+      there is NO silent path that hot-upgrades away a `daemon_owned_unsafe`
+      session.
+    - [ ] The daemon refuses new direct-ACP (and any new direct daemon-owned
+      agent-I/O) launches unless runner-wrapped (`ah agent record` / a runner
+      process), returning a structured error pointing at the runner-wrapped form,
+      so `daemon_owned_unsafe` is reachable only for legacy in-flight sessions.
+
+*** Verification
+    - test_name: e2e_hot_upgrade_blocks_on_daemon_owned_unsafe_session
+      description: with a live daemon_owned_unsafe session present, the upgrade command blocks by default and its diagnostic names the offending session.
+      status: pending
+    - test_name: e2e_hot_upgrade_force_downgrades_to_disruptive_restart
+      description: with --force/--allow-disruptive, a daemon_owned_unsafe session is downgraded to a disruptive restart and recorded as an interrupted-session event; no silent hot-upgrade path exists.
+      status: pending
+    - test_name: e2e_daemon_refuses_unwrapped_direct_acp_launch
+      description: a new direct-ACP launch that is not runner-wrapped is refused with a structured error pointing at the runner-wrapped form, keeping the daemon_owned_unsafe set empty for green-field deployments.
+      status: pending
+    - test_name: e2e_adoptability_classes_enumerated_in_phase2
+      description: Phase 2 enumerates each live session into runner_adoptable/legacy_event_only/remote_lease_salvageable/daemon_owned_unsafe before the daemon agrees to a handoff.
+      status: pending
+
+** M9: Mandatory control-command idempotency
+   :PROPERTIES:
+   :status: planned
+   :complexity: large
+   :depends_on: M8
+   :END:
+
+   Control requests that mutate state need stable idempotency keys that survive
+   reconnect: the connection-local `request_id` is scoped to one stream. Every
+   mutating client→daemon request carries a mandatory `control_command_id` plus a
+   `payload_hash`, deduped through a durable store with retention ≥ the maximum
+   drain + reconnect + retry window, with REST parity via an `Idempotency-Key`
+   header.
+
+*** Deliverables
+    - [ ] Mandatory `control_command_id` (stable across reconnect/retry) +
+      `payload_hash` on every mutating client→daemon request — not an optional
+      field on a hand-picked subset — covering at least `SaveDraft`,
+      `PrepareSession`, `RegisterExternalSession`, `LaunchCommands`,
+      `PrepareWorkspace`, `CleanupWorkspace`, `StopTask`, `SendPrompt`,
+      `InjectInput`, `Signal`, and `PtyResize`.
+    - [ ] Durable dedupe store keyed by `control_command_id`, retaining completed
+      results for ≥ the maximum drain + reconnect + retry window (not a short
+      TTL); a retry after a drain close returns the same stored result.
+    - [ ] A duplicate `control_command_id` presented with a mismatched
+      `payload_hash` is rejected as a client bug rather than re-executed; a stale
+      command cannot overwrite a newer applied one (monotonic ordering).
+    - [ ] REST parity: mutating REST routes (`POST`/`DELETE`) carry the same
+      `control_command_id` as an `Idempotency-Key` header plus `payload_hash` and
+      dedupe through the same store, so a retry across an upgrade drain does not
+      double-apply the mutation.
+
+*** Verification
+    - test_name: e2e_control_command_retry_after_reconnect_returns_stored_result
+      description: a mutating control request retried with the same control_command_id after a drain/reconnect returns the stored result and is not re-executed.
+      status: pending
+    - test_name: e2e_control_command_mismatched_payload_hash_rejected
+      description: a duplicate control_command_id presented with a mismatched payload_hash is rejected as a client bug rather than re-executed, and a stale command never overwrites a newer applied one.
+      status: pending
+    - test_name: e2e_rest_idempotency_key_dedupes_across_upgrade_drain
+      description: a mutating REST POST/DELETE carrying the Idempotency-Key header retried across an upgrade drain dedupes through the same store and does not double-apply the mutation.
+      status: pending
+    - test_name: e2e_dedupe_retention_covers_drain_reconnect_retry_window
+      description: completed control_command_id results are retained for at least the maximum drain + reconnect + retry window, so a late retry still finds the stored result.
+      status: pending
+
+** M10: Durable upgrade-transaction record + PID/generation CAS
+   :PROPERTIES:
+   :status: planned
+   :complexity: large
+   :depends_on: M9
+   :END:
+
+   The PID file alone cannot make commit atomic across two processes. Every hot
+   upgrade is tracked by a durable upgrade-transaction record advanced through
+   `prepared → listeners_transferred → adoption_validated → committed |
+   rolled_back`, each transition a CAS on `(owner_pid, owner_generation)`; the
+   successor publishes PID-file `active` only after the predecessor durably
+   acknowledges `CommitGeneration` (Phase 6).
+
+*** Deliverables
+    - [ ] Durable upgrade-transaction record (atomic write+rename next to the PID
+      file; a shared-DB row for the multi-replica server) carrying `upgrade_id`,
+      `old_pid`/`old_generation`, `new_pid`/`new_generation`, `state`, and
+      `owner_pid`/`owner_generation`, advanced through `prepared →
+      listeners_transferred → adoption_validated → committed | rolled_back`.
+    - [ ] Each transition is a compare-and-swap on `(owner_pid,
+      owner_generation)`: a process may advance the record only while it still
+      holds the expected owner tuple, so two processes can never both believe
+      they serve.
+    - [ ] The successor completes the record to `committed` (CAS to its own
+      `owner_*`) and writes PID-file `state=active` at the new generation ONLY
+      after the predecessor durably acknowledges `CommitGeneration` — so a
+      successor crash mid-commit leaves a recoverable record, not a lying PID
+      file.
+    - [ ] Startup recovery reads the upgrade-transaction record first: a record
+      stuck in `prepared`/`listeners_transferred`/`adoption_validated` with a
+      dead successor is rolled back to the predecessor; a `committed` record with
+      a dead successor triggers normal rediscovery/restart of the committed
+      generation.
+
+*** Verification
+    - test_name: e2e_upgrade_record_cas_prevents_two_active_owners
+      description: each state transition CAS-es on (owner_pid, owner_generation) so a process advances the record only while holding the expected owner tuple; two processes can never both publish active.
+      status: pending
+    - test_name: e2e_active_published_only_after_predecessor_commitack
+      description: the successor writes PID-file state=active only after the predecessor durably acknowledges CommitGeneration; a successor crash before commit leaves a recoverable record rather than a lying PID file.
+      status: pending
+    - test_name: e2e_startup_rolls_back_stuck_record_with_dead_successor
+      description: on startup a record stuck in prepared/listeners_transferred/adoption_validated with a dead successor is rolled back to the predecessor's ownership.
+      status: pending
+    - test_name: e2e_startup_restarts_committed_generation_with_dead_successor
+      description: a committed record whose successor generation is dead triggers normal rediscovery/restart of the committed generation, and the predecessor does not falsely resume as active.
+      status: pending

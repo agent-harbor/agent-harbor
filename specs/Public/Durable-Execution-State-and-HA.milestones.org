@@ -1,15 +1,21 @@
 # Copyright 2026 Schelling Point Labs Inc
 # SPDX-License-Identifier: AGPL-3.0-only
 
+#+TITLE: Durable Execution State and HA Milestones
+
 * Document
   :PROPERTIES:
   :spec: Durable-Execution-State-and-HA.md
-  :current_milestone: M11 (completed — team-actor shard ownership landed as the OPTIONAL, off-by-default axis-1 model: PostgresShardCoordinator claims shard leases over the M4 ShardStore and runs a long-lived in-memory single-writer per shard, with the same ShardSessionApi served by the DB-claimed executor (default) or the actor (enabled). The cutover claims at epoch e+1 with the old DB-claimed writes fenced at e (no double-write window), failover re-claims a dead owner's expired lease at e+1 and fences its late writes, and a typed ActorLocalitySignal gates the cutover. M1–M11 complete — the durable-execution/HA milestone set is fully delivered)
+  :next_steps: Land the round-3 durability/HA hardening set — composite (cell_id, shard_id) fencing schema + ha_schema_fencing_invariant (M12), safe_for_crash_recovery admission (M13), deployment-mode matrix + CAS-on-shards.epoch (M14), durable shard_retirements (M15), SafetyDescriptorStore (M16), and the hosted event-spool numeric profile + inventory_leases ownership axis (M17).
+  :last_updated: 2026-07-07
+  :current_milestone: M12
   :END:
 
 * Introduction
   :PROPERTIES:
   :CUSTOM_ID: introduction
+  :initiative_goals: Deliver a durable instance-lease layer with crash-safe write-ahead invariants, a tag-based reconciler/reaper, partition-sharded active-active ownership fenced by a composite (cell_id, shard_id) key, and the hosted safety/event-spool hardening that keeps a Postgres incident from becoming data loss or cost leakage.
+  :related_specs: [[file:Durable-Execution-State-and-HA.md][Durable-Execution-State-and-HA.md]], [[file:Daemon-Hot-Upgrades.md][Daemon-Hot-Upgrades.md]], [[file:Executor-Enrollment.md][Executor-Enrollment.md]], [[file:Cloud-VM-Adapter-Protocol.md][Cloud-VM-Adapter-Protocol.md]], [[file:Milestones-Files.md][Milestones-Files.md]]
   :END:
 
   Implementation plan for [[file:Durable-Execution-State-and-HA.md][Durable
@@ -1092,3 +1098,298 @@
       description: kill a shard actor owner; a peer claims at epoch+1 and the old owner's late writes are fenced — no double-write across the cutover.
       status: passing
       impl: actor_failover_no_double_write in crates/ah-local-db/tests/durable_execution_m11.rs (real Postgres via the M0b isolated-key pattern)
+
+** M12: Composite (cell_id, shard_id) fencing schema + ha_schema_fencing_invariant gate
+   :PROPERTIES:
+   :status: planned
+   :complexity: large
+   :depends_on: M5
+   :END:
+
+   Make the composite `(cell_id, shard_id)` the ONE fencing key across every
+   `shard_epoch`-bearing table, and enforce it mechanically. `org_id`/team is
+   scoping only; an epoch is meaningful solely within its own `(cell_id,
+   shard_id)`, so a single highest-epoch compared by team or globally is a
+   split-brain bug once an org splits into partitions (§4, canonical identity
+   tuple). This milestone lands the schema migration that gives `shards`,
+   `executor_gateways`, `instance_leases`, `operations`, `commands`, and the
+   executor accepted-epoch/dedupe stores a composite primary/foreign key on
+   `(cell_id, shard_id)`, and adds the `ha_schema_fencing_invariant` schema-lint
+   gate that fails CI when any table drifts from the invariant.
+
+*** Deliverables
+    - [ ] Schema migration (SQLite + `migrations/postgres/`) reshaping the HA
+      tables to the composite key: `shards` PK `(cell_id, shard_id)`;
+      `executor_gateways` PK `(cell_id, executor_id)`; `operations` and
+      `commands` carry `(cell_id, shard_id)` + a composite FK
+      `REFERENCES shards(cell_id, shard_id)`; `instance_leases` carries its
+      `(cell_id, shard_id)` shard key composite-FK'd to `shards` plus `org_id`
+      for scoping only, with the per-lease `owner_node`/`fence` columns dropped.
+    - [ ] Drop every `team_id` fencing column and every by-team / global epoch
+      comparison: `shard_epoch` is compared ONLY within the same `(cell_id,
+      shard_id)`; `org_id` remains for authorization/scoping.
+    - [ ] `IdentityTuple` (`cell_id · org_id · shard_id · shard_epoch ·
+      operation_id|command_id`) rides on every operation row, command row,
+      executor-RPC fencing envelope, lease shard key, and audit record; the
+      executor accepted-epoch + dedupe stores key strictly by `(cell_id,
+      shard_id)` and persist across process restart.
+    - [ ] `ha_schema_fencing_invariant` schema-lint gate: fails CI if any table
+      declares `shard_epoch` without BOTH `(cell_id, shard_id)` columns, if any
+      `shard_epoch`-bearing HA table lacks the composite FK to `shards`, or if
+      any lease/operation/command/executor dedupe path compares an epoch on a
+      key other than `(cell_id, shard_id)`.
+    - [ ] Online-migration compatibility: the reshape is applied as a
+      non-blocking, mixed-schema-safe migration so old + new replicas read each
+      other's lease/operation/command rows during a rolling upgrade.
+
+*** Verification
+    - test_name: ha_schema_fencing_invariant_rejects_missing_composite_fk
+      description: the schema-lint gate fails when a shard_epoch-bearing table omits the composite (cell_id, shard_id) FK to shards, and passes on the conformant schema.
+      status: pending
+    - test_name: ha_schema_fencing_invariant_rejects_by_team_epoch_comparison
+      description: the gate rejects a lease/operation/command/executor dedupe path that compares shard_epoch by team, org_id, or a single global value rather than by (cell_id, shard_id).
+      status: pending
+    - test_name: composite_key_migration_roundtrips_all_ha_tables_on_postgres
+      description: applying the composite-key migration reshapes shards/executor_gateways/instance_leases/operations/commands and round-trips inserts/reads against real PostgreSQL with the composite FKs enforced.
+      status: pending
+    - test_name: epoch_compared_only_within_same_cell_and_shard
+      description: epoch 12 of shard A and epoch 7 of shard B coexist; a shard-B RPC at epoch 7 is accepted while a stale shard-A RPC is rejected — proving the accepted-epoch state keys by (cell_id, shard_id), never a global value.
+      status: pending
+
+** M13: safe_for_crash_recovery adapter capability + paid-lease launch admission
+   :PROPERTIES:
+   :status: planned
+   :complexity: medium
+   :depends_on: M4
+   :END:
+
+   Derive a per-adapter `safe_for_crash_recovery` capability from the §3.2.4
+   idempotency descriptor and refuse to place a paid `session_instance` lease on
+   any orchestrator that cannot rediscover a resource after a create/crash race.
+   A crash between "create returned on the substrate" and "id persisted in the
+   lease" would otherwise leak a billing VM with no discovery path, defeating the
+   I1/I2 write-ahead guarantee (§4).
+
+*** Deliverables
+    - [ ] `safe_for_crash_recovery` capability flag derived from each adapter's
+      idempotency descriptor: `true` only when the adapter exposes at least one
+      crash-durable discovery path — native provider idempotency (a token that
+      survives a create/crash race) OR a durable-tag inventory whose `list`
+      reliably returns the resource by its `lease_id`/`ah-owner` tag; adapters
+      with neither (the OVH / no-tag orphan case) report `false`.
+    - [ ] Launch admission: a `session_instance` (paid per-session substrate)
+      lease MUST reject any orchestrator whose adapter reports
+      `safe_for_crash_recovery = false`, with a structured error naming the
+      missing discovery path; the rejection fires at the real launch/placement
+      entry point, before any substrate call.
+    - [ ] `safe_for_crash_recovery = false` adapters remain admissible for
+      non-billable or explicitly best-effort lease kinds where an undiscoverable
+      orphan cannot cost money.
+    - [ ] The flag is computed from the Cloud-VM-Adapter-Protocol §3.2.4 fields
+      (`idempotency_key` / `provider_client_token` / canonical ownership tags)
+      and the §4 capability bits — not hand-declared per adapter.
+
+*** Verification
+    - test_name: paid_session_lease_rejects_unsafe_crash_recovery_adapter
+      description: launching a session_instance lease onto an adapter reporting safe_for_crash_recovery=false is rejected before any create call, with a structured error naming the missing discovery path.
+      status: pending
+    - test_name: safe_for_crash_recovery_derived_from_idempotency_descriptor
+      description: an adapter with a native provider token OR a durable-tag inventory derives safe_for_crash_recovery=true, while one with neither derives false — computed from the §3.2.4 descriptor, not hand-set.
+      status: pending
+    - test_name: best_effort_kind_admits_unsafe_adapter
+      description: a non-billable/best-effort lease kind is admitted onto a safe_for_crash_recovery=false adapter because an undiscoverable orphan cannot cost money.
+      status: pending
+
+** M14: Deployment-mode ownership matrix + CAS-on-shards.epoch correctness
+   :PROPERTIES:
+   :status: planned
+   :complexity: large
+   :depends_on: M12
+   :END:
+
+   Make the three write models — single-node, db-claimed active-active, and
+   actor-owned shard — an explicit, testable matrix over the SAME schema and
+   fencing tuple, and prove the first hosted release's correctness comes from an
+   optimistic **compare-and-swap on `shards.epoch`** (the CAS version IS the
+   epoch), not from a single-writer owner lease. The single-writer owner-lease
+   path is removed from the first-release launch surface (it returns only with
+   the load-triggered actor model).
+
+*** Deliverables
+    - [ ] Typed deployment-mode selector: `SingleNodeCoordinator` (OSS default),
+      db-claimed active-active (first hosted release), and `PostgresShardCoordinator`
+      actor-owned (load-triggered); exactly one write model is active per
+      deployment and the columns/fencing tuple never change between them.
+    - [ ] db-claimed active-active writes are serialized by optimistic CAS on
+      `shards.epoch`: any API replica may transactionally mutate a session
+      workflow, conflicting transitions are prevented by the CAS (no long-lived
+      owner lease), and the epoch bump IS the CAS version.
+    - [ ] Remove the single-writer owner-lease path from the first-release launch
+      surface: no shard-lease churn, owner lookups, or internal request proxying
+      for ownership at launch; `OwnerRouter` stays implemented + tested but off
+      the live REST path until actor ownership lands.
+    - [ ] No-client-`307` invariant: the first-release path never redirects
+      clients across replicas; correctness is CAS, not sticky LB sessions.
+
+*** Verification
+    - test_name: db_claimed_cas_on_shard_epoch_serializes_concurrent_writers
+      description: two replicas concurrently transition the same session workflow; the CAS on shards.epoch lets exactly one win and bumps the epoch once, with no long-lived owner lease involved.
+      status: pending
+    - test_name: deployment_mode_matrix_uses_one_schema_and_tuple
+      description: single-node, db-claimed active-active, and actor-owned modes all operate over the identical shards schema and (cell_id, shard_id, shard_epoch) tuple with only the write model differing.
+      status: pending
+    - test_name: first_release_never_redirects_clients_across_replicas
+      description: under db-claimed active-active, a request landing on a non-owner replica is served (via CAS) without any client-facing 307 redirect and without a single-writer owner lease.
+      status: pending
+
+** M15: Durable shard_retirements tombstones synced at reconnect/Hello
+   :PROPERTIES:
+   :status: planned
+   :complexity: large
+   :depends_on: M12
+   :END:
+
+   A shard split/merge creates NEW `shard_id`s, which would leave a retiring
+   `shard_id`'s executor accepted-epoch counter frozen — a paused ex-owner could
+   later dispatch a non-idempotent command under the old `shard_id` and the
+   executor, having seen no newer epoch for that defunct shard, would accept it
+   (split-brain). Because an executor can be OFFLINE at the split instant, a live
+   broadcast can never be the fence. Retirement is therefore DURABLE: a
+   `shard_retirements` tombstone written in the same transaction that advances
+   `split_state`, synced on every reconnect/`Hello` before dispatch (§4).
+
+*** Deliverables
+    - [ ] `shard_retirements` table (both dialects) keyed `(cell_id,
+      retired_shard_id, retire_epoch)` with a `MAX_INT` tombstone epoch that
+      permanently fences the old `shard_id`; written in the SAME transaction that
+      advances `shards.split_state` / `split_cutover_epoch`.
+    - [ ] New partition owners may begin dispatching only once the tombstone is
+      durably committed AND a bounded drain of in-flight commands under the old
+      `shard_id` has completed (or the drain deadline elapsed) — never gated on
+      every executor acking, which an offline recipient could not do.
+    - [ ] On every executor reconnect / `Hello`, the gateway syncs the set of
+      retirement tombstones for shards that executor ever accepted BEFORE it
+      dispatches any command; a live `RetireShard` broadcast is a best-effort
+      fast path only.
+    - [ ] The executor persists retired `shard_id`s alongside its per-`(cell_id,
+      shard_id)` accepted-epoch state and rejects any command under a retired
+      `shard_id` as below-epoch even if it never saw the live broadcast.
+
+*** Verification
+    - test_name: retirement_tombstone_written_atomically_with_split_state
+      description: advancing a shard split writes the shard_retirements tombstone (MAX_INT epoch) in the same transaction that sets split_state, or neither commits.
+      status: pending
+    - test_name: offline_reconnect_after_split_rejects_old_shard_command
+      description: an executor disconnected across a split rejects a buffered old-shard_id command on reconnect (tombstone synced at Hello) and accepts work only under the new (cell_id, shard_id).
+      status: pending
+    - test_name: new_partition_owner_dispatches_after_bounded_drain
+      description: a new partition owner begins dispatching only after the tombstone is durably committed and the bounded drain of old-shard_id commands completes or its deadline elapses — not after every executor acks.
+      status: pending
+    - test_name: retired_shard_id_permanently_fenced_after_restart
+      description: an executor persists retired shard_ids and, after a process restart, still rejects any command under the retired shard_id as below-epoch.
+      status: pending
+
+** M16: SafetyDescriptorStore CAS/rotation/import + bounded degraded safety-JWT mint
+   :PROPERTIES:
+   :status: planned
+   :complexity: large
+   :depends_on: M8
+   :END:
+
+   The emergency stop/terminate path during a Postgres outage needs a safety
+   resource descriptor with its own write/rotation/invalidation contract — a
+   stale or forged descriptor would let a degraded stop hit the wrong resource.
+   The `SafetyDescriptorStore` is kept atomic with the lease's
+   `resource_generation` change, and the `CostControlCapability` degraded mint is
+   bounded so it cannot become a standing revocation hole (§4/§8 degraded mode).
+
+*** Deliverables
+    - [ ] `SafetyDescriptorStore` on a strongly-consistent object/KV store:
+      `put_if_generation` (conditional put fenced on the descriptor generation),
+      `get`, `invalidate` (terminal generation), and `import_on_recovery`; the
+      descriptor write is atomic with the lease/`resource_generation` transition
+      that created/replaced the resource, so the store can never point at a
+      generation the lease layer never had.
+    - [ ] Signing + bounded key-ring rotation: each descriptor is signed with the
+      current safety signing key; the verifier accepts a bounded key ring so a
+      mid-rotation descriptor still validates and rotation never invalidates a
+      live resource's descriptor.
+    - [ ] Invalidation on teardown closes the reused-executor-id window, and the
+      safety controller rejects an action whose expected `resource_generation`
+      does not match the descriptor.
+    - [ ] Import-on-recovery reconciles descriptors back into Postgres on primary
+      recovery, the same way `SafetyActionStore` results are.
+    - [ ] Bounded degraded `CostControlCapability` mint under a confirmed primary
+      outage: falls back to a read-replica membership join or cryptographically
+      verifiable OIDC/JWT claims, but is refused past `max_degraded_mint_window`,
+      binds the tenant's `access_epoch` (rejected on recovery if below the
+      current epoch), and is tenant-policy-gated (an org may forbid JWT-only
+      minting, fail-closed); grants ONLY `executor.stop`/`executor.terminate`.
+
+*** Verification
+    - test_name: safety_descriptor_put_if_generation_rejects_stale_generation
+      description: put_if_generation aborts when the expected resource_generation does not match, so two racing writers cannot both install a descriptor.
+      status: pending
+    - test_name: safety_descriptor_written_atomically_with_lease_generation
+      description: the descriptor write and the lease resource_generation transition commit together or not at all — the safety store and durable lease never disagree about the current generation.
+      status: pending
+    - test_name: mid_rotation_descriptor_validates_against_bounded_key_ring
+      description: a descriptor signed just before a key rotation still verifies against the bounded key ring, and rotation does not invalidate a live resource's descriptor.
+      status: pending
+    - test_name: degraded_mint_bounded_by_window_and_access_epoch
+      description: a degraded CostControlCapability mint is refused past max_degraded_mint_window and, if minted, binds access_epoch so a user removed at epoch e is denied at e+1 on recovery; JWT-only minting is refused for a fail-closed tenant policy.
+      status: pending
+
+** M17: Hosted event-spool numeric profile + inventory_leases single-worker ownership
+   :PROPERTIES:
+   :status: planned
+   :complexity: large
+   :depends_on: M8
+   :END:
+
+   "Keep running and buffer" without a limit turns a DB incident into fleet-wide
+   disk exhaustion. Land the default hosted event-spool numeric envelope
+   (per-stream-class byte/age caps, fill marks, class-ordered drop policy,
+   backpressure, encrypted secure-deletion) over the hot-upgrade session-runner
+   protocol, and make `inventory_leases` a single-inventory-worker ownership axis
+   per `(provider, account, region)` so concurrent reconcile passes cannot exceed
+   the provider's API quota (§3/§8).
+
+*** Deliverables
+    - [ ] Per-stream-class numeric caps: audit/command-outcome/lifecycle (64 MiB
+      session / 4 GiB tenant / 14 d, never dropped), structured events (256 MiB /
+      8 GiB / 72 h), required AHR/PTY (2 GiB / 64 GiB / 24 h, pause-or-stop never
+      silent drop), best-effort metrics (32 MiB / 1 GiB / 6 h, aggregate-or-drop),
+      reconstructable UI projections (32 MiB / 512 MiB / 1 h, drop + rebuild).
+    - [ ] Fill marks at 70 % / 85 % / 95 % of the per-tenant cap: high propagates
+      backpressure gateway→executor, critical stops admitting new work, hard
+      triggers the class-ordered drop policy (recordings pause before any
+      never-drop class is touched).
+    - [ ] Authoritative spool on the executor (session-runner) disk with the
+      hot-upgrade sequenced-frame protocol: a frame acked only once durably
+      spooled, cumulative-ack cursor, redelivery deduped on `(session_id,
+      stream_id, producer_epoch, sequence_number)`; gateway memory is never the
+      sole durable copy of an acked event.
+    - [ ] Confidentiality + lifecycle: per-session data-encryption key wrapped by
+      the executor enrollment identity / KMS, rotated per session and on
+      `producer_epoch` bump; segments `fsync`+unlinked and keys destroyed past
+      the ack cursor or at teardown (no surviving plaintext segment or key).
+    - [ ] `inventory_leases` table (both dialects) keyed `(provider, account,
+      region, deployment_id)` with leaderless claim (`FOR UPDATE SKIP LOCKED`,
+      DB-time `lease_deadline`, monotonic `epoch`) + a shared
+      `rate_budget_per_min`; the holder is the ONLY process that calls that
+      account's `list`, and a peer reclaims on holder death.
+
+*** Verification
+    - test_name: spool_class_ordered_drop_never_drops_audit_class
+      description: filling each stream class to its cap triggers the class-ordered drop policy; audit/command-outcome/lifecycle frames are never dropped and required recordings pause before any never-drop class is touched.
+      status: pending
+    - test_name: spool_backpressure_reaches_executor_at_high_mark
+      description: at the 70% per-tenant high mark, backpressure propagates gateway→executor per stream class rather than overrunning the bound.
+      status: pending
+    - test_name: spool_keys_destroyed_on_teardown_no_plaintext_survives
+      description: past the cumulative ack cursor or at session teardown, spool segments are fsync+unlinked and their keys destroyed — no plaintext segment or key survives.
+      status: pending
+    - test_name: inventory_lease_single_worker_per_account_region
+      description: only the inventory_leases holder for a (provider, account, region) calls that account's list; concurrent reconcile passes share the rate budget and a peer reclaims the lease on holder death.
+      status: pending
