@@ -10,7 +10,7 @@
 # ----------
 # Every FSKit mount attaches a raw disk image via `hdiutil attach` (see
 # crates/agentfs/src/modes/fskit.rs). Normal teardown detaches it, but a
-# hard-killed process leaves the attachment behind — and because the process was
+# hard-killed process leaves the attachment behind - and because the process was
 # killed, the Rust `TempDir` guard never runs either, so the backing image file
 # also survives. macOS `fskitd` leaks one /dev/rdiskN descriptor per attached
 # image and is SIP-protected (it cannot be restarted with `launchctl kickstart`),
@@ -25,7 +25,7 @@
 # Safety
 # ------
 # Only attachments whose backing-image path contains the `agentfs-fskit-`
-# tempfile prefix are touched — never other disk images (installers, CI DMGs,
+# tempfile prefix are touched - never other disk images (installers, CI DMGs,
 # the reusable APFS/FSKit test images, etc.). It is safe to run at any time, but
 # is intended to run when no FSKit test suite is active (e.g. from
 # `cleanup-test-filesystems.sh`).
@@ -154,7 +154,7 @@ if [[ "$busy" -gt 0 ]]; then
 
 WARNING: $busy leaked FSKit attachment(s) could not be detached ("Resource
 busy"). This means macOS \`fskitd\` still holds their device descriptors and is
-likely already at its file-descriptor ceiling — new FSKit mounts will fail with
+likely already at its file-descriptor ceiling - new FSKit mounts will fail with
 a sandbox-init SIGTRAP. \`fskitd\` is SIP-protected and cannot be restarted, so
 a REBOOT is required to clear it. After rebooting, re-run this sweep (or
 \`just cleanup-test-filesystems\`) to reclaim the remaining attachments.
