@@ -219,3 +219,51 @@ Tests:
   `e2e_login_request_survives_process_death` (ah-domain-types, 8/8 login_surface
   tests pass); `test_login_surface_authorized_to_request_owner_only`
   (ah-rest-server).
+
+## M4 — Completion Auto-Detect → Credential Carry → Resume Seam
+
+Status: **NOT completed** (environment-blocked).
+
+- 3 of the 5 named tests are Electron/TypeScript tests that run under the
+  `@playwright/test` + esbuild harness in `electron-app`
+  (`test_verify_login_detected_triggers_credential_carry`,
+  `test_credential_carry_reencodes_into_automation_profile`,
+  `test_completion_gated_on_automation_profile_verifylogin`). That toolchain is
+  NOT installed in this environment: `@playwright/test`, the playwright CLI,
+  `vite-plugin-solid`, and `eslint` are all MISSING (the pre-commit
+  webui/electron hooks exit 127). The 3 TS tests therefore cannot be authored
+  and verified to a passing state here.
+- The Rust resume-seam behavior M4 relies on is already in place from M1
+  (`Session::deliver` park/resume + the task-less long-poll retry in
+  `cloud_coding.rs`), and the M2 real-Chromium login path already verifies
+  against the Electron automation profile (whose cookies are carried by the
+  existing `primeLinuxChromiumCookiesIntoSession`). The remaining M4 novelty is
+  the explicit carry-triggered-by-login-profile-verifyLogin gating inside the
+  Electron `handleAwaitLogin`, which lives in the un-runnable TS layer.
+- Per the campaign rule (do not mark completed unless the named tests pass),
+  M4 is left `:status: planned`.
+
+## M6 — Remove Ad-Hoc /remote-view + Migrate
+
+Status: **NOT completed** (out of compile-time budget / high regression risk).
+
+- M6 removes the global `ah-remote-view-state.json` entirely and migrates the
+  ad-hoc `ah desktop remote-view*` CLI, the `GET /api/v1/desktop/remote-view`
+  status endpoint, the noVNC-proxy global fallback, and `login_session_cmd`
+  onto the request-scoped model. That touches ~6 source files plus ~10 existing
+  tests (remote_view_cmd, remote_view handler, novnc_proxy) and requires a full
+  `cargo clippy --workspace --tests --all-targets -- -D warnings` cycle to
+  verify.
+- In this environment a single ah-cli/ah-rest-server test build is ~15-20 min,
+  so a safe M6 removal (implement → clippy → migrate broken tests → re-verify)
+  did not fit the remaining budget without high risk of leaving the tree
+  un-green. The M5 request-scoped proxy already coexists with the global path
+  (kept as a fallback), so removing the global is the only remaining step.
+- Left `:status: planned`.
+
+## Campaign summary
+
+- Completed + committed with passing named tests: **M0, M1** (pre-existing),
+  **M2, M3, M5** (this run).
+- Not completed: **M4** (Electron/Playwright test harness absent),
+  **M6** (large removal beyond compile-time budget).
