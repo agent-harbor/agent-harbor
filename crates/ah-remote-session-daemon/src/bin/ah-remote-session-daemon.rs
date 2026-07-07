@@ -7,7 +7,21 @@
 //! line on stdout (so a launcher can parse both socket paths), and serves until
 //! `SIGTERM`/`SIGINT` or the idle timeout. See
 //! `specs/Public/SSH-Remote-Sessions.md` and `lib.rs` for the design.
+//!
+//! The whole daemon impl (`RemoteSessionDaemon::bind` and everything it drives)
+//! is `#[cfg(unix)]` in the library — it binds Unix-domain sockets and sets
+//! POSIX mode bits on them, with no Windows path wired up yet. Gate this bin
+//! target to unix and land a Windows stub `main()` that exits with a clear
+//! diagnostic so the workspace still builds and tests can still run on
+//! Windows.
 
+#[cfg(not(unix))]
+fn main() -> std::process::ExitCode {
+    eprintln!("ah-remote-session-daemon is not supported on this platform");
+    std::process::ExitCode::from(1)
+}
+
+#[cfg(unix)]
 use std::io::Write;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -94,6 +108,7 @@ struct Cli {
     logging: CliLoggingArgs,
 }
 
+#[cfg(unix)]
 fn main() {
     let cli = Cli::parse();
 
