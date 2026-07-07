@@ -187,6 +187,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use ah_cli::remote::{find_remote_session_daemon, remote_agent_env};
+use ah_domain_types::agent::AgentSoftware;
 use ah_recorder::passthrough_recorder::{PassthroughRecorder, PassthroughRecorderConfig};
 use ah_remote_exec::test_support::LocalSshd;
 use ah_remote_exec::{RemoteExecutor, SshRemoteExecutor};
@@ -331,6 +332,26 @@ impl AgentType {
             AgentType::Grok => "grok",
             AgentType::MockAgent => "mock-agent",
         }
+    }
+
+    /// The domain `AgentSoftware` this matrix agent maps to, or `None` for
+    /// `MockAgent` (the deterministic ACP agent has no production `AgentSoftware`
+    /// and no hosted provider). Used to derive provider connect-redirect routing
+    /// from `AgentSoftware::provider_model`.
+    fn agent_software(self) -> Option<AgentSoftware> {
+        Some(match self {
+            AgentType::OpenCode => AgentSoftware::Opencode,
+            AgentType::Codex => AgentSoftware::Codex,
+            AgentType::ClaudeCode => AgentSoftware::Claude,
+            AgentType::Goose => AgentSoftware::Goose,
+            AgentType::Gemini => AgentSoftware::Gemini,
+            AgentType::Qwen => AgentSoftware::Qwen,
+            AgentType::Amp => AgentSoftware::Amp,
+            AgentType::Copilot => AgentSoftware::Copilot,
+            AgentType::CursorCli => AgentSoftware::CursorCli,
+            AgentType::Grok => AgentSoftware::Grok,
+            AgentType::MockAgent => return None,
+        })
     }
 
     /// Detect the agent version in the `v<ver>-acp` form the proxy's scenario
@@ -1278,43 +1299,26 @@ impl Drop for ScriptedProxy {
 // "Process-Scoped Trust Injection") and AHR-Event-Fusion.md ("Provider routing
 // policy").
 
-/// The REAL provider host(s) each agent dials. Mirrors production
-/// `ah_cli::agent_launchers::request_capture_default_routes` /
-/// `snapshot_indicator_integration::transparent_capture_route_hosts`. The agent
+/// The REAL provider host(s) each agent dials, derived from the agent's provider
+/// model (`AgentSoftware::provider_model`, the single source of truth). The agent
 /// keeps targeting these hosts; the shim redirects the connect to the loopback
 /// MITM. `auth.*` hosts are forward-only (no scripted inference backend).
-fn capture_route_hosts(agent: AgentType) -> &'static [&'static str] {
-    match agent {
-        AgentType::ClaudeCode => &["api.anthropic.com"],
-        AgentType::Codex => &["api.openai.com", "chatgpt.com"],
-        AgentType::CursorCli => &["api2.cursor.sh"],
-        AgentType::Gemini => &[
-            "cloudcode-pa.googleapis.com",
-            "generativelanguage.googleapis.com",
-        ],
-        AgentType::OpenCode => &["opencode.ai", "api.openai.com", "api.anthropic.com"],
-        AgentType::Grok => &["cli-chat-proxy.grok.com", "api.x.ai", "auth.x.ai"],
-        // qwen-code's production host is Alibaba's Qwen Coding Plan (Model Studio /
-        // DashScope): it DEFAULTS to the dedicated *coding* subdomain
-        // `coding[-intl].dashscope.aliyuncs.com/v1` (qwen-code hardcodes the
-        // coding-intl endpoint), NOT the plain `dashscope.aliyuncs.com`
-        // OpenAI-compatible host. We connect-redirect all of these to the loopback
-        // MITM so qwen never escapes to the real provider (which 401s the mock key).
-        AgentType::Qwen => &[
-            "coding.dashscope.aliyuncs.com",
-            "coding-intl.dashscope.aliyuncs.com",
-            "dashscope.aliyuncs.com",
-            "dashscope-intl.aliyuncs.com",
-            "api.openai.com",
-        ],
-        // goose dials the OpenAI-compatible host.
-        AgentType::Goose => &["api.openai.com"],
-        // amp speaks its own Rivet wire (no OpenAI/Anthropic host); copilot is
-        // BYOK. Both are `#[ignore]`d; route their nominal host anyway so no
-        // traffic escapes if the cell is un-gated.
-        AgentType::Amp => &["ampcode.com"],
-        AgentType::Copilot => &["api.githubcopilot.com", "api.openai.com"],
-        AgentType::MockAgent => &[],
+///
+/// This returns the FULL connect-redirect superset (both `Production` and
+/// `HermeticTestOnly` hosts) so an un-gated matrix cell can never escape to a
+/// real provider — e.g. Qwen's DashScope hosts and Amp/Copilot's vendor hosts,
+/// which production does not connect-redirect yet. `MockAgent` has no
+/// `AgentSoftware` mapping and no provider host (it is a bring-your-own-endpoint
+/// deterministic agent); its cells skip provider-redirect setup entirely.
+fn capture_route_hosts(agent: AgentType) -> Vec<&'static str> {
+    match agent.agent_software() {
+        Some(software) => software
+            .provider_model()
+            .connect_redirect_hosts()
+            .iter()
+            .map(|h| h.host)
+            .collect(),
+        None => Vec::new(),
     }
 }
 

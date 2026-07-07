@@ -410,38 +410,23 @@ pub(crate) fn request_capture_default_routes(agent: AgentSoftware) -> Vec<String
         _ => route.to_string(),
     };
 
-    match agent {
-        AgentSoftware::Claude => vec![with_backend("api.anthropic.com=https://api.anthropic.com")],
-        AgentSoftware::Codex | AgentSoftware::CloudCodex => {
-            vec![
-                with_backend("api.openai.com=https://api.openai.com"),
-                with_backend("chatgpt.com=https://chatgpt.com"),
-            ]
-        }
-        AgentSoftware::CursorCli => {
-            vec![with_backend("api2.cursor.sh=https://api2.cursor.sh")]
-        }
-        AgentSoftware::Gemini => vec![
-            with_backend("cloudcode-pa.googleapis.com=https://cloudcode-pa.googleapis.com"),
-            with_backend(
-                "generativelanguage.googleapis.com=https://generativelanguage.googleapis.com",
-            ),
-        ],
-        AgentSoftware::Opencode => vec![
-            with_backend("opencode.ai=https://opencode.ai"),
-            with_backend("api.openai.com=https://api.openai.com"),
-            with_backend("api.anthropic.com=https://api.anthropic.com"),
-        ],
-        AgentSoftware::Qwen | AgentSoftware::Goose => {
-            vec![with_backend("api.openai.com=https://api.openai.com")]
-        }
-        AgentSoftware::Grok => vec![
-            with_backend("cli-chat-proxy.grok.com=https://cli-chat-proxy.grok.com"),
-            with_backend("api.x.ai=https://api.x.ai"),
-            "auth.x.ai=https://auth.x.ai".to_string(),
-        ],
-        _ => Vec::new(),
-    }
+    // Derive the connect-redirect route set from the agent's provider model
+    // (`AgentSoftware::provider_model`, the single source of truth), redirecting
+    // exactly the `Production`-scoped hosts this launch path actively targets.
+    // Forward-only hosts (e.g. Grok's `auth.x.ai`) keep their OAuth/bootstrap
+    // traffic on the upstream — no scripted inference backend is attached.
+    agent
+        .provider_model()
+        .production_redirect_hosts()
+        .map(|provider_host| {
+            let route = format!("{host}=https://{host}", host = provider_host.host);
+            if provider_host.forward_only {
+                route
+            } else {
+                with_backend(&route)
+            }
+        })
+        .collect()
 }
 
 pub(crate) fn request_capture_routes(agent: AgentSoftware) -> Vec<String> {
