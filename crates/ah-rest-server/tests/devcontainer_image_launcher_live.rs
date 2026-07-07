@@ -1,6 +1,13 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
+// The `support::devcontainer_live` helpers this test binary drives
+// are unix-only (Unix-domain sockets, POSIX mode bits). Gate the
+// whole test target on unix to keep the Windows workspace build
+// green; there is no Windows equivalent of the devcontainer/local-VM
+// live scenarios these tests exercise.
+#![cfg(unix)]
+
 //! Live smoke coverage for the devcontainer/OCI provider-native launcher.
 //!
 //! This test intentionally requires a working Docker or Podman runtime. A
