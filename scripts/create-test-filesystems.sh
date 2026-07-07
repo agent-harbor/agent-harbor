@@ -314,14 +314,22 @@ if [[ "$(uname -s)" == "Darwin" ]]; then
 
   # Create sparse APFS image if it doesn't exist
   if [ ! -f "$APFS_FILE" ]; then
+    # A prior aborted run can leave stale attachments of a since-deleted
+    # apfs_backing.sparseimage (and duplicate `AH_test_apfs` volumes) that make
+    # `hdiutil create` fail with "Resource busy". Detach any such leftovers
+    # first so creation starts from a clean slate.
+    "$SCRIPT_DIR/detach-cache-image-attachments.sh" || true
     echo "Creating ${AH_TEST_FS_SIZE} APFS sparse image..."
     hdiutil create -size "${AH_TEST_FS_SIZE,,}" -type SPARSE -fs APFS -volname "$APFS_VOLNAME" "$APFS_FILE"
   else
     echo "APFS sparse image already exists."
   fi
 
-  # Attach the image if not already attached
-  if ! hdiutil info | grep -q "$APFS_VOLNAME"; then
+  # Attach the image if this specific backing file is not already attached.
+  # Match on the backing-file path (image-path) rather than the volume name:
+  # a leftover duplicate `AH_test_apfs` volume from another attachment would
+  # otherwise make the check falsely pass and skip attaching the real image.
+  if ! hdiutil info | grep -q "$APFS_FILE"; then
     echo "Attaching APFS image..."
     hdiutil attach "$APFS_FILE"
   else

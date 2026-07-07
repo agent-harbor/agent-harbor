@@ -184,8 +184,15 @@ rm -f "$FUSE_CONFIG_FILE"
 # Clean up APFS (macOS only)
 if [[ "$(uname -s)" == "Darwin" ]]; then
   echo "Cleaning up APFS test filesystem..."
-  # Detach the APFS volume if mounted
+  # Detach the APFS volume if mounted (fast path for the common case).
   hdiutil detach "/Volumes/$APFS_VOLNAME" 2>/dev/null || true
+  # Also detach any leaked/duplicate attachments of the reusable cache images
+  # (apfs_backing.sparseimage, fskit_backing.dmg) that a prior aborted run left
+  # behind. These are keyed by backing-file path, not mount point, so this
+  # catches attachments that `hdiutil detach /Volumes/...` and the FSKit
+  # device-file teardown below cannot see. Must run before `rm -f` so we do not
+  # unlink a still-attached image (which would strand the attachment).
+  "$SCRIPT_DIR/detach-cache-image-attachments.sh" || true
   # Remove the sparse image file
   rm -f "$APFS_FILE"
 fi
