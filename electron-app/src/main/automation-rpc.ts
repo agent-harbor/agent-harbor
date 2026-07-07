@@ -957,6 +957,14 @@ export class AutomationRpcServer {
     const timeoutMs = noExpiry ? 3_600_000 : (options.timeout ?? 600) * 1000;
     const adapter = this.createAdapter(req.provider);
     const startUrl = providerUrlFor(req.provider);
+    // The login runs in the (system-Chromium) *login* profile; the automation
+    // that later consumes the session reads a distinct *automation* profile. When
+    // the caller supplies a distinct automation profile the confirmed session must
+    // be carried across the two cookie-store layouts and re-verified against the
+    // automation profile before completion (§Credential carry — normative
+    // decision 7). When they coincide, no cross-store carry is required.
+    const automationProfilePath = req.automationProfilePath ?? req.profilePath;
+    const carryRequired = resolve(automationProfilePath) !== resolve(req.profilePath);
 
     // Visible window (not offscreen) so the compositor/remote-display shows it.
     const instance = await this.openBrowserAutomationInstance(req.profilePath, {
@@ -1000,14 +1008,103 @@ export class AutomationRpcServer {
           });
         }
         if (status.status === 'authenticated') {
-          const username = 'username' in status ? status.username : undefined;
-          return { status: 'authenticated', username };
+          const loginUsername = 'username' in status ? status.username : undefined;
+          // Completion is gated on the *automation* profile, not the login
+          // profile. When the login and automation profiles coincide there is no
+          // cross-store carry to perform, so the login observation completes the
+          // request directly.
+          if (!carryRequired) {
+            return { status: 'authenticated', username: loginUsername };
+          }
+          // First authenticated observation against the login profile: run the
+          // credential carry (re-encode the system-Chromium login cookies into the
+          // Electron automation profile store) and re-verify against the automation
+          // profile. Only an authenticated automation profile completes the request
+          // and fires the resume seam.
+          const carry = await this.carryCredentialsAndVerifyAutomationProfile(
+            req.provider,
+            req.profilePath,
+            automationProfilePath,
+            timeoutMs,
+          ).catch((error: unknown) => ({
+            status: 'carry_error' as const,
+            error: error instanceof Error ? error.message : String(error),
+          }));
+          if (carry.status === 'authenticated') {
+            const carriedUsername = 'username' in carry ? carry.username : undefined;
+            return { status: 'authenticated', username: carriedUsername ?? loginUsername };
+          }
+          // The carry did not survive into the automation profile. Keep the request
+          // Pending with a surfaced carry error rather than resuming a session the
+          // automation still sees as logged-out; a later authenticated observation
+          // retries the carry.
+          const carryError = 'error' in carry ? carry.error : undefined;
+          this.sendNotification('awaitLoginStatus', {
+            provider: req.provider,
+            status: 'carry_failed',
+            ...(carryError ? { error: carryError } : {}),
+          });
+          last = 'carry_failed';
         }
         await new Promise(r => setTimeout(r, 3000));
       }
       return { status: 'timeout' };
     } finally {
       // Tear down the login window; cookies persist in the profile on disk.
+      await this.closeBrowserInstanceById(instance.id).catch(() => undefined);
+    }
+  }
+
+  /**
+   * Credential carry (§Credential carry — normative decision 7).
+   *
+   * Re-encodes the system-Chromium *login* profile's authenticated cookies into
+   * the Electron *automation* profile's session store, then re-runs `verifyLogin`
+   * against the automation profile. Returns the automation-profile login status:
+   * the caller completes the request (and fires the resume seam) only when this
+   * reports `authenticated`. A carry that does not survive keeps the status
+   * non-authenticated so the request stays Pending with a surfaced error.
+   */
+  private async carryCredentialsAndVerifyAutomationProfile(
+    provider: ProviderType,
+    loginProfilePath: string,
+    automationProfilePath: string,
+    timeoutMs: number,
+  ): Promise<{ status: string; username?: string }> {
+    // Resolve the system-Chromium login profile's cookie DB — the source of the
+    // carry. This mirrors the resolution `openBrowserAutomationInstance` performs
+    // for a profile's own store.
+    const loginProfileRoot = resolveAgentBrowserProfilePath(loginProfilePath);
+    const loginChromiumProfilePath = ensureManagedChromiumProfilePath(loginProfileRoot);
+    const loginSessionProfilePath = resolveElectronSessionProfilePath(loginChromiumProfilePath);
+    const loginCookieDbPath = resolveManagedChromiumCookieDbPath(
+      loginSessionProfilePath,
+      loginChromiumProfilePath,
+    );
+
+    // Open a headless window against the AUTOMATION profile and carry the login
+    // cookies into its Electron session store before verifying.
+    const instance = await this.openBrowserAutomationInstance(automationProfilePath, {
+      closeOnTimeout: false,
+      headless: true,
+      startUrl: providerUrlFor(provider),
+      timeout: timeoutMs,
+    });
+    try {
+      // The carry proper: re-encode the login profile's Chrome-layout cookies into
+      // the flat store the Electron automation host consumes.
+      await primeLinuxChromiumCookiesIntoSession(instance.electronSession, loginCookieDbPath);
+      const page = await this.attachPlaywrightToBrowserInstance(instance, timeoutMs);
+      await preparePageForProviderChecks(page, timeoutMs);
+      const frame = page.mainFrame();
+      const status = await this.createAdapter(provider)
+        .verifyLogin(frame)
+        .catch(() => ({ status: 'unknown' as const }));
+      return {
+        status: status.status,
+        username: 'username' in status ? status.username : undefined,
+      };
+    } finally {
       await this.closeBrowserInstanceById(instance.id).catch(() => undefined);
     }
   }
@@ -3371,11 +3468,13 @@ function validateProviderLoginRequest(
 ): {
   provider: ProviderType;
   profilePath: string;
+  automationProfilePath?: string;
   options: { timeout?: number; width?: number; height?: number };
 } {
   const req = params as {
     provider: ProviderType;
     profilePath: string;
+    automationProfilePath?: unknown;
     options?: unknown;
   };
   if (!req || typeof req.provider !== 'string' || typeof req.profilePath !== 'string') {
@@ -3390,10 +3489,25 @@ function validateProviderLoginRequest(
       `Invalid provider: ${req.provider}. Valid providers: ${Object.keys(PROVIDER_URLS).join(', ')}`,
     );
   }
+  // Optional distinct automation profile. When present it is the managed Electron
+  // automation profile the confirmed login must be *carried* into (§Credential
+  // carry / normative decision 7); when absent the login profile is also the
+  // automation profile and no cross-store carry is required.
+  let automationProfilePath: string | undefined;
+  if (req.automationProfilePath !== undefined) {
+    if (typeof req.automationProfilePath !== 'string') {
+      throw new RpcError(
+        JsonRpcErrorCode.InvalidParams,
+        `${methodName} automationProfilePath must be a string`,
+      );
+    }
+    automationProfilePath = req.automationProfilePath;
+  }
 
   return {
     provider: req.provider,
     profilePath: req.profilePath,
+    automationProfilePath,
     options: validateLoginRpcOptions(req.options, allowZeroTimeout, maxTimeoutSecs),
   };
 }

@@ -2747,6 +2747,299 @@ test.describe('modern browser automation path', () => {
     }
   });
 
+  // M4: Completion auto-detect → credential carry → resume seam.
+  //
+  // These exercise the §Credential carry (normative decision 7) wiring in
+  // `handleAwaitLogin`: the first authenticated observation against the *login*
+  // profile triggers a carry into the *automation* profile and completion is
+  // gated on the automation profile's own `verifyLogin`.
+  type MockSessionState = {
+    path: string;
+    cookieFlushCount: number;
+    cookieSetCalls: Array<{
+      url: string;
+      name: string;
+      value: string;
+      domain?: string;
+      path?: string;
+      secure?: boolean;
+      httpOnly?: boolean;
+      expirationDate?: number;
+    }>;
+  };
+
+  function mockSessions(state: AutomationRpcTestState): MockSessionState[] {
+    return state.sessions as unknown as MockSessionState[];
+  }
+
+  function stubLoginPage(server: Record<string, unknown>): void {
+    (
+      server as { attachPlaywrightToBrowserInstance: () => Promise<unknown> }
+    ).attachPlaywrightToBrowserInstance = async () => ({
+      addInitScript: async () => undefined,
+      reload: async () => undefined,
+      waitForLoadState: async () => undefined,
+      waitForNavigation: async () => undefined,
+      url: () => 'https://chatgpt.com',
+      $: async () => null,
+      mainFrame: () => ({ url: () => 'https://chatgpt.com' }),
+    });
+  }
+
+  test('test_verify_login_detected_triggers_credential_carry', async () => {
+    test.skip(process.platform !== 'linux', 'credential carry re-encode is Linux-only');
+    await withAutomationRpcModule(async ({ AutomationRpcServer }, state) => {
+      const server = new AutomationRpcServer();
+      const loginProfilePath = testProfilePath('m4-carry-trigger-login');
+      const automationProfilePath = testProfilePath('m4-carry-trigger-automation');
+
+      // Seed the system-Chromium LOGIN profile with an authenticated cookie so the
+      // carry has real credential state to re-encode.
+      const loginNetworkDir = join(loginProfilePath, 'browsers', 'chromium', 'Default', 'Network');
+      await mkdir(loginNetworkDir, { recursive: true });
+      createLinuxChromiumCookieDb(join(loginNetworkDir, 'Cookies'), {
+        hostKey: '.chatgpt.com',
+        name: '__Secure-next-auth.session-token',
+        path: '/',
+        isSecure: true,
+        isHttpOnly: true,
+        value: 'carried-login-token',
+      });
+
+      stubLoginPage(server);
+      let verifyCalls = 0;
+      (
+        server as {
+          createAdapter: () => {
+            verifyLogin: () => Promise<{ status: string; username?: string }>;
+          };
+        }
+      ).createAdapter = () => ({
+        verifyLogin: async () => {
+          verifyCalls += 1;
+          return { status: 'authenticated', username: 'carried-user' };
+        },
+      });
+
+      try {
+        const messages = await invokeRpc(
+          server,
+          'awaitLogin',
+          {
+            provider: 'chatgpt',
+            profilePath: loginProfilePath,
+            automationProfilePath,
+            options: { timeout: 0 },
+          },
+          4101,
+        );
+        const response = rpcResponse(messages, 4101);
+        expect(response.result).toMatchObject({ status: 'authenticated' });
+      } finally {
+        await shutdownServer(server);
+      }
+
+      // The carry ran BEFORE completion: a second (headless, automation-profile)
+      // window was opened and the login profile was re-verified against the
+      // automation profile rather than completing directly off the login
+      // observation.
+      expect(state.browserWindows.length).toBeGreaterThanOrEqual(2);
+      expect(verifyCalls).toBeGreaterThanOrEqual(2);
+      // The login cookie was re-encoded specifically into the AUTOMATION session.
+      const automationSessions = mockSessions(state).filter(s =>
+        String(s.path).includes('m4-carry-trigger-automation'),
+      );
+      expect(automationSessions.length).toBeGreaterThanOrEqual(1);
+      const carriedIntoAutomation = automationSessions.some(s =>
+        s.cookieSetCalls.some(c => c.name === '__Secure-next-auth.session-token'),
+      );
+      expect(carriedIntoAutomation).toBe(true);
+    });
+  });
+
+  test('test_credential_carry_reencodes_into_automation_profile', async () => {
+    test.skip(process.platform !== 'linux', 'credential carry re-encode is Linux-only');
+    await withAutomationRpcModule(async ({ AutomationRpcServer }, state) => {
+      const server = new AutomationRpcServer();
+      const loginProfilePath = testProfilePath('m4-reencode-login');
+      const automationProfilePath = testProfilePath('m4-reencode-automation');
+
+      const loginNetworkDir = join(loginProfilePath, 'browsers', 'chromium', 'Default', 'Network');
+      await mkdir(loginNetworkDir, { recursive: true });
+      const futureUnixSeconds = Math.floor(Date.now() / 1000) + 456;
+      createLinuxChromiumCookieDb(join(loginNetworkDir, 'Cookies'), {
+        hostKey: '.chatgpt.com',
+        name: '__Secure-next-auth.session-token',
+        path: '/app',
+        isSecure: true,
+        isHttpOnly: true,
+        hasExpires: true,
+        expiresUtc: 11_644_473_600_000_000 + futureUnixSeconds * 1_000_000,
+        value: 'reencoded-session-token',
+      });
+
+      stubLoginPage(server);
+      (
+        server as {
+          createAdapter: () => {
+            verifyLogin: () => Promise<{ status: string; username?: string }>;
+          };
+        }
+      ).createAdapter = () => ({
+        verifyLogin: async () => ({ status: 'authenticated', username: 'reencoded-user' }),
+      });
+
+      try {
+        const messages = await invokeRpc(
+          server,
+          'awaitLogin',
+          {
+            provider: 'chatgpt',
+            profilePath: loginProfilePath,
+            automationProfilePath,
+            options: { timeout: 0 },
+          },
+          4102,
+        );
+        const response = rpcResponse(messages, 4102);
+        expect(response.result).toMatchObject({ status: 'authenticated' });
+      } finally {
+        await shutdownServer(server);
+      }
+
+      // The Chrome-layout login cookie is re-encoded into the automation profile's
+      // Electron session store (flat store the automation host reads) with the
+      // fields the Electron cookie jar expects.
+      const automationSession = mockSessions(state).find(
+        s =>
+          String(s.path).includes('m4-reencode-automation') &&
+          s.cookieSetCalls.some(c => c.name === '__Secure-next-auth.session-token'),
+      );
+      expect(automationSession, 'automation session received the carried cookie').toBeTruthy();
+      const carried = automationSession!.cookieSetCalls.find(
+        c => c.name === '__Secure-next-auth.session-token',
+      );
+      expect(carried).toMatchObject({
+        url: 'https://chatgpt.com/app',
+        name: '__Secure-next-auth.session-token',
+        value: 'reencoded-session-token',
+        domain: '.chatgpt.com',
+        path: '/app',
+        secure: true,
+        httpOnly: true,
+        expirationDate: futureUnixSeconds,
+      });
+      expect(automationSession!.cookieFlushCount).toBeGreaterThanOrEqual(1);
+    });
+  });
+
+  test('test_completion_gated_on_automation_profile_verifylogin', async () => {
+    test.skip(process.platform !== 'linux', 'credential carry gate is Linux-only');
+
+    // Case 1 — carry survives: the automation profile verifyLogin reports
+    // authenticated, so the request completes.
+    await withAutomationRpcModule(async ({ AutomationRpcServer }) => {
+      const server = new AutomationRpcServer();
+      const loginProfilePath = testProfilePath('m4-gate-ok-login');
+      const automationProfilePath = testProfilePath('m4-gate-ok-automation');
+      stubLoginPage(server);
+      (
+        server as {
+          createAdapter: () => {
+            verifyLogin: () => Promise<{ status: string; username?: string }>;
+          };
+        }
+      ).createAdapter = () => ({
+        verifyLogin: async () => ({ status: 'authenticated', username: 'gated-user' }),
+      });
+
+      try {
+        const messages = await invokeRpc(
+          server,
+          'awaitLogin',
+          {
+            provider: 'chatgpt',
+            profilePath: loginProfilePath,
+            automationProfilePath,
+            options: { timeout: 0 },
+          },
+          4103,
+        );
+        const response = rpcResponse(messages, 4103);
+        expect(response.result).toMatchObject({ status: 'authenticated', username: 'gated-user' });
+      } finally {
+        await shutdownServer(server);
+      }
+    });
+
+    // Case 2 — carry does NOT survive: the automation profile still reports
+    // logged-out, so the request stays Pending (never returns authenticated) and a
+    // carry_failed status is surfaced.
+    await withAutomationRpcModule(async ({ AutomationRpcServer }) => {
+      const server = new AutomationRpcServer();
+      const loginProfilePath = testProfilePath('m4-gate-fail-login');
+      const automationProfilePath = testProfilePath('m4-gate-fail-automation');
+      stubLoginPage(server);
+      let verifyCalls = 0;
+      (
+        server as {
+          createAdapter: () => {
+            verifyLogin: () => Promise<{ status: string; username?: string }>;
+          };
+        }
+      ).createAdapter = () => ({
+        // Call 1 = login profile (authenticated → triggers carry). Call 2 =
+        // automation profile (logged-out → carry fails). Subsequent login probes
+        // stay logged-out so exactly one carry is attempted before the bounded
+        // deadline elapses.
+        verifyLogin: async () => {
+          verifyCalls += 1;
+          return verifyCalls === 1
+            ? { status: 'authenticated', username: 'login-only-user' }
+            : { status: 'logged-out' };
+        },
+      });
+
+      const realSetTimeout = globalThis.setTimeout;
+      globalThis.setTimeout = ((handler: TimerHandler, timeout?: number, ...args: unknown[]) =>
+        realSetTimeout(handler, timeout === 3000 ? 0 : timeout, ...args)) as typeof setTimeout;
+
+      try {
+        const messages = await invokeRpc(
+          server,
+          'awaitLogin',
+          {
+            provider: 'chatgpt',
+            profilePath: loginProfilePath,
+            automationProfilePath,
+            options: { timeout: 1 },
+          },
+          4104,
+        );
+        const response = rpcResponse(messages, 4104);
+        // A failed carry never completes the request — the requester is not
+        // resumed against an automation profile that still sees it logged-out.
+        expect(response.result).not.toMatchObject({ status: 'authenticated' });
+        expect(response.result).toMatchObject({ status: 'timeout' });
+        // ...and the carry failure is surfaced.
+        expect(messages).toEqual(
+          expect.arrayContaining([
+            expect.objectContaining({
+              method: 'awaitLoginStatus',
+              params: expect.objectContaining({
+                provider: 'chatgpt',
+                status: 'carry_failed',
+              }),
+            }),
+          ]),
+        );
+      } finally {
+        globalThis.setTimeout = realSetTimeout;
+        await shutdownServer(server);
+      }
+    });
+  });
+
   test('verifyLoginStatus honors provider URL overrides for cross-read tests', async () => {
     const previousOverrides = process.env.AH_AUTOMATION_PROVIDER_URL_OVERRIDES;
     process.env.AH_AUTOMATION_PROVIDER_URL_OVERRIDES = JSON.stringify({

@@ -267,3 +267,40 @@ Status: **NOT completed** (out of compile-time budget / high regression risk).
   **M2, M3, M5** (this run).
 - Not completed: **M4** (Electron/Playwright test harness absent),
   **M6** (large removal beyond compile-time budget).
+
+## M4 — Completion Auto-Detect → Credential Carry → Resume Seam (this run)
+
+Status: **COMPLETED** (7/7 campaign now includes M4).
+
+Implementation (`electron-app/src/main/automation-rpc.ts`):
+
+- `handleAwaitLogin`: the `verifyLogin` poll is the completion detector. On the
+  FIRST `authenticated` observation against the _login_ profile, when a distinct
+  `automationProfilePath` is supplied, it runs the credential carry +
+  automation-profile verification gate instead of completing directly. When the
+  login and automation profiles coincide (legacy/no-carry) it completes directly.
+- New `carryCredentialsAndVerifyAutomationProfile`: resolves the system-Chromium
+  login profile cookie DB, opens a headless window against the AUTOMATION profile,
+  re-encodes the login cookies into that Electron session
+  (`primeLinuxChromiumCookiesIntoSession` — the carry), then re-runs `verifyLogin`
+  against the automation profile. Completion (returns `authenticated`, firing the
+  resume seam) is gated on the automation profile itself reporting authenticated.
+  A failed carry surfaces an `awaitLoginStatus{status:carry_failed}` notification
+  and keeps polling (request stays Pending) — never resumes a logged-out session.
+- `validateProviderLoginRequest` accepts an optional `automationProfilePath`.
+- The Rust resume seam (M1 `Session::deliver` / long-poll release) is reused
+  unchanged; the `SessionResumed` deliverer field carries Prevented-Halts info.
+
+Named tests (all passing):
+
+- TS unit (playwright `unit` project, esbuild+mocks):
+  `test_verify_login_detected_triggers_credential_carry`,
+  `test_credential_carry_reencodes_into_automation_profile`,
+  `test_completion_gated_on_automation_profile_verifylogin` — 3/3 pass; full
+  awaitLogin/verifyLogin/cookie group (38 tests) still green (no regressions).
+- Rust (`just test-rust-single`):
+  `e2e_login_completion_resumes_parked_session`
+  (`crates/ah-running-agent/tests/login_required_park_release.rs`),
+  `e2e_login_completion_unblocks_long_poll`
+  (`crates/ah-cli/src/login_acquisition/tests.rs`) — 2/2 pass.
+- `cargo check -p ah-running-agent -p ah-cli --all-targets` — CLEAN.

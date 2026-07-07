@@ -4,7 +4,7 @@
   :PROPERTIES:
   :next_steps: Implement M0 — the LoginRequest record, REST resource, and Pending→Completed|Expired|Withdrawn status lifecycle mirroring FeedbackStatus.
   :last_updated: 2026-07-06
-  :current_milestone: M1
+  :current_milestone: M6
   :executive_summary: Turn missing/expired provider logins into durable, resumable Inbox tasks reusing the feedback/agent-question request substrate; retire the ad-hoc timeout-bound login window and global remote-view state. Every login runs in a real system Chromium (never Electron), and the session is carried into and re-verified against the Electron automation profile before the requester resumes.
   :END:
 
@@ -128,34 +128,34 @@
 
 ** M4: Completion Auto-Detect → Resume Seam
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :complexity: medium
    :depends_on: M3
    :END:
 
 *** Deliverables
-    - [ ] =handleAwaitLogin= =verifyLogin= poll becomes the request's completion detector; the first =authenticated= observation against the *login* profile triggers the credential carry (below) rather than completing directly
-    - [ ] Credential carry: re-encode the system-Chromium login profile's cookies/credentialed origin state into the Electron automation profile store layout (=primeLinuxChromiumCookiesIntoSession= on Linux)
-    - [ ] Carry verification gate: re-run =verifyLogin= against the *automation* profile after the carry; transition =Pending → Completed= and fire the resume seam only once the automation profile reports authenticated, otherwise keep =Pending= with a surfaced carry error
-    - [ ] Completion fires the resume seam: deliver a synthetic authenticated message via =deliver_to_session= (task-backed) or satisfy the long-poll (task-less)
-    - [ ] Requester retries the provider call after resume; Prevented-Halts accounting reuses the =SessionResumed= deliverer field
+    - [X] =handleAwaitLogin= =verifyLogin= poll becomes the request's completion detector; the first =authenticated= observation against the *login* profile triggers the credential carry (below) rather than completing directly
+    - [X] Credential carry: re-encode the system-Chromium login profile's cookies/credentialed origin state into the Electron automation profile store layout (=primeLinuxChromiumCookiesIntoSession= on Linux)
+    - [X] Carry verification gate: re-run =verifyLogin= against the *automation* profile after the carry; transition =Pending → Completed= and fire the resume seam only once the automation profile reports authenticated, otherwise keep =Pending= with a surfaced carry error
+    - [X] Completion fires the resume seam: deliver a synthetic authenticated message via =deliver_to_session= (task-backed) or satisfy the long-poll (task-less)
+    - [X] Requester retries the provider call after resume; Prevented-Halts accounting reuses the =SessionResumed= deliverer field
 
 *** Verification
     - test_name: test_verify_login_detected_triggers_credential_carry
       description: The first authenticated verifyLogin observation against the login profile triggers the credential carry rather than completing the request directly
-      status: pending
+      status: passing
     - test_name: test_credential_carry_reencodes_into_automation_profile
       description: The carry re-encodes the system-Chromium login profile cookies into the Electron automation profile store layout
-      status: pending
+      status: passing
     - test_name: test_completion_gated_on_automation_profile_verifylogin
       description: The request transitions to Completed only after verifyLogin against the automation profile reports authenticated; a failed carry keeps it Pending with a surfaced error
-      status: pending
+      status: passing
     - test_name: e2e_login_completion_resumes_parked_session
       description: Completion delivers through Session::deliver, resuming the parked session which retries the provider call successfully
-      status: pending
+      status: passing
     - test_name: e2e_login_completion_unblocks_long_poll
       description: A task-less ah ask waiting on the request unblocks and retries when the request completes
-      status: pending
+      status: passing
 
 ** M5: Per-Request Auth + Hosted/Viewer-Centric Surface
    :PROPERTIES:

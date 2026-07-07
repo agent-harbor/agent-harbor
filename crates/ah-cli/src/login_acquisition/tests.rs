@@ -617,6 +617,109 @@ fn blocking_caller_errors_when_login_request_is_withdrawn() {
     assert!(error.to_string().contains("withdrawn"));
 }
 
+/// e2e_login_completion_unblocks_long_poll
+///
+/// Interactive-Login-Requests M4 verification (task-less `ah ask` path): a
+/// caller with no task/session raises a LoginRequest on the fast-path failure and
+/// long-polls it. When completion is auto-detected the poll UNBLOCKS (returns
+/// `Ok`), and only then does the caller retry the provider query — which now
+/// succeeds against the freshly authenticated session. This is the long-poll
+/// counterpart of the task-backed `Session::deliver` resume seam.
+#[test]
+fn e2e_login_completion_unblocks_long_poll() {
+    let runtime = MockRuntime::new(
+        vec![
+            // Fast path fails: not authenticated yet, raise a request.
+            LoginCheck {
+                authenticated: false,
+                username: None,
+                status: "logged-out".to_string(),
+            },
+            LoginCheck {
+                authenticated: false,
+                username: None,
+                status: "still-logged-out".to_string(),
+            },
+            // Retry AFTER the long-poll unblocks: the session is now authenticated.
+            LoginCheck {
+                authenticated: true,
+                username: Some("long-poll-user".to_string()),
+                status: "authenticated".to_string(),
+            },
+        ],
+        LoginSurface::RemoteView,
+        ImportAttempt {
+            imported: false,
+            skipped_reason: Some("cookie import unavailable".to_string()),
+        },
+    )
+    .with_request_id("login-req-longpoll")
+    // Completion: the long-poll resolves Ok (the request transitioned to Completed).
+    .with_poll_result(Ok(()));
+    let runtime_handle = runtime.clone();
+    let orchestrator = LoginAcquisitionOrchestrator::new(runtime);
+
+    let outcome = block_on(async {
+        let raised = orchestrator
+            .ensure_authenticated(
+                ChatService::ChatGpt,
+                Path::new("/tmp/default"),
+                LoginAcquisitionTrigger::InitialAuthentication,
+                &mut NoopProgressReporter,
+            )
+            .await
+            .expect("fast-path failure raises a request");
+        let request_id = match raised {
+            EnsureAuthOutcome::LoginRequestRaised(id) => id,
+            other => panic!("expected LoginRequestRaised, got {other:?}"),
+        };
+
+        // The task-less caller blocks on the request until completion unblocks it.
+        orchestrator
+            .poll_login_request_until_done(&request_id, std::time::Duration::from_secs(5))
+            .await
+            .expect("completion unblocks the long poll");
+
+        // Only after the unblock does the caller retry the provider query.
+        orchestrator
+            .ensure_authenticated(
+                ChatService::ChatGpt,
+                Path::new("/tmp/default"),
+                LoginAcquisitionTrigger::InitialAuthentication,
+                &mut NoopProgressReporter,
+            )
+            .await
+            .expect("retry after unblock succeeds")
+    });
+
+    match outcome {
+        EnsureAuthOutcome::Authenticated(acq) => {
+            assert_eq!(acq.username.as_deref(), Some("long-poll-user"));
+        }
+        other => panic!("expected Authenticated after unblock, got {other:?}"),
+    }
+
+    // The caller polled exactly the raised id, and the retry verify happened
+    // strictly AFTER the poll unblocked.
+    assert_eq!(
+        runtime_handle.polled_ids(),
+        vec!["login-req-longpoll".to_string()]
+    );
+    let calls = runtime_handle.calls();
+    let poll_idx = calls
+        .iter()
+        .position(|c| c == "poll:login-req-longpoll")
+        .expect("the caller long-polled the request");
+    let retry_idx = calls
+        .iter()
+        .rposition(|c| c == "verify:chatgpt")
+        .expect("the caller retried the provider query");
+    assert!(
+        poll_idx < retry_idx,
+        "the provider retry must happen only after the long poll unblocks"
+    );
+}
+
 #[test]
 fn default_runtime_import_session_reports_empty_survey_reason() {
     let runtime = DefaultLoginAcquisitionRuntime::new();

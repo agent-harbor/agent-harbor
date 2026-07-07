@@ -294,3 +294,70 @@ async fn test_session_await_login_parks_and_emits_login_required() {
         "the login park must precede its release"
     );
 }
+
+/// e2e_login_completion_resumes_parked_session
+///
+/// Interactive-Login-Requests M4 verification (task-backed path): once the
+/// LoginRequest completion is auto-detected (verifyLogin against the automation
+/// profile confirms the carried session), completion fires the resume seam by
+/// delivering a synthetic authenticated message through the SINGLE
+/// [`Session::deliver`] entry point. That resumes the parked session, which then
+/// retries the provider call. The [`SessionResumed`] event records the deliverer
+/// field reused for Prevented-Halts accounting.
+#[tokio::test]
+async fn e2e_login_completion_resumes_parked_session() {
+    let inbox = Arc::new(RecordingInbox::default());
+    let resumer = Arc::new(DrainingResumer::new(inbox.clone()));
+    let sink = Arc::new(RecordingSink::default());
+
+    let agent = Arc::new(MockRunningAgent::new("login-complete-resume", vec![]));
+    let mut session = Session::live("login-complete-resume", agent as SharedRunningAgent);
+    session.set_inbox(inbox.clone());
+    session.set_resumer(resumer.clone());
+    session.set_lifecycle_sink(sink.clone());
+
+    // The requester hits a missing/expired login and parks on the LoginRequest.
+    session.await_login("login-req-m4", "claude", "remote_view");
+    assert_eq!(
+        session.liveness().await,
+        SessionLiveness::Dormant,
+        "the requester parks awaiting login completion"
+    );
+    // Completion has NOT been detected yet: the parked session must not resume.
+    assert!(
+        resumer.produced.lock().unwrap().is_empty(),
+        "no resume before completion is auto-detected"
+    );
+
+    // Completion auto-detected (carry verified against the automation profile):
+    // deliver the synthetic authenticated message through the resume seam.
+    let outcome = session
+        .deliver(
+            "authenticated: claude login completed",
+            SessionDeliverer::System,
+        )
+        .await
+        .expect("completion delivery resumes the parked session");
+    assert_eq!(
+        outcome,
+        SessionDeliveryOutcome::ResumedAndConsumed,
+        "auto-detected completion resumes the parked session exactly once"
+    );
+
+    // The resumed session is live again and the resumed agent retried the
+    // provider call by consuming the delivered synthetic authenticated message.
+    assert_eq!(session.liveness().await, SessionLiveness::Live);
+    let resumed = find_resumed(&sink.events()).expect("completion emits SessionResumed");
+    assert_eq!(
+        resumed.deliverer,
+        SessionDeliverer::System,
+        "SessionResumed records the deliverer field reused for Prevented-Halts accounting"
+    );
+    let resumed_agent = resumer.last_produced();
+    let consumed = resumed_agent.recorded_inputs().await;
+    assert_eq!(consumed.len(), 1, "resumed agent retries the provider call");
+    match &consumed[0] {
+        AgentInput::Prompt(s) => assert_eq!(s, "authenticated: claude login completed"),
+        other => panic!("expected Prompt, got {other:?}"),
+    }
+}
