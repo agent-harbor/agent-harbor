@@ -987,43 +987,9 @@ export class GeminiAdapter extends ChatServiceAdapter implements GeminiService {
    * @returns Array of ChatSummary objects representing available chats
    */
   async listChats(frame: Frame, options?: ListChatsOptions): Promise<ChatSummary[]> {
-    const chatItemSelectorObj = this.chatItemSelector() as SelectorBuilder;
-    const chatElements = await chatItemSelectorObj.findAllOn(frame);
-
-    const chats: ChatSummary[] = [];
-
-    for (const element of chatElements) {
-      const href = await element.getAttribute('href');
-
-      // Extract chat ID from href (format: /app/{id})
-      let id: string | undefined;
-      if (href) {
-        const match = href.match(/\/app\/([^/?#]+)/);
-        if (match) {
-          id = match[1];
-        }
-      }
-
-      if (!id) {
-        continue;
-      }
-
-      const title = await element.textContent();
-      const url = href ?? undefined;
-
-      chats.push({
-        id,
-        title: title?.trim() || undefined,
-        url,
-      });
-    }
-
-    // Apply limit if specified
-    if (options?.limit !== undefined && options.limit >= 0) {
-      return chats.slice(0, options.limit);
-    }
-
-    return chats;
+    // Scrape the sidebar's `/app/{id}` anchors via the shared base helper (which
+    // extracts ids through `conversationIdFromUrl` and applies dedup + limit).
+    return this.listChatsFromSidebar(frame, options);
   }
 
   /**
@@ -1217,11 +1183,7 @@ export class GeminiAdapter extends ChatServiceAdapter implements GeminiService {
       );
     }
 
-    const chats: ChatSummary[] = scraped.map(s => ({ id: s.id, title: s.title, url: s.url }));
-    if (options?.limit !== undefined && options.limit >= 0) {
-      return chats.slice(0, options.limit);
-    }
-    return chats;
+    return this.finalizeThreadSummaries(scraped, options);
   }
 
   /**
@@ -1289,7 +1251,10 @@ export class GeminiAdapter extends ChatServiceAdapter implements GeminiService {
       await new Promise(r => setTimeout(r, 1000));
     }
 
-    const result = await frame.evaluate(() => {
+    // Walk the custom Gemini turn elements in the page and return STRUCTURED
+    // turns; the role-heading Markdown formatting is applied by the shared
+    // `formatConversationTurns` base helper (same output as the base extractor).
+    const turns = await frame.evaluate(() => {
       const norm = (s: string | null | undefined) =>
         (s || '')
           .replace(/[ \t]+\n/g, '\n')
@@ -1298,28 +1263,28 @@ export class GeminiAdapter extends ChatServiceAdapter implements GeminiService {
       // Walk user + model turns in DOM order. Both custom elements share the
       // conversation container, so a single ordered querySelectorAll preserves
       // the turn sequence.
-      const turns = Array.from(
+      const turnEls = Array.from(
         document.querySelectorAll('user-query, model-response, .model-response'),
       );
-      const parts: string[] = [];
-      for (const turn of turns) {
+      const out: { role: 'user' | 'assistant'; content: string }[] = [];
+      for (const turn of turnEls) {
         const tag = turn.tagName.toLowerCase();
         if (tag === 'user-query') {
           const q = turn.querySelector('.query-text') || turn;
-          const text = norm(q.textContent);
-          if (text) parts.push(`## User\n\n${text}`);
+          out.push({ role: 'user', content: norm(q.textContent) });
         } else {
           const panel =
             turn.querySelector('.markdown-main-panel') ||
             turn.querySelector('[class*="markdown"]') ||
             turn.querySelector('message-content') ||
             turn;
-          const text = norm(panel.textContent);
-          if (text) parts.push(`## Assistant\n\n${text}`);
+          out.push({ role: 'assistant', content: norm(panel.textContent) });
         }
       }
-      return parts.join('\n\n');
+      return out;
     });
+
+    const result = this.formatConversationTurns(turns);
 
     if (result.trim().length === 0) {
       // Distinguish "still loading" (the offscreen tab never finished fetching

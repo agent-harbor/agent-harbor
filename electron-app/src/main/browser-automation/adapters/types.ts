@@ -864,6 +864,29 @@ export function chatSummaryFromJson(json: ChatSummaryJson): ChatSummary {
 }
 
 /**
+ * Raw, un-deduplicated thread/chat row produced by a sidebar scraper before it
+ * is normalized into a {@link ChatSummary}. Shared intermediate shape used by
+ * both `listChats` and the `ah threads list` (`listThreads`) path so the
+ * dedup + limit tail lives in one place.
+ */
+export interface RawThreadSummary {
+  id: string;
+  title?: string;
+  url?: string;
+}
+
+/**
+ * A single normalized conversation turn used by the Markdown extractor. Shared
+ * by the base `extractConversationMarkdown` and provider overrides that walk a
+ * non-standard message DOM (e.g. Gemini's custom elements) so the role-heading
+ * Markdown formatting is not duplicated per adapter.
+ */
+export interface ConversationTurn {
+  role: 'user' | 'assistant' | 'system';
+  content: string;
+}
+
+/**
  * Format for exporting chat conversations.
  */
 export interface ExportFormat {

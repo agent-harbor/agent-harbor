@@ -889,56 +889,9 @@ export class ChatGptAdapter extends ChatServiceAdapter {
    * @returns Array of ChatSummary objects representing available chats
    */
   async listChats(frame: Frame, options?: ListChatsOptions): Promise<ChatSummary[]> {
-    // Get the chat item selector (which is a SelectorBuilder that can find all elements)
-    const chatItemSelectorObj = this.chatItemSelector();
-
-    // Find all chat items in the sidebar
-    // The selector returns elements matching 'a[href^="/c/"]' or '[data-testid="conversation-item"]'
-    const chatElements = await (
-      chatItemSelectorObj as import('../selector.js').SelectorBuilder
-    ).findAllOn(frame);
-
-    const chats: ChatSummary[] = [];
-
-    for (const element of chatElements) {
-      // Extract href attribute to get the chat URL and ID
-      const href = await element.getAttribute('href');
-
-      // Extract chat ID from href (format: /c/{uuid})
-      let id: string | undefined;
-      if (href) {
-        // Match the chat ID from the URL path
-        const match = href.match(/\/c\/([^/?#]+)/);
-        if (match) {
-          id = match[1];
-        }
-      }
-
-      // Skip items without a valid chat ID
-      if (!id) {
-        continue;
-      }
-
-      // Extract the title from the text content of the element
-      const title = await element.textContent();
-
-      // Build the full URL from the href
-      // For the mock server, use relative URL; for real ChatGPT, it would be full URL
-      const url = href ?? undefined;
-
-      chats.push({
-        id,
-        title: title?.trim() || undefined,
-        url,
-      });
-    }
-
-    // Apply limit if specified in options
-    if (options?.limit !== undefined && options.limit >= 0) {
-      return chats.slice(0, options.limit);
-    }
-
-    return chats;
+    // Scrape the sidebar's `/c/{id}` anchors via the shared base helper (which
+    // extracts ids through `conversationIdFromUrl` and applies dedup + limit).
+    return this.listChatsFromSidebar(frame, options);
   }
 
   /**
@@ -1014,11 +967,7 @@ export class ChatGptAdapter extends ChatServiceAdapter {
       );
     }
 
-    const chats: ChatSummary[] = scraped.map(s => ({ id: s.id, title: s.title, url: s.url }));
-    if (options?.limit !== undefined && options.limit >= 0) {
-      return chats.slice(0, options.limit);
-    }
-    return chats;
+    return this.finalizeThreadSummaries(scraped, options);
   }
 
   /**
