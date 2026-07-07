@@ -560,7 +560,7 @@ impl<O: VmOrchestrator + ?Sized> RecipeDriver<O> {
             }
 
             for hf in &stage.host_files {
-                let src = match resolve_env_path(&hf.source) {
+                let src = match resolve_stage_host_file_source(&hf.source, &recipe_root) {
                     Some(p) => p,
                     None => {
                         if hf.optional {
@@ -1503,6 +1503,15 @@ fn resolve_env_path(src: &str) -> Option<PathBuf> {
     Some(PathBuf::from(out))
 }
 
+fn resolve_stage_host_file_source(src: &str, recipe_root: &Path) -> Option<PathBuf> {
+    let path = resolve_env_path(src)?;
+    if path.is_relative() {
+        Some(recipe_root.join(path))
+    } else {
+        Some(path)
+    }
+}
+
 #[derive(Clone, Debug)]
 struct OwnedMount {
     name: String,
@@ -1936,6 +1945,93 @@ tags = ["latest"]
         assert!(
             delete_calls[0].args.iter().any(|arg| arg == "force=true"),
             "successful build VM cleanup should be forced because the image was already finalized: {delete_calls:?}"
+        );
+    }
+
+    #[test]
+    fn driver_resolves_relative_stage_host_files_from_recipe_root() {
+        let log_path = test_log_path("stage-host-files-recipe-root");
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        write(
+            &root.join("stages").join("bootstrap.sh"),
+            "#!/bin/sh\necho bootstrap\n",
+        );
+        let helper_rel = Path::new("scripts")
+            .join("dev-vm")
+            .join("stages")
+            .join("agent-harbor-project-common.sh");
+        let helper_abs = root.join(&helper_rel);
+        write(&helper_abs, "#!/bin/sh\n");
+
+        let recipe_toml = r#"
+[recipe]
+name = "demo"
+description = "demo"
+output_image_pattern = "ah-{family}-{project}"
+
+[base]
+image = "ah-linux-nixos-base"
+family = "linux-nixos-24.11"
+
+[[stage]]
+name = "bootstrap"
+script = "stages/bootstrap.sh"
+user = "agent"
+
+[[stage.host_file]]
+source = "scripts/dev-vm/stages/agent-harbor-project-common.sh"
+dest = "/tmp/ah-vm-build/helpers/project-common.sh"
+mode = "0644"
+
+[output]
+tags = ["latest"]
+"#;
+        let recipe = Recipe::from_str(recipe_toml).unwrap();
+        let mock = Arc::new(MockOrchestrator::new());
+        let cache_dir = tempfile::tempdir().unwrap();
+        let work_dir = tempfile::tempdir().unwrap();
+        let driver: RecipeDriver<MockOrchestrator> =
+            RecipeDriver::new(mock.clone(), work_dir.path().to_path_buf())
+                .with_cache(ImageCache::open_at(cache_dir.path().to_path_buf()).unwrap());
+
+        driver
+            .build(
+                &recipe,
+                recipe_toml.as_bytes(),
+                root.to_path_buf(),
+                BuildOptions::default(),
+                "sha256:test-ah",
+            )
+            .expect("build");
+
+        let copy_calls = mock.inner.calls_for("copy_to_vm");
+        write(
+            &log_path,
+            &format!(
+                "recipe_root={}\nhelper_abs={}\ncopy_calls={copy_calls:#?}\n",
+                root.display(),
+                helper_abs.display()
+            ),
+        );
+        let host_file_copy = copy_calls
+            .iter()
+            .find(|call| {
+                call.args.get(2).is_some_and(|guest_path| {
+                    guest_path == "/tmp/ah-vm-build/helpers/project-common.sh"
+                })
+            })
+            .expect("host_file copy_to_vm call");
+        assert_eq!(
+            host_file_copy.args.get(1).map(String::as_str),
+            Some(helper_abs.to_string_lossy().as_ref()),
+            "relative stage.host_file sources must be copied from recipe_root, not the process cwd; diagnostic log: {}",
+            log_path.display()
+        );
+        assert!(
+            Path::new(&host_file_copy.args[1]).is_absolute(),
+            "copy_to_vm should receive an absolute recipe-root path for relative host_file sources; diagnostic log: {}",
+            log_path.display()
         );
     }
 

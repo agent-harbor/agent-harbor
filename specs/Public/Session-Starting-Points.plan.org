@@ -4800,8 +4800,7 @@
        - Partial: the package test exercises the QEMU-style CLI path through the
          deterministic mock orchestrator and verifies artifact recording/cache
          reuse plus Layer-4 provider metadata that carries the recipe SSH user
-         for live local-VM bootstrap. Live QEMU/KVM Layer-3/Layer-4 rebuild
-         materialization remains unproven.
+         for live local-VM bootstrap.
        - Partial: a 2026-07-06 live QEMU starting-point validation after
          rebuilding/importing the QEMU base image did not complete. With the
          then-current `.ah/vm-recipe-linux.toml` shape of 4 vCPU, 8192 MiB RAM,
@@ -4810,8 +4809,23 @@
          built the CI devshell, saturated guest I/O, OOM-killed a compiler, and
          then hit the 3600s stage timeout. The Linux VM recipe is now sized to
          the documented AH test guest profile of 8 vCPU, 16384 MiB RAM, and
-         160 GiB disk; live QEMU materialization after that resize remains
-         unproven.
+         160 GiB disk; live materialization of the full Agent Harbor production
+         recipe after that resize remains unproven.
+       - Completed bounded 2026-07-07 live QEMU/KVM Layer-3/Layer-4 pipeline
+         validation: `live_qemu_layer3_layer4_build_reuse_launch_and_cleanup`
+         builds a Layer-3 image from the AH NixOS base QCOW2, builds a clean
+         Layer-4 image for the parent commit, repeats the command and observes
+         exact Layer-4 cache reuse without rebuilding Layer-3, commits a child
+         revision and advances from the previous Layer-4 ancestor, verifies
+         `keep_count=1` retention removes the stale Layer-4 image while keeping
+         the Layer-3 image, launches the child Layer-4 image under real
+         QEMU/KVM and verifies the materialized checkout commit/content, then
+         deletes the remaining images and asserts the scoped QEMU VM/image
+         store is empty. This live test uses a compact fixture that includes
+         the production starting-point stage scripts and exercises the real VM
+         recipe driver, QEMU/KVM backend, SSH/SCP paths, image finalization,
+         artifact recording, cache reuse, retained launch, and cleanup; it is
+         not a full Agent Harbor production recipe/dependency build.
        - Partial: REST now has a deterministic local-VM provider-native launch
          route backed by `ah_vm::VmOrchestrator` and `MockVmOrchestrator`
          tests for metadata-backed remote REST handoff, retained VM mapping,
@@ -4991,6 +5005,27 @@
        test_type: package-scoped deterministic e2e
        mocks: ah-vm-recipe MockOrchestrator; no live QEMU/KVM runtime
        command: timeout 900s just test-rust-package ah-cli e2e_image_backed_starting_points_qemu
+       status: passed
+
+     - test_name: driver_resolves_relative_stage_host_files_from_recipe_root
+       description: VM recipe driver resolves relative `stage.host_files[].source` paths against the recipe root before `copy_to_vm`, preserving env/tilde expansion and optional missing-file behavior
+       test_type: focused deterministic regression
+       mocks: ah-vm-recipe MockOrchestrator; no live QEMU/KVM runtime
+       command: just test-rust-single driver_resolves_relative_stage_host_files_from_recipe_root
+       status: passed
+
+     - test_name: run_vm_starting_point_clean_linux_vm_recipe_runs_derived_stage
+       description: Linux VM starting-point command builds distinct Layer-3 and Layer-4 images through the shared recipe driver, includes the derived `agent-harbor-starting-point` stage and helper host files, and reuses both layers on exact repeat
+       test_type: package-scoped deterministic e2e
+       mocks: ah-vm-recipe MockOrchestrator; no live QEMU/KVM runtime
+       command: timeout 900s just test-rust-package ah-cli run_vm_starting_point_clean_linux_vm_recipe_runs_derived_stage
+       status: passed
+
+     - test_name: live_qemu_layer3_layer4_build_reuse_launch_and_cleanup
+       description: Live QEMU/KVM starting-point fixture builds a Layer-3 image from the AH NixOS base QCOW2, builds a clean Layer-4 image, proves exact repeat cache reuse, advances a child commit from the previous Layer-4 ancestor, enforces `keep_count=1` Layer-4 retention, launches the child image to verify checkout commit/content, then deletes images and verifies no scoped QEMU VMs/images remain
+       test_type: package-scoped live integration (QEMU/KVM)
+       mocks: none for VM runtime; compact git fixture and production starting-point stage scripts rather than the full Agent Harbor production recipe/dependency build
+       command: AH_TEST_LOCAL_VM_IMAGE=$HOME/.ah-vm/qemu/images/ah-linux-nixos-base.qcow2 timeout 3600s just test-rust-package ah-cli live_qemu_layer3_layer4_build_reuse_launch_and_cleanup
        status: passed
 
      - test_name: local_vm_image_rejects_option_like_target_ssh_user_before_vm_create
@@ -5275,9 +5310,9 @@
        retained VM/tunnel through the cleanup monitor.
 
 *** Outstanding Tasks
-     - Add live Linux QEMU/KVM coverage for Layer-3/Layer-4 image build, launch,
-       reuse, and cleanup rather than only the deterministic mock-orchestrator
-       QEMU-style path.
+     - Extend live Linux QEMU/KVM coverage from the bounded Layer-3/Layer-4
+       fixture to the full Agent Harbor production recipe/dependency
+       materialization path.
      - Add live cloud-provider or provider-emulator coverage for launching from
        Layer-4 cloud images and reconciling all provider-native cleanup paths;
        current coverage is limited to mock cloud APIs and GC/reconcile behavior.

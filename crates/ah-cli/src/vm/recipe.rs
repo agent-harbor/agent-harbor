@@ -3221,9 +3221,15 @@ fn derived_starting_point_stage_env(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ah_vm::backends::qemu_kvm::QemuKvmOrchestrator;
+    use ah_vm::{ExecOptions, VmCreateOptions, VmError, VmOrchestrator};
     use ah_vm_recipe::MockOrchestrator;
     use std::ffi::OsString;
     use std::io::Write;
+    use std::time::Duration;
+
+    const LIVE_QEMU_IMAGE_ENV: &str = "AH_TEST_LOCAL_VM_IMAGE";
+    const LEGACY_LIVE_QEMU_IMAGE_ENV: &str = "AH_TEST_QEMU_IMAGE";
 
     fn write_file(p: &Path, content: &str) {
         if let Some(parent) = p.parent() {
@@ -3366,6 +3372,120 @@ tags = ["latest"]
         path
     }
 
+    fn append_m66_log(log_path: &Path, line: impl AsRef<str>) {
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(log_path)
+            .unwrap_or_else(|error| panic!("open {} for append: {error}", log_path.display()));
+        writeln!(file, "{}", line.as_ref())
+            .unwrap_or_else(|error| panic!("append {}: {error}", log_path.display()));
+    }
+
+    fn m66_log_context(log_path: &Path) -> String {
+        let bytes = std::fs::metadata(log_path).map(|metadata| metadata.len()).unwrap_or(0);
+        format!("log={} ({bytes} bytes)", log_path.display())
+    }
+
+    fn live_qemu_image_path(log_path: &Path) -> Result<PathBuf> {
+        let (env_name, raw) = std::env::var_os(LIVE_QEMU_IMAGE_ENV)
+            .map(|value| (LIVE_QEMU_IMAGE_ENV, value))
+            .or_else(|| {
+                std::env::var_os(LEGACY_LIVE_QEMU_IMAGE_ENV)
+                    .map(|value| (LEGACY_LIVE_QEMU_IMAGE_ENV, value))
+            })
+            .with_context(|| {
+                format!(
+                    "live Linux QEMU starting-point validation requires {LIVE_QEMU_IMAGE_ENV} \
+                     or {LEGACY_LIVE_QEMU_IMAGE_ENV} to point at a cloud-init-capable QCOW2; {}",
+                    m66_log_context(log_path)
+                )
+            })?;
+        let path = PathBuf::from(raw);
+        if !path.is_file() {
+            bail!(
+                "{env_name} must point at an existing QCOW2 image file, got {}; {}",
+                path.display(),
+                m66_log_context(log_path)
+            );
+        }
+        let canonical = path.canonicalize().with_context(|| {
+            format!(
+                "canonicalize {env_name}={}; {}",
+                path.display(),
+                m66_log_context(log_path)
+            )
+        })?;
+        append_m66_log(log_path, format!("{env_name}={}", canonical.display()));
+        Ok(canonical)
+    }
+
+    struct ScopedQemuState {
+        orchestrator: Arc<QemuKvmOrchestrator>,
+        _temp_root: tempfile::TempDir,
+        log_path: PathBuf,
+    }
+
+    impl ScopedQemuState {
+        fn new(log_path: &Path) -> Result<Self> {
+            let temp_root = tempfile::Builder::new()
+                .prefix("ah-cli-live-qemu-starting-points-")
+                .tempdir()
+                .with_context(|| {
+                    format!("create scoped QEMU root; {}", m66_log_context(log_path))
+                })?;
+            let qemu_base_dir = temp_root.path().join("qemu-state");
+            let orchestrator = Arc::new(
+                QemuKvmOrchestrator::with_base_dir(qemu_base_dir.clone()).with_context(|| {
+                    format!(
+                        "construct scoped QEMU/KVM orchestrator at {}; {}",
+                        qemu_base_dir.display(),
+                        m66_log_context(log_path)
+                    )
+                })?,
+            );
+            if !orchestrator.is_available() {
+                bail!(
+                    "live Linux QEMU starting-point validation requires working QEMU/KVM \
+                     with /dev/kvm access; {}",
+                    m66_log_context(log_path)
+                );
+            }
+            append_m66_log(
+                log_path,
+                format!("qemu_base_dir={}", qemu_base_dir.display()),
+            );
+            Ok(Self {
+                orchestrator,
+                _temp_root: temp_root,
+                log_path: log_path.to_path_buf(),
+            })
+        }
+
+        fn assert_no_vms(&self, label: &str) -> Result<()> {
+            let vms = self
+                .orchestrator
+                .list_vms()
+                .with_context(|| format!("list scoped QEMU VMs at {label}"))?;
+            append_m66_log(&self.log_path, format!("{label}_vms={vms:?}"));
+            assert!(
+                vms.is_empty(),
+                "scoped QEMU VMs should be empty at {label}, got {vms:?}; {}",
+                m66_log_context(&self.log_path)
+            );
+            Ok(())
+        }
+    }
+
+    impl Drop for ScopedQemuState {
+        fn drop(&mut self) {
+            if let Ok(vms) = self.orchestrator.list_vms() {
+                for vm in vms {
+                    let _ = self.orchestrator.delete_vm(&vm.id, true);
+                }
+            }
+        }
+    }
+
     fn prepare_image_backed_starting_point_project(
         root: &Path,
         recipe_relative_path: &str,
@@ -3406,6 +3526,222 @@ tags = ["latest"]
         run_git_for_test(root, &["add", "."]);
         run_git_for_test(root, &["commit", "--quiet", "-m", "init"]);
         run_git_for_test(root, &["rev-parse", "HEAD"])
+    }
+
+    fn prepare_live_qemu_starting_point_project(root: &Path, base_image: &Path) -> String {
+        let recipe = format!(
+            r#"
+[recipe]
+name = "m66-live-qemu"
+description = "M66 live Linux QEMU starting-point validation fixture"
+output_image_pattern = "ah-{{family}}-{{project}}-{{tag}}"
+
+[base]
+kind = "vm"
+image = "{}"
+family = "linux-nixos-24.11"
+ssh_user = "agent"
+cpus = 2
+memory_mb = 2048
+
+[[stage]]
+name = "bootstrap"
+script = "scripts/live-qemu/bootstrap.sh"
+user = "agent"
+timeout_secs = 300
+
+[stage.env]
+AH_PROJECT_SOURCE_ROOT = "/mnt/workspaces"
+AH_PROJECT_BUILD_ROOT = "/home/agent/m66-live-qemu"
+AH_STARTING_POINT_BUILD_COMMAND = ""
+AH_STARTING_POINT_VERIFY_COMMAND = ""
+
+[[stage.share]]
+host = "."
+tag = "workspaces"
+mode = "ro"
+
+[output]
+tags = ["latest"]
+retention = {{ keep_count = 1 }}
+
+[shutdown]
+graceful_timeout_secs = 120
+"#,
+            base_image.display()
+        );
+        write_file(&root.join(".ah").join("vm-recipe-linux.toml"), &recipe);
+        write_file(
+            &root.join("scripts").join("live-qemu").join("bootstrap.sh"),
+            r#"#!/bin/sh
+set -eu
+
+source_root="${AH_PROJECT_SOURCE_ROOT:-/mnt/workspaces}"
+build_root="${AH_PROJECT_BUILD_ROOT:-$HOME/m66-live-qemu}"
+
+rm -rf "$build_root"
+mkdir -p "$(dirname "$build_root")"
+mkdir -p "$build_root"
+cp -a "$source_root"/. "$build_root"/
+git -C "$build_root" config --global --add safe.directory "$build_root" 2>/dev/null || true
+printf 'layer3=%s\n' "$(git -C "$build_root" rev-parse HEAD)" > "$build_root/.m66-layer3-bootstrap"
+"#,
+        );
+        write_file(
+            &root
+                .join("scripts")
+                .join("dev-vm")
+                .join("stages")
+                .join("agent-harbor-starting-point.sh"),
+            include_str!("../../../../scripts/dev-vm/stages/agent-harbor-starting-point.sh"),
+        );
+        write_file(
+            &root
+                .join("scripts")
+                .join("dev-vm")
+                .join("stages")
+                .join("agent-harbor-project-common.sh"),
+            include_str!("../../../../scripts/dev-vm/stages/agent-harbor-project-common.sh"),
+        );
+        write_file(&root.join("README.md"), "parent\n");
+        run_git_for_test(root, &["init", "--quiet"]);
+        run_git_for_test(root, &["config", "user.email", "ah-test@example.invalid"]);
+        run_git_for_test(root, &["config", "user.name", "ah-test"]);
+        run_git_for_test(root, &["config", "commit.gpgSign", "false"]);
+        run_git_for_test(root, &["add", "."]);
+        run_git_for_test(root, &["commit", "--quiet", "-m", "parent"]);
+        run_git_for_test(root, &["rev-parse", "HEAD"])
+    }
+
+    fn commit_live_qemu_child(root: &Path) -> String {
+        write_file(&root.join("README.md"), "child\n");
+        write_file(
+            &root.join("src").join("child.txt"),
+            "child materialization\n",
+        );
+        run_git_for_test(root, &["add", "README.md", "src/child.txt"]);
+        run_git_for_test(root, &["commit", "--quiet", "-m", "child"]);
+        run_git_for_test(root, &["rev-parse", "HEAD"])
+    }
+
+    fn image_digest_must_exist(
+        orchestrator: &QemuKvmOrchestrator,
+        image: &str,
+        log_path: &Path,
+    ) -> Result<String> {
+        let digest = orchestrator.image_digest(image).with_context(|| {
+            format!("image {image} should exist; {}", m66_log_context(log_path))
+        })?;
+        append_m66_log(log_path, format!("image_digest {image} {digest}"));
+        Ok(digest)
+    }
+
+    fn assert_image_missing(orchestrator: &QemuKvmOrchestrator, image: &str, log_path: &Path) {
+        match orchestrator.image_digest(image) {
+            Err(VmError::NotFound(_)) => {
+                append_m66_log(log_path, format!("image_missing {image}"));
+            }
+            Ok(digest) => panic!(
+                "image {image} should have been removed by retention, but still exists with digest {digest}; {}",
+                m66_log_context(log_path)
+            ),
+            Err(error) => panic!(
+                "image {image} should report NotFound after retention, got {error}; {}",
+                m66_log_context(log_path)
+            ),
+        }
+    }
+
+    fn launch_qemu_image_and_assert_checkout(
+        orchestrator: &QemuKvmOrchestrator,
+        image: &str,
+        expected_commit: &str,
+        expected_readme: &str,
+        log_path: &Path,
+    ) -> Result<()> {
+        let vm_name = format!("ah-m66-live-qemu-launch-{}", uuid::Uuid::new_v4().simple());
+        let vm_id = orchestrator
+            .create_vm(&VmCreateOptions {
+                name: Some(vm_name.as_str()),
+                image,
+                cpus: Some(2),
+                memory_mb: Some(2048),
+                disk_gb: None,
+                mounts: Vec::new(),
+                ssh_user: Some("agent"),
+                cloud_init: None,
+            })
+            .with_context(|| {
+                format!(
+                    "create verification VM from image {image}; {}",
+                    m66_log_context(log_path)
+                )
+            })?;
+        append_m66_log(log_path, format!("launch_vm_id={vm_id} image={image}"));
+        let cleanup = scopeguard::guard(vm_id.clone(), |vm_id| {
+            let _ = orchestrator.delete_vm(&vm_id, true);
+        });
+
+        orchestrator.start_vm(&vm_id).with_context(|| {
+            format!(
+                "start verification VM {vm_id}; {}",
+                m66_log_context(log_path)
+            )
+        })?;
+        let check = format!(
+            "set -eu; \
+             test \"$(git -C /home/agent/m66-live-qemu rev-parse HEAD)\" = \"{expected_commit}\"; \
+             test \"$(cat /home/agent/m66-live-qemu/README.md)\" = \"{expected_readme}\""
+        );
+        let result = orchestrator
+            .exec(
+                &vm_id,
+                &["/bin/sh", "-lc", check.as_str()],
+                &ExecOptions {
+                    cwd: None,
+                    env: std::collections::HashMap::new(),
+                    user: Some("agent"),
+                    timeout: Some(Duration::from_secs(60)),
+                },
+            )
+            .with_context(|| {
+                format!(
+                    "verify checkout in launched image {image}; {}",
+                    m66_log_context(log_path)
+                )
+            })?;
+        append_m66_log(
+            log_path,
+            format!(
+                "launch_verify_exit={} stdout={} stderr={}",
+                result.exit_code,
+                String::from_utf8_lossy(&result.stdout).trim(),
+                String::from_utf8_lossy(&result.stderr).trim()
+            ),
+        );
+        assert_eq!(
+            result.exit_code,
+            0,
+            "launched image checkout verification failed; {}",
+            m66_log_context(log_path)
+        );
+        orchestrator
+            .stop_vm(&vm_id, false)
+            .or_else(|_| orchestrator.stop_vm(&vm_id, true))
+            .with_context(|| {
+                format!(
+                    "stop verification VM {vm_id} from image {image}; {}",
+                    m66_log_context(log_path)
+                )
+            })?;
+        orchestrator.delete_vm(&vm_id, true).with_context(|| {
+            format!(
+                "delete verification VM {vm_id} from image {image}; {}",
+                m66_log_context(log_path)
+            )
+        })?;
+        scopeguard::ScopeGuard::into_inner(cleanup);
+        Ok(())
     }
 
     #[test]
@@ -4305,6 +4641,217 @@ tags = ["latest"]
             "QEMU-style recipe must persist the recipe SSH user for live local-VM bootstrap; log={}",
             log_path.display()
         );
+    }
+
+    #[test]
+    #[serial_test::serial(env)]
+    fn live_qemu_layer3_layer4_build_reuse_launch_and_cleanup() -> Result<()> {
+        let tmp = tempfile::tempdir().expect("create live QEMU starting-point fixture dir");
+        let root = tmp.path();
+        let ah_home = tempfile::tempdir().expect("create isolated AH_HOME");
+        let log_path = write_m66_log(
+            "live_qemu_layer3_layer4_build_reuse_launch_and_cleanup",
+            format!(
+                "root={}\nah_home={}\n",
+                root.display(),
+                ah_home.path().display()
+            ),
+        );
+        let base_image = live_qemu_image_path(&log_path)?;
+        let _ah_home = EnvVarGuard::set_path("AH_HOME", ah_home.path());
+        let _cache_env = EnvVarGuard::set_path("XDG_CACHE_HOME", &root.join("cache"));
+        let _layer3_recording =
+            EnvVarGuard::set_str("AH_TEST_ENABLE_LAYER3_ARTIFACT_RECORDING", "1");
+        let _layer4_recording =
+            EnvVarGuard::set_str("AH_TEST_ENABLE_LAYER4_ARTIFACT_RECORDING", "1");
+        let _layer3_recording_enabled = EnvVarGuard::remove("AH_LAYER3_ARTIFACT_RECORDING");
+        let _layer4_recording_enabled = EnvVarGuard::remove("AH_LAYER4_ARTIFACT_RECORDING");
+        let qemu = ScopedQemuState::new(&log_path)?;
+
+        let parent_commit = prepare_live_qemu_starting_point_project(root, &base_image);
+        append_m66_log(&log_path, format!("parent_commit={parent_commit}"));
+        let args = VmStartingPointArgs {
+            from_recipe: Some(root.join(".ah").join("vm-recipe-linux.toml")),
+            clean: true,
+            dirty: false,
+            r#ref: None,
+            backend: Some("qemu".to_string()),
+            rebuild: false,
+            dry_run: false,
+        };
+
+        let first = run_vm_starting_point(qemu.orchestrator.clone(), &args, Some(root), true)
+            .with_context(|| {
+                format!(
+                    "first live QEMU Layer-4 build; {}",
+                    m66_log_context(&log_path)
+                )
+            })?;
+        append_m66_log(&log_path, format!("first_json={first}"));
+        let first: serde_json::Value = serde_json::from_str(&first)
+            .with_context(|| format!("parse first JSON; {}", m66_log_context(&log_path)))?;
+        assert_eq!(first["mode"], "clean", "{}", m66_log_context(&log_path));
+        assert_eq!(
+            first["resolved_ref"],
+            parent_commit,
+            "{}",
+            m66_log_context(&log_path)
+        );
+        assert_eq!(
+            first["parent_layer"]["kind"],
+            "layer3-project-image",
+            "{}",
+            m66_log_context(&log_path)
+        );
+        assert_eq!(
+            first["layer3"]["status"],
+            "built",
+            "{}",
+            m66_log_context(&log_path)
+        );
+        assert_eq!(
+            first["build"]["status"],
+            "built",
+            "{}",
+            m66_log_context(&log_path)
+        );
+        let layer3_image = first["layer3"]["image"].as_str().expect("Layer-3 image").to_string();
+        let first_image =
+            first["build"]["image"].as_str().expect("first Layer-4 image").to_string();
+        let first_artifact_identity = first["artifact"]["artifact_identity"]
+            .as_str()
+            .expect("first artifact identity")
+            .to_string();
+        image_digest_must_exist(&qemu.orchestrator, &layer3_image, &log_path)?;
+        image_digest_must_exist(&qemu.orchestrator, &first_image, &log_path)?;
+        qemu.assert_no_vms("after_first_layer4_build")?;
+
+        let repeated = run_vm_starting_point(qemu.orchestrator.clone(), &args, Some(root), true)
+            .with_context(|| {
+                format!(
+                    "repeat live QEMU Layer-4 exact-cache query; {}",
+                    m66_log_context(&log_path)
+                )
+            })?;
+        append_m66_log(&log_path, format!("repeated_json={repeated}"));
+        let repeated: serde_json::Value = serde_json::from_str(&repeated)
+            .with_context(|| format!("parse repeated JSON; {}", m66_log_context(&log_path)))?;
+        assert_eq!(
+            repeated["build"]["status"],
+            "cache-hit",
+            "{}",
+            m66_log_context(&log_path)
+        );
+        assert_eq!(
+            repeated["layer3"]["status"],
+            "skipped",
+            "exact Layer-4 reuse must not rebuild Layer-3; {}",
+            m66_log_context(&log_path)
+        );
+        assert_eq!(
+            repeated["artifact"]["artifact_identity"],
+            first_artifact_identity,
+            "{}",
+            m66_log_context(&log_path)
+        );
+        assert_eq!(
+            repeated["retention"]["deleted_count"],
+            0,
+            "exact cache reuse must not run retention deletion; {}",
+            m66_log_context(&log_path)
+        );
+        qemu.assert_no_vms("after_exact_layer4_reuse")?;
+
+        let child_commit = commit_live_qemu_child(root);
+        append_m66_log(&log_path, format!("child_commit={child_commit}"));
+        let child = run_vm_starting_point(qemu.orchestrator.clone(), &args, Some(root), true)
+            .with_context(|| {
+                format!(
+                    "child live QEMU Layer-4 incremental build; {}",
+                    m66_log_context(&log_path)
+                )
+            })?;
+        append_m66_log(&log_path, format!("child_json={child}"));
+        let child: serde_json::Value = serde_json::from_str(&child)
+            .with_context(|| format!("parse child JSON; {}", m66_log_context(&log_path)))?;
+        assert_eq!(
+            child["resolved_ref"],
+            child_commit,
+            "{}",
+            m66_log_context(&log_path)
+        );
+        assert_eq!(
+            child["parent_layer"]["kind"],
+            "layer4-ancestor",
+            "{}",
+            m66_log_context(&log_path)
+        );
+        assert_eq!(
+            child["parent_layer"]["image"],
+            first_image,
+            "child build must reuse the previous Layer-4 image as parent; {}",
+            m66_log_context(&log_path)
+        );
+        assert_eq!(
+            child["layer3"]["status"],
+            "skipped",
+            "child build from Layer-4 ancestor must not rebuild Layer-3; {}",
+            m66_log_context(&log_path)
+        );
+        assert_eq!(
+            child["build"]["status"],
+            "built",
+            "{}",
+            m66_log_context(&log_path)
+        );
+        assert_eq!(
+            child["artifact"]["parent_artifact_identity"],
+            first_artifact_identity,
+            "{}",
+            m66_log_context(&log_path)
+        );
+        assert_eq!(
+            child["retention"]["deleted_count"],
+            1,
+            "keep_count=1 must remove the previous Layer-4 image after child build; {}",
+            m66_log_context(&log_path)
+        );
+        let child_image =
+            child["build"]["image"].as_str().expect("child Layer-4 image").to_string();
+        assert_image_missing(&qemu.orchestrator, &first_image, &log_path);
+        image_digest_must_exist(&qemu.orchestrator, &layer3_image, &log_path)?;
+        image_digest_must_exist(&qemu.orchestrator, &child_image, &log_path)?;
+        qemu.assert_no_vms("after_child_layer4_build")?;
+
+        launch_qemu_image_and_assert_checkout(
+            &qemu.orchestrator,
+            &child_image,
+            &child_commit,
+            "child",
+            &log_path,
+        )?;
+        qemu.assert_no_vms("after_child_image_launch_cleanup")?;
+
+        qemu.orchestrator.delete_image(&child_image).with_context(|| {
+            format!("delete child Layer-4 image; {}", m66_log_context(&log_path))
+        })?;
+        qemu.orchestrator
+            .delete_image(&layer3_image)
+            .with_context(|| format!("delete Layer-3 image; {}", m66_log_context(&log_path)))?;
+        let remaining_images = qemu.orchestrator.list_images().with_context(|| {
+            format!(
+                "list images after explicit cleanup; {}",
+                m66_log_context(&log_path)
+            )
+        })?;
+        append_m66_log(&log_path, format!("remaining_images={remaining_images:?}"));
+        assert!(
+            remaining_images.is_empty(),
+            "explicit image cleanup should leave the scoped QEMU image store empty, got {remaining_images:?}; {}",
+            m66_log_context(&log_path)
+        );
+        append_m66_log(&log_path, "PASSED");
+        Ok(())
     }
 
     #[tokio::test]
