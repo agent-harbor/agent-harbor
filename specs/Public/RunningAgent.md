@@ -23,10 +23,13 @@ SC32 follow-ups completes.
 pub trait RunningAgent: Send + Sync {
     fn session_id(&self) -> &str;
     fn capabilities(&self) -> AgentCapabilities;
-    async fn send_input(&self, input: AgentInput) -> RunningAgentResult<()>;
-    fn subscribe_events(&self) -> broadcast::Receiver<SessionEvent>;
-    async fn set_model(&self, model_id: &str) -> RunningAgentResult<()>;
-    async fn respond_to_permission(&self, req_id: &str, allow: bool) -> RunningAgentResult<()>;
+    async fn send_input(&self, input: AgentInput, idem: InputIdempotency) -> RunningAgentResult<InputAck>;
+    /// Sequence-numbered, replayable event subscription. `from` is a cursor:
+    /// `Cursor::Latest` for live-only, or `Cursor::After(seq)` to replay every
+    /// event after `seq` before joining the live tail.
+    fn subscribe_events(&self, from: Cursor) -> RunningAgentResult<EventSubscription>;
+    async fn set_model(&self, model_id: &str, idem: InputIdempotency) -> RunningAgentResult<InputAck>;
+    async fn respond_to_permission(&self, req_id: &str, allow: bool, idem: InputIdempotency) -> RunningAgentResult<InputAck>;
     async fn stop(&self) -> RunningAgentResult<()>;
     async fn wait_for_exit(&self) -> RunningAgentResult<i32>;
     async fn is_running(&self) -> bool;
@@ -88,6 +91,69 @@ keystroke macros in `output_matchers/` that recognize the TUI's
 model-selection and permission-prompt sub-UIs and synthesize the right
 input. Tracked as a SC32 follow-up.
 
+## Durable event stream
+
+`subscribe_events` is a **sequence-numbered, replayable** stream, not a raw
+best-effort broadcast, so a recorder or UI that reconnects can prove it has a
+complete prefix of the session's events rather than silently losing the events
+that arrived while it was disconnected.
+
+- **Per-session monotonic sequence.** Every `SessionEvent` carries a monotonic,
+  gap-free `seq` assigned by the session (the **server is the source of truth**;
+  the Remote backend preserves the origin `seq` rather than reassigning). Readers
+  order and dedupe by `seq`.
+- **Cursor replay.** A subscriber passes `Cursor::After(seq)` to replay every event
+  after its last durably-processed `seq` before joining the live tail, or
+  `Cursor::Latest` for live-only. The session retains a bounded replay buffer;
+  `Cursor::After(seq)` for a `seq` older than the retained window returns a
+  `CursorExpired` error so the caller re-syncs from a snapshot instead of assuming
+  continuity.
+- **Backpressure and overflow.** A slow subscriber applies backpressure up to a
+  bounded per-subscriber buffer. When the buffer would overflow, the session does
+  **not** silently drop events into the void: it emits an explicit
+  `SessionEvent::GapDetected { after_seq, next_seq }` marking the range that was
+  skipped, so the reader knows precisely where continuity was lost.
+- **Complete-prefix requirement.** A recorder MUST observe an unbroken
+  `seq`-contiguous prefix (no `GapDetected`, no `CursorExpired`) before it may report
+  `event_fusion: "full"` / full monitoring for the session. Any gap downgrades the
+  session's monitoring capability to `degraded`, and — consistent with
+  [AHR-Event-Fusion → Monitoring Modes and Capabilities](AHR-Event-Fusion.md#monitoring-modes-and-capabilities)
+  — fails closed for a `third_party_no_store` grant rather than claiming full
+  coverage over a gap.
+
+## Input idempotency and ordering
+
+`send_input`, `set_model`, and `respond_to_permission` are **idempotent under a
+client-supplied key** so a retried or duplicated call (client reconnect, proxy
+retry, at-least-once transport) applies at most once:
+
+```rust
+pub struct InputIdempotency {
+    pub idempotency_key: String, // client-generated, stable across retries of the SAME logical call
+    pub client_seq: u64,         // per-session monotonic input sequence from this client
+}
+
+pub struct InputAck {
+    pub accepted: bool,
+    pub input_seq: u64,          // session-assigned monotonic input sequence
+    pub duplicate: bool,         // true when this key was already applied
+}
+```
+
+- **At-most-once application.** The session records applied `idempotency_key`s for
+  the session lifetime. A repeated key is **not re-applied**; the original
+  `InputAck` (same `input_seq`) is returned with `duplicate: true`, so a retry is
+  safe and observably a no-op rather than, e.g., sending a prompt twice or toggling a
+  permission back.
+- **Monotonic input ordering.** Each client stamps a monotonic `client_seq`; the
+  session assigns a monotonic `input_seq` and applies inputs in `input_seq` order.
+  A `client_seq` that regresses (arrives after a higher one already applied) is
+  rejected as a stale/duplicate rather than reordered.
+- **Concurrent calls.** Concurrent `input`/`model`/`permissions` calls on one session
+  are **serialized by `input_seq`** into a single deterministic order; the
+  `respond_to_permission` for a given `req_id` is idempotent on `req_id` as well, so a
+  duplicated approval does not double-resolve the prompt.
+
 ## How the hybrid ACP server consumes the trait
 
 The hybrid ACP server (the one in `ah-rest-server`) now expresses each
@@ -133,32 +199,48 @@ See:
 
 ## Wire schema for the new REST endpoints
 
+All three mutating endpoints carry the idempotency envelope
+(`Idempotency-Key` header + `clientSeq` body field) and echo the session-assigned
+`inputSeq` and a `duplicate` flag (see
+[Input idempotency and ordering](#input-idempotency-and-ordering)):
+
 ```http
 POST /api/v1/sessions/{id}/input
 Content-Type: application/json
+Idempotency-Key: 5f2c…
 
-{ "kind": "prompt",     "payload": "..." }
-{ "kind": "keystrokes", "payload": [0x1b, 0x5b, 0x41] }
-{ "kind": "acp_request","payload": { "jsonrpc": "2.0", ... } }
+{ "kind": "prompt",     "payload": "...", "clientSeq": 7 }
+{ "kind": "keystrokes", "payload": [0x1b, 0x5b, 0x41], "clientSeq": 8 }
+{ "kind": "acp_request","payload": { "jsonrpc": "2.0", ... }, "clientSeq": 9 }
 
-200 { "session_id": "...", "accepted": true }
+200 { "session_id": "...", "accepted": true, "inputSeq": 42, "duplicate": false }
 ```
 
 ```http
 POST /api/v1/sessions/{id}/model
-{ "modelId": "..." }
-200 { "session_id": "...", "modelId": "...", "accepted": true }
+Idempotency-Key: 91ab…
+{ "modelId": "...", "clientSeq": 10 }
+200 { "session_id": "...", "modelId": "...", "accepted": true, "inputSeq": 43, "duplicate": false }
 ```
 
 ```http
 POST /api/v1/sessions/{id}/permissions/{req_id}
-{ "allow": true }
-200 { "session_id": "...", "req_id": "...", "allow": true, "accepted": true }
+Idempotency-Key: c07d…
+{ "allow": true, "clientSeq": 11 }
+200 { "session_id": "...", "req_id": "...", "allow": true, "accepted": true, "inputSeq": 44, "duplicate": false }
 ```
+
+A replayed request with a previously-seen `Idempotency-Key` returns the original
+`inputSeq` with `"duplicate": true` and does **not** re-apply the effect. A request
+whose `clientSeq` regresses below one already applied is rejected as stale. The
+`GET /api/v1/sessions/{id}/events` SSE stream carries the per-session `seq` and
+supports cursor replay via `Last-Event-ID` / a `from` query parameter, matching the
+[durable event stream](#durable-event-stream) contract.
 
 The pre-existing `POST /api/v1/sessions/{id}/stop` and
 `POST /api/v1/sessions/{id}/prompt` continue to work; `prompt` is the
-unstructured legacy convenience that maps to `AgentInput::Prompt`.
+unstructured legacy convenience that maps to `AgentInput::Prompt` (a `prompt` call
+without an `Idempotency-Key` is treated as a unique one-shot input).
 
 ## Dependency / layering
 

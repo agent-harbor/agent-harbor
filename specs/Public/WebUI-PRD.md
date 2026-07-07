@@ -29,7 +29,7 @@ The WebUI provides a browser-based experience for creating, monitoring, and mana
 
 ### User Roles
 
-- Admin: Manage tenants, executors, policies.
+- Admin: Enterprise administration (identity, members, access policies, audit, quotas) via the Enterprise Admin Console. In Platform Mode, tenant lifecycle and fleet/host management are operator-only (Operator Console), not customer-WebUI functions.
 - Operator: Create/monitor sessions, manage queues, pause/resume.
 - Viewer: Read-only access to sessions and logs.
 
@@ -105,10 +105,16 @@ a simple, task-focused design with two main areas:
     subscription/credentials account (see
     [Platform-Analytics.md](../../platform/specs/Platform-Analytics.md)). The view scope
     follows the current context (a selected session/project, or global). On the commercial
-    platform, scoping the screen to a user also opens that user's **Prompt Feed** — a review
+    platform, scoping the screen to a user **may** open that user's **Prompt Feed** — a review
     surface that prominently displays only that employee's messages (with agent responses and
     activity as secondary, explorable context) so a reviewer can judge their prompting; it
-    applies no automated quality scoring and is gated to authorized roles (see
+    applies no automated quality scoring. The per-user Prompt Feed is **off by default for every
+    enterprise tenant** — the default `tenant_policy.privacy_mode` is `aggregate_only`, which
+    exposes only aggregate, k-anonymized metrics and **no** per-user prompt content. It appears
+    only when the tenant has explicitly opted in to a prompt-review privacy tier (recorded policy
+    acknowledgement + audit, per
+    [`Enterprise-Control-Plane.md` §5.1](../../platform/specs/Enterprise-Control-Plane.md)) and
+    the viewer holds the authorized role (see
     [Platform-Analytics.md](../../platform/specs/Platform-Analytics.md) §Per-User Prompt
     Feed).
   - **Account Menu** (upper-right corner):
@@ -961,7 +967,23 @@ A compact filter bar sits between draft cards and existing task cards:
 
 - **Search/Filter bar**: Global search across tasks with filters for status, agent, repository
 - **Settings panel**: Theme selection (light/dark), IDE preferences, repository management
-- **Admin panel**: For enterprise mode - manage tenants, agents, runtimes, hosts (role-gated)
+- **Enterprise administration**: In Platform Mode (the hosted, multi-tenant commercial plane)
+  there is **no** generic customer WebUI "Admin panel" for tenants/fleet/hosts. Responsibilities
+  split three ways:
+  - **Customer settings (stay in the WebUI):** theme/IDE preferences, repository management, and
+    per-user agent/model selection.
+  - **Enterprise Admin Console (`/settings/enterprise`):** the customer-facing enterprise
+    controls — SSO, SCIM, members & roles, access policies, audit/SIEM, Customer Lockbox,
+    residency/privacy, quota policy, SLA/DR — specified in
+    [`Enterprise-Admin-Console.md`](../../platform/specs/Enterprise-Admin-Console.md).
+  - **Operator-only (absent from the customer WebUI entirely):** tenant lifecycle
+    (create/suspend/offboard/erase), fleet/capacity, and host/runtime-pool management live in the
+    back-office [`Operator-Console-PRD.md`](../../platform/specs/Operator-Console-PRD.md) on the
+    separate operator origin; a self-hosted deployment's own operators use that operator surface,
+    not a customer panel.
+
+  Route-level tests assert that tenant-lifecycle, fleet, and host-management routes/controls are
+  absent from the customer WebUI and that their APIs reject customer tokens.
 
 #### Scheduled Tasks View (PLANNED)
 

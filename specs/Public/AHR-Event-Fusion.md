@@ -89,6 +89,21 @@ recordings. The preferred path is to translate native session files and
 proxy/MITM observations into AHR events, then compute usage reports from the
 AHR event stream instead of maintaining separate provider-specific log readers.
 
+Each `LlmRequest` also persists the exactly-once accounting keys the request-capture
+layer attaches (provider request id, client idempotency key, and retry lineage; see
+[LLM-Request-Capture → Captured Data Model](LLM-Request-Capture.md#captured-data-model))
+and the residency decision provenance (`policy_version`, `route_decision_id`). These
+let usage derived from the AHR stream reconcile **exactly once** against the
+authoritative `usage_ledger`
+([Platform-Commercial.md](../../platform/specs/Platform-Commercial.md#5-standalone-billing-service-ah-billing))
+even when a provider request was retried or replayed: a retry shares the logical-call
+id and idempotency key, so it reconciles the same ledger row instead of
+double-counting. The proxy's **preflight token-budget gate** (reserve-before-forward,
+stream-enforce output caps, reconcile-on-completion) is defined in
+[LLM-Request-Capture](LLM-Request-Capture.md#preflight-token-budget-gate-and-exactly-once-egress-accounting);
+the AHR events it produces are the durable record of that reservation and its
+reconciliation.
+
 ### Recent Progress: Transparent MITM Prototype
 
 The monitoring prototype now has a manual smoke harness for real third-party
@@ -149,6 +164,35 @@ event that triggered it. This ensures:
   seeking backward.
 - **Correct ordering** — the snapshot record appears at the right position
   relative to session events in the AHR timeline.
+
+#### Cross-class ordering (RecSnapshot vs. already-written RecData)
+
+The monotonic-ordering rule below governs **session-event vs. session-event**
+ordering. A separate question is how a lazily-written `RecSnapshot`/`RecAgentEvent`
+orders against **`RecData`** (PTY bytes) that the recorder has already appended by
+the time the correlation completes — because `RecData` streams continuously while a
+snapshot record waits for correlation. The AHR format resolves this by making
+**physical file order independent of logical timeline order across record classes**:
+
+- Record classes (`RecData`, `RecSnapshot`, `RecAgentEvent`) are **not** required to
+  be physically interleaved in logical-timeline order. `RecData` is appended as bytes
+  arrive; a correlated `RecSnapshot`/`RecAgentEvent` is appended when its correlation
+  completes, which may be **after** later `RecData`.
+- Every record carries the fields needed to reconstruct the logical timeline
+  independent of physical position: a `RecSnapshot` carries `anchor_byte` (its PTY
+  offset) and a monotonic logical sequence number, and readers **MUST index by
+  `anchor_byte` / logical sequence**, not by physical file offset, when placing
+  snapshot indicators relative to terminal bytes.
+- The fusion **watermark** bounds the reordering: the fusion layer never emits a
+  correlated record whose `anchor_byte` is older than the watermark of records
+  already flushed for that class, so a reader can bound how far back an `anchor_byte`
+  may point relative to the current `RecData` position.
+
+Conformance (pending-correlation test): a snapshot whose correlation completes only
+**after** additional `RecData` (and a later `RecAgentEvent`) have been written MUST
+still replay with its indicator at the correct `anchor_byte`; a reader that orders by
+`anchor_byte`/logical sequence reconstructs the same timeline regardless of the
+physical order the three record classes were appended in.
 
 ### Correlation Algorithm
 
@@ -236,6 +280,36 @@ fusion layer falls back to:
    the arguments
 2. **Timestamp proximity** — events within a configurable window (e.g., 2s)
    that share the same tool type are considered correlated
+
+#### Tool-Use Context Propagation Contract
+
+The command-trace shim can only correlate a process it observes back to the
+`tool_use_id` that spawned it if the id **reaches** the shim. Timestamp/name
+fallbacks are unreliable under a PTY, a wrapping shell, nested tool invocations, or
+concurrent tools, so the fusion layer relies on an explicit context-propagation
+contract:
+
+- **Hook-driven agents** pass the id forward on the command line:
+  `ah agent fs snapshot --tool-use-id <id>` (and equivalent hook calls), so the
+  authoritative trigger already carries the id.
+- **Wrapper-invoked tools** inherit `AH_TOOL_USE_ID=<id>` in their environment. The
+  agent's tool-execution wrapper sets it before spawning the tool process; the shim
+  reads it from the process environment (and from the process-tree root, so a
+  wrapping shell or a nested child inherits the same id). Concurrent tools each carry
+  their own `AH_TOOL_USE_ID`, so parallel executions do not collide on a shared
+  ambient value.
+- **Precedence:** an explicit `--tool-use-id` argument overrides an inherited
+  `AH_TOOL_USE_ID`, which overrides any timestamp/name fallback.
+
+A correlation established **only** by the timestamp/name fallback (no propagated id)
+is flagged `correlation: "uncertain"` on the resulting record. An `uncertain`
+correlation is usable for display but is **barred from authoritative snapshot
+attachment**: the fusion layer MUST NOT bind a `RecSnapshot` to a session event on an
+`uncertain` match. Such a snapshot is written **uncorrelated** (as in the timeout
+case) rather than attached to a possibly-wrong tool call. Conformance: two concurrent
+tools with distinct `AH_TOOL_USE_ID` values correlate to their own snapshots; a tool
+with no propagated id and an ambiguous timestamp window produces an `uncertain`
+record that is never attached as an authoritative snapshot correlation.
 
 #### Two Orderings
 
@@ -425,6 +499,46 @@ record's `security_audit_id` MUST resolve to a matching, signature-valid audit e
 `revoke`/`origin_check_fail`/`SecretLeakBlocked` event removed from the AHR file MUST still
 be present and verifiable in the audit stream.
 
+#### Audit-sink availability (fail-closed for third-party grants)
+
+The tamper-evident stream is only evidence if it is actually written. For a
+`third_party_no_store` grant the audit sink is **on the critical path**: if the WORM
+audit sink is **unreachable** (network partition, storage outage, checkpoint signer
+down), the grant **fails closed** — new grant/relay/connector/tool-invoke actions that
+would emit a security-audit record are **blocked** with a typed
+`security_audit_unavailable` error rather than proceeding without an evidence record.
+A short bounded local durable buffer MAY absorb a transient blip, but once it is
+exhausted or its bound is exceeded the session blocks rather than dropping evidence.
+Trusted local sessions (no third-party grant) MAY continue with a
+`SecurityAuditDegraded` marker, since AHR remains their observability record; a
+third-party grant MUST NOT.
+
+#### Component signing-key lifecycle
+
+Each emitting component (relay, recorder, connector, shield) signs audit records with
+its **own key**, so the key lifecycle is part of the evidence guarantee:
+
+- **Provisioning.** A component key is issued per component instance and bound to the
+  component identity; the key inventory (see
+  [Enterprise-Control-Plane.md §10 `key_inventory`](../../platform/specs/Enterprise-Control-Plane.md))
+  records the public key, component, validity window, and the epoch it was issued
+  under. A record is only valid if its signing key was **active for that component at
+  the record's sequence position**.
+- **Rotation.** Keys rotate on a fixed cadence and on demand; rotation overlaps
+  validity windows so in-flight records verify against either the old or new key, and
+  the periodic signed checkpoints commit to the active key set so verifiers learn the
+  new key from the chain, not out of band.
+- **Revocation.** A compromised or retired key is revoked with an effective sequence
+  position; records signed by a revoked key **after** its revocation position fail
+  verification, while records signed **before** it remain valid (so revocation does
+  not retroactively invalidate honest history).
+- **Compromise recovery.** On suspected key compromise, the component key is revoked,
+  a fresh key is provisioned, a checkpoint is co-signed with the new key set, and the
+  affected sequence range is flagged for re-verification. Because sequence numbers are
+  server-assigned and the chain is checkpoint-anchored, an attacker holding a
+  compromised component key cannot forge records outside the window bounded by the
+  most recent signed checkpoint.
+
 ### Snapshot Trigger Policy
 
 Not every filesystem change warrants a snapshot. Snapshots correspond to
@@ -481,11 +595,30 @@ should be taken when `npm test` exits, not for each file write.
 
 The shim tracks the process tree. The top-level execution is the process
 spawned directly by the agent (the one whose PID is the direct child of
-the agent's shell). When this process exits:
+the agent's shell). When this process exits, the shim does not wait a fixed
+grace period — a fixed delay both over-waits the common case and under-waits a
+slow one. Instead it waits for **quiescence** of the tool's side effects:
 
-1. Wait a short grace period (e.g., 100ms) for any lingering writes
-   from child processes that haven't been reaped yet
-2. Trigger ONE snapshot
+1. **Process-group / tree exit** — every process in the top-level execution's
+   process group / tracked subtree has exited (no still-running transitive child
+   can issue further writes).
+2. **Workspace fd close** — no descriptor into the workspace opened by the subtree
+   remains open (all writers have closed their files).
+3. **Filesystem settle window** — the workspace file-change stream
+   (`inotify` on Linux, `FSEvents` on macOS, the equivalent watcher elsewhere) has
+   been **silent for a short settle window**, so buffered/late writes have landed.
+4. **Bounded timeout** — if quiescence is not reached within a bounded upper limit,
+   the snapshot is taken anyway and marked **partial/best-effort** (below).
+
+When these conditions hold (or the bounded timeout fires), trigger ONE snapshot.
+
+**Detached writers.** A process that **double-forks / detaches** from the tool's
+process group can outlive step 1 and keep writing after the snapshot. When the shim
+detects a detached writer still holding a workspace fd (or the bounded timeout fired
+before quiescence), the resulting `RecSnapshot` is marked
+`quiescence: "partial"` (best-effort), and the fusion layer **allows a follow-up
+snapshot** for the same tool execution when the detached writer finally quiesces,
+rather than silently capturing a torn filesystem state.
 
 The `parent_pid` field in `CommandStart` events enables this: the shim
 knows which process is the root of the tool execution tree.
@@ -683,15 +816,28 @@ degrade. Therefore a **grant-type invariant** is enforced **after config merge**
 environment variables:
 
 ```
-third_party_grant  ⇒  monitoring.profile == "third_party_no_store"
-                  AND  monitoring.enabled == true
-                  AND  secret_shielding   != "off"
+third_party_grant  ⇒  monitoring.profile        == "third_party_no_store"
+                  AND  monitoring.enabled        == true
+                  AND  secret_shielding          == "full"      # strict / fail-closed; NOT "degraded", NOT "off"
+                  AND  event_fusion              == "full"      # un-degraded
+                  AND  llm_request_capture       == true
+                  AND  capture_guard_verified    == true        # egress capture self-test passed
 ```
 
+The invariant requires **effective shielding `full`** (fail-closed/strict) and
+**un-degraded monitoring**, not merely "shielding on". A `degraded` posture is as
+forbidden as `off`, because a degraded scan or a monitoring gap silently drops the
+security evidence the grant depends on. Any unscannable body, missing shim/route,
+egress-capture bypass, or `degraded`/`SecretShieldDegraded` event for such a grant
+MUST **fail launch or block the offending request** with a typed error, never run.
+
 A third-party grant launched with `--no-monitoring`, a `monitoring.enabled == false`
-profile, any monitoring profile other than `third_party_no_store`, or `secret_shielding =
-off` (from any scope) MUST **fail launch** with a typed `third_party_monitoring_required`
-error rather than run degraded. This mirrors the third-party spec's floor (see
+profile, any monitoring profile other than `third_party_no_store`, or with
+`secret_shielding` / `event_fusion` at anything other than `full` (from any scope) MUST
+**fail launch** with a typed `third_party_monitoring_required` error rather than run
+degraded; an individual request that degrades mid-session (unscannable body, capture
+bypass, budget-reservation failure) is **blocked** with its typed error rather than
+forwarded. This mirrors the third-party spec's floor (see
 [Third-Party-Web-Integration.md → Data handling, no-store, and redaction](../../platform/specs/Third-Party-Web-Integration.md#data-handling-no-store-and-redaction)
 and its [policy floor](../../platform/specs/Third-Party-Web-Integration.md#third-party-grant-policy-floor-non-overridable))
 and the Outbound-Secret-Shielding rule that `strict` mode is incompatible with

@@ -82,6 +82,27 @@ The production-grade path is transparent capture:
 7. Provider parsers emit semantic request, token, tool-use, and tool-result
    notifications over the recorder notification socket.
 
+#### Egress capture guard
+
+Redirecting a single literal provider IP is not sufficient to _guarantee_ capture:
+Happy-Eyeballs racing, IPv6 fallbacks, alternate resolved addresses, and
+DNS-over-HTTPS can send provider traffic on a path the shim did not redirect, so a
+request could egress **uncaptured** while the session still reports `full`. To
+close that gap:
+
+- **All provider traffic from the launched process tree MUST traverse the MITM or
+  be blocked.** The interpose enforces this default-deny for known provider hosts by
+  covering every resolved address family (IPv4 + IPv6) for a routed host and denying
+  direct egress that bypasses the loopback listener, rather than redirecting one
+  best-effort literal IP. A known-provider connection that cannot be routed through
+  the MITM is refused, not allowed to leak.
+- **Per-agent capture self-tests.** At session start (and periodically) each agent
+  runs a capture self-test that issues a known provider-shaped request and confirms
+  it was observed at the MITM. If a known provider request is seen to **bypass**
+  capture, the session **downgrades its capability below `full`** (to `degraded`),
+  and for a `third_party_no_store` grant the **grant fails** rather than running with
+  a monitoring gap. See [Monitoring Capability Model](#monitoring-capability-model).
+
 The public launcher contract should stay boolean:
 
 ```text
@@ -154,6 +175,55 @@ account checks, model capability discovery, telemetry, or update/config
 traffic. Replacing the whole provider host with a mock backend can break the
 client before the actual LLM request is issued.
 
+### Egress authorization (residency gate)
+
+Route classification decides _where a request may be emulated_; it does **not**
+decide _whether the request may leave the boundary_. Before **every** upstream
+connect and before routing to any custom backend, the proxy performs a mandatory
+**egress-authorization** step against the residency policy engine. The
+"forward original by default" fallthrough above is subordinate to this gate:
+an unknown endpoint is forwarded only if egress authorization allows it.
+
+```text
+for each outbound provider request (inference OR non-inference OR unknown):
+  decision = residency_engine.authorize(
+      tenant_id, data_region, requested_model?, endpoint_host, endpoint_region)
+  if decision.denied:
+      block request with typed `residency_egress_denied` error   # fail closed
+  else:
+      forward / route per Selective Routing Policy, pinning decision on the record
+```
+
+- The residency engine is the **Residency-Aware LLM Routing** decision described in
+  [Enterprise-Control-Plane.md §6](../../platform/specs/Enterprise-Control-Plane.md#6-residency-aware-llm-routing-p0);
+  the product proxy is one of its mandatory network-enforcement points. The proxy
+  does not re-implement the policy; it **calls** the engine and honors its
+  fail-closed decision. A disallowed region (or an endpoint with no residency-eligible
+  provider contract per
+  [§4.3](../../platform/specs/Enterprise-Control-Plane.md#43-subprocessor-no-training-evidence))
+  is **blocked at the network layer**, never silently forwarded to the original
+  upstream.
+- Every authorized request pins the engine's decision on its `LlmRequest`
+  (`policy_version`, `route_decision_id`; see [Captured Data Model](#captured-data-model))
+  so an auditor can replay which policy version admitted the egress.
+- For a `third_party_no_store` session the gate is **non-overridable** and applies
+  to all provider hosts, including non-inference/telemetry hosts.
+
+### Outbound body scanning for all provider-host requests
+
+Outbound Secret Shielding (below) is applied to **every** provider-host request
+body before it is forwarded — not only to parsed inference bodies. Non-inference
+provider endpoints (telemetry, traces, crash/error reports, config uploads) can
+carry secrets that entered the agent's context just as easily as an inference
+prompt, so "forward original" for those endpoints still runs the outbound scan
+first.
+
+- In `on` mode, a non-inference body that cannot be parsed/scanned is forwarded and
+  a `degraded` event is recorded (matching the shielding `on` semantics).
+- In `strict` mode and for any `third_party_no_store` session, an unparseable or
+  unscannable non-inference payload is **blocked or stripped** rather than
+  forwarded, so no unscanned bytes leave the boundary.
+
 ## Captured Data Model
 
 For every observed LLM inference exchange, request capture should produce an
@@ -169,11 +239,49 @@ AHR-facing event with at least:
 - Tool-result blocks discovered in subsequent requests or responses.
 - Exhaustive token usage fields observed in the provider response.
 - Raw provider usage JSON so newly introduced provider counters are not lost.
+- **Residency decision provenance:** `policy_version` and `route_decision_id`
+  from the [egress-authorization gate](#egress-authorization-residency-gate), so
+  every persisted `LlmRequest` records which residency policy version authorized
+  its egress.
+- **Exactly-once accounting keys:** the provider-assigned request id (e.g.
+  `x-request-id` / provider `id`), the client-supplied idempotency key the agent
+  sent, and the **retry lineage** (a stable logical-call id plus attempt number)
+  linking retries/resends of the same logical call. These let usage accounting be
+  exactly-once even when a provider request is retried or replayed.
+- A versioned `ProviderObservation` (see [Notification Semantics](#notification-semantics))
+  carrying parse status and confidence, so an unparsed or partially parsed exchange
+  is represented explicitly rather than dropped.
 
 Payload capture must be policy-controlled. The event fusion layer needs enough
 semantic structure to correlate events, but raw prompts/responses may contain
 secrets or user data. Redaction and retention policy should be applied before
 writing long-lived AHR records.
+
+### Preflight token-budget gate and exactly-once egress accounting
+
+Before an inference request is forwarded upstream, the proxy runs a **preflight
+budget gate**:
+
+1. **Estimate** the maximum tokens the call can consume (prompt tokens already
+   present plus the request's `max_tokens`/output cap).
+2. **Reserve** that maximum against the authoritative usage ledger (the
+   `usage_ledger` in
+   [Platform-Commercial.md](../../platform/specs/Platform-Commercial.md#5-standalone-billing-service-ah-billing),
+   keyed by the request's idempotency key so a retried request reserves once). If
+   the reservation would exceed the session/grant budget, the request is **blocked**
+   with a typed `budget_exceeded` error before any bytes egress.
+3. **Stream-enforce output caps** while relaying the response, aborting the upstream
+   stream if the output exceeds the reserved cap.
+4. **Reconcile on completion:** replace the reservation with the provider's
+   authoritative usage from the response, keyed by `(logical-call id, provider
+request id, idempotency key)` so a retry or duplicate reconciles the same ledger
+   row exactly once rather than double-counting.
+
+Persisting the provider request id, client idempotency key, and retry lineage on the
+`LlmRequest` (above) is what makes reconciliation exactly-once across retries and
+crash-recovery. For a `third_party_no_store` grant the preflight reservation is
+mandatory and fail-closed: a request that cannot be reserved against the ledger is
+blocked, not forwarded on optimism.
 
 ## Outbound Secret Shielding
 
@@ -185,7 +293,13 @@ the parsed payloads:
 - **Request path:** before the request is relayed upstream, occurrences of known
   (and pattern-detected) secret values in the system prompt, messages,
   tool-result content, and tool-call inputs are replaced with stable placeholder
-  tokens, so the provider never receives the real value.
+  tokens, so the provider never receives the real value. Scanning is **not limited
+  to parsed inference bodies**: per
+  [Outbound body scanning for all provider-host requests](#outbound-body-scanning-for-all-provider-host-requests),
+  the same shielding scan runs on every provider-host request body (telemetry,
+  traces, crash/error reports, config uploads) before it is forwarded, and in
+  strict/third-party mode an unscannable non-inference body is blocked or stripped
+  rather than forwarded.
 - **Response path — trusted-session vs. untrusted-session behavior differs, because a
   reversible un-shield + an LLM is a de-obfuscation oracle.** For a **fully trusted local
   session** (no third-party grant, the agent and its outputs are trusted), placeholder
@@ -255,6 +369,40 @@ The request-capture layer is responsible for provider-specific parsing:
 - Cursor/OpenCode/Copilot/Qwen/Goose protocol-specific inference traffic where
   supported.
 
+### Versioned ProviderObservation
+
+Provider parsing emits a **versioned `ProviderObservation`** rather than an
+implicitly-shaped ad-hoc struct, so a consumer can tell a confidently-parsed
+exchange from a guessed or unparsed one, and so the schema can evolve without
+silently changing meaning:
+
+```json
+{
+  "schema_version": 1,
+  "provider": "anthropic",
+  "parser_version": "anthropic-messages@3",
+  "parse_status": "parsed", // parsed | partial | unknown | unparsed
+  "confidence": "high", // high | low | heuristic
+  "source_chunks": [12, 13, 14], // capture chunk indices the observation was built from
+  "model": "claude-…",
+  "tool_call_ids": ["toolu_…"],
+  "usage_raw": { "...": "provider usage object verbatim" },
+  "usage_normalized": { "input_tokens": 0, "output_tokens": 0, "…": 0 },
+  "unparsed_reason": null // populated when parse_status != parsed
+}
+```
+
+- `parse_status`/`confidence` make **unknown and unparsed** states explicit: an
+  exchange the parser could not decode is emitted as `unparsed`/`unknown` (with an
+  `unparsed_reason`) instead of being dropped or reported as zero-usage.
+- `parser_version` and `schema_version` let the fusion layer and golden fixtures pin
+  behavior per provider parser revision.
+- `source_chunks` ties the observation back to the raw capture chunks it was built
+  from for debugging and streaming reassembly.
+- Each supported provider ships **golden fixtures** (captured request/response
+  bytes → expected `ProviderObservation`) so parser changes are regression-tested and
+  unknown/partial states are covered, not only the happy path.
+
 ## Monitoring Capability Model
 
 Launchers should expose monitoring as a capability, not as an incidental side
@@ -282,6 +430,13 @@ The `secret_shielding` field reports Outbound Secret Shielding posture: `full`
 `degraded` (`on` mode forwarded a body it could not fully scan, or the pattern
 backstop was off), or `off`. See
 [Outbound-Secret-Shielding](Outbound-Secret-Shielding.md).
+
+`event_fusion: "full"` and `llm_request_capture: true` are only claimed while the
+[egress capture guard](#egress-capture-guard) holds: the capture self-test proves
+known provider traffic is observed at the MITM. If a known provider request is seen
+to bypass capture, the session downgrades to `degraded`. A `third_party_no_store`
+grant treats any such downgrade as fail-closed — the grant fails rather than
+recording `full` monitoring over a capture gap.
 
 Monitoring disabled:
 
@@ -339,9 +494,16 @@ The first production integration is in place:
   redirect shims are available, allowing `ah agent start` to wrap the final
   third-party process with transparent request capture when monitoring is
   enabled.
-- Launch wrapping is fail-open: if the proxy binary, redirect shim, routes, or
-  connect origins cannot be resolved, the agent still launches and the AHR
-  capability profile records the degraded monitoring mode.
+- Launch wrapping is **fail-open only for trusted local sessions**: if the proxy
+  binary, redirect shim, routes, or connect origins cannot be resolved, a trusted
+  session still launches and the AHR capability profile records the degraded
+  monitoring mode. For a **`third_party_no_store` grant this is fail-closed**: a
+  missing shim/route/origin, an unscannable body, a capture-guard bypass, or any
+  `degraded` monitoring/shielding event MUST **fail the launch or block the request**
+  with a typed error (`third_party_monitoring_required` / `residency_egress_denied`
+  / `budget_exceeded` as applicable) rather than run degraded. Effective shielding
+  for such a grant MUST be `full` (`strict`, fail-closed). See
+  [AHR-Event-Fusion → Monitoring Modes and Capabilities](AHR-Event-Fusion.md#monitoring-modes-and-capabilities).
 - AHR recordings include a monitoring capability event and write
   `LlmRequest` events for captured `LlmApiCall` notifications, including the
   provider usage JSON and normalized token-usage fields.

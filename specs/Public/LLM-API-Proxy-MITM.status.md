@@ -133,6 +133,7 @@ Useful environment variables:
 - HTTP/1.1 still handles one request per TLS connection; HTTP/1.1 keep-alive reuse is not supported yet.
 - Request bodies require `Content-Length`; chunked request bodies are rejected.
 - HTTP/2 request bodies are currently collected up to the same bounded body limit before upstream forwarding; streaming request upload remains follow-up work.
+- **Unsupported-protocol observations downgrade capture capability, and fail closed for third-party grants.** The protocol gaps above (HTTP/1.1 keep-alive not reused, chunked request bodies rejected, HTTP/2 request bodies bounded rather than streamed, no streaming request upload, no upstream HTTP/2) are not silent: when the MITM observes a request that exercises an unsupported protocol feature — so the body cannot be fully collected and scanned/parsed — it downgrades the session's `event_fusion` and `llm_request_capture` to `degraded` for that exchange rather than reporting `full` over an unobserved body. Under a `third_party_no_store` trust class the same observation is **fail-closed**: the offending request is **blocked** (and the grant fails if the gap is structural) rather than forwarded with degraded capture, because a body the proxy cannot fully scan could carry an unshielded secret or bypass the residency/budget gates. See [AHR-Event-Fusion → Monitoring Modes and Capabilities](AHR-Event-Fusion.md#monitoring-modes-and-capabilities) and [LLM-Request-Capture → Monitoring Capability Model](LLM-Request-Capture.md#monitoring-capability-model).
 - Response bodies are streamed to clients and capture metadata records byte counts. `ExpectedEventRequest::LlmApiCall` includes model, message count, tool-call detection, token counts, raw usage JSON, and a bounded response summary.
 - Routing is an explicit host-to-upstream table. Provider auto-discovery and full SNI-driven certificate selection are not implemented yet.
 - This path does not yet reuse the existing provider conversion pipeline for OpenAI/Anthropic request/response translation.
@@ -167,6 +168,19 @@ Useful environment variables:
   dumps. See [Third-Party-Web-Integration.md → Data handling, no-store, and redaction](../../platform/specs/Third-Party-Web-Integration.md#data-handling-no-store-and-redaction).
   A conformance test that reuses a plaintext-writing smoke preset under a third-party grant
   MUST fail at config-validation or boot and MUST NOT write any `plaintext/` artifact.
+- **Plaintext writer byte semantics: export-safe (post-policy, post-shielding) bytes by
+  default.** For every session where the writer is permitted at all, its inputs are the
+  **post-policy, post-shielding export-safe** request/response bytes — i.e. the bytes after
+  Outbound Secret Shielding tokenization and payload-redaction policy have been applied, the
+  same shielded form persisted to AHR — **not** the raw pre-shielding bytes. Writing the raw
+  pre-shielding cleartext is available **only** under an explicit **owner-local
+  unsafe-debug mode** (a deliberate opt-in that is unavailable to any third-party trust class
+  and never selectable by a shared/exported preset). Regardless of mode, the `plaintext/`
+  directory is **excluded from support bundles and crash dumps by default for all sessions**:
+  bundle/crash-dump collection MUST skip `plaintext/` unless the owner explicitly opts a
+  local bundle into including it, so sensitive payloads do not leak through diagnostics even
+  for trusted local sessions. Sentinel scans over support bundles, logs, traces, and crash
+  dumps assert no `plaintext/` bytes are present by default.
 - Auto-resolved connect-shim origins are best-effort because real provider DNS
   can return multiple IPs and agents may resolve a different address. Use
   `ORIGIN=IP:PORT` for deterministic manual runs.

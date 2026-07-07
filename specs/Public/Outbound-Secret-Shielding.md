@@ -12,21 +12,36 @@ last_updated: 2026-06-24
 
 Outbound Secret Shielding keeps **local, project-specific secrets** — API keys,
 passwords, private keys, connection strings — from reaching the third-party LLM
-provider, while keeping the agent fully functional. The Agent Harbor MITM proxy
-**reversibly tokenizes** secret values in LLM traffic: it replaces a real secret
-with a stable placeholder on the request to the provider, and restores the real
-value on the response coming back to the agent.
+provider, while keeping the agent as functional as its **session trust class**
+allows. The Agent Harbor MITM proxy **reversibly tokenizes** secret values in LLM
+traffic: it replaces a real secret with a stable placeholder on the request to the
+provider. Whether the placeholder is ever restored to the real value on the way
+back to the agent depends on the trust class — restoration is a **trusted-session
+convenience, not a universal behavior** (see
+[Session trust class and untrusted-session behavior](#session-trust-class-and-untrusted-session-behavior)).
 
 ```
+trusted-session (rehydration ON):
 agent ──request: prompt contains REAL secret──▶ PROXY ──secret → placeholder──▶ LLM provider
 agent ◀──restored: placeholder → REAL secret──  PROXY ◀──response w/ placeholder── LLM provider
+
+untrusted third_party_no_store session (rehydration OFF, structurally):
+agent ──request: prompt contains PLACEHOLDER──▶ PROXY ──placeholder passthrough──▶ LLM provider
+agent ◀──placeholder stays placeholder───────  PROXY ◀──response w/ placeholder── LLM provider
+                                                                     └─ real value substituted only
+                                                                        inside the out-of-process
+                                                                        egress broker at use
 ```
 
 The provider only ever sees placeholders, so a leaked prompt log or a future
-training run never contains the user's secrets. The agent keeps working with real
-values because the proxy **rehydrates** placeholders on the response path — when
-the model emits a tool call such as "write this key to `config.yaml`," the agent
-receives and writes the _real_ secret, not a redaction marker.
+training run never contains the user's secrets. In a **fully trusted local
+session** the agent keeps working with real values because the proxy
+**rehydrates** placeholders on the response path — when the model emits a tool
+call such as "write this key to `config.yaml`," the agent receives and writes the
+_real_ secret, not a redaction marker. In an **untrusted `third_party_no_store`
+session** rehydration-to-agent is disabled by type and configuration: the agent
+never holds cleartext, and secrets are resolved to their real value only inside a
+trusted out-of-process egress broker at the moment of use.
 
 ## Why this is not redaction, and not credential brokering
 
@@ -50,17 +65,73 @@ monitored agent.
 
 ## Threat model
 
-- **Protected against:** disclosure of local secrets to the LLM provider and its
-  downstream storage/training. The adversary of interest is _inadvertent
-  inclusion_ of secrets in prompts/tool-results, not a malicious agent (a
-  malicious agent with egress is a separate concern handled by sandbox egress
-  controls).
+The adversary depends on the **session trust class**:
+
+- **Trusted local session (`inadvertent inclusion`).** The agent and its outputs
+  are trusted; the adversary of interest is _inadvertent inclusion_ of secrets in
+  prompts/tool-results. Reversible rehydration-to-agent is available here.
+- **Untrusted `third_party_no_store` session (`malicious agent`).** A third party
+  can influence the agent (prompt injection, adversarial tool data), so the agent
+  itself is treated as **hostile** and is an **obfuscation oracle**: any design in
+  which the agent can obtain cleartext is broken, because the model can encode,
+  chunk, or transform the secret past any egress content scan. For this class the
+  agent is **denied cleartext by construction** (see below), not merely by a scan.
+  This trust class is now explicitly **in scope**, not deferred to sandbox egress
+  controls.
 - **Trust boundary:** the proxy already terminates TLS and sees plaintext LLM
   traffic; it is the same trust boundary that already parses requests for token
   usage and tool-use. The value↔placeholder map lives only in proxy memory for
-  the session.
-- **Out of scope:** secrets the agent sends to non-LLM endpoints (covered by
-  sandbox egress policy), and secrets the model is explicitly asked to _generate_.
+  the session, and — for the untrusted class — only inside the egress broker, never
+  reachable from the agent's address space or its readable state.
+- **Out of scope:** secrets the model is explicitly asked to _generate_. Secrets
+  the agent sends to non-LLM endpoints are covered by sandbox egress policy for the
+  trusted class, and by the egress-broker + relay backstop for the untrusted class.
+
+## Session trust class and untrusted-session behavior
+
+Shielding behavior is selected by the session's **trust class**, which is fixed at
+launch and (for third-party grants) is part of the non-overridable policy floor
+(see [AHR-Event-Fusion → Monitoring Modes and Capabilities](AHR-Event-Fusion.md#monitoring-modes-and-capabilities)
+and
+[Third-Party-Web-Integration → policy floor](../../platform/specs/Third-Party-Web-Integration.md#third-party-grant-policy-floor-non-overridable)).
+
+| Trust class            | Agent sees cleartext?             | Response rehydration-to-agent | Secret resolution point                             |
+| ---------------------- | --------------------------------- | ----------------------------- | --------------------------------------------------- |
+| Trusted local          | Yes (agent + outputs are trusted) | Available (opt-in)            | In proxy, on the response path                      |
+| `third_party_no_store` | **Never**                         | **Disabled by type/config**   | Only inside the out-of-process egress broker at use |
+
+For a `third_party_no_store` session the following hold and are **not overridable**
+by CLI flags, repo/repo-user config, or environment:
+
+- **Placeholder-only agent environment.** The agent process tree receives
+  **placeholder-valued** environment variables and **overlay/masked secret files**
+  (a mount/overlay whose secret-bearing regions contain placeholders, not the real
+  bytes) instead of the raw secret sources. Real `.env`, key material, and
+  credential files are **not** mounted into the agent's namespace.
+- **No direct access to real secret sources.** The agent is denied read access to
+  the real secret stores, files, and environment the shielding manifest draws from;
+  those are visible only to the proxy and the egress broker, which run
+  **out-of-process** from the agent.
+- **Resolve-at-use only.** A placeholder is resolved to its real value **only inside
+  the trusted egress broker at the moment of use** for a **vetted destination**
+  (e.g. an authenticated-HTTP-request broker tool that consumes `<SECRET_1>`,
+  substitutes the real value into the outbound request it makes itself, and never
+  returns the plaintext or the raw response body to the agent's readable state).
+- **Rehydration-to-agent is structurally impossible.** The response-path
+  `placeholder → real` rewrite is **absent by type and configuration** for this
+  class — there is no code path and no config that can enable it. Every
+  agent-readable surface (shell env, files, memory, model I/O, tool results, and the
+  site-facing `/tp/{cid}/relay` event stream) carries placeholders only.
+- **Relay backstop still applies.** The irreversible streaming placeholder/secret
+  scan at the MCP-relay boundary (below and in
+  [LLM-Request-Capture → Outbound Secret Shielding](LLM-Request-Capture.md#outbound-secret-shielding))
+  remains a defense-in-depth backstop; with placeholders-only there is normally no
+  cleartext to catch, but the scan stays to catch any residual real value.
+
+Fail-closed: if placeholder-only env, overlay/masked secret files, or the
+out-of-process egress broker cannot be established for a `third_party_no_store`
+session, the session **fails launch** rather than exposing real secret sources to
+the agent.
 
 ## Detection model
 
@@ -175,14 +246,29 @@ Because shielding depends on the proxy being in the traffic path, `strict` mode 
 incompatible with `--no-monitoring`; launchers reject that combination rather than
 silently forwarding secrets.
 
+For a **`third_party_no_store` session the effective posture MUST be `full`** (with
+`strict` fail-closed scanning): `degraded` and `off` are rejected before launch as
+part of the non-overridable third-party policy floor, because a degraded scan would
+silently drop the security evidence the grant depends on. Any body that cannot be
+fully scanned **blocks the request** with a typed error rather than forwarding it or
+recording a `degraded` event. See
+[AHR-Event-Fusion → Monitoring Modes and Capabilities](AHR-Event-Fusion.md#monitoring-modes-and-capabilities).
+
 ## Limitations
 
 - **Transformed copies.** Plain exact-match would miss a secret that appears
   base64-encoded, URL-/JSON-escaped, or line-wrapped. As of M5, the request path
   is **encoding-aware** for known values: each known value also registers its
   base64 / base64url / URL-encoded / JSON-escaped / whitespace-collapsed / **hex
-  (lower+upper)** variants as additional patterns mapping to the SAME placeholder,
-  so an encoded copy is tokenized and round-trips to the raw value. In addition,
+  (lower+upper)** variants as additional patterns mapping to a placeholder. Each
+  encoding variant is tokenized to a **distinct, representation-tagged placeholder**
+  that records its **provenance** — the (secret, encoding) pair it stood in for —
+  rather than collapsing every representation onto one raw-value placeholder.
+  Because the map is keyed by representation, rehydration (in the trusted class)
+  restores each placeholder to the **original encoding form** the request carried:
+  a base64 occurrence round-trips to the base64 form, a hex occurrence to hex, and a
+  raw occurrence to the raw value, so a shielded config value is written back in the
+  exact form the model emitted it, not silently re-decoded. In addition,
   an outbound request body carrying `Content-Encoding: gzip`/`deflate` is
   **decompressed, scanned/tokenized, and re-compressed** before relay (in `strict`
   mode an undecompressible body fails closed). The pattern backstop still covers

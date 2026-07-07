@@ -1,4 +1,4 @@
-<!-- cspell:words ppid getppid kvm getproc sysctl toolhelp PROCNT linenoise userdatadir reaper attaches PROCFS XDG runtimedir starttime TEMPFAIL -->
+<!-- cspell:words ppid getppid kvm getproc sysctl toolhelp PROCNT linenoise userdatadir reaper attaches PROCFS XDG runtimedir starttime TEMPFAIL NOFOLLOW EXCL CREAT PEERCRED getpeereid -->
 
 ## Automation Session Lifecycle
 
@@ -44,6 +44,8 @@ The walk encodes one rule that maps cleanly to user intuition: "the entity I cre
 ### Explicit handoff with `attach`
 
 `<kind> <entity> attach <ID|NAME>` updates the entity's `owner_pid` and `owner_start_time` to the calling shell (the `getppid()` of the `ah` invocation). After `attach`, the ancestor walk from any process under that shell finds the entity at the first hop. The previous owner shell loses implicit access; it can re-attach to take it back, or use `--<entity>` / env var explicitly. There is no co-ownership in v1 — `attach` replaces, it does not append.
+
+`attach` is a **compare-and-swap over the registry record**, not a blind write. The record carries a monotonic `generation` counter; `attach` reads the current `(generation, owner_pid, owner_pid_start_time)`, and writes the new owner only if the record's `generation` still matches the value it read, incrementing `generation` in the same atomic replace (`O_EXCL` temp + rename, under the entity's advisory lock). If two shells race to `attach` the same entity, exactly one CAS succeeds; the loser observes the bumped `generation`, is told the entity was concurrently re-owned, and can retry. This makes "who owns it now" deterministic — the last successful CAS wins, and there is no lost-update window where both shells believe they own the entity.
 
 `attach` is the mechanism by which a session created in one terminal can be picked up from another. It is the moral equivalent of `tmux attach`. Compare to the env-var flow: `attach` permanently retargets the implicit default; the env var only affects the current process.
 
@@ -129,6 +131,8 @@ The file is JSON, written atomically (write-to-tmp + rename):
   "owner_pid": 24800,
   "owner_pid_start_time": 1234560,
   "rpc_endpoint": "unix:/run/user/1000/agent-harbor/browser-entities/b-7k2.sock",
+  "capability_token": "cap_9f3a…",
+  "generation": 1,
   "idle_timeout_seconds": 1800,
   "last_active_at": "2026-06-01T10:11:18Z",
   "schema_version": 1
@@ -136,6 +140,40 @@ The file is JSON, written atomically (write-to-tmp + rename):
 ```
 
 Listing the directory and deserializing each file is the canonical way to enumerate alive entities. Files whose `pid` is not alive (or whose `started_at_monotonic` does not match the running PID's start time) are stale and reaped lazily by any `list` / `--new`. The CLI never relies on the file's mtime — only on the embedded `last_active_at` field, which the host updates on every RPC.
+
+#### Discovery-file and RPC-endpoint hardening
+
+The discovery directory carries an `rpc_endpoint`, owner PIDs, and a capability
+token, so its integrity is a security boundary, not just a convenience index:
+
+- **Restrictive permissions.** The `<kind>-entities/` directory is created `0700`
+  (owner-only) and each `<id>.json` is written `0600`. The Unix-domain
+  `rpc_endpoint` socket is created `0600` in that `0700` directory. On Windows the
+  equivalent is an owner-only ACL on the directory and named pipe.
+- **No-clobber, no-symlink creation.** The atomic write creates the temp file and
+  the final file with `O_CREAT | O_EXCL | O_NOFOLLOW` (no-clobber, refuse to follow a
+  symlink), so a pre-planted symlink or a squatted filename cannot redirect the write
+  or trick a reader into opening an attacker-controlled path. The rename target is
+  likewise validated to be a regular file, not a symlink.
+- **Owner and canonical-path checks on read.** Before trusting a registration, a
+  reader verifies the file is owned by the current uid, resides on the canonical
+  per-user discovery path (resolved with no symlink components), and has the expected
+  `0600`/`0700` mode. A file failing any check is ignored (treated as stale/foreign),
+  never acted on.
+- **Per-entity capability token.** Each entity mints a random, unguessable
+  `capability_token` at `new` and stores it in the `0600` registration file. Every
+  RPC to the entity MUST present the matching token; a caller that cannot read the
+  `0600` file (i.e. is not the owning user) cannot obtain it. This binds RPC
+  authority to filesystem ownership rather than to mere knowledge of the socket path.
+- **Peer-credential validation on the RPC endpoint.** The host validates the
+  connecting peer's Unix credentials (`SO_PEERCRED` on Linux, `LOCAL_PEERCRED` /
+  `getpeereid` on macOS/BSD, the named-pipe client token on Windows) and accepts only
+  a peer whose uid matches the entity owner, in addition to the capability token.
+- **Trusted-launcher registration only.** A registration is honored only if it was
+  created by the trusted launcher for this user (owner uid + canonical path + a
+  launcher-signed/owned token). A registration file that appears without having been
+  created through the launcher — wrong owner, off-path, missing/mismatched token — is
+  rejected and reaped rather than adopted.
 
 ### Vocabulary across commands
 
@@ -180,6 +218,25 @@ Auto-created entities print their ID only when `--json` is set (the envelope's `
 - If the lock is held by an alive process, `--new` fails with `EX_TEMPFAIL` (exit 75) and prints the existing entity's ID. The caller can target that one with `--<entity>` instead.
 - If the lock is held by a dead process, the CLI cleans up the orphan, acquires the lock, and proceeds.
 - `list` reaps stale registration files inline. A `<kind>-entities/*.json` whose `pid` is dead, or whose `started_at_monotonic` does not match the running PID's start time, is unlinked before the listing is returned.
+
+#### Unique names and deterministic operation ordering
+
+- **Unique names per kind/profile.** A friendly `name` is unique within its
+  `(kind, profile)` scope. `new --name NAME` (and `attach`/rename targets) acquire the
+  entity advisory lock, scan alive registrations, and fail with an
+  **ambiguous/duplicate-name error** (`EX_TEMPFAIL`, exit 75) if the name is already
+  live for that `(kind, profile)`, rather than creating a second entity that a
+  `--<entity> NAME` lookup could resolve non-deterministically. A name lookup that
+  nonetheless finds more than one match (e.g. across differing profiles when no
+  profile filter is supplied) is an **ambiguous-name error** that lists the
+  candidates, never an arbitrary pick.
+- **Deterministic concurrent-op ordering.** Registry mutations (`new`, `attach`,
+  rename, reap, `last_active_at` update) are serialized through the entity advisory
+  lock and applied as `O_EXCL` temp + rename `generation`-CAS replaces (see
+  [`attach`](#explicit-handoff-with-attach)). Concurrent operations therefore apply in
+  a single well-defined order — each sees a consistent `generation` and either
+  succeeds or is told to retry against the newer record — so there is no interleaving
+  in which two writers both believe they won.
 
 ### Exit codes
 
