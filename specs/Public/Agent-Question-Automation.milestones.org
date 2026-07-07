@@ -995,22 +995,24 @@
       status: passing
       file: tests/e2e-tests/acp-client-runs-scenario/tests/matrix_native_tui.rs
 
-** RA-Claude: real Claude native-TUI AskUserQuestion round-trip continues
+** RA-Claude: real Claude native-TUI AskUserQuestion round-trip continues [DONE]
    :PROPERTIES:
-   :status: in_progress
+   :status: done
    :depends_on: RA-Codex
    :END:
-   IN PROGRESS (2026-07-07) — the harness now DRIVES real claude-code 2.1.123
-   correctly (isolated, past all onboarding, session found), and the mock proxy is
-   told the right version, but a GENUINE =AskUserQuestion= round-trip is NOT yet
-   achieved: on the current tree real Claude does NOT render a recognizable
-   question TUI under the recorder (=rendered=false=, no question text in the
-   =.ahr=), so the test HONESTLY SKIPS (it does not — and must not — pass on the
-   earlier false signal). BE HONEST: an earlier "GENUINE PASS" claim here was WRONG
-   — =continued=true= was a proxy-timeline artifact (the follow-up =runCmd= was
-   served even though NO question was emitted), and =rendered=true= was the
-   recognizer false-matching Claude's composer / theme menu. Both are now closed
-   (see below), which is why the honest outcome is a skip, not a pass.
+   RESOLVED 2026-07-08 — GENUINE PASS (=rendered=true continued=true=): real
+   claude-code 2.1.123 renders its genuine =AskUserQuestion= ("Which
+   authentication method should I implement?" with =JWT (Recommended)= / =Sessions=
+   options) in the native TUI, the production =ah agent record
+   --native-tui-auto-answer= recorder pipe recognizes it and injects the JWT
+   selection, and the SAME Claude continues to the post-answer =runCmd= that
+   appends "Implementing JWT authentication" to notes.md — LLM-only mocked. The
+   real question is confirmed on-screen (the recorder's production recognizer
+   returns the exact prompt + JWT/Sessions options from the =.ahr=), so this is NOT
+   a false signal. NOTE the honesty trail: an earlier "GENUINE PASS" claim was
+   WRONG and was corrected mid-investigation (the intervening =continued=true= was
+   a proxy artifact and =rendered=true= a composer/theme false-match); the fixes
+   below closed both and produced a REAL round-trip.
 
    Genuine harness/model FIXES that landed (all real, none faking the assertion):
    1. Claude IGNORES =HOME= for its config/session store — it uses
@@ -1039,37 +1041,39 @@
       no longer false-matches as a 1-option "question" (this also stops the live
       pipe injecting into the composer).
 
-   OPEN BLOCKER: with version 2.1.123 threaded, =continued= flipped to =false=
-   (consistent with the proxy now GATING the follow-up on a real answer), yet
-   Claude still does not render the =AskUserQuestion= list in its terminal (no
-   =JWT=/=Sessions= text in the =.ahr=; session shows the =UserMessage= but no
-   assistant =tool_use=). ANALYSIS: =classify(AskUserQuestion, Claude, "2.1.123",
-   Default, Native)= SHOULD return =Supported= (2.1.123 ∈ the Claude =VersionScope=;
-   =Native ∈ surfaced_over=; =plan_mode_only=false=; scripted =single_choice= ∈
-   supported kinds), so =question_tool_use_for= ought to EMIT the tool call. Proxy
-   config is confirmed correct (=agent_type=claude-code agent_version=2.1.123=), and
-   only 2 requests are made (a 1ms warm-up + the 262ms prompt) with NO follow-up —
-   Claude receives a terminal response and ends rather than blocking on a rendered
-   question. Proxy response-body logging (=--log-responses --log-body=, now opt-in
-   via =AH_DEBUG_AHR=) did NOT surface the served body at the harness-captured log
-   level, so it is still UNCONFIRMED whether the =AskUserQuestion= tool_use is
-   actually in the served response. NEXT: (a) route the served-response body to a
-   captured target / dump to a file to CONFIRM emission; (b) if emitted, diff
-   =build_tool_input=(Claude)'s =questions[]= shape (=question= / =header= /
-   =multiSelect= / =options[{label,description,preview}]=) against the 2.1.123
-   =AskUserQuestion= =input_schema=, and check whether native Claude renders a
-   served tool_use at all under the recorder PTY (vs auto-handling it). NB: every
-   iteration is currently bottlenecked by pathological host load (8-minute Claude
-   startups), which is the practical limiter, not the analysis.
+   The TWO fixes that finally produced the genuine round-trip (found by direct
+   curl/unit probing of the proxy, bypassing the 8-minute Claude startup):
+   8. The proxy EMITTED the =AskUserQuestion= tool call but then SILENTLY DROPPED
+      it: =process_response_parts= maps every scripted tool call through
+      =map_claude_tool_call=, which had NO case for =AskUserQuestion= (it handled
+      only =readFile=/=writeFile=/=runCmd=/… and fell through to =_ => None=), so
+      the tool_use was discarded and Claude received an empty =end_turn=. Added an
+      =AskUserQuestion= PASS-THROUGH case (mirroring Codex's =request_user_input=)
+      plus =AskUserQuestion= to the claude-code valid-tools profile. Two fast tests
+      lock this: =question_tool_use_for_claude_2_1_123_scripts_ask_user_question=
+      (emission) and =claude_2_1_123_prompt_is_served_ask_user_question_tool_use=
+      (the FULL serving path against the real scenario — reproduces the empty
+      end_turn without the fix, in 0.01s, no agent needed).
+   9. After answering the question Claude proceeded to the post-answer =runCmd= (a
+      Bash tool call) but GATED it behind a tool-permission prompt ("Do you want to
+      proceed? 1. Yes / 2. Yes and always allow / 3. No") — NOT the question under
+      test, but it blocked the continuation-proof command. The recorder launches
+      real Claude with =--dangerously-skip-permissions= (accepted up-front via the
+      seeded =bypassPermissionsModeAccepted=), so the genuine question still renders
+      and is answered while the post-answer Bash runs without a gate.
 
    A session-file-timeout diagnostic (dumps the projects-root contents) and an
    opt-in =AH_DEBUG_AHR= screen/recognized-question dump were added to the harness
    to nail these down and to speed the remaining RA-<agent> milestones.
 *** Verification
     - test_name: e2e_native_tui_question_real_agent_claude
-      description: Real Claude renders AskUserQuestion, the recorder pipe detects + answers, and the SAME Claude continues to the post-answer step (rendered=true AND continued=true); LLM-only mocked. A genuine PASS, not a rendered-but-not-continued skip. CURRENTLY SKIPS — the genuine question does not yet render under the recorder (see OPEN BLOCKER).
-      status: pending
+      description: Real Claude renders AskUserQuestion, the recorder pipe detects + answers, and the SAME Claude continues to the post-answer step (rendered=true AND continued=true); LLM-only mocked. A genuine PASS — the recorder's production recognizer confirms the real "Which authentication method…" prompt + JWT/Sessions options on-screen, and notes.md gains the post-answer effect. Reproduced continued=true at low load; contention can still yield an honest startup skip.
+      status: passing
       file: tests/e2e-tests/acp-client-runs-scenario/tests/matrix_native_tui.rs
+    - test_name: claude_2_1_123_prompt_is_served_ask_user_question_tool_use
+      description: The mock proxy, given the real native_tui_ask_user_question.yaml scenario + a Claude 2.1.123 prompt, SERVES an AskUserQuestion tool_use (not empty end_turn) through the full process_request path. Fast (in-process), no agent.
+      status: passing
+      file: crates/llm-api-proxy/src/scenario/mod.rs
 
 ** RA-Gemini: real Gemini native-TUI ask_user round-trip continues
    :PROPERTIES:

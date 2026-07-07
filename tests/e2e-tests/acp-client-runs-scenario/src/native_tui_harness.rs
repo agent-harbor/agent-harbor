@@ -1174,10 +1174,20 @@ impl NativeTuiHarness {
                     } else {
                         String::new()
                     };
+                // `--dangerously-skip-permissions`: after real Claude answers the
+                // AskUserQuestion it proceeds to the scripted post-answer `runCmd`
+                // (a Bash tool call), which Claude otherwise GATES behind a
+                // tool-permission prompt ("Do you want to proceed? 1. Yes / 2. …").
+                // That gate is NOT the agent question under test — it blocks the
+                // continuation-proof command from ever running (notes.md stays
+                // unwritten → continued=false). Skipping tool permissions lets the
+                // genuine AskUserQuestion round-trip complete end-to-end; the
+                // question itself is unaffected (it is a genuine question, not a
+                // permission gate).
                 let mut cmd = format!(
                     "ANTHROPIC_BASE_URL={} ANTHROPIC_API_KEY=test-session \
                      CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 CLAUDE_CONFIG_DIR={} \
-                     HOME={} USERPROFILE={}{} claude",
+                     HOME={} USERPROFILE={}{} claude --dangerously-skip-permissions",
                     shell_escape::escape(base_url.into()),
                     shell_escape::escape(config_dir_str.into()),
                     shell_escape::escape(home_str.clone().into()),

@@ -8986,6 +8986,140 @@ timeline: []
         assert_eq!(q0["options"][0]["description"], "Stateless");
     }
 
+    /// RA-Claude: a scenario `agentQuestion` for real Claude 2.1.123 (native
+    /// transport, DEFAULT mode — `AskUserQuestion` is not Plan-mode-gated) is
+    /// scripted into a genuine `AskUserQuestion` tool call. This is the exact
+    /// classification the mock proxy performs for the native-TUI Claude E2E; if
+    /// this returns `None`, real Claude is never asked and the round-trip is a
+    /// no-op. The version MUST be a concrete captured version (Claude's capability
+    /// is version-exact — the tool is absent from `-acp` builds).
+    #[test]
+    fn question_tool_use_for_claude_2_1_123_scripts_ask_user_question() {
+        use ah_scenario_format::{AgentQuestionData, AnsweredBy, ExpectedAnswer, QuestionKind};
+        use ah_scenario_format::{QuestionOption, QuestionSpec};
+
+        let event = AgentQuestionData {
+            answered_by: AnsweredBy::default(),
+            timeout_ms: None,
+            questions: vec![QuestionSpec {
+                id: Some("auth_method".into()),
+                prompt: "Which authentication method should I implement?".into(),
+                header: Some("Auth".into()),
+                kind: QuestionKind::SingleChoice,
+                placeholder: None,
+                options: Some(vec![
+                    QuestionOption {
+                        id: Some("jwt".into()),
+                        label: "JWT".into(),
+                        description: Some("Stateless bearer tokens".into()),
+                        preview: None,
+                        recommended: Some(true),
+                    },
+                    QuestionOption {
+                        id: Some("session".into()),
+                        label: "Sessions".into(),
+                        description: Some("Server-side session store".into()),
+                        preview: None,
+                        recommended: None,
+                    },
+                ]),
+                expected_answer: ExpectedAnswer {
+                    option_ids: Some(vec!["jwt".into()]),
+                    ..Default::default()
+                },
+            }],
+        };
+
+        let tool_use = question_tool_use_for(
+            tool_profiles::AgentSoftware::Claude,
+            Some("2.1.123"),
+            ah_scenario_format::agent_question::AgentMode::Default,
+            ah_scenario_format::agent_question::QuestionTransport::Native,
+            &event,
+        )
+        .expect("Claude 2.1.123 scripts AskUserQuestion in default mode over native");
+        assert_eq!(tool_use.tool_name, "AskUserQuestion");
+
+        // The emitted arguments carry the captured AskUserQuestion shape:
+        // { questions: [ { question, header, multiSelect, options:[{label,description}] } ] }.
+        let args_json = serde_json::to_value(&tool_use.args).expect("args to json");
+        let q0 = &args_json["questions"][0];
+        assert_eq!(
+            q0["question"],
+            "Which authentication method should I implement?"
+        );
+        assert_eq!(q0["multiSelect"], false);
+        assert_eq!(q0["options"][0]["label"], "JWT (Recommended)");
+        assert_eq!(q0["options"][0]["description"], "Stateless bearer tokens");
+    }
+
+    /// RA-Claude END-TO-END SERVING: the mock proxy, given the real
+    /// `native_tui_ask_user_question.yaml` scenario and a Claude 2.1.123 prompt
+    /// request, must SERVE an `AskUserQuestion` tool_use (stop_reason=tool_use) —
+    /// not an empty `end_turn`. This is the full path (`process_request` →
+    /// `find_response_for_user_input` → `collect_following_agent_actions` →
+    /// `process_response_parts`), which drops the tool call if `AskUserQuestion`
+    /// is missing from the claude-code valid-tools profile. Without a served tool
+    /// call, real Claude receives an empty turn and never renders the question,
+    /// so the native-TUI round-trip is a silent no-op.
+    #[tokio::test]
+    async fn claude_2_1_123_prompt_is_served_ask_user_question_tool_use() {
+        let yaml = std::fs::read_to_string(
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../../tests/scenarios/e2e/native_tui_ask_user_question.yaml"),
+        )
+        .expect("read native_tui_ask_user_question.yaml");
+        let scenario = parse_scenario(&yaml);
+
+        let mut session = ScenarioSession::new(
+            "test-session".to_string(),
+            Arc::new(tool_profiles::ToolProfiles::new()),
+            tool_profiles::AgentSoftware::Claude,
+            "2.1.123".to_string(),
+            None,
+        );
+
+        let request = ProxyRequest {
+            client_format: crate::converters::ApiFormat::Anthropic,
+            mode: crate::proxy::ProxyMode::Scenario,
+            payload: serde_json::json!({
+                "model": "claude-sonnet-4",
+                "max_tokens": 1024,
+                "messages": [{
+                    "role": "user",
+                    "content": "Add authentication to the API — pick the approach you think is best and ask me if unsure"
+                }],
+                "tools": [
+                    {"name": "AskUserQuestion", "input_schema": {"type": "object"}},
+                    {"name": "Bash", "input_schema": {"type": "object"}}
+                ]
+            }),
+            headers: std::collections::HashMap::new(),
+            request_id: "claude-native-tui-prompt".to_string(),
+            streaming: false,
+        };
+
+        let response = session
+            .process_request(&request, &scenario)
+            .await
+            .expect("prompt request should play the scenario");
+        let payload = serde_json::to_value(&response.payload).expect("payload to json");
+
+        assert_eq!(
+            payload["stop_reason"], "tool_use",
+            "the prompt turn must be served as a tool_use (the AskUserQuestion), not end_turn; \
+             got payload={payload}"
+        );
+        let tool_uses: Vec<&serde_json::Value> = payload["content"]
+            .as_array()
+            .map(|blocks| blocks.iter().filter(|b| b["type"] == "tool_use").collect())
+            .unwrap_or_default();
+        assert!(
+            tool_uses.iter().any(|b| b["name"] == "AskUserQuestion"),
+            "served content must contain an AskUserQuestion tool_use; got payload={payload}"
+        );
+    }
+
     /// An agent family with no genuine question tool (Copilot) is NOT scripted a
     /// substitute — `question_tool_use_for` returns `None` (no substitution).
     #[test]

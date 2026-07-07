@@ -476,6 +476,19 @@ impl ToolProfiles {
                     })
                 }
             }
+            // Genuine agent-initiated question tool (Agent-Question-Automation):
+            // the proxy scripts Claude's `AskUserQuestion` as a pass-through tool
+            // call — `question_tool_use_for` / the capability shaper has already
+            // shaped the tool-input `args` (the `questions` array) — so emit them
+            // verbatim under the genuine tool name. Without this case the tool call
+            // falls through to `_ => None` and `process_response_parts` SILENTLY
+            // DROPS it, so real Claude receives an empty end_turn and never renders
+            // the question (mirrors the Codex `request_user_input` pass-through).
+            "AskUserQuestion" => Some(super::ToolCall {
+                id,
+                name: "AskUserQuestion".to_string(),
+                args: scenario_args.clone(),
+            }),
             _ => None,
         }
     }
@@ -1459,6 +1472,13 @@ if not path.exists():
         claude_tools.insert("BashOutput".to_string());
         claude_tools.insert("KillShell".to_string());
         claude_tools.insert("SlashCommand".to_string());
+        // `AskUserQuestion` — Claude's genuine structured-question tool. Added in
+        // 2.1.x (absent from the original 2.0.5 profile above), confirmed by the
+        // captured `agent-requests/claude-code/2.1.123/tools.json`. Without it in
+        // the valid-tools profile the proxy DROPS the scripted `AskUserQuestion`
+        // tool call when serving a native-TUI `agentQuestion`, so real Claude
+        // receives an empty end_turn and never renders the question (RA-Claude).
+        claude_tools.insert("AskUserQuestion".to_string());
 
         self.valid_tools.insert(AgentSoftware::Claude, claude_tools);
 
