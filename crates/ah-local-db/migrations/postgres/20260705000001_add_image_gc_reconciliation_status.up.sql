@@ -1,5 +1,5 @@
 CREATE TABLE IF NOT EXISTS image_gc_reconciliation_runs (
-    tenant_id TEXT NOT NULL,
+    tenant_id UUID NOT NULL,
     run_id TEXT NOT NULL,
     source TEXT NOT NULL,
     status TEXT NOT NULL,
