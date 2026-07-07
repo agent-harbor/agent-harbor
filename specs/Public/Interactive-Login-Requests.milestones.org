@@ -76,31 +76,31 @@
 
 ** M2: Request-Owned Surface Registry + Browser-Lifetime-Tied-To-Request
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :complexity: large
    :depends_on: M1
    :END:
 
 *** Deliverables
-    - [ ] Request-id-keyed surface registry replacing the single global =ah-remote-view-state.json= / =state_path()= in =remote_view_cmd.rs=
-    - [ ] Surface created when a request enters =Pending=, torn down on any terminal transition — no clock-based teardown
-    - [ ] Remove =login_timeout_from_env= / =AH_LOGIN_TIMEOUT_SECS= child-exit race from =login_session_cmd.rs=; window lifetime is the request lifetime
-    - [ ] Own the nested-Sway =DisplaySession= and =wayvnc= endpoint per request (kept transports, moved ownership)
-    - [ ] =LoginSurface= descriptor (=LocalDesktop= vs =RemoteView=; engine pinned to a real system Chromium for **every** provider — never Electron) attached to the request
+    - [X] Request-id-keyed surface registry (=ah_domain_types::login_surface::LoginSurfaceRegistry=) replacing the single global =ah-remote-view-state.json= / =state_path()=; per-request state files keyed by request id
+    - [X] Surface created (registered) when a request enters =Pending=, torn down on any terminal transition (=on_transition= removes the record + returns owned pids) — no clock-based teardown
+    - [X] Removed =login_timeout_from_env= / =AH_LOGIN_TIMEOUT_SECS= child-exit race from =login_session_cmd.rs=; window lifetime is the request lifetime (unbounded =Duration::ZERO=)
+    - [X] Own the nested-Sway =DisplaySession= and =wayvnc= endpoint per request via the registry record (kept transports, moved ownership); server tears the surface down on complete/withdraw
+    - [X] =LoginSurfaceRecord= descriptor (=LocalDesktop= vs =RemoteView=; engine pinned to a real system Chromium for **every** provider via =login_surface_engine_for_provider= — never Electron) attached to the request; =LoginService::login_browser= now returns real Chromium for all services
 
 *** Verification
     - test_name: test_surface_registry_keyed_by_request_id
       description: Concurrent LoginRequests each own an isolated surface entry keyed by request id with no global collision
-      status: pending
+      status: passing
     - test_name: test_login_surface_engine_is_real_chromium_for_all_providers
       description: Every LoginSurface, regardless of provider class, is hosted in a real system Chromium and never in Electron
-      status: pending
+      status: passing
     - test_name: test_surface_torn_down_on_terminal_transition
       description: The owned surface is alive while Pending and torn down exactly on Completed/Expired/Withdrawn, with no timeout-driven teardown
-      status: pending
+      status: passing
     - test_name: e2e_login_surface_outlives_arbitrary_timeout
       description: A login surface stays alive past any former AH_LOGIN_TIMEOUT_SECS bound as long as the request remains Pending
-      status: pending
+      status: passing
 
 ** M3: WebUI Inbox Login Card + Live Surface Embed
    :PROPERTIES:

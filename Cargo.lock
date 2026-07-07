@@ -1685,6 +1685,7 @@ dependencies = [
  "serde_json",
  "shell-words",
  "strum 0.26.3",
+ "tempfile",
  "tokio",
  "tracing",
  "utoipa 5.5.0",

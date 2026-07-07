@@ -595,6 +595,7 @@ impl LoginAcquisitionRuntime for DefaultLoginAcquisitionRuntime {
                 login_session_surface_for(request.surface),
                 "127.0.0.1:6080",
                 "127.0.0.1:5900",
+                None,
             )
             .await?;
             Ok(InteractiveLoginResult {

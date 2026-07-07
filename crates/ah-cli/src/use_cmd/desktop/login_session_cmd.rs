@@ -35,13 +35,12 @@ use std::sync::mpsc::{self, Receiver};
 #[cfg(target_os = "linux")]
 use tokio::process::Command;
 #[cfg(target_os = "linux")]
-use tokio::time::{Instant, sleep, timeout};
+use tokio::time::{sleep, timeout};
 
 use super::remote_view_cmd::{clear_state, save_state};
 use super::wayvnc_provider::WayvncProvider;
-
 #[cfg(target_os = "linux")]
-const MAX_LOGIN_TIMEOUT_SECS: u64 = 3600;
+use ah_domain_types::login_surface::{LoginSurfaceKind, LoginSurfaceRecord, LoginSurfaceRegistry};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LoginSessionSurface {
@@ -99,13 +98,17 @@ impl LoginService {
         }
     }
 
+    /// The login-surface browser for this service.
+    ///
+    /// Normative (Interactive-Login-Requests M2): the interactive login surface
+    /// is hosted in a **real system Chromium for every provider** — never the
+    /// Electron automation browser. The Electron automation profile is
+    /// populated afterwards via the credential carry (M4); the human never logs
+    /// in through Electron. Callers may still force `Embedded` via
+    /// [`LoginBrowserChoice`] as an explicit escape hatch, but the default for
+    /// every service is a real Chromium.
     fn login_browser(self) -> LoginSessionBrowser {
-        match self {
-            LoginService::Gemini => LoginSessionBrowser::RealChromium,
-            LoginService::Chatgpt | LoginService::Claude | LoginService::Grok => {
-                LoginSessionBrowser::EmbeddedAutomation
-            }
-        }
+        LoginSessionBrowser::RealChromium
     }
 }
 
@@ -166,6 +169,13 @@ pub struct LoginSessionArgs {
     /// with Google") — the embedded Electron browser is rejected there.
     #[arg(long, value_enum, default_value_t = LoginBrowserChoice::Auto)]
     pub browser: LoginBrowserChoice,
+
+    /// The owning `LoginRequest` id. When set, the login surface is registered
+    /// in the request-scoped surface registry (keyed by this id) and its
+    /// lifetime is tied to the request rather than any clock. When omitted, the
+    /// legacy ad-hoc global remote-view state is used.
+    #[arg(long)]
+    pub request_id: Option<String>,
 }
 
 impl LoginSessionArgs {
@@ -213,6 +223,7 @@ impl LoginSessionArgs {
             surface,
             &self.novnc,
             &self.vnc,
+            self.request_id.clone(),
         )
         .await
     }
@@ -226,6 +237,7 @@ pub(crate) async fn run_login_session_with_profile_dir(
     surface: LoginSessionSurface,
     novnc: &str,
     vnc: &str,
+    request_id: Option<String>,
 ) -> Result<()> {
     let _managed_chromium_dir = ensure_managed_chromium_user_data_dir(&profile_dir)?;
 
@@ -293,6 +305,26 @@ pub(crate) async fn run_login_session_with_profile_dir(
                 return Err(error).context("Failed to persist remote-view state");
             }
 
+            // When this login surface is owned by a durable LoginRequest,
+            // register it in the request-scoped surface registry keyed by the
+            // request id. The record carries no timeout: its lifetime is the
+            // request lifetime, torn down only on a terminal transition.
+            if let Some(request_id) = request_id.as_deref() {
+                let mut record = LoginSurfaceRecord::new(
+                    request_id,
+                    service.provider_str(),
+                    LoginSurfaceKind::RemoteView,
+                );
+                record.status = Some(status.clone());
+                record.config = Some(config.clone());
+                record.pids = pids.clone();
+                if let Err(error) = LoginSurfaceRegistry::new().register(&record) {
+                    let _ = provider.stop();
+                    clear_state();
+                    return Err(error).context("Failed to register request-scoped login surface");
+                }
+            }
+
             println!(
                 "Login session ready for service: {}",
                 service.display_name()
@@ -327,6 +359,9 @@ pub(crate) async fn run_login_session_with_profile_dir(
             println!("Shutting down remote-view session...");
             let _ = provider.stop();
             clear_state();
+            if let Some(request_id) = request_id.as_deref() {
+                let _ = LoginSurfaceRegistry::new().remove(request_id);
+            }
             println!("Done.");
 
             outcome
@@ -370,7 +405,10 @@ async fn run_embedded_login_with_display(
 ) -> Result<()> {
     let provider_str = service.provider_str().to_string();
     let profile_root = profile_dir.clone();
-    let login_timeout = login_timeout_from_env()?;
+    // No clock-based bound: the login window's lifetime is the request
+    // lifetime. `Duration::ZERO` means "wait until login is detected or the
+    // session is torn down" (see `ElectronRpcClient::call_await_login`).
+    let login_timeout = Duration::ZERO;
     let (pid_tx, pid_rx) = mpsc::sync_channel(1);
     let login = tokio::task::spawn_blocking(move || -> Result<String> {
         let electron_config = ah_core::find_electron_for_automation()
@@ -445,7 +483,6 @@ async fn run_real_chromium_login_with_display(
     let user_data_dir = ensure_managed_chromium_user_data_dir(&profile_dir)?;
 
     let browser_binary = crate::browser_profiles::commands::find_chromium_binary();
-    let login_timeout = login_timeout_from_env()?;
     let mut child = real_chromium_command(&browser_binary, &user_data_dir, service, &display_session)
         .spawn()
         .with_context(|| {
@@ -456,11 +493,6 @@ async fn run_real_chromium_login_with_display(
         })?;
 
     let provider = service_to_chat_service(service);
-    let deadline = if login_timeout.is_zero() {
-        None
-    } else {
-        Some(Instant::now() + login_timeout)
-    };
 
     loop {
         let verify_display_session = display_session.detached_child_env();
@@ -506,14 +538,6 @@ async fn run_real_chromium_login_with_display(
             );
         }
 
-        if let Some(deadline) = deadline {
-            if Instant::now() >= deadline {
-                let _ = child.kill().await;
-                let _ = child.wait().await;
-                bail!("timed out waiting for the real Chromium login to complete");
-            }
-        }
-
         tokio::select! {
             _ = sleep(Duration::from_secs(3)) => {}
             _ = tokio::signal::ctrl_c() => {
@@ -522,27 +546,6 @@ async fn run_real_chromium_login_with_display(
                 println!("\nAborted by user.");
                 return Err(anyhow!("login session aborted by user"));
             }
-        }
-    }
-}
-
-#[cfg(target_os = "linux")]
-fn login_timeout_from_env() -> Result<Duration> {
-    match std::env::var("AH_LOGIN_TIMEOUT_SECS") {
-        Ok(value) => {
-            let seconds = value.parse::<u64>().with_context(|| {
-                format!("AH_LOGIN_TIMEOUT_SECS must be an integer number of seconds, got {value:?}")
-            })?;
-            if seconds > MAX_LOGIN_TIMEOUT_SECS {
-                bail!(
-                    "AH_LOGIN_TIMEOUT_SECS must be between 0 and {MAX_LOGIN_TIMEOUT_SECS} seconds"
-                );
-            }
-            Ok(Duration::from_secs(seconds))
-        }
-        Err(std::env::VarError::NotPresent) => Ok(Duration::ZERO),
-        Err(std::env::VarError::NotUnicode(_)) => {
-            bail!("AH_LOGIN_TIMEOUT_SECS must contain valid UTF-8")
         }
     }
 }
@@ -744,15 +747,7 @@ mod tests {
     use super::*;
     use clap::Parser;
     #[cfg(target_os = "linux")]
-    use serial_test::serial;
-    #[cfg(target_os = "linux")]
-    use std::ffi::OsString;
-    #[cfg(target_os = "linux")]
-    use std::os::unix::ffi::OsStringExt;
-    #[cfg(target_os = "linux")]
     use std::sync::mpsc;
-    #[cfg(target_os = "linux")]
-    use std::sync::{Mutex, OnceLock};
     #[cfg(target_os = "linux")]
     use tempfile::TempDir;
 
@@ -760,45 +755,6 @@ mod tests {
     struct LoginSessionArgsCli {
         #[command(flatten)]
         args: LoginSessionArgs,
-    }
-
-    #[cfg(target_os = "linux")]
-    static LOGIN_TIMEOUT_ENV_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-
-    #[cfg(target_os = "linux")]
-    fn login_timeout_env_lock() -> &'static Mutex<()> {
-        LOGIN_TIMEOUT_ENV_LOCK.get_or_init(|| Mutex::new(()))
-    }
-
-    #[cfg(target_os = "linux")]
-    struct LoginTimeoutEnvGuard {
-        previous: Option<OsString>,
-    }
-
-    #[cfg(target_os = "linux")]
-    impl LoginTimeoutEnvGuard {
-        fn set(value: Option<OsString>) -> Self {
-            let previous = std::env::var_os("AH_LOGIN_TIMEOUT_SECS");
-            unsafe {
-                match value {
-                    Some(value) => std::env::set_var("AH_LOGIN_TIMEOUT_SECS", value),
-                    None => std::env::remove_var("AH_LOGIN_TIMEOUT_SECS"),
-                }
-            }
-            Self { previous }
-        }
-    }
-
-    #[cfg(target_os = "linux")]
-    impl Drop for LoginTimeoutEnvGuard {
-        fn drop(&mut self) {
-            unsafe {
-                match self.previous.take() {
-                    Some(value) => std::env::set_var("AH_LOGIN_TIMEOUT_SECS", value),
-                    None => std::env::remove_var("AH_LOGIN_TIMEOUT_SECS"),
-                }
-            }
-        }
     }
 
     #[test]
@@ -818,15 +774,21 @@ mod tests {
     }
 
     #[test]
-    fn oauth_gated_services_use_real_chromium_login() {
-        assert_eq!(
-            LoginService::Gemini.login_browser(),
-            LoginSessionBrowser::RealChromium
-        );
-        assert_eq!(
-            LoginService::Claude.login_browser(),
-            LoginSessionBrowser::EmbeddedAutomation
-        );
+    fn every_provider_login_surface_uses_real_chromium() {
+        // Normative (M2): the login surface is a real system Chromium for
+        // EVERY provider — never the Electron automation browser.
+        for service in [
+            LoginService::Chatgpt,
+            LoginService::Claude,
+            LoginService::Gemini,
+            LoginService::Grok,
+        ] {
+            assert_eq!(
+                service.login_browser(),
+                LoginSessionBrowser::RealChromium,
+                "{service:?} login surface must use real Chromium"
+            );
+        }
     }
 
     #[test]
@@ -1142,71 +1104,12 @@ mod tests {
         }
     }
 
-    #[cfg(target_os = "linux")]
     #[test]
-    #[serial(login_timeout_env)]
-    fn login_timeout_defaults_to_unbounded_when_env_is_missing() {
-        let _env_lock = login_timeout_env_lock().lock().expect("environment lock");
-        let _env_guard = LoginTimeoutEnvGuard::set(None);
-
-        let timeout = login_timeout_from_env().expect("missing env should use default");
-        assert!(timeout.is_zero());
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    #[serial(login_timeout_env)]
-    fn login_timeout_accepts_valid_env_values() {
-        let _env_lock = login_timeout_env_lock().lock().expect("environment lock");
-        let _env_guard = LoginTimeoutEnvGuard::set(Some(OsString::from("42")));
-
-        let timeout = login_timeout_from_env().expect("valid env value must parse");
-        assert_eq!(timeout, Duration::from_secs(42));
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    #[serial(login_timeout_env)]
-    fn login_timeout_accepts_explicit_zero_as_no_expiry_sentinel() {
-        let _env_lock = login_timeout_env_lock().lock().expect("environment lock");
-        let _env_guard = LoginTimeoutEnvGuard::set(Some(OsString::from("0")));
-
-        let timeout = login_timeout_from_env().expect("zero must be accepted");
-        assert!(timeout.is_zero());
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    #[serial(login_timeout_env)]
-    fn login_timeout_rejects_invalid_env_values() {
-        let _env_lock = login_timeout_env_lock().lock().expect("environment lock");
-        let _env_guard = LoginTimeoutEnvGuard::set(Some(OsString::from("not-a-number")));
-
-        let error = login_timeout_from_env().expect_err("invalid env value must fail");
-        assert!(error.to_string().contains("AH_LOGIN_TIMEOUT_SECS"));
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    #[serial(login_timeout_env)]
-    fn login_timeout_rejects_non_utf8_env_values() {
-        let _env_lock = login_timeout_env_lock().lock().expect("environment lock");
-        let _env_guard =
-            LoginTimeoutEnvGuard::set(Some(OsString::from_vec(vec![0x66, 0x6f, 0x80, 0x6f])));
-
-        let error = login_timeout_from_env().expect_err("non-utf8 env value must fail");
-        assert!(error.to_string().contains("valid UTF-8"));
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    #[serial(login_timeout_env)]
-    fn login_timeout_rejects_values_above_the_supported_cap() {
-        let _env_lock = login_timeout_env_lock().lock().expect("environment lock");
-        let _env_guard = LoginTimeoutEnvGuard::set(Some(OsString::from("3601")));
-
-        let error = login_timeout_from_env().expect_err("oversized env value must fail");
-        assert!(error.to_string().contains("between 0 and 3600 seconds"));
+    fn login_session_request_id_defaults_to_none_and_parses() {
+        let args = LoginSessionArgsCli::parse_from(["login-session"]).args;
+        assert_eq!(args.request_id, None);
+        let args = LoginSessionArgsCli::parse_from(["login-session", "--request-id", "1234"]).args;
+        assert_eq!(args.request_id.as_deref(), Some("1234"));
     }
 
     #[cfg(target_os = "linux")]

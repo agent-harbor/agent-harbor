@@ -15,6 +15,7 @@
 
 use crate::error::{ServerError, ServerResult};
 use crate::state::AppState;
+use ah_domain_types::login_surface::{LoginSurfaceRegistry, LoginSurfaceTransition};
 use ah_local_db::{
     CreateLoginRequestParams, LoginRequestFilter, LoginRequestId, LoginRequestRecord,
     LoginRequestStore, LoginStatus, TenantContext,
@@ -60,6 +61,46 @@ fn parse_login_request_id(id: &str) -> ServerResult<LoginRequestId> {
         .map(LoginRequestId)
         .map_err(|_| ServerError::BadRequest(format!("Invalid login request ID: '{}'", id)))
 }
+
+/// Tear down the request-scoped login surface on a terminal transition.
+///
+/// The surface's lifetime is the request lifetime (Interactive-Login-Requests
+/// M2): when a `LoginRequest` reaches any terminal state we remove its entry
+/// from the request-id-keyed [`LoginSurfaceRegistry`] and signal the host PIDs
+/// it owned (nested compositor, wayvnc, noVNC, browser). This is the *only*
+/// teardown path — there is no clock/timeout-driven teardown.
+pub(crate) fn teardown_login_surface(request_id: &str, transition: LoginSurfaceTransition) {
+    let registry = LoginSurfaceRegistry::new();
+    match registry.on_transition(request_id, transition) {
+        Ok(pids) => signal_surface_pids(&pids),
+        Err(err) => {
+            tracing::warn!(%request_id, %err, "failed to tear down login surface entry");
+        }
+    }
+}
+
+/// SIGTERM then (after a short grace) SIGKILL the surface host PIDs.
+/// Sentinel/placeholder PIDs (`<= 1`) are skipped so we never signal init or the
+/// whole process group.
+#[cfg(unix)]
+fn signal_surface_pids(pids: &[u32]) {
+    for &pid in pids.iter().filter(|&&p| p > 1) {
+        unsafe {
+            libc::kill(pid as libc::pid_t, libc::SIGTERM);
+        }
+    }
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    for &pid in pids.iter().filter(|&&p| p > 1) {
+        unsafe {
+            if libc::kill(pid as libc::pid_t, 0) == 0 {
+                libc::kill(pid as libc::pid_t, libc::SIGKILL);
+            }
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn signal_surface_pids(_pids: &[u32]) {}
 
 // =============================================================================
 // Handlers
@@ -164,6 +205,9 @@ pub async fn complete_login_request(
 
     let record = store.complete(rid).await?;
 
+    // Terminal transition → the surface's lifetime ends with the request.
+    teardown_login_surface(&record.id.0.to_string(), LoginSurfaceTransition::Completed);
+
     Ok(Json(CompleteLoginResponse {
         id: record.id.0.to_string(),
         status: db_to_contract_status(&record.status),
@@ -195,6 +239,9 @@ pub async fn withdraw_login_request(
     }
 
     let record = store.withdraw(rid).await?;
+
+    // Terminal transition → tear down the request-scoped surface.
+    teardown_login_surface(&record.id.0.to_string(), LoginSurfaceTransition::Withdrawn);
 
     Ok(Json(WithdrawLoginResponse {
         id: record.id.0.to_string(),

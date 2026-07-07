@@ -129,3 +129,42 @@ Build/test results:
   `import_linux_chromium_firefox_fixtures`.
 
 **M1 COMPLETE** — status set to `completed`; committed.
+
+## M2 — Request-Owned Surface Registry + Browser-Lifetime-Tied-To-Request
+
+Status: **completed**; committed.
+
+Work done:
+
+- New shared module `ah_domain_types::login_surface` (DRY: used by both ah-cli
+  writer and ah-rest-server reader/teardown):
+  - `LoginSurfaceKind` (LocalDesktop | RemoteView), `LoginSurfaceEngine`
+    (RealChromium ONLY — single-variant ZST enum, no Electron variant),
+    `login_surface_engine_for_provider` always returns RealChromium.
+  - `LoginSurfaceRecord` — per-request descriptor with NO timeout/expiry field
+    (lifetime = request lifetime). Carries provider/kind/engine + optional
+    RemoteView status/config + owned pids.
+  - `LoginSurfaceRegistry` — request-id-keyed, filesystem-backed
+    (`AH_LOGIN_SURFACE_REGISTRY_DIR` else temp/ah-login-surfaces), atomic
+    register, get, list, remove, and `on_transition` (terminal → remove +
+    return pids; Pending → no-op). Traversal-safe request-id sanitizer.
+- `login_session_cmd.rs`: removed `login_timeout_from_env` /
+  `AH_LOGIN_TIMEOUT_SECS` / `MAX_LOGIN_TIMEOUT_SECS` and the 7 timeout tests +
+  helpers; both login paths now unbounded (`Duration::ZERO`). Added
+  `--request-id`; RemoteView branch registers the surface in the registry on
+  start and removes it on exit. `LoginService::login_browser` now returns
+  RealChromium for EVERY service (updated the pinning test).
+- `ah-rest-server` `login_request.rs`: `complete`/`withdraw` handlers call
+  `teardown_login_surface` → `registry.on_transition(..)` + SIGTERM/SIGKILL of
+  owned pids. This is the ONLY teardown path (no clock).
+- `login_acquisition::acquire_interactively` passes `request_id = None`.
+
+Build/tests:
+
+- `cargo check --workspace --all-targets` — CLEAN.
+- Named M2 tests (in `ah-domain-types::login_surface`) — 6 run, 6 PASSED:
+  `test_surface_registry_keyed_by_request_id`,
+  `test_login_surface_engine_is_real_chromium_for_all_providers`,
+  `test_surface_torn_down_on_terminal_transition`,
+  `e2e_login_surface_outlives_arbitrary_timeout` (+ traversal-reject +
+  round-trip guards).
