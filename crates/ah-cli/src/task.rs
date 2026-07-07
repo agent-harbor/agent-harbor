@@ -978,16 +978,32 @@ impl TaskCreateArgs {
         &self,
         request: &CreateTaskRequest,
     ) -> Result<CreateTaskResponse> {
-        let server_port = ah_core::server_lifecycle::ensure_server_running(None)
-            .await
-            .context("Failed to start local REST server for loop-driver task")?;
-        let base_url = format!("http://127.0.0.1:{server_port}");
+        let base_url = Self::loop_driver_rest_base_url().await?;
         let client = RestClient::from_url(&base_url, AuthConfig::default())
             .with_context(|| format!("Failed to create REST client for {base_url}"))?;
         client
             .create_task(request)
             .await
             .with_context(|| format!("Failed to create loop-driver task via {base_url}"))
+    }
+
+    fn loop_driver_rest_base_url_from_env() -> Option<String> {
+        ["AH_REMOTE_SERVER", "AH_REST_BASE_URL"]
+            .into_iter()
+            .filter_map(|key| std::env::var(key).ok())
+            .map(|value| value.trim().to_string())
+            .find(|value| !value.is_empty())
+    }
+
+    async fn loop_driver_rest_base_url() -> Result<String> {
+        if let Some(base_url) = Self::loop_driver_rest_base_url_from_env() {
+            return Ok(base_url);
+        }
+
+        let server_port = ah_core::server_lifecycle::ensure_server_running(None)
+            .await
+            .context("Failed to start local REST server for loop-driver task")?;
+        Ok(format!("http://127.0.0.1:{server_port}"))
     }
 
     fn format_loop_driver_create_output(
@@ -4058,6 +4074,18 @@ kind = "fixture"
         );
         assert_eq!(parsed["phase"], "startup");
         assert!(!output.contains("Follow startup session"));
+    }
+
+    #[test]
+    #[serial_test::serial(env)]
+    fn loop_driver_rest_base_url_prefers_campaign_remote_env() {
+        let _remote = EnvVarGuard::set_str("AH_REMOTE_SERVER", "http://127.0.0.1:3125");
+        let _rest = EnvVarGuard::set_str("AH_REST_BASE_URL", "http://127.0.0.1:3001");
+
+        assert_eq!(
+            TaskCreateArgs::loop_driver_rest_base_url_from_env().as_deref(),
+            Some("http://127.0.0.1:3125")
+        );
     }
 
     /// Tests parse_push_to_remote_flag handles truthy values (1, true, yes, y).
