@@ -28,15 +28,25 @@ else
 fi
 target_debug="$target_root/debug"
 
+# Windows binaries need the `.exe` suffix. Cargo emits them that way, and
+# the shared workspace_binaries resolver validates that CARGO_BIN_EXE_<name>
+# points at an executable file — a bare `ah` path fails
+# `is_executable_file(...)` and every acp-client-runs-scenario test that
+# needs `ah`/`llm-api-proxy`/etc. fails with "resolve workspace ah binary".
+exe_suffix=""
+case "${OS:-}${MSYSTEM:-}${OSTYPE:-}" in
+*[Ww]indows* | MINGW* | MSYS* | msys* | cygwin* | win32*) exe_suffix=".exe" ;;
+esac
+
 exec env \
-  "AH_CLI_BINARY=$target_debug/ah" \
-  "CARGO_BIN_EXE_ah=$target_debug/ah" \
-  "CARGO_BIN_EXE_mock-agent=$target_debug/mock-agent" \
-  "LLM_API_PROXY_BIN=$target_debug/llm-api-proxy" \
-  "CARGO_BIN_EXE_llm-api-proxy=$target_debug/llm-api-proxy" \
-  "CARGO_BIN_EXE_ah-access-pointd=$target_debug/ah-access-pointd" \
-  "CARGO_BIN_EXE_ah-fleetctl=$target_debug/ah-fleetctl" \
-  "CARGO_BIN_EXE_ah-followerd=$target_debug/ah-followerd" \
-  "CARGO_BIN_EXE_ah-fs-snapshots-daemon=$target_debug/ah-fs-snapshots-daemon" \
-  "CARGO_BIN_EXE_ah-fs-snapshots-daemonctl=$target_debug/ah-fs-snapshots-daemonctl" \
+  "AH_CLI_BINARY=$target_debug/ah$exe_suffix" \
+  "CARGO_BIN_EXE_ah=$target_debug/ah$exe_suffix" \
+  "CARGO_BIN_EXE_mock-agent=$target_debug/mock-agent$exe_suffix" \
+  "LLM_API_PROXY_BIN=$target_debug/llm-api-proxy$exe_suffix" \
+  "CARGO_BIN_EXE_llm-api-proxy=$target_debug/llm-api-proxy$exe_suffix" \
+  "CARGO_BIN_EXE_ah-access-pointd=$target_debug/ah-access-pointd$exe_suffix" \
+  "CARGO_BIN_EXE_ah-fleetctl=$target_debug/ah-fleetctl$exe_suffix" \
+  "CARGO_BIN_EXE_ah-followerd=$target_debug/ah-followerd$exe_suffix" \
+  "CARGO_BIN_EXE_ah-fs-snapshots-daemon=$target_debug/ah-fs-snapshots-daemon$exe_suffix" \
+  "CARGO_BIN_EXE_ah-fs-snapshots-daemonctl=$target_debug/ah-fs-snapshots-daemonctl$exe_suffix" \
   "$@"
