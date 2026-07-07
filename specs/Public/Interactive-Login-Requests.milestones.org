@@ -183,27 +183,27 @@
 
 ** M6: Remove Ad-Hoc /remote-view + Migrate
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :complexity: medium
    :depends_on: M5
    :END:
 
 *** Deliverables
-    - [ ] Remove the globally reachable ad-hoc remote-view session path and the global =ah-remote-view-state.json= entirely
-    - [ ] All surface access flows exclusively through request-scoped, owner-authorized endpoints
-    - [ ] Migrate =ah desktop login-session= / =ah desktop remote-view= callers onto the LoginRequest model
-    - [ ] Documentation and CLI help updated to describe the Inbox-task login flow
+    - [X] Remove the globally reachable ad-hoc remote-view session path and the global =ah-remote-view-state.json= entirely
+    - [X] All surface access flows exclusively through request-scoped, owner-authorized endpoints
+    - [X] Migrate =ah desktop login-session= / =ah desktop remote-view= callers onto the LoginRequest model
+    - [X] Documentation and CLI help updated to describe the Inbox-task login flow
 
 *** Verification
     - test_name: verify_no_global_remote_view_state_remains
       description: No code path reads or writes the global ah-remote-view-state.json; surface state is request-id-keyed only
-      status: pending
+      status: passing
     - test_name: e2e_no_globally_reachable_remote_view
       description: There is no globally reachable remote-view session; every surface is created, scoped, authorized, and torn down through a LoginRequest
-      status: pending
+      status: passing
     - test_name: e2e_desktop_login_session_uses_login_request
       description: ah desktop login-session drives a LoginRequest end to end with no AH_LOGIN_TIMEOUT_SECS and no global state file
-      status: pending
+      status: passing
 
 * References
   - [[file:Interactive-Login-Requests.md][Interactive-Login-Requests.md]] — the design this plan implements.

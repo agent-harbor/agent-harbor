@@ -304,3 +304,59 @@ Named tests (all passing):
   `e2e_login_completion_unblocks_long_poll`
   (`crates/ah-cli/src/login_acquisition/tests.rs`) — 2/2 pass.
 - `cargo check -p ah-running-agent -p ah-cli --all-targets` — CLEAN.
+
+## M6 — Remove Ad-Hoc /remote-view + Migrate (this run)
+
+Status: **COMPLETED** — the campaign is now 7/7.
+
+The global, ad-hoc, single-session remote-view path is gone; every login/remote
+surface flows exclusively through the request-id-keyed `LoginSurfaceRegistry`
+and owner-authorized, request-scoped endpoints.
+
+Changes:
+
+- `ah-rest-server` `novnc_proxy.rs`: removed the global `upstream_authority()`
+  fallback and the `remote_view` state dependency. `resolve_upstream` is now
+  request-scoped ONLY — `/novnc/<id>/<rest>` routes to the per-request registry
+  upstream; any non-request-scoped path yields 503. Added a local `any_pid_alive`.
+- `ah-rest-server` `remote_view.rs`: removed all global-state reads
+  (`state_path`/`load_state`/`build_response`/`any_pid_alive`). The
+  `GET /api/v1/desktop/remote-view` endpoint + `RemoteViewStatusResponse` type
+  are retained (WebUI/rest-client stability) but now always report an inactive
+  global session — the global session concept is retired.
+- `ah-cli` `remote_view_cmd.rs`: removed the global `ah-remote-view-state.json` /
+  `state_path()` / save/load/clear/read/write helpers entirely. `remote-view-
+start/stop/status` migrated onto the request-id-keyed `LoginSurfaceRegistry`
+  with a required `--request-id`.
+- `ah-cli` `login_session_cmd.rs`: dropped `save_state`/`clear_state`; the
+  RemoteView surface is persisted ONLY in the request-scoped registry via the
+  shared `register_surface` helper.
+- `ah-cli` `mcp_tools.rs`: the three `desktop_remote_view_*` tool schemas now
+  require `request_id`. `browser_profiles/commands.rs` help updated to the
+  Inbox-task login flow.
+- `tests/unified-e2e/complete-rest-coverage.yaml`: remote-view endpoint scenario
+  relabeled to the retained inactive-status test.
+
+Named tests (all passing, `just test-rust-single`):
+
+- `verify_no_global_remote_view_state_remains` (ah-rest-server novnc_proxy),
+- `e2e_no_globally_reachable_remote_view` (ah-rest-server novnc_proxy),
+- `e2e_desktop_login_session_uses_login_request` (ah-cli login_session_cmd).
+- Support: `global_remote_view_status_is_always_inactive` (ah-rest-server),
+  `test_remote_view_start_stop_preserves_session_identity_in_registry`,
+  `test_status_returns_none_when_request_unknown` (ah-cli remote_view_cmd).
+
+Verification:
+
+- `cargo check --workspace --all-targets` — CLEAN.
+- `cargo clippy -p ah-rest-server -p ah-cli --tests --all-targets -- -D warnings`
+  — CLEAN.
+
+## Campaign summary — 7/7
+
+M0, M1, M2, M3, M5, and now M4 + M6 are all `:status: completed` with passing
+named tests. The interactive-login tail is a durable, request-scoped, resumable
+Inbox task end to end: detection raises a LoginRequest, the surface is
+request-owned and owner-authorized (no global state), completion auto-detects +
+carries credentials into the automation profile + re-verifies before firing the
+resume seam.

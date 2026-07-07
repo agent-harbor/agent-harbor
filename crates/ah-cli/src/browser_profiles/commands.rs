@@ -558,7 +558,8 @@ async fn cmd_login(profile: &str, url: Option<&str>, services: Option<&[String]>
     if display_session.is_nested() {
         println!(
             "Headless host detected: the browser runs inside a nested compositor. \
-             View and drive it remotely with `ah desktop remote-view-start` or via the WebUI."
+             Complete the login through the WebUI Inbox login task (the surface is \
+             request-scoped and reached via the same-origin /novnc/<id>/ proxy)."
         );
     }
     println!();

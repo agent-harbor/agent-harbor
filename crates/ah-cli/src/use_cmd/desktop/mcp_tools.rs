@@ -332,31 +332,42 @@ pub fn desktop_mcp_tools() -> Vec<McpToolDef> {
         },
         McpToolDef {
             name: "desktop_remote_view_start".into(),
-            description: "Start a remote-view session (RustDesk host).".into(),
+            description:
+                "Start a request-scoped remote-view session (RustDesk host) for a LoginRequest."
+                    .into(),
             input_schema: serde_json::json!({
                 "type": "object",
                 "properties": {
+                    "request_id": { "type": "string", "description": "Owning LoginRequest id (the surface is registered request-scoped, never globally reachable)" },
                     "server": { "type": "string", "description": "Relay server endpoint" },
                     "host_id": { "type": "string", "description": "Host ID for the session" },
                     "access_token": { "type": "string", "description": "Access token for viewers" },
                     "web_client_url": { "type": "string", "description": "Web client URL" }
-                }
+                },
+                "required": ["request_id"]
             }),
         },
         McpToolDef {
             name: "desktop_remote_view_stop".into(),
-            description: "Stop the running remote-view session.".into(),
+            description: "Stop the request-scoped remote-view session for a LoginRequest.".into(),
             input_schema: serde_json::json!({
                 "type": "object",
-                "properties": {}
+                "properties": {
+                    "request_id": { "type": "string", "description": "Owning LoginRequest id of the session to stop" }
+                },
+                "required": ["request_id"]
             }),
         },
         McpToolDef {
             name: "desktop_remote_view_status".into(),
-            description: "Query remote-view session status.".into(),
+            description: "Query the request-scoped remote-view session status for a LoginRequest."
+                .into(),
             input_schema: serde_json::json!({
                 "type": "object",
-                "properties": {}
+                "properties": {
+                    "request_id": { "type": "string", "description": "Owning LoginRequest id of the session to query" }
+                },
+                "required": ["request_id"]
             }),
         },
         // -- Screen reader tools (M2.g1/g2/g3) --

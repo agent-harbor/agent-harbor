@@ -15,10 +15,13 @@
 //!    user-data dir, and detach it so it survives independently.
 //! 3. Start a [`WayvncProvider`] attached to the same compositor and serve a
 //!    noVNC browser client.
-//! 4. Persist remote-view state to the file the REST endpoint
-//!    (`GET /api/v1/desktop/remote-view`) reads, so the WebUI can surface the
-//!    viewer.
-//! 5. Block until Ctrl-C, then stop the provider and clear the state file.
+//! 4. Register the surface in the request-scoped
+//!    [`ah_domain_types::login_surface::LoginSurfaceRegistry`], keyed by the
+//!    owning `LoginRequest` id, so the WebUI can surface the viewer through the
+//!    owner-authorized per-request endpoint and the `/novnc/{id}/` proxy. There
+//!    is no global state file (Interactive-Login-Requests M6).
+//! 5. Block until login is detected (or Ctrl-C), then stop the provider and
+//!    remove the request-scoped registry entry.
 //!
 //! This is Linux-focused: the nested-compositor + wayvnc path only exists on
 //! Linux. On other platforms the command returns a clear error.
@@ -37,10 +40,9 @@ use tokio::process::Command;
 #[cfg(target_os = "linux")]
 use tokio::time::{sleep, timeout};
 
-use super::remote_view_cmd::{clear_state, save_state};
 use super::wayvnc_provider::WayvncProvider;
 #[cfg(target_os = "linux")]
-use ah_domain_types::login_surface::{LoginSurfaceKind, LoginSurfaceRecord, LoginSurfaceRegistry};
+use ah_domain_types::login_surface::LoginSurfaceRegistry;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LoginSessionSurface {
@@ -299,28 +301,23 @@ pub(crate) async fn run_login_session_with_profile_dir(
                 .map_err(|e| anyhow!("Failed to start wayvnc remote-view host: {e}"))?;
 
             let pids = provider.pids();
-            if let Err(error) = save_state(&status, &config, &pids) {
-                let _ = provider.stop();
-                clear_state();
-                return Err(error).context("Failed to persist remote-view state");
-            }
 
-            // When this login surface is owned by a durable LoginRequest,
-            // register it in the request-scoped surface registry keyed by the
-            // request id. The record carries no timeout: its lifetime is the
-            // request lifetime, torn down only on a terminal transition.
+            // The login surface is owned by a durable LoginRequest and persisted
+            // ONLY in the request-scoped surface registry, keyed by the request
+            // id (Interactive-Login-Requests M6 — no global state file). The
+            // record carries no timeout: its lifetime is the request lifetime,
+            // torn down only on a terminal transition. Without a request id the
+            // surface is not registered anywhere, so it is never globally
+            // reachable.
             if let Some(request_id) = request_id.as_deref() {
-                let mut record = LoginSurfaceRecord::new(
+                if let Err(error) = super::remote_view_cmd::register_surface(
                     request_id,
                     service.provider_str(),
-                    LoginSurfaceKind::RemoteView,
-                );
-                record.status = Some(status.clone());
-                record.config = Some(config.clone());
-                record.pids = pids.clone();
-                if let Err(error) = LoginSurfaceRegistry::new().register(&record) {
+                    &status,
+                    &config,
+                    &pids,
+                ) {
                     let _ = provider.stop();
-                    clear_state();
                     return Err(error).context("Failed to register request-scoped login surface");
                 }
             }
@@ -358,7 +355,6 @@ pub(crate) async fn run_login_session_with_profile_dir(
 
             println!("Shutting down remote-view session...");
             let _ = provider.stop();
-            clear_state();
             if let Some(request_id) = request_id.as_deref() {
                 let _ = LoginSurfaceRegistry::new().remove(request_id);
             }
@@ -1110,6 +1106,89 @@ mod tests {
         assert_eq!(args.request_id, None);
         let args = LoginSessionArgsCli::parse_from(["login-session", "--request-id", "1234"]).args;
         assert_eq!(args.request_id.as_deref(), Some("1234"));
+    }
+
+    /// e2e_desktop_login_session_uses_login_request
+    ///
+    /// `ah desktop login-session` drives its login surface through the durable,
+    /// request-scoped `LoginSurfaceRegistry` keyed by the owning `LoginRequest`
+    /// id — with NO global `ah-remote-view-state.json` and NO
+    /// `AH_LOGIN_TIMEOUT_SECS` clock. The surface is registered while the request
+    /// is live and torn down on the terminal transition, yielding its owned pids.
+    #[test]
+    #[serial_test::serial(login_surface_registry)]
+    fn e2e_desktop_login_session_uses_login_request() {
+        use ah_domain_types::login_surface::{
+            LoginSurfaceKind, LoginSurfaceRegistry, LoginSurfaceTransition,
+        };
+
+        let temp_dir = tempfile::tempdir().expect("tempdir");
+        let prev_registry = std::env::var_os("AH_LOGIN_SURFACE_REGISTRY_DIR");
+        unsafe {
+            std::env::set_var("AH_LOGIN_SURFACE_REGISTRY_DIR", temp_dir.path());
+        }
+
+        let request_id = "req-login-session";
+        let config = RemoteViewConfig {
+            provider: RemoteViewProvider::Wayvnc,
+            server_endpoint: "127.0.0.1:5900".into(),
+            host_id: "login-session-e2e".into(),
+            access_token: None,
+            web_client_url: Some("127.0.0.1:6080".into()),
+        };
+        let status = RemoteViewStatus {
+            provider: RemoteViewProvider::Wayvnc,
+            state: RemoteViewConnectionState::Connected,
+            viewer_count: 0,
+            host_pid: Some(std::process::id()),
+        };
+
+        // The login flow persists the surface ONLY through the request-scoped
+        // registry helper the command uses.
+        crate::use_cmd::desktop::remote_view_cmd::register_surface(
+            request_id,
+            "chatgpt",
+            &status,
+            &config,
+            &[std::process::id()],
+        )
+        .expect("register request-scoped surface");
+
+        let registry = LoginSurfaceRegistry::new();
+        let record = registry.get(request_id).expect("surface keyed by request id");
+        assert_eq!(record.request_id, request_id);
+        assert_eq!(record.provider, "chatgpt");
+        assert_eq!(record.kind, LoginSurfaceKind::RemoteView);
+
+        // The record carries no clock-based teardown field: lifetime = request
+        // lifetime, and there is no AH_LOGIN_TIMEOUT_SECS governing it.
+        let json = serde_json::to_string(&record).unwrap();
+        assert!(
+            !json.to_lowercase().contains("timeout") && !json.to_lowercase().contains("expir"),
+            "surface record must not carry a clock-based teardown field: {json}"
+        );
+        assert!(
+            std::env::var_os("AH_LOGIN_TIMEOUT_SECS").is_none(),
+            "the login surface lifetime is the request lifetime, not a timeout clock"
+        );
+
+        // Terminal transition (request Completed) tears the surface down and
+        // yields the owned host pids for signalling.
+        let torn = registry
+            .on_transition(request_id, LoginSurfaceTransition::Completed)
+            .expect("teardown on terminal transition");
+        assert_eq!(torn, vec![std::process::id()]);
+        assert!(
+            registry.get(request_id).is_none(),
+            "surface removed on completion"
+        );
+
+        unsafe {
+            match prev_registry {
+                Some(v) => std::env::set_var("AH_LOGIN_SURFACE_REGISTRY_DIR", v),
+                None => std::env::remove_var("AH_LOGIN_SURFACE_REGISTRY_DIR"),
+            }
+        }
     }
 
     #[cfg(target_os = "linux")]

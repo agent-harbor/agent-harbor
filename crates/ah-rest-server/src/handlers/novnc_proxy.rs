@@ -23,11 +23,12 @@
 //!   `http://<upstream>/<path>` with `reqwest` and streamed back, preserving the
 //!   status code and `Content-Type`.
 //!
-//! The upstream `host:port` is read from the remote-view state file written by
-//! the CLI — the same file [`crate::handlers::remote_view`] reports on — so the
-//! proxy and the status endpoint always agree on the live session. When no
-//! session is active (no state file, a dead host PID, or a non-wayvnc provider),
-//! the proxy returns `503 Service Unavailable`.
+//! The upstream `host:port` is resolved **exclusively** from the request-id-keyed
+//! [`LoginSurfaceRegistry`]: every `/novnc/<id>/…` path routes to the surface
+//! owned by that `LoginRequest` id (Interactive-Login-Requests M5/M6). There is
+//! no global remote-view state and no globally reachable surface — a path without
+//! a live request-scoped surface returns `503 Service Unavailable`. The former
+//! global `ah-remote-view-state.json` fallback was removed in M6.
 //!
 //! The `/novnc/` prefix is stripped before forwarding, so `/novnc/vnc.html` maps
 //! to upstream `/vnc.html` and `/novnc/websockify` to upstream `/websockify`. A
@@ -51,8 +52,6 @@ use axum::{
 use futures::{SinkExt, StreamExt};
 use tokio_tungstenite::tungstenite::Message as WsClientMessage;
 use tracing::{debug, warn};
-
-use crate::handlers::remote_view;
 
 /// Connect/read timeout for the plain-HTTP leg of the proxy. noVNC's static
 /// assets are tiny and served from loopback, so this is deliberately short.
@@ -91,22 +90,23 @@ async fn proxy_path(
     proxy(ws, path, query).await
 }
 
-/// Resolve the live upstream noVNC bind (`host:port`) from the persisted
-/// remote-view state.
+/// Whether any of the surface's host PIDs is still alive.
 ///
-/// Returns `None` (→ `503`) unless there is a state file describing a wayvnc
-/// session whose host PID is still alive and which carries a `web_client_url`
-/// noVNC bind. RustDesk sessions are not proxied here (RustDesk surfaces its own
-/// already-usable web client URL).
-fn upstream_authority() -> Option<String> {
-    let (_status, config, pids) = remote_view::load_state()?;
-    if !matches!(config.provider, RemoteViewProvider::Wayvnc) {
-        return None;
-    }
-    if !remote_view::any_pid_alive(&pids) {
-        return None;
-    }
-    config.web_client_url
+/// Sentinel/placeholder PIDs (`<= 1`) are skipped so we never probe init or the
+/// whole process group. Uses `kill(pid, 0)` which performs the permission /
+/// existence check without delivering a signal.
+#[cfg(unix)]
+fn any_pid_alive(pids: &[u32]) -> bool {
+    pids.iter()
+        .filter(|&&p| p > 1)
+        .any(|&pid| unsafe { libc::kill(pid as libc::pid_t, 0) == 0 })
+}
+
+#[cfg(not(unix))]
+fn any_pid_alive(_pids: &[u32]) -> bool {
+    // Liveness probing via signals is Unix-only; on other platforms assume the
+    // persisted registry record is authoritative.
+    true
 }
 
 /// Resolve the live upstream noVNC bind for a request-scoped surface, from the
@@ -121,7 +121,7 @@ fn request_scoped_upstream(request_id: &str) -> Option<String> {
     if !matches!(config.provider, RemoteViewProvider::Wayvnc) {
         return None;
     }
-    if !remote_view::any_pid_alive(&record.pids) {
+    if !any_pid_alive(&record.pids) {
         return None;
     }
     config.web_client_url
@@ -129,23 +129,22 @@ fn request_scoped_upstream(request_id: &str) -> Option<String> {
 
 /// Resolve `(upstream authority, path to forward)` for a proxied noVNC request.
 ///
-/// The first path segment may be a request id: `/novnc/<id>/<rest>` routes to
-/// that request's per-request upstream (M5 request-scoping) and forwards
-/// `<rest>`. Otherwise the request falls back to the global remote-view upstream
-/// (the ad-hoc path retired in M6) and forwards the whole `path`. Request ids
-/// are numeric, so they never collide with the noVNC client's own asset paths
-/// (`vnc.html`, `websockify`, …).
+/// Every proxied path is request-scoped: the first path segment is the owning
+/// `LoginRequest` id, so `/novnc/<id>/<rest>` routes to that request's per-request
+/// upstream (M5 request-scoping) and forwards `<rest>`. There is **no** global
+/// fallback (removed in M6): a path whose first segment does not resolve to a
+/// live request-scoped surface yields `None` (→ `503`). Request ids are numeric,
+/// so they never collide with the noVNC client's own asset paths (`vnc.html`,
+/// `websockify`, …) — those only ever appear as the `<rest>` after the id.
 fn resolve_upstream(path: &str) -> Option<(String, String)> {
     let (first, rest) = match path.split_once('/') {
         Some((first, rest)) => (first, rest),
         None => (path, ""),
     };
-    if !first.is_empty() {
-        if let Some(authority) = request_scoped_upstream(first) {
-            return Some((authority, rest.to_string()));
-        }
+    if first.is_empty() {
+        return None;
     }
-    upstream_authority().map(|authority| (authority, path.to_string()))
+    request_scoped_upstream(first).map(|authority| (authority, rest.to_string()))
 }
 
 /// Shared entry point: dispatch to the WebSocket relay or the HTTP proxy.
@@ -470,4 +469,133 @@ fn service_unavailable() -> Response {
 /// `502` returned when the upstream noVNC server is unreachable or misbehaves.
 fn bad_gateway() -> Response {
     (StatusCode::BAD_GATEWAY, "noVNC upstream unavailable").into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ah_domain_types::login_surface::{
+        LoginSurfaceKind, LoginSurfaceRecord, LoginSurfaceRegistry,
+    };
+    use ah_domain_types::remote_view::{
+        RemoteViewConfig, RemoteViewConnectionState, RemoteViewStatus,
+    };
+
+    /// Point `AH_LOGIN_SURFACE_REGISTRY_DIR` at a per-test temp dir (and restore
+    /// any prior `AH_REMOTE_VIEW_STATE_PATH`) so surface resolution is isolated.
+    struct SurfaceEnvGuard {
+        _dir: tempfile::TempDir,
+        prev_registry: Option<std::ffi::OsString>,
+        prev_state: Option<std::ffi::OsString>,
+    }
+
+    impl SurfaceEnvGuard {
+        fn new() -> Self {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let prev_registry = std::env::var_os("AH_LOGIN_SURFACE_REGISTRY_DIR");
+            let prev_state = std::env::var_os("AH_REMOTE_VIEW_STATE_PATH");
+            unsafe {
+                std::env::set_var("AH_LOGIN_SURFACE_REGISTRY_DIR", dir.path());
+            }
+            Self {
+                _dir: dir,
+                prev_registry,
+                prev_state,
+            }
+        }
+    }
+
+    impl Drop for SurfaceEnvGuard {
+        fn drop(&mut self) {
+            unsafe {
+                match &self.prev_registry {
+                    Some(v) => std::env::set_var("AH_LOGIN_SURFACE_REGISTRY_DIR", v),
+                    None => std::env::remove_var("AH_LOGIN_SURFACE_REGISTRY_DIR"),
+                }
+                match &self.prev_state {
+                    Some(v) => std::env::set_var("AH_REMOTE_VIEW_STATE_PATH", v),
+                    None => std::env::remove_var("AH_REMOTE_VIEW_STATE_PATH"),
+                }
+            }
+        }
+    }
+
+    fn register_live_wayvnc_surface(request_id: &str) {
+        let mut record =
+            LoginSurfaceRecord::new(request_id, "chatgpt", LoginSurfaceKind::RemoteView);
+        record.config = Some(RemoteViewConfig {
+            provider: RemoteViewProvider::Wayvnc,
+            server_endpoint: "127.0.0.1:5900".into(),
+            host_id: format!("login-{request_id}"),
+            access_token: None,
+            web_client_url: Some("127.0.0.1:6080".into()),
+        });
+        record.status = Some(RemoteViewStatus {
+            provider: RemoteViewProvider::Wayvnc,
+            state: RemoteViewConnectionState::Connected,
+            viewer_count: 0,
+            host_pid: Some(std::process::id()),
+        });
+        // Our own PID is a guaranteed-live host PID for the liveness probe.
+        record.pids = vec![std::process::id()];
+        LoginSurfaceRegistry::new().register(&record).expect("register surface");
+    }
+
+    /// verify_no_global_remote_view_state_remains
+    ///
+    /// The proxy resolves surfaces ONLY from the request-id-keyed registry. Even
+    /// when a legacy global `ah-remote-view-state.json` describing a live wayvnc
+    /// session is present on disk, a non-request-scoped path (the old global
+    /// `/novnc/vnc.html`) resolves to no upstream — no code path reads the global
+    /// state anymore.
+    #[test]
+    #[serial_test::serial(login_surface_registry)]
+    fn verify_no_global_remote_view_state_remains() {
+        let guard = SurfaceEnvGuard::new();
+        // Plant a live-looking legacy global state file; it must be ignored.
+        let state_path = guard._dir.path().join("ah-remote-view-state.json");
+        let pid = std::process::id();
+        let combined = serde_json::json!({
+            "status": {"provider": "wayvnc", "state": "connected", "viewer_count": 0, "host_pid": pid},
+            "config": {"provider": "wayvnc", "server_endpoint": "127.0.0.1:5900", "host_id": "legacy", "access_token": null, "web_client_url": "127.0.0.1:6080"},
+            "pids": [pid],
+        });
+        std::fs::write(&state_path, serde_json::to_string(&combined).unwrap()).unwrap();
+        unsafe {
+            std::env::set_var("AH_REMOTE_VIEW_STATE_PATH", &state_path);
+        }
+
+        // Global (non-request-scoped) noVNC paths resolve to nothing, despite the
+        // planted global state file.
+        assert!(resolve_upstream("vnc.html").is_none());
+        assert!(resolve_upstream("websockify").is_none());
+        assert!(resolve_upstream("").is_none());
+    }
+
+    /// e2e_no_globally_reachable_remote_view
+    ///
+    /// Every surface is reachable ONLY through its owning request id: a live
+    /// request-scoped surface resolves for `/novnc/<id>/…`, while the same asset
+    /// path without a valid request id (the former globally reachable form) does
+    /// not resolve at all.
+    #[test]
+    #[serial_test::serial(login_surface_registry)]
+    fn e2e_no_globally_reachable_remote_view() {
+        let _guard = SurfaceEnvGuard::new();
+        register_live_wayvnc_surface("123");
+
+        // Request-scoped path reaches the per-request upstream and forwards the rest.
+        let (authority, forward) =
+            resolve_upstream("123/vnc.html").expect("request-scoped path resolves");
+        assert_eq!(authority, "127.0.0.1:6080");
+        assert_eq!(forward, "vnc.html");
+        let (authority, forward) =
+            resolve_upstream("123/websockify").expect("request-scoped websocket resolves");
+        assert_eq!(authority, "127.0.0.1:6080");
+        assert_eq!(forward, "websockify");
+
+        // An unknown/global first segment reaches nothing — no global fallback.
+        assert!(resolve_upstream("vnc.html").is_none());
+        assert!(resolve_upstream("999/vnc.html").is_none());
+    }
 }

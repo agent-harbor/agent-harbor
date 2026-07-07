@@ -14,7 +14,7 @@ endpoints:
   - endpoint: GET /api/v1/openapi.json
     scenarios: [complete-rest-health-readiness]
   - endpoint: GET /api/v1/desktop/remote-view
-    scenarios: [remote_view::returns_inactive_when_state_file_absent]
+    scenarios: [remote_view::global_remote_view_status_is_always_inactive]
   - endpoint: POST /api/v1/tasks
     scenarios:
       [complete-rest-m1-task-details-prompt-and-stop, complete-rest-m3-single-host-fleet-pin]
