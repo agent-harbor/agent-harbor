@@ -36,6 +36,8 @@ import {
   type DeepResearchOptions,
   type ListChatsOptions,
   type ChatSummary,
+  type RawThreadSummary,
+  type ConversationTurn,
   type ExportFormat,
   type ExportedChat,
   type ShareOptions,
@@ -978,18 +980,98 @@ export abstract class ChatServiceAdapter
    */
   async extractConversationMarkdown(frame: Frame): Promise<string> {
     const messages = await this.enumerateMessages(frame);
-    return messages
-      .filter(m => m.content.trim().length > 0)
-      .map(m => {
-        const who =
+    return this.formatConversationTurns(
+      messages.map(m => ({
+        role:
           m.role === MessageRole.User
-            ? 'User'
+            ? 'user'
             : m.role === MessageRole.Assistant
-              ? 'Assistant'
-              : 'System';
-        return `## ${who}\n\n${m.content.trim()}`;
+              ? 'assistant'
+              : 'system',
+        content: m.content,
+      })),
+    );
+  }
+
+  /**
+   * Render conversation turns as a single Markdown document with a
+   * `## User`/`## Assistant`/`## System` heading per turn. Shared by the base
+   * {@link extractConversationMarkdown} and provider overrides whose message DOM
+   * requires a custom in-page walk (e.g. Gemini) — those return
+   * {@link ConversationTurn}s and format them here rather than re-implementing
+   * the heading/whitespace rules. Empty turns are dropped.
+   *
+   * @param turns - Normalized conversation turns in document order.
+   */
+  protected formatConversationTurns(turns: ConversationTurn[]): string {
+    return turns
+      .filter(t => t.content.trim().length > 0)
+      .map(t => {
+        const who = t.role === 'user' ? 'User' : t.role === 'assistant' ? 'Assistant' : 'System';
+        return `## ${who}\n\n${t.content.trim()}`;
       })
       .join('\n\n');
+  }
+
+  /**
+   * Normalize raw scraped thread/chat rows into {@link ChatSummary} objects:
+   * drop rows without an id, dedup by id (first occurrence wins), then apply the
+   * `limit` option. Shared tail for {@link listChatsFromSidebar} and the
+   * `listThreads` overrides so the dedup + limit logic lives in one place.
+   *
+   * @param raw - Raw rows produced by a provider scraper.
+   * @param options - Optional listing options (`limit`).
+   */
+  protected finalizeThreadSummaries(
+    raw: RawThreadSummary[],
+    options?: ListChatsOptions,
+  ): ChatSummary[] {
+    const seen = new Set<string>();
+    const chats: ChatSummary[] = [];
+    for (const item of raw) {
+      if (!item.id || seen.has(item.id)) {
+        continue;
+      }
+      seen.add(item.id);
+      chats.push({ id: item.id, title: item.title, url: item.url });
+    }
+    if (options?.limit !== undefined && options.limit >= 0) {
+      return chats.slice(0, options.limit);
+    }
+    return chats;
+  }
+
+  /**
+   * List chats by scraping the sidebar's conversation anchors. Finds every
+   * {@link chatItemSelector} element, reads its `href`, extracts the service
+   * conversation id via {@link conversationIdFromUrl} (which keys off the
+   * adapter's own {@link conversationUrlSegment}), and normalizes the rows with
+   * {@link finalizeThreadSummaries}. Providers whose sidebar renders plain
+   * `<a href="…">` rows use this verbatim; those with a non-anchor sidebar
+   * (e.g. Gemini's custom `listThreads`) scrape differently.
+   *
+   * @param frame - The Playwright Frame containing the chat UI.
+   * @param options - Optional listing options (`limit`).
+   */
+  protected async listChatsFromSidebar(
+    frame: Frame,
+    options?: ListChatsOptions,
+  ): Promise<ChatSummary[]> {
+    const chatItemSelectorObj = this.chatItemSelector() as SelectorBuilder;
+    const chatElements = await chatItemSelectorObj.findAllOn(frame);
+
+    const raw: RawThreadSummary[] = [];
+    for (const element of chatElements) {
+      const href = await element.getAttribute('href');
+      const id = href ? this.conversationIdFromUrl(href) : undefined;
+      if (!id) {
+        continue;
+      }
+      const title = await element.textContent();
+      raw.push({ id, title: title?.trim() || undefined, url: href ?? undefined });
+    }
+
+    return this.finalizeThreadSummaries(raw, options);
   }
 
   /**

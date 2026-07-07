@@ -16,6 +16,7 @@ use ah_config_types::research::{ResearchConfig, ResearchService};
 use ah_core::nodejs_interpreter::{ElectronLaunchConfig, find_electron_for_automation};
 use anyhow::{Context, Result, anyhow};
 use clap::{Args, Subcommand, ValueEnum};
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::process::{Child, ChildStdout, Command, Stdio};
@@ -1109,6 +1110,84 @@ mod electron_rpc_timeout_tests {
             log_path.display()
         );
     }
+
+    // The shared `match_rpc_response` primitive underlies every `call_*` helper
+    // (threads list/get, verify-login, research-brief, session). These tests
+    // pin its three outcomes so the threads path and the export/login path stay
+    // in agreement about how a JSON-RPC line is decoded.
+
+    #[test]
+    fn match_rpc_response_ignores_lines_that_are_not_our_response() {
+        let log_path = test_log_path("match_rpc_response_ignores_lines_that_are_not_our_response");
+        // A notification (no id) and a response for another id must both yield
+        // `Ok(None)` so the receive loop keeps reading.
+        let notification = r#"{"jsonrpc":"2.0","method":"awaitLoginStatus","params":{}}"#;
+        let other_id = r#"{"jsonrpc":"2.0","id":99,"result":{"ok":true}}"#;
+        let garbage = "not json at all";
+
+        for line in [notification, other_id, garbage] {
+            let matched = ElectronRpcClient::match_rpc_response(line, 7)
+                .expect("non-matching line is not an error");
+            assert!(matched.is_none(), "line should not match id 7: {line}");
+        }
+        std::fs::write(&log_path, "match_rpc_response non-matching lines ok\n").expect("log");
+    }
+
+    #[test]
+    fn match_rpc_response_returns_result_for_matching_id() {
+        let log_path = test_log_path("match_rpc_response_returns_result_for_matching_id");
+        let line = r#"{"jsonrpc":"2.0","id":7,"result":{"threads":[{"id":"c_1"}]}}"#;
+        let result = ElectronRpcClient::match_rpc_response(line, 7)
+            .expect("matching response must decode")
+            .expect("matching response must carry a result");
+        let parsed: ListThreadsResponse =
+            serde_json::from_value(result).expect("result parses as ListThreadsResponse");
+        assert_eq!(parsed.threads.len(), 1);
+        assert_eq!(parsed.threads[0].id, "c_1");
+        std::fs::write(&log_path, "match_rpc_response result decode ok\n").expect("log");
+    }
+
+    #[test]
+    fn match_rpc_response_surfaces_rpc_error_with_details() {
+        let log_path = test_log_path("match_rpc_response_surfaces_rpc_error_with_details");
+        let line =
+            r#"{"jsonrpc":"2.0","id":7,"error":{"code":-32004,"message":"nope","data":"extra"}}"#;
+        let err = ElectronRpcClient::match_rpc_response(line, 7)
+            .expect_err("a JSON-RPC error must become an Err");
+        let message = format!("{err}");
+        assert!(
+            message.contains("code -32004"),
+            "err should carry the code: {message}"
+        );
+        assert!(
+            message.contains("nope"),
+            "err should carry the message: {message}"
+        );
+        assert!(
+            message.contains("extra"),
+            "err should carry the data details: {message}"
+        );
+        std::fs::write(&log_path, format!("err={message}\n")).expect("log");
+    }
+
+    #[test]
+    fn session_open_result_accepts_both_string_and_object_shapes() {
+        let log_path = test_log_path("session_open_result_accepts_both_string_and_object_shapes");
+        let from_string =
+            ElectronRpcClient::instance_id_from_session_open_result(serde_json::json!("inst-1"))
+                .expect("bare string instance id");
+        let from_object = ElectronRpcClient::instance_id_from_session_open_result(
+            serde_json::json!({"instance_id": "inst-2"}),
+        )
+        .expect("object instance id");
+        assert_eq!(from_string, "inst-1");
+        assert_eq!(from_object, "inst-2");
+
+        let err = ElectronRpcClient::instance_id_from_session_open_result(serde_json::json!({}))
+            .expect_err("missing instance id must error");
+        assert!(format!("{err}").contains("did not contain an instance id"));
+        std::fs::write(&log_path, "session_open result shapes ok\n").expect("log");
+    }
 }
 
 /// Result of the interactive `awaitLogin` handoff.
@@ -1305,6 +1384,81 @@ impl ElectronRpcClient {
         }
     }
 
+    /// Serialize and send a JSON-RPC request over the child's stdin, returning
+    /// the request id used to match its response.
+    ///
+    /// Shared send-preamble for every `call_*` helper (threads, login,
+    /// research-brief, session) so the id allocation + build + write + flush +
+    /// trace lives in exactly one place.
+    fn send_rpc_request(&mut self, method: &str, params: serde_json::Value) -> Result<u64> {
+        let id = self.next_id.fetch_add(1, Ordering::SeqCst);
+        let request = JsonRpcRequest::new(method, params, id);
+        let request_json = serde_json::to_string(&request)?;
+        let stdin = self.child.stdin.as_mut().ok_or_else(|| anyhow!("No stdin available"))?;
+        trace!(request = %request_json, "Sending RPC request");
+        writeln!(stdin, "{request_json}")?;
+        stdin.flush()?;
+        Ok(id)
+    }
+
+    /// Interpret one stdout line as the final JSON-RPC response for `id`.
+    ///
+    /// - `Ok(None)` — the line is not our response (a notification, or a
+    ///   response for another id); the caller should keep reading.
+    /// - `Ok(Some(result))` — the matching response arrived with a `result`.
+    /// - `Err(..)` — the matching response carried a JSON-RPC error, or arrived
+    ///   with neither `result` nor `error`.
+    ///
+    /// Shared by every `call_*` receive loop so error/result decoding is not
+    /// re-hand-rolled per method.
+    fn match_rpc_response(line: &str, id: u64) -> Result<Option<serde_json::Value>> {
+        let Ok(response) = serde_json::from_str::<JsonRpcResponse>(line) else {
+            return Ok(None);
+        };
+        if response.id != Some(id) {
+            return Ok(None);
+        }
+        if let Some(error) = response.error {
+            return Err(anyhow!(
+                "RPC error (code {}): {}{}",
+                error.code,
+                error.message,
+                error.data.map(|d| format!("\nDetails: {}", d)).unwrap_or_default()
+            ));
+        }
+        let result = response
+            .result
+            .ok_or_else(|| anyhow!("RPC response has neither result nor error"))?;
+        Ok(Some(result))
+    }
+
+    /// Send a typed request/response JSON-RPC call and deserialize the result.
+    ///
+    /// Used by the pure request/response helpers (`verifyLoginStatus`,
+    /// `listThreads`, `getThread`) that carry no streaming notifications — they
+    /// all share this loop rather than each re-implementing the send + recv +
+    /// match + parse skeleton.
+    fn call_rpc<T: DeserializeOwned>(
+        &mut self,
+        method: &str,
+        params: serde_json::Value,
+        timeout: Duration,
+        timeout_message: &str,
+    ) -> Result<T> {
+        let id = self.send_rpc_request(method, params)?;
+        let deadline = Instant::now() + timeout + Duration::from_secs(30);
+        loop {
+            let Some(line) = recv_electron_stdout_line(&self.stdout_rx, deadline, timeout_message)?
+            else {
+                anyhow::bail!("Electron process exited unexpectedly");
+            };
+            if let Some(result) = Self::match_rpc_response(&line, id)? {
+                return serde_json::from_value(result)
+                    .with_context(|| format!("Failed to parse {method} response"));
+            }
+        }
+    }
+
     /// Send a JSON-RPC request and collect the response.
     ///
     /// This method handles both the response and any streaming notifications.
@@ -1328,16 +1482,7 @@ impl ElectronRpcClient {
         stream_to_stderr: bool,
         timeout: Duration,
     ) -> Result<SubmitResearchBriefResponse> {
-        let id = self.next_id.fetch_add(1, Ordering::SeqCst);
-        let request =
-            JsonRpcRequest::new("submitResearchBrief", serde_json::to_value(&params)?, id);
-
-        // Send request
-        let stdin = self.child.stdin.as_mut().ok_or_else(|| anyhow!("No stdin available"))?;
-        let request_json = serde_json::to_string(&request)?;
-        trace!(request = %request_json, "Sending RPC request");
-        writeln!(stdin, "{}", request_json)?;
-        stdin.flush()?;
+        let id = self.send_rpc_request("submitResearchBrief", serde_json::to_value(&params)?)?;
 
         let deadline = Instant::now() + timeout;
         let timeout_message = format!(
@@ -1356,27 +1501,11 @@ impl ElectronRpcClient {
             };
             trace!(line = %line, "Received from Electron");
 
-            // First try to parse as a response (has id field)
-            if let Ok(response) = serde_json::from_str::<JsonRpcResponse>(&line) {
-                if response.id == Some(id) {
-                    // This is our response
-                    if let Some(error) = response.error {
-                        return Err(anyhow!(
-                            "RPC error (code {}): {}{}",
-                            error.code,
-                            error.message,
-                            error.data.map(|d| format!("\nDetails: {}", d)).unwrap_or_default()
-                        ));
-                    }
-
-                    if let Some(result) = response.result {
-                        let response: SubmitResearchBriefResponse =
-                            serde_json::from_value(result).context("Failed to parse response")?;
-                        return Ok(response);
-                    }
-
-                    anyhow::bail!("RPC response has neither result nor error");
-                }
+            // First try to parse as our final response (matching id).
+            if let Some(result) = Self::match_rpc_response(&line, id)? {
+                let response: SubmitResearchBriefResponse =
+                    serde_json::from_value(result).context("Failed to parse response")?;
+                return Ok(response);
             }
 
             // Try to parse as a notification
@@ -1445,16 +1574,14 @@ impl ElectronRpcClient {
         profile_path: &std::path::Path,
         timeout: Duration,
     ) -> Result<AwaitLoginResponse> {
-        let id = self.next_id.fetch_add(1, Ordering::SeqCst);
-        let params = serde_json::json!({
-            "provider": provider,
-            "profilePath": profile_path.to_string_lossy(),
-            "options": { "timeout": timeout.as_secs() },
-        });
-        let request = JsonRpcRequest::new("awaitLogin", params, id);
-        let stdin = self.child.stdin.as_mut().ok_or_else(|| anyhow!("No stdin available"))?;
-        writeln!(stdin, "{}", serde_json::to_string(&request)?)?;
-        stdin.flush()?;
+        let id = self.send_rpc_request(
+            "awaitLogin",
+            serde_json::json!({
+                "provider": provider,
+                "profilePath": profile_path.to_string_lossy(),
+                "options": { "timeout": timeout.as_secs() },
+            }),
+        )?;
 
         // `timeout == 0` means "no expiry": wait until the user completes login or
         // the session is torn down (the login window/process ends), rather than an
@@ -1473,21 +1600,9 @@ impl ElectronRpcClient {
             else {
                 anyhow::bail!("Electron process exited unexpectedly");
             };
-            if let Ok(response) = serde_json::from_str::<JsonRpcResponse>(&line) {
-                if response.id == Some(id) {
-                    if let Some(error) = response.error {
-                        return Err(anyhow!(
-                            "RPC error (code {}): {}",
-                            error.code,
-                            error.message
-                        ));
-                    }
-                    if let Some(result) = response.result {
-                        return serde_json::from_value(result)
-                            .context("Failed to parse awaitLogin response");
-                    }
-                    anyhow::bail!("awaitLogin response has neither result nor error");
-                }
+            if let Some(result) = Self::match_rpc_response(&line, id)? {
+                return serde_json::from_value(result)
+                    .context("Failed to parse awaitLogin response");
             }
             if let Ok(n) = serde_json::from_str::<JsonRpcNotification>(&line) {
                 if n.method == "awaitLoginStatus" {
@@ -1508,7 +1623,6 @@ impl ElectronRpcClient {
         engine: Option<&BrowserEngineDirective>,
         timeout: Duration,
     ) -> Result<VerifyLoginStatusResponse> {
-        let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         // Reuse the same `options.engine` wire shape `submitResearchBrief` /
         // `sessionOpen` send so the Electron handler can honor `--browser
         // chromium` and run the check on a real system Chromium.
@@ -1516,46 +1630,16 @@ impl ElectronRpcClient {
         if let Some(engine) = engine {
             options["engine"] = serde_json::to_value(engine)?;
         }
-        let request = JsonRpcRequest::new(
+        self.call_rpc(
             "verifyLoginStatus",
             serde_json::json!({
                 "provider": provider,
                 "profilePath": profile_path.to_string_lossy(),
                 "options": options,
             }),
-            id,
-        );
-        let stdin = self.child.stdin.as_mut().ok_or_else(|| anyhow!("No stdin available"))?;
-        writeln!(stdin, "{}", serde_json::to_string(&request)?)?;
-        stdin.flush()?;
-
-        let deadline = Instant::now() + timeout + Duration::from_secs(30);
-        loop {
-            let Some(line) = recv_electron_stdout_line(
-                &self.stdout_rx,
-                deadline,
-                "Timed out waiting for verifyLoginStatus response",
-            )?
-            else {
-                anyhow::bail!("Electron process exited unexpectedly");
-            };
-            if let Ok(response) = serde_json::from_str::<JsonRpcResponse>(&line) {
-                if response.id == Some(id) {
-                    if let Some(error) = response.error {
-                        return Err(anyhow!(
-                            "RPC error (code {}): {}",
-                            error.code,
-                            error.message
-                        ));
-                    }
-                    if let Some(result) = response.result {
-                        return serde_json::from_value(result)
-                            .context("Failed to parse verifyLoginStatus response");
-                    }
-                    anyhow::bail!("verifyLoginStatus response has neither result nor error");
-                }
-            }
-        }
+            timeout,
+            "Timed out waiting for verifyLoginStatus response",
+        )
     }
 
     /// List existing conversation threads for a provider profile (`listThreads`
@@ -1568,7 +1652,6 @@ impl ElectronRpcClient {
         limit: Option<u64>,
         timeout: Duration,
     ) -> Result<ListThreadsResponse> {
-        let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         let mut params = serde_json::json!({
             "provider": provider,
             "profilePath": profile_path.to_string_lossy(),
@@ -1577,39 +1660,12 @@ impl ElectronRpcClient {
         if let Some(limit) = limit {
             params["limit"] = serde_json::json!(limit);
         }
-        let request = JsonRpcRequest::new("listThreads", params, id);
-        let stdin = self.child.stdin.as_mut().ok_or_else(|| anyhow!("No stdin available"))?;
-        writeln!(stdin, "{}", serde_json::to_string(&request)?)?;
-        stdin.flush()?;
-
-        let deadline = Instant::now() + timeout + Duration::from_secs(30);
-        loop {
-            let Some(line) = recv_electron_stdout_line(
-                &self.stdout_rx,
-                deadline,
-                "Timed out waiting for listThreads response",
-            )?
-            else {
-                anyhow::bail!("Electron process exited unexpectedly");
-            };
-            if let Ok(response) = serde_json::from_str::<JsonRpcResponse>(&line) {
-                if response.id == Some(id) {
-                    if let Some(error) = response.error {
-                        return Err(anyhow!(
-                            "RPC error (code {}): {}{}",
-                            error.code,
-                            error.message,
-                            error.data.map(|d| format!("\nDetails: {}", d)).unwrap_or_default()
-                        ));
-                    }
-                    if let Some(result) = response.result {
-                        return serde_json::from_value(result)
-                            .context("Failed to parse listThreads response");
-                    }
-                    anyhow::bail!("listThreads response has neither result nor error");
-                }
-            }
-        }
+        self.call_rpc(
+            "listThreads",
+            params,
+            timeout,
+            "Timed out waiting for listThreads response",
+        )
     }
 
     /// Fetch the full Markdown content of a single conversation thread
@@ -1621,46 +1677,18 @@ impl ElectronRpcClient {
         session_id: &str,
         timeout: Duration,
     ) -> Result<GetThreadResponse> {
-        let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         let params = serde_json::json!({
             "provider": provider,
             "profilePath": profile_path.to_string_lossy(),
             "sessionId": session_id,
             "timeout": timeout.as_secs(),
         });
-        let request = JsonRpcRequest::new("getThread", params, id);
-        let stdin = self.child.stdin.as_mut().ok_or_else(|| anyhow!("No stdin available"))?;
-        writeln!(stdin, "{}", serde_json::to_string(&request)?)?;
-        stdin.flush()?;
-
-        let deadline = Instant::now() + timeout + Duration::from_secs(30);
-        loop {
-            let Some(line) = recv_electron_stdout_line(
-                &self.stdout_rx,
-                deadline,
-                "Timed out waiting for getThread response",
-            )?
-            else {
-                anyhow::bail!("Electron process exited unexpectedly");
-            };
-            if let Ok(response) = serde_json::from_str::<JsonRpcResponse>(&line) {
-                if response.id == Some(id) {
-                    if let Some(error) = response.error {
-                        return Err(anyhow!(
-                            "RPC error (code {}): {}{}",
-                            error.code,
-                            error.message,
-                            error.data.map(|d| format!("\nDetails: {}", d)).unwrap_or_default()
-                        ));
-                    }
-                    if let Some(result) = response.result {
-                        return serde_json::from_value(result)
-                            .context("Failed to parse getThread response");
-                    }
-                    anyhow::bail!("getThread response has neither result nor error");
-                }
-            }
-        }
+        self.call_rpc(
+            "getThread",
+            params,
+            timeout,
+            "Timed out waiting for getThread response",
+        )
     }
 
     /// Open a profile-bound browser session through the M2 `sessionOpen` RPC.
@@ -1670,21 +1698,13 @@ impl ElectronRpcClient {
         options: serde_json::Value,
         timeout: Duration,
     ) -> Result<String> {
-        let id = self.next_id.fetch_add(1, Ordering::SeqCst);
-        let request = JsonRpcRequest::new(
+        let id = self.send_rpc_request(
             "sessionOpen",
             serde_json::json!({
                 "profile": profile_path.to_string_lossy(),
                 "options": options,
             }),
-            id,
-        );
-
-        let stdin = self.child.stdin.as_mut().ok_or_else(|| anyhow!("No stdin available"))?;
-        let request_json = serde_json::to_string(&request)?;
-        trace!(request = %request_json, "Sending sessionOpen RPC request");
-        writeln!(stdin, "{}", request_json)?;
-        stdin.flush()?;
+        )?;
 
         let deadline = Instant::now() + timeout;
         loop {
@@ -1698,36 +1718,22 @@ impl ElectronRpcClient {
             };
             trace!(line = %line, "Received from Electron");
 
-            if let Ok(response) = serde_json::from_str::<JsonRpcResponse>(&line) {
-                if response.id == Some(id) {
-                    if let Some(error) = response.error {
-                        return Err(anyhow!(
-                            "RPC error (code {}): {}{}",
-                            error.code,
-                            error.message,
-                            error
-                                .data
-                                .as_ref()
-                                .map(|data| format!(" data={data}"))
-                                .unwrap_or_default()
-                        ));
-                    }
-
-                    let result = response
-                        .result
-                        .ok_or_else(|| anyhow!("sessionOpen response missing result"))?;
-                    if let Some(instance_id) = result.as_str() {
-                        return Ok(instance_id.to_string());
-                    }
-                    if let Some(instance_id) =
-                        result.get("instance_id").and_then(serde_json::Value::as_str)
-                    {
-                        return Ok(instance_id.to_string());
-                    }
-                    anyhow::bail!("sessionOpen response did not contain an instance id: {result}");
-                }
+            if let Some(result) = Self::match_rpc_response(&line, id)? {
+                return Self::instance_id_from_session_open_result(result);
             }
         }
+    }
+
+    /// Extract the instance id from a `sessionOpen` result, which the Electron
+    /// side returns either as a bare string or as `{ "instance_id": "…" }`.
+    fn instance_id_from_session_open_result(result: serde_json::Value) -> Result<String> {
+        if let Some(instance_id) = result.as_str() {
+            return Ok(instance_id.to_string());
+        }
+        if let Some(instance_id) = result.get("instance_id").and_then(serde_json::Value::as_str) {
+            return Ok(instance_id.to_string());
+        }
+        anyhow::bail!("sessionOpen response did not contain an instance id: {result}")
     }
 
     /// Open a profile-bound browser session and evaluate an AH Browser script.
@@ -1743,24 +1749,13 @@ impl ElectronRpcClient {
         eval_options: serde_json::Value,
         timeout: Duration,
     ) -> Result<serde_json::Value> {
-        let open_id = self.next_id.fetch_add(1, Ordering::SeqCst);
-        let eval_id = self.next_id.fetch_add(1, Ordering::SeqCst);
-        let open_request = JsonRpcRequest::new(
+        let open_id = self.send_rpc_request(
             "sessionOpen",
             serde_json::json!({
                 "profile": profile_path.to_string_lossy(),
                 "options": open_options,
             }),
-            open_id,
-        );
-
-        let request_json = serde_json::to_string(&open_request)?;
-        {
-            let stdin = self.child.stdin.as_mut().ok_or_else(|| anyhow!("No stdin available"))?;
-            trace!(request = %request_json, "Sending sessionOpen RPC request");
-            writeln!(stdin, "{request_json}")?;
-            stdin.flush()?;
-        }
+        )?;
 
         let deadline = Instant::now() + timeout;
         let instance_id = loop {
@@ -1773,33 +1768,12 @@ impl ElectronRpcClient {
                 anyhow::bail!("Electron process exited before sessionOpen response");
             };
             trace!(line = %line, "Received from Electron");
-            let Ok(response) = serde_json::from_str::<JsonRpcResponse>(&line) else {
-                continue;
-            };
-            if response.id != Some(open_id) {
-                continue;
+            if let Some(result) = Self::match_rpc_response(&line, open_id)? {
+                break Self::instance_id_from_session_open_result(result)?;
             }
-            if let Some(error) = response.error {
-                anyhow::bail!(
-                    "RPC error (code {}): {}{}",
-                    error.code,
-                    error.message,
-                    error.data.as_ref().map(|data| format!(" data={data}")).unwrap_or_default()
-                );
-            }
-            let result =
-                response.result.ok_or_else(|| anyhow!("sessionOpen response missing result"))?;
-            if let Some(instance_id) = result.as_str() {
-                break instance_id.to_string();
-            }
-            if let Some(instance_id) = result.get("instance_id").and_then(serde_json::Value::as_str)
-            {
-                break instance_id.to_string();
-            }
-            anyhow::bail!("sessionOpen response did not contain an instance id: {result}");
         };
 
-        let eval_request = JsonRpcRequest::new(
+        let eval_id = self.send_rpc_request(
             "sessionEvalScript",
             serde_json::json!({
                 "instance_id": instance_id,
@@ -1810,15 +1784,7 @@ impl ElectronRpcClient {
                 "profile": eval_options.get("profile").cloned().unwrap_or(serde_json::Value::Null),
                 "options": eval_options.get("options").cloned().unwrap_or(serde_json::Value::Null),
             }),
-            eval_id,
-        );
-        let request_json = serde_json::to_string(&eval_request)?;
-        {
-            let stdin = self.child.stdin.as_mut().ok_or_else(|| anyhow!("No stdin available"))?;
-            trace!(request = %request_json, "Sending sessionEvalScript RPC request");
-            writeln!(stdin, "{request_json}")?;
-            stdin.flush()?;
-        }
+        )?;
 
         loop {
             let Some(line) = recv_electron_stdout_line(
@@ -2134,18 +2100,8 @@ impl ElectronRpcClient {
 
     /// Gracefully shutdown the Electron process.
     pub(crate) fn shutdown(mut self) -> Result<()> {
-        // Send shutdown request
-        if let Some(stdin) = self.child.stdin.as_mut() {
-            let request = JsonRpcRequest::new(
-                "shutdown",
-                serde_json::json!({}),
-                self.next_id.fetch_add(1, Ordering::SeqCst),
-            );
-            if let Ok(json) = serde_json::to_string(&request) {
-                let _ = writeln!(stdin, "{}", json);
-                let _ = stdin.flush();
-            }
-        }
+        // Send shutdown request (best-effort; the process is force-killed below).
+        let _ = self.send_rpc_request("shutdown", serde_json::json!({}));
 
         // Wait briefly for graceful exit
         std::thread::sleep(Duration::from_millis(500));

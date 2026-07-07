@@ -801,43 +801,9 @@ export class GrokAdapter extends ChatServiceAdapter implements GrokService {
    * @returns Array of ChatSummary objects representing available chats
    */
   async listChats(frame: Frame, options?: ListChatsOptions): Promise<ChatSummary[]> {
-    const chatItemSelectorObj = this.chatItemSelector() as SelectorBuilder;
-    const chatElements = await chatItemSelectorObj.findAllOn(frame);
-
-    const chats: ChatSummary[] = [];
-
-    for (const element of chatElements) {
-      const href = await element.getAttribute('href');
-
-      // Extract chat ID from href (format: /chat/{id})
-      let id: string | undefined;
-      if (href) {
-        const match = href.match(/\/chat\/([^/?#]+)/);
-        if (match) {
-          id = match[1];
-        }
-      }
-
-      if (!id) {
-        continue;
-      }
-
-      const title = await element.textContent();
-      const url = href ?? undefined;
-
-      chats.push({
-        id,
-        title: title?.trim() || undefined,
-        url,
-      });
-    }
-
-    // Apply limit if specified
-    if (options?.limit !== undefined && options.limit >= 0) {
-      return chats.slice(0, options.limit);
-    }
-
-    return chats;
+    // Scrape the sidebar's `/chat/{id}` anchors via the shared base helper (which
+    // extracts ids through `conversationIdFromUrl` and applies dedup + limit).
+    return this.listChatsFromSidebar(frame, options);
   }
 
   /**
