@@ -725,6 +725,13 @@ impl NativeTuiHarness {
             }
         }
 
+        // Opt-in (AH_DEBUG_AHR): make the proxy log the RESPONSE bodies it serves,
+        // so a native-TUI question investigation can confirm whether the scripted
+        // question tool call (e.g. Claude `AskUserQuestion`) was actually emitted.
+        if std::env::var("AH_DEBUG_AHR").is_ok() {
+            std_cmd.arg("--log-responses").arg("--log-body");
+        }
+
         // Spawn the proxy
         let proxy =
             ProxyHandle::spawn(std_cmd, self.proxy_port, self.scenario_path.clone()).await?;

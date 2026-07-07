@@ -1043,10 +1043,24 @@
    (consistent with the proxy now GATING the follow-up on a real answer), yet
    Claude still does not render the =AskUserQuestion= list in its terminal (no
    =JWT=/=Sessions= text in the =.ahr=; session shows the =UserMessage= but no
-   assistant =tool_use=). NEXT: confirm whether the proxy actually SERVES the
-   =AskUserQuestion= tool_use for this request (enable proxy response logging), and
-   if so why native Claude does not render it interactively under the recorder PTY
-   (tool-input schema shape vs Claude's expectation, or Claude auto-handling it).
+   assistant =tool_use=). ANALYSIS: =classify(AskUserQuestion, Claude, "2.1.123",
+   Default, Native)= SHOULD return =Supported= (2.1.123 ∈ the Claude =VersionScope=;
+   =Native ∈ surfaced_over=; =plan_mode_only=false=; scripted =single_choice= ∈
+   supported kinds), so =question_tool_use_for= ought to EMIT the tool call. Proxy
+   config is confirmed correct (=agent_type=claude-code agent_version=2.1.123=), and
+   only 2 requests are made (a 1ms warm-up + the 262ms prompt) with NO follow-up —
+   Claude receives a terminal response and ends rather than blocking on a rendered
+   question. Proxy response-body logging (=--log-responses --log-body=, now opt-in
+   via =AH_DEBUG_AHR=) did NOT surface the served body at the harness-captured log
+   level, so it is still UNCONFIRMED whether the =AskUserQuestion= tool_use is
+   actually in the served response. NEXT: (a) route the served-response body to a
+   captured target / dump to a file to CONFIRM emission; (b) if emitted, diff
+   =build_tool_input=(Claude)'s =questions[]= shape (=question= / =header= /
+   =multiSelect= / =options[{label,description,preview}]=) against the 2.1.123
+   =AskUserQuestion= =input_schema=, and check whether native Claude renders a
+   served tool_use at all under the recorder PTY (vs auto-handling it). NB: every
+   iteration is currently bottlenecked by pathological host load (8-minute Claude
+   startups), which is the practical limiter, not the analysis.
 
    A session-file-timeout diagnostic (dumps the projects-root contents) and an
    opt-in =AH_DEBUG_AHR= screen/recognized-question dump were added to the harness
