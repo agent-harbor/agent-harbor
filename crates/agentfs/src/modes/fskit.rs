@@ -108,7 +108,12 @@ pub(crate) mod fskit_impl {
     const BUMP_ALLOCATOR_BLOCK_SIZE: u64 = 4096;
 
     /// Maximum number of retries when verifying the mount succeeded.
-    const MOUNT_VERIFY_RETRIES: u32 = 20;
+    ///
+    /// FSKit can report `mount -F` completion before the extension-published
+    /// volume appears in the mount table, especially when the full Rust suite is
+    /// concurrently exercising daemon-backed filesystems. Keep this bounded, but
+    /// give the system extension enough time to publish the successful mount.
+    const MOUNT_VERIFY_RETRIES: u32 = 120;
 
     /// Delay between mount verification retries.
     const MOUNT_VERIFY_DELAY: Duration = Duration::from_millis(250);
@@ -146,6 +151,21 @@ pub(crate) mod fskit_impl {
         /// Temporary directory that owns the backing image and mount point.
         /// Dropped automatically during cleanup, removing all contained files.
         _temp_dir: TempDir,
+    }
+
+    struct MountCommandOutcome {
+        status_code: Option<i32>,
+        stdout: String,
+        stderr: String,
+    }
+
+    impl MountCommandOutcome {
+        fn describe(&self) -> String {
+            format!(
+                "mount -F exit={:?}, stdout={:?}, stderr={:?}",
+                self.status_code, self.stdout, self.stderr
+            )
+        }
     }
 
     /// Check if the AgentFS FSKit extension is activated.
@@ -313,22 +333,10 @@ pub(crate) mod fskit_impl {
         })
     }
 
-    /// Mount the FSKit filesystem using `mount -F`.
-    ///
-    /// Runs `mount -F -t AgentHarborFS <device> <mount_point>`. This command
-    /// may print "Unable to invoke task" to stderr and exit non-zero even when
-    /// the mount actually succeeds (a known macOS quirk). Therefore, the mount
-    /// is always verified separately using `mount | grep`.
-    async fn mount_fskit(
+    async fn run_mount_command(
         device_path: &str,
         mount_point: &std::path::Path,
-    ) -> Result<(), AgentFsError> {
-        info!(
-            "Mounting FSKit filesystem: device={}, mount_point={}",
-            device_path,
-            mount_point.display()
-        );
-
+    ) -> Result<MountCommandOutcome, AgentFsError> {
         let output = Command::new("mount")
             .args([
                 "-F",
@@ -343,16 +351,76 @@ pub(crate) mod fskit_impl {
 
         // Log but don't fail on non-zero exit - mount -F often reports errors
         // even when the mount succeeds. We verify with `mount | grep` below.
+        let outcome = MountCommandOutcome {
+            status_code: output.status.code(),
+            stdout: String::from_utf8_lossy(&output.stdout).trim().to_string(),
+            stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
+        };
+
         if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
             debug!(
                 "mount -F exited with status {} (this may be normal): {}",
                 output.status.code().unwrap_or(-1),
-                stderr.trim()
+                outcome.stderr
             );
         }
 
-        Ok(())
+        Ok(outcome)
+    }
+
+    async fn refresh_fskit_agent_after_mount_failure() {
+        warn!("Refreshing fskit_agent after FSKit mount failure");
+
+        let output = match Command::new("pgrep").arg("fskit_agent").output().await {
+            Ok(output) => output,
+            Err(err) => {
+                warn!(error = %err, "failed to locate fskit_agent for refresh");
+                return;
+            }
+        };
+
+        let Some(pid) = String::from_utf8_lossy(&output.stdout)
+            .split_whitespace()
+            .next()
+            .map(str::to_owned)
+        else {
+            warn!("fskit_agent was not running during FSKit mount refresh");
+            return;
+        };
+
+        if let Err(err) = Command::new("kill").args(["-HUP", &pid]).output().await {
+            warn!(pid = %pid, error = %err, "failed to signal fskit_agent for refresh");
+            return;
+        }
+
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    }
+
+    /// Mount the FSKit filesystem using `mount -F`.
+    ///
+    /// Runs `mount -F -t AgentHarborFS <device> <mount_point>`. This command
+    /// may print "Unable to invoke task" to stderr and exit non-zero even when
+    /// the mount actually succeeds (a known macOS quirk). Therefore, the mount
+    /// is always verified separately using `mount | grep`.
+    async fn mount_fskit(
+        device_path: &str,
+        mount_point: &std::path::Path,
+    ) -> Result<MountCommandOutcome, AgentFsError> {
+        info!(
+            "Mounting FSKit filesystem: device={}, mount_point={}",
+            device_path,
+            mount_point.display()
+        );
+
+        let first_outcome = run_mount_command(device_path, mount_point).await?;
+        tokio::time::sleep(MOUNT_VERIFY_DELAY).await;
+        let mount_candidates = mount_visibility_candidates(mount_point);
+        if mount_table_contains_any(&mount_candidates).await? {
+            return Ok(first_outcome);
+        }
+
+        refresh_fskit_agent_after_mount_failure().await;
+        run_mount_command(device_path, mount_point).await
     }
 
     fn push_unique_candidate(candidates: &mut Vec<String>, candidate: String) {
@@ -775,20 +843,23 @@ pub(crate) mod fskit_impl {
 
             // Step 6: Mount the FSKit filesystem.
             // If mount fails, we need to detach the device before returning.
-            if let Err(e) = mount_fskit(&device_path, &mount_point).await {
-                let _ = detach_device(&device_path).await;
-                return Err(e);
-            }
+            let mount_outcome = match mount_fskit(&device_path, &mount_point).await {
+                Ok(outcome) => outcome,
+                Err(e) => {
+                    let _ = detach_device(&device_path).await;
+                    return Err(e);
+                }
+            };
 
-            // Step 7: Verify the mount is visible in the mount table.
-            // mount -F may report success/failure unreliably, so we always verify.
             if let Err(e) = verify_mount(&mount_point).await {
-                let _ = unmount(&mount_point).await;
                 let _ = detach_device(&device_path).await;
-                return Err(e);
+                return Err(AgentFsError::MountFailed(format!(
+                    "{e}; {}",
+                    mount_outcome.describe()
+                )));
             }
 
-            // Step 8: Wait for the filesystem to be ready for I/O.
+            // Step 7: Wait for the filesystem to be ready for I/O.
             if let Err(e) = wait_for_filesystem_ready(&mount_point, config.timeout).await {
                 // Clean up on failure: unmount then detach
                 let _ = unmount(&mount_point).await;
@@ -802,7 +873,7 @@ pub(crate) mod fskit_impl {
                 device_path
             );
 
-            // Step 9: Configure BumpAllocator backstore if requested.
+            // Step 8: Configure BumpAllocator backstore if requested.
             // This sets the `user.afs.backstore` xattr on the mount root, which
             // the Swift extension handles by calling af_set_backstore() FFI to
             // switch the FsCore from InMemory to BumpAllocator mode.
