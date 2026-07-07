@@ -1077,15 +1077,28 @@
 
 ** RA-Gemini: real Gemini native-TUI ask_user round-trip continues
    :PROPERTIES:
-   :status: planned
+   :status: in_progress
    :depends_on: RA-Codex
    :END:
-   Real gemini-cli 0.40.1 renders =ask_user= (Ink radio/checkbox). Add the test
-   AgentType + scenario, validate the recognizer/driver against Gemini's real TUI.
+   Real gemini-cli 0.40.1 renders =ask_user= (Ink radio/checkbox).
+   GROUNDWORK DONE (2026-07-08): the RA-Claude root cause generalizes — the mock
+   proxy would SILENTLY DROP the scripted =ask_user= tool call because
+   =map_gemini_tool_call= had no case for it (fell to =_ => None=) and =ask_user=
+   was absent from the Gemini valid-tools profile. Both fixed (pass-through +
+   valid-tools), locked by =gemini_and_qwen_ask_user_maps_as_passthrough_and_is_valid=.
+   REMAINING: add the =AgentType::Gemini= harness variant (binary/native-TUI
+   binary, session-dir layout, onboarding/config, command builder, proxy_agent_type,
+   matrix verdict wiring) + an authored scenario, then validate the recognizer/
+   driver against Gemini's real Ink TUI and prove continuation — reusing the
+   RA-Claude recipe (agent-version threading, isolated config, permission handling).
 *** Verification
     - test_name: e2e_native_tui_question_real_agent_gemini
       description: Real Gemini renders ask_user, detected + answered, same Gemini continues; LLM-only mocked.
       status: pending
+    - test_name: gemini_and_qwen_ask_user_maps_as_passthrough_and_is_valid
+      description: The mock proxy maps Gemini/Qwen `ask_user` as a genuine pass-through (not dropped) and lists it in the valid-tools profile — the proxy-side prerequisite for the E2E, proven in-process.
+      status: passing
+      file: crates/llm-api-proxy/src/scenario/tool_profiles.rs
 
 ** RA-Qwen: real Qwen native-TUI ask_user round-trip continues
    :PROPERTIES:

@@ -664,6 +664,16 @@ impl ToolProfiles {
                     args,
                 })
             }
+            // Genuine agent-initiated question tool: Gemini CLI's `ask_user`,
+            // scripted as a pass-through tool call (the capability shaper already
+            // shaped the tool-input `args`). Without this case the call falls to
+            // `_ => None` and `process_response_parts` SILENTLY DROPS it (the same
+            // bug that blocked RA-Claude's `AskUserQuestion`).
+            "ask_user" => Some(super::ToolCall {
+                id,
+                name: "ask_user".to_string(),
+                args: scenario_args.clone(),
+            }),
             _ => None,
         }
     }
@@ -737,6 +747,13 @@ impl ToolProfiles {
                     args,
                 })
             }
+            // Genuine agent-initiated question tool: Qwen Code (a Gemini CLI fork)
+            // shares Gemini's `ask_user`; pass it through so it is not dropped.
+            "ask_user" => Some(super::ToolCall {
+                id,
+                name: "ask_user".to_string(),
+                args: scenario_args.clone(),
+            }),
             _ => None,
         }
     }
@@ -1884,6 +1901,8 @@ if not path.exists():
         gemini_tools.insert("google_web_search".to_string());
         gemini_tools.insert("save_memory".to_string());
         gemini_tools.insert("write_todos".to_string());
+        // Genuine structured-question tool (see map_gemini_tool_call pass-through).
+        gemini_tools.insert("ask_user".to_string());
 
         self.valid_tools.insert(AgentSoftware::Gemini, gemini_tools);
 
@@ -2348,6 +2367,8 @@ if not path.exists():
         qwen_tools.insert("glob".to_string());
         qwen_tools.insert("grep_search".to_string());
         qwen_tools.insert("list_directory".to_string());
+        // Genuine structured-question tool (shared with Gemini; pass-through).
+        qwen_tools.insert("ask_user".to_string());
 
         self.valid_tools.insert(AgentSoftware::Qwen, qwen_tools);
 
@@ -2870,6 +2891,30 @@ mod tests {
 
     fn string_arg(value: &str) -> serde_yaml::Value {
         serde_yaml::Value::String(value.to_string())
+    }
+
+    /// RA-Gemini / RA-Qwen guard: the genuine `ask_user` question tool must map
+    /// as a pass-through (not fall to `_ => None`, which `process_response_parts`
+    /// would silently drop — the bug that blocked RA-Claude's `AskUserQuestion`).
+    /// Also confirms `ask_user` is in each agent's valid-tools profile.
+    #[test]
+    fn gemini_and_qwen_ask_user_maps_as_passthrough_and_is_valid() {
+        let profiles = ToolProfiles::new();
+        let mut args = HashMap::new();
+        args.insert("questions".to_string(), serde_yaml::Value::Sequence(vec![]));
+        for agent in [AgentSoftware::Gemini, AgentSoftware::Qwen] {
+            let call = profiles
+                .map_tool_call_with_id(agent, "ask_user", &args, Some("q1"))
+                .unwrap_or_else(|| panic!("{agent:?} must map ask_user as a pass-through"));
+            assert_eq!(
+                call.name, "ask_user",
+                "{agent:?} keeps the genuine tool name"
+            );
+            assert!(
+                profiles.valid_tools_for_agent_type(agent).contains("ask_user"),
+                "{agent:?} valid-tools profile must include ask_user"
+            );
+        }
     }
 
     #[test]
