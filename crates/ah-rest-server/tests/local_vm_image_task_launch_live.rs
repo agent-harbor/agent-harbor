@@ -269,7 +269,9 @@ async fn local_vm_image_task_launch_live_cleans_retained_qemu_vm_after_remote_te
         "local_vm_image_task_launch_live_cleans_retained_qemu_vm_after_remote_terminal",
     );
 
-    let image = live_image_path(&mut log)?;
+    let Some(image) = live_image_path(&mut log)? else {
+        ci_skip_tracker::skip!(support::local_vm_live::LIVE_IMAGE_SKIP_REASON);
+    };
     let (orchestrator, _qemu_cleanup) = scoped_qemu_orchestrator(&mut log)?;
 
     let run_id = uuid::Uuid::new_v4().simple().to_string();
@@ -564,7 +566,9 @@ async fn local_vm_image_task_launch_live_uses_production_rest_client_real_ah_tar
         "local_vm_image_task_launch_live_uses_production_rest_client_real_ah_target",
     );
 
-    let image = live_image_path(&mut log)?;
+    let Some(image) = live_image_path(&mut log)? else {
+        ci_skip_tracker::skip!(support::local_vm_live::LIVE_IMAGE_SKIP_REASON);
+    };
     let (orchestrator, _qemu_cleanup) = scoped_qemu_orchestrator(&mut log)?;
     let target_fixture = Arc::new(LocalVmTargetAcpFixture::build(&mut log)?);
 

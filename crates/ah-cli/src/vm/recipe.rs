@@ -3391,20 +3391,26 @@ tags = ["latest"]
         format!("log={} ({bytes} bytes)", log_path.display())
     }
 
-    fn live_qemu_image_path(log_path: &Path) -> Result<PathBuf> {
-        let (env_name, raw) = std::env::var_os(LIVE_QEMU_IMAGE_ENV)
+    const LIVE_QEMU_IMAGE_SKIP_REASON: &str = "live Linux QEMU starting-point validation requires \
+         AH_TEST_LOCAL_VM_IMAGE or AH_TEST_QEMU_IMAGE to point at a cloud-init-capable QCOW2 image";
+
+    fn live_qemu_image_path(log_path: &Path) -> Result<Option<PathBuf>> {
+        let image_env = std::env::var_os(LIVE_QEMU_IMAGE_ENV)
             .map(|value| (LIVE_QEMU_IMAGE_ENV, value))
             .or_else(|| {
                 std::env::var_os(LEGACY_LIVE_QEMU_IMAGE_ENV)
                     .map(|value| (LEGACY_LIVE_QEMU_IMAGE_ENV, value))
-            })
-            .with_context(|| {
+            });
+        let Some((env_name, raw)) = image_env else {
+            append_m66_log(
+                log_path,
                 format!(
-                    "live Linux QEMU starting-point validation requires {LIVE_QEMU_IMAGE_ENV} \
-                     or {LEGACY_LIVE_QEMU_IMAGE_ENV} to point at a cloud-init-capable QCOW2; {}",
+                    "SKIP: {LIVE_QEMU_IMAGE_SKIP_REASON}; {}",
                     m66_log_context(log_path)
-                )
-            })?;
+                ),
+            );
+            return Ok(None);
+        };
         let path = PathBuf::from(raw);
         if !path.is_file() {
             bail!(
@@ -3421,7 +3427,7 @@ tags = ["latest"]
             )
         })?;
         append_m66_log(log_path, format!("{env_name}={}", canonical.display()));
-        Ok(canonical)
+        Ok(Some(canonical))
     }
 
     struct ScopedQemuState {
@@ -4662,7 +4668,9 @@ tags = ["latest"]
                 ah_home.path().display()
             ),
         );
-        let base_image = live_qemu_image_path(&log_path)?;
+        let Some(base_image) = live_qemu_image_path(&log_path)? else {
+            ci_skip_tracker::skip!(LIVE_QEMU_IMAGE_SKIP_REASON);
+        };
         let _ah_home = EnvVarGuard::set_path("AH_HOME", ah_home.path());
         let _cache_env = EnvVarGuard::set_path("XDG_CACHE_HOME", &root.join("cache"));
         let _layer3_recording =

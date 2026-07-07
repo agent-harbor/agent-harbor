@@ -45,7 +45,9 @@ async fn local_vm_image_launcher_live_smoke_bootstraps_rest_and_cleans_qemu_vm()
         "local_vm_image_launcher_live_smoke_bootstraps_rest_and_cleans_qemu_vm",
     );
 
-    let image = live_image_path(&mut log)?;
+    let Some(image) = live_image_path(&mut log)? else {
+        ci_skip_tracker::skip!(support::local_vm_live::LIVE_IMAGE_SKIP_REASON);
+    };
     let (orchestrator, _qemu_cleanup) = scoped_qemu_orchestrator(&mut log)?;
     let registry = Arc::new(LocalVmImageLaunchRegistry::new());
     let orchestrator_trait: Arc<dyn VmOrchestrator> = orchestrator.clone();

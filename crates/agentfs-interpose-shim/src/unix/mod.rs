@@ -2471,10 +2471,10 @@ mod tests {
 
     #[test]
     fn resolve_at_path_uses_native_path_for_untracked_dirfd_duplicates() {
-        let tmp_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../target/agentfs-interpose-shim-tests");
-        std::fs::create_dir_all(&tmp_root).expect("create temp root");
-        let tmp = tempfile::tempdir_in(tmp_root).expect("tempdir");
+        let tmp = tempfile::Builder::new()
+            .prefix("agentfs-interpose-shim-dirfd-")
+            .tempdir()
+            .expect("tempdir");
         let dir = std::fs::File::open(tmp.path()).expect("open tempdir");
         let native_base = native_dirfd_path(dir.as_raw_fd()).expect("native dirfd path");
 

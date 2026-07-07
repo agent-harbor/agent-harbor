@@ -20,6 +20,7 @@ use super::devcontainer_live::{REAL_AH_TARGET_ACP_SCENARIO, local_test_binary_pa
 
 const LIVE_IMAGE_ENV: &str = "AH_TEST_LOCAL_VM_IMAGE";
 const LEGACY_LIVE_IMAGE_ENV: &str = "AH_TEST_QEMU_IMAGE";
+pub const LIVE_IMAGE_SKIP_REASON: &str = "live local-VM image smoke requires AH_TEST_LOCAL_VM_IMAGE or AH_TEST_QEMU_IMAGE to point at a cloud-init-capable QCOW2 image";
 const HEALTH_TIMEOUT: Duration = Duration::from_secs(180);
 const HEALTH_POLL_INTERVAL: Duration = Duration::from_secs(1);
 const HEALTH_UNREACHABLE_TIMEOUT: Duration = Duration::from_secs(15);
@@ -297,20 +298,17 @@ impl LocalVmTargetAcpFixture {
     }
 }
 
-pub fn live_image_path(log: &mut TestLog) -> Result<PathBuf> {
+pub fn live_image_path(log: &mut TestLog) -> Result<Option<PathBuf>> {
     if let Some(path) = std::env::var_os(LIVE_IMAGE_ENV).map(PathBuf::from) {
-        return validate_image_env(LIVE_IMAGE_ENV, path, log);
+        return validate_image_env(LIVE_IMAGE_ENV, path, log).map(Some);
     }
 
     if let Some(path) = std::env::var_os(LEGACY_LIVE_IMAGE_ENV).map(PathBuf::from) {
-        return validate_image_env(LEGACY_LIVE_IMAGE_ENV, path, log);
+        return validate_image_env(LEGACY_LIVE_IMAGE_ENV, path, log).map(Some);
     }
 
-    bail!(
-        "live local-VM image smoke requires {LIVE_IMAGE_ENV} or {LEGACY_LIVE_IMAGE_ENV} \
-         to point at a cloud-init-capable QCOW2 image; {}",
-        log.context()
-    );
+    log.record(format!("SKIP: {LIVE_IMAGE_SKIP_REASON}; {}", log.context()));
+    Ok(None)
 }
 
 pub fn scoped_qemu_orchestrator(
