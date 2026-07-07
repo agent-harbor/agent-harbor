@@ -93,8 +93,7 @@ ah_project_should_sudo_nix() {
   0 | false | no)
     return 1
     ;;
-  auto | "")
-    ;;
+  auto | "") ;;
   *)
     ah_project_fail "invalid AH_PROJECT_NIX_USE_SUDO='$mode' (expected auto|1|0)"
     return 2

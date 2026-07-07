@@ -59,8 +59,12 @@ repos:
 
       - id: check-added-large-files
         name: check added large files (>1MB)
-        entry: |
-          bash -c 'set -e; limit="$LIMIT"; [ -z "$limit" ] && limit=1048576; rc=0; for f in "$@"; do [ -f "$f" ] || continue; sz=$(stat -c %s "$f" 2>/dev/null || stat -f %z "$f"); if [ "$sz" -gt "$limit" ]; then echo "File too large: $f ($sz bytes)"; rc=1; fi; done; exit $rc' --
+        # Python instead of inline bash because prek on Windows funnels the
+        # entry through an outer `bash -c "cmd file1 file2 ..."`, and files
+        # under `webui/app/src/routes/(app)/...` (SolidJS route groups) put
+        # `(` on that outer command line and kill the parser before the
+        # hook runs. Python takes argv straight from CreateProcess.
+        entry: python3 scripts/hooks/check-added-large-files.py
         language: system
         # Exclude vendored third-party files and source-controlled lockfiles that exceed the size limit.
         exclude: (^third_party/detours-rs/|^yarn\.lock$)
@@ -69,8 +73,9 @@ repos:
 
       - id: check-merge-conflict
         name: check merge conflict markers
-        entry: |
-          bash -c 'set -e; rc=0; for f in "$@"; do [ -f "$f" ] || continue; if rg -n "^(<<<<<<<|=======|>>>>>>>)" --color never --hidden --glob "!*.rej" --no-ignore-vcs -- "$f" >/dev/null; then echo "Merge conflict markers in $f"; rc=1; fi; done; exit $rc' --
+        # Same rationale as check-added-large-files: bash-wrapped one-liners
+        # blow up on `(` in file paths on Windows. Python takes argv straight.
+        entry: python3 scripts/hooks/check-merge-conflict.py
         language: system
         types: [text]
         # Exclude third-party files with header underlines that look like merge conflict markers
@@ -138,26 +143,14 @@ repos:
       # ========================================================================
       - id: eslint
         name: eslint
-        # On Windows the CreateProcess command line is capped at ~8 KiB. When
-        # prek --all-files passes hundreds of JS/TS paths this trips the "command
-        # line is too long" failure, so batch through xargs (`-s 6000` fits well
-        # under the limit) — on Unix xargs handles even large batches identically.
-        entry: |
-          bash -c '
-          # Skip in nix build environment
-          if [ -n "${NIX_BUILD_TOP:-}" ]; then
-            echo "Skipping eslint in nix build." >&2
-            exit 0
-          fi
-          if [[ "${NODE_OPTIONS:-}" != *"--max-old-space-size="* ]]; then
-            if [ -n "${NODE_OPTIONS:-}" ]; then
-              export NODE_OPTIONS="${NODE_OPTIONS} --max-old-space-size=${ESLINT_NODE_MAX_OLD_SPACE_SIZE_MB:-8192}"
-            else
-              export NODE_OPTIONS="--max-old-space-size=${ESLINT_NODE_MAX_OLD_SPACE_SIZE_MB:-8192}"
-            fi
-          fi
-          printf "%s\n" "$@" | xargs -d "\n" -s 6000 yarn run -T eslint --fix
-          ' --
+        # Python instead of an inline bash script because prek on Windows
+        # funnels the entry through an outer `bash -c "cmd file1 file2 ..."`
+        # and SolidJS route groups (`routes/(app)/...`) put `(` on that
+        # outer command line and kill the parser before eslint runs.
+        # The Python wrapper also batches argv to stay under the Windows
+        # CreateProcess ~8 KiB command-line cap (same budget as the
+        # previous `xargs -s 6000`).
+        entry: python3 scripts/hooks/run-eslint.py
         language: system
         files: \.[jt]s(x?)$
         exclude: (\.obsidian|\.yarn|electron-app|^third_party/|^fixtures/)
@@ -184,7 +177,11 @@ repos:
         name: markdownlint-cli2 (fix)
         # Use --no-globs to disable the .markdownlint-cli2.yaml config's glob pattern,
         # ensuring only the specific files passed by prek are linted (not all specs/**/*.md)
-        entry: markdownlint-cli2 --fix --no-globs
+        #
+        # Wrap the tool in run-node-tool.py so on Windows we bypass the
+        # `.cmd` shim (which re-enters cmd.exe and dies on `(` in paths
+        # like `routes/(app)/…`).
+        entry: python3 scripts/hooks/run-node-tool.py markdownlint-cli2 --fix --no-globs --
         language: system
         files: \.md$
         exclude: ^third_party/
@@ -195,7 +192,10 @@ repos:
       # ========================================================================
       - id: nixfmt
         name: nixfmt
-        entry: nixfmt
+        # `nixfmt` isn't packaged for Windows (there's no native `nixfmt`
+        # binary outside Nix), so run-nixfmt.py short-circuits on Windows.
+        # The Nix devshell / CI (Linux) is the authoritative formatter.
+        entry: python3 scripts/hooks/run-nixfmt.py
         language: system
         files: \.nix$
         types: [file]
@@ -208,7 +208,11 @@ repos:
         # --check --write: check first, then auto-fix
         # --ignore-unknown: skip files prettier doesn't understand
         # --log-level warn: reduce noise
-        entry: prettier --check --ignore-unknown --log-level warn --write
+        #
+        # Wrap the tool in run-node-tool.py so on Windows we bypass the
+        # `.cmd` shim (which re-enters cmd.exe and dies on `(` in paths
+        # like `routes/(app)/…`).
+        entry: python3 scripts/hooks/run-node-tool.py prettier --check --ignore-unknown --log-level warn --write --
         language: system
         types: [text]
         exclude: (\.yarn|^third_party/)

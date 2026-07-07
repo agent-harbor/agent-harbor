@@ -31,9 +31,9 @@ on:
   workflow_dispatch:
     inputs:
       agents:
-        description: "Comma-separated agents to scan (default: all supported)"
+        description: 'Comma-separated agents to scan (default: all supported)'
         required: false
-        default: ""
+        default: ''
   # Weekly scan for new agent versions.
   schedule:
     - cron: 0 6 * * 1

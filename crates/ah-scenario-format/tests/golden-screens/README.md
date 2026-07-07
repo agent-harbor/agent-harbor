@@ -22,7 +22,7 @@ derived from a real, checkable source so detection is not faked:
 | `codex_single_choice`  | Codex  | `third-party/codex/codex-rs/tui/src/selection_list.rs::selection_option_row` — `› N. Label` selected, `N. Label` otherwise                         |
 | `claude_single_choice` | Claude | `AskUserQuestion` panel: header chip + `❯`-cursor option list (tool description in the captured fixture `agent-requests/claude-code/*/tools.json`) |
 | `claude_multi_choice`  | Claude | as above, with the `multiSelect` hint line                                                                                                         |
-| `gemini_multi_choice`  | Gemini | `ask_user` `choice`/multi: `[x]`/`[ ]` checkbox list with a `❯` focus cursor (shared by the Gemini-fork Qwen recognizer)                          |
+| `gemini_multi_choice`  | Gemini | `ask_user` `choice`/multi: `[x]`/`[ ]` checkbox list with a `❯` focus cursor (shared by the Gemini-fork Qwen recognizer)                           |
 
 The M13 realignment dropped the unsupported editor-extension agents
 (Cline/Aider), so their golden screens were removed. The Gemini golden also

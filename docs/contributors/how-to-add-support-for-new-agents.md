@@ -457,7 +457,7 @@ not a pass.
 - `crates/ah-scenario-format/src/agent_question/modes.rs` — add
   `AgentModeDescriptor` rows: a `default` mode plus any `plan` / goal / loop
   modes, each with its native entry mechanism (`ModeEntryMechanism::{LaunchFlag,
-  SlashCommand, KeyChord, AcpSetMode}`, or `None` for the default) and per-mode
+SlashCommand, KeyChord, AcpSetMode}`, or `None` for the default) and per-mode
   `ModeFacets` (question availability, tools/commands, approval behavior,
   transports). A mode-gated question tool (Codex `request_user_input` in `plan`)
   goes on the mode, not the default.
