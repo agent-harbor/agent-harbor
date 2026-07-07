@@ -363,19 +363,70 @@ fn agent_self_execs_commands(binary: &std::path::Path) -> bool {
 /// client learns each declared tool command from the agent's `session/update`
 /// `tool_call` and appends it to `AH_CMDTRACE_ALLOWLIST_FILE`; the command-trace
 /// shim rewrite-routes ONLY allowlisted commands, leaving helpers local.
-/// claude-agent-acp (an embedded Claude Code CLI that self-execs its Bash tool)
-/// is the canonical such agent. @spec specs/Public/SSH-Remote-Sessions.md §4.5
+///
+/// Two agents are in this class:
+///   * **claude-agent-acp** (an embedded Claude Code CLI): self-execs its Bash
+///     tool through a persistent shell. In addition to the allowlist it also
+///     gets a Claude Code `PreToolUse` Bash hook (see
+///     [`agent_uses_claude_bash_hook`]) that does the primary rewrite.
+///   * **qwen-code** (`qwen --acp`): its `run_shell_command` tool executes the
+///     command IN-PROCESS via `ShellExecutionService` (node-pty /
+///     `child_process.spawn` of `bash -c <cmd>`), NOT via ACP `terminal/create`.
+///     So the command-trace shim is the ONLY interception point; the allowlist
+///     routes exactly the declared marker command to the remote command-exec
+///     service while qwen's Node/git/ripgrep helpers stay local. Without this
+///     classification the routing env is stripped (see [`spawn_and_initialize`])
+///     and qwen's in-process shell child writes the marker to its LOCAL cwd.
+///
+/// @spec specs/Public/SSH-Remote-Sessions.md §4.5
 pub fn agent_uses_command_allowlist(binary: &std::path::Path) -> bool {
     binary
         .file_name()
         .and_then(|n| n.to_str())
-        .is_some_and(|n| n.contains("claude"))
+        .is_some_and(|n| n.contains("claude") || n.contains("qwen"))
+}
+
+/// Whether the agent is a Claude Code build that honors a `PreToolUse` Bash hook
+/// injected through `session/new` `_meta.claudeCode` (see
+/// [`crate::acp_session::write_claude_remote_bash_hook`]). This is Claude-only:
+/// it does the PRIMARY rewrite of Claude's Bash tool (which runs through a
+/// persistent shell the shim cannot cleanly re-point). Other allowlist-class
+/// agents (qwen-code) self-exec `bash -c <cmd>` directly, which the command-trace
+/// shim's exec/posix_spawn hooks catch via the allowlist — no Claude hook applies
+/// (qwen ignores the `_meta.claudeCode` field anyway). Kept separate from
+/// [`agent_uses_command_allowlist`] so we do not write an irrelevant Claude hook
+/// file for qwen. @spec specs/Public/SSH-Remote-Sessions.md §4.5
+pub fn agent_uses_claude_bash_hook(binary: &std::path::Path) -> bool {
+    binary.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.contains("claude"))
 }
 
 #[cfg(test)]
 mod agent_self_execs_tests {
-    use super::agent_self_execs_commands;
+    use super::{
+        agent_self_execs_commands, agent_uses_claude_bash_hook, agent_uses_command_allowlist,
+    };
     use std::path::Path;
+
+    #[test]
+    fn qwen_and_claude_use_command_allowlist() {
+        assert!(agent_uses_command_allowlist(Path::new("claude-agent-acp")));
+        assert!(agent_uses_command_allowlist(Path::new(
+            "/nix/store/abc/bin/qwen"
+        )));
+        assert!(agent_uses_command_allowlist(Path::new("qwen-code")));
+        // Delegating / self-exec-clean agents do NOT use the allowlist.
+        assert!(!agent_uses_command_allowlist(Path::new("goose")));
+        assert!(!agent_uses_command_allowlist(Path::new("codex-acp")));
+        assert!(!agent_uses_command_allowlist(Path::new("opencode")));
+    }
+
+    #[test]
+    fn only_claude_uses_the_claude_bash_hook() {
+        assert!(agent_uses_claude_bash_hook(Path::new("claude-agent-acp")));
+        // qwen is allowlist-class but does NOT get the Claude-specific Bash hook.
+        assert!(!agent_uses_claude_bash_hook(Path::new("qwen")));
+        assert!(!agent_uses_claude_bash_hook(Path::new("goose")));
+    }
 
     #[test]
     fn codex_agents_self_exec() {

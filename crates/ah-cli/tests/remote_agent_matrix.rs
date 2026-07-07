@@ -2479,39 +2479,40 @@ async fn remote_agent_matrix_opencode_real_agent_over_ssh() {
 /// serves qwen's `/compatible-mode/v1/chat/completions` wire (aliased to the same
 /// chat-completions handler in `llm-api-proxy test-server`).
 ///
-/// M19 status: qwen no longer escapes to the real provider (connect redirected to
-/// loopback; verified via `ss` — no public provider IP) and no longer 404s (the
-/// compatible-mode route serves its wire). qwen initializes ACP and accepts the
-/// OpenAI-wire prompt from the proxy. The remaining blocker is DOWNSTREAM and
-/// agent-specific: qwen executes its `run_shell_command` tool INTERNALLY rather
-/// than delegating via ACP `terminal/create`, so the marker command runs on a
-/// LOCAL path instead of routing through AH's remote command-exec service (and in
-/// some runs qwen surfaces only `assistant` events and never emits the tool call
-/// at all). Same *class* of routing gap as claude/goose (agent runs the command
-/// but AH's remote routing does not engage) — NOT a connect-redirect/provider
-/// routing bug and NOT a qwen startup bug. The always-on mock cell
-/// `remote_agent_matrix_acp_terminal_command_lands_on_real_remote_fs` proves the
-/// delegated-terminal routing path itself works; wiring qwen's specific tool-exec
-/// mechanism into that path is the concrete follow-up (owned by the shim /
-/// terminal-executor task, like the claude/goose ignores).
+/// GREEN (ssh-commands): root-caused and fixed. M19 provider routing already
+/// worked (qwen no longer escapes to the real provider — connect redirected to
+/// loopback, verified via `ss` — and no longer 404s). The remaining blocker was
+/// DOWNSTREAM: qwen executes its `run_shell_command` tool IN-PROCESS via
+/// `ShellExecutionService` (node-pty / `child_process.spawn` of `bash -c <cmd>`),
+/// NOT via ACP `terminal/create` — so the marker command was written to qwen's
+/// LOCAL cwd (evidence: the no-local-leak assertion tripped on
+/// `<workdir_local>/m12_marker.txt`, and the command-trace shim logged
+/// `config-no-passthrough` for qwen's shell child). The cause: qwen was NOT
+/// classified as an allowlist agent, so `spawn_and_initialize`
+/// (`crates/ah-agents/src/agent_init.rs`) STRIPPED the `AH_CMDTRACE_PASSTHROUGH` /
+/// `AH_REMOTE_COMMAND_EXEC_SOCKET` routing env from it and no allowlist file was
+/// created, leaving the shim capture-only.
 ///
-/// @tag ah-cli ssh-remote-sessions m12 test-a loopback layer3
+/// The fix: qwen is the SAME class as claude-agent-acp (self-execs its tool AND
+/// forks many internal helpers), so `agent_uses_command_allowlist`
+/// (`crates/ah-agents/src/agent_init.rs`) now returns `true` for qwen. That keeps
+/// the routing env on qwen AND creates the per-command allowlist file; the ACP
+/// client appends qwen's declared `run_shell_command` command (learned from its
+/// `session/update` `tool_call`) to `AH_CMDTRACE_ALLOWLIST_FILE` before qwen
+/// self-execs it, so the command-trace shim rewrite-routes ONLY the marker command
+/// (`bash -c 'printf … m12_marker.txt …'`) to the remote command-exec daemon while
+/// qwen's Node/git/ripgrep helpers stay local. Verified via the shim decision log:
+/// exactly one `allowed:true` rewrite (the marker) among 36 `allowed:false`
+/// helpers; the marker lands on the real remote FS with the daemon-injected nonce.
+/// The Claude-specific `PreToolUse` Bash hook is NOT written for qwen (gated on
+/// `agent_uses_claude_bash_hook`) — qwen's direct `bash -c` self-exec is caught by
+/// the shim allowlist alone. This general fix also applies to any future ACP agent
+/// that self-execs its shell tool in-process (e.g. grok-ACP / cursor) once
+/// classified.
+///
+/// @tag ah-cli ssh-remote-sessions m12 m19 test-a loopback layer3
 /// @spec specs/Public/SSH-Remote-Sessions.md
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "M19 provider routing is FIXED for qwen: it keeps dialing its REAL DashScope host \
-            (coding.dashscope.aliyuncs.com/compatible-mode/v1) and the raw-tls-mitm-launch \
-            connect-redirect + Node connect shim redirect the connect to the loopback MITM (no \
-            escape — verified via ss; no 404 — the /compatible-mode/v1/chat/completions route \
-            serves its wire), with NO base-URL override. The remaining blocker is DOWNSTREAM and \
-            agent-specific: qwen executes its run_shell_command tool INTERNALLY (marker lands on a \
-            LOCAL path, tripping the no-local-leak assertion) rather than delegating via ACP \
-            terminal/create to AH's remote command-exec service — and in some runs surfaces only \
-            assistant events without emitting the tool call. Same class of gap as claude/goose \
-            (agent runs the command; AH remote routing does not engage), NOT a connect-redirect / \
-            provider routing bug — the delegated-terminal routing itself is proven by the always-on \
-            mock cell remote_agent_matrix_acp_terminal_command_lands_on_real_remote_fs. Un-gate once \
-            qwen's tool-exec mechanism is wired into the remote command-exec path (shim/terminal-executor \
-            follow-up)."]
 async fn remote_agent_matrix_qwen_real_agent_over_ssh() {
     assert_real_agent_lands_marker_on_remote(AgentType::Qwen).await;
 }

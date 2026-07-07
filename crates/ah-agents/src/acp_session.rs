@@ -807,21 +807,30 @@ impl AcpAgentSession {
             let real_shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_string());
             agent_env_vars.retain(|(k, _)| k != "AH_CMDTRACE_REAL_SHELL");
             agent_env_vars.push(("AH_CMDTRACE_REAL_SHELL".to_string(), real_shell));
-            match write_claude_remote_bash_hook(&std::env::temp_dir(), self.entry.session_id()) {
-                Ok(hook_path) => {
-                    debug!(
-                        session_id = %self.entry.session_id(),
-                        hook_path = %hook_path.display(),
-                        "Enabled ACP agent Claude remote Bash hook"
-                    );
-                    claude_remote_bash_hook = Some(hook_path);
-                }
-                Err(err) => {
-                    warn!(
-                        session_id = %self.entry.session_id(),
-                        error = %err,
-                        "Failed to create ACP agent Claude remote Bash hook"
-                    );
+            // The Claude Code `PreToolUse` Bash hook is Claude-SPECIFIC: it does
+            // the primary rewrite of Claude's Bash tool (run through a persistent
+            // shell). Other allowlist-class agents (qwen-code) self-exec
+            // `bash -c <cmd>` directly, which the command-trace shim's exec hooks
+            // catch via the allowlist alone, so we do NOT write an irrelevant
+            // Claude hook for them (qwen would ignore the `_meta.claudeCode`
+            // field regardless). @spec specs/Public/SSH-Remote-Sessions.md §4.5
+            if crate::agent_init::agent_uses_claude_bash_hook(&self.config.agent_command.binary) {
+                match write_claude_remote_bash_hook(&std::env::temp_dir(), self.entry.session_id()) {
+                    Ok(hook_path) => {
+                        debug!(
+                            session_id = %self.entry.session_id(),
+                            hook_path = %hook_path.display(),
+                            "Enabled ACP agent Claude remote Bash hook"
+                        );
+                        claude_remote_bash_hook = Some(hook_path);
+                    }
+                    Err(err) => {
+                        warn!(
+                            session_id = %self.entry.session_id(),
+                            error = %err,
+                            "Failed to create ACP agent Claude remote Bash hook"
+                        );
+                    }
                 }
             }
             debug!(
