@@ -180,7 +180,13 @@ mod tests {
     async fn setup_pool() -> (AnyPool, TempDir) {
         let tempdir = TempDir::new().expect("tempdir");
         let db_path = tempdir.path().join("ah.sqlite");
-        let url = format!("sqlite://{}?mode=rwc", db_path.display());
+        // Drop the `//` on purpose: sqlx's sqlite URL parser interprets
+        // `sqlite://X:\path\ah.sqlite` as URL-with-authority (host=`X:\path`,
+        // rest of the path is broken), which fails on Windows. The
+        // slashless `sqlite:<path>?…` shape (already used by
+        // ah-cli::agent::access_point.rs) works on both hosts because
+        // sqlx treats it as opaque path text.
+        let url = format!("sqlite:{}?mode=rwc", db_path.display());
         let db = Database::open(&url, &PoolConfig::default()).await.expect("open");
         (db.pool().clone(), tempdir)
     }
