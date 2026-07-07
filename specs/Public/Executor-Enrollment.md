@@ -216,7 +216,7 @@ post-install setup needs it.
 
 **Per-session authentication over the shared sockets (no `session_id`
 spoofing).** OS-group membership on `ah-enroll-client` is a coarse
-*connect* gate, not a per-session authorization: every process in the
+_connect_ gate, not a per-session authorization: every process in the
 group can open `task_manager.sock` / `notification.sock`, and the daemon
 must **never** route or trust a message solely on the client-supplied
 `session_id`/enrollment selector in the payload. On a host shared by
@@ -350,17 +350,81 @@ Nomad-native, air-gapped) see [Credentials-Integration-Guide.md](Credentials-Int
   - For HTTP CONNECT, token in `Proxy-Authorization: Bearer …`.
   - For WebSocket, token in `Authorization` header during upgrade.
 
-- **AuthZ**: RBAC mapping `user → allowed executors/projects` and `verbs` (ssh, exec, read‑logs).
+- **AuthZ**: RBAC mapping `user → allowed executors/projects` and named
+  per-verb permissions (§3.4.1). Tenant isolation is a necessary gate but
+  **not sufficient**: a user inside the correct tenant is still constrained to
+  the verbs their roles grant.
 
 Implementation status: `crates/ah-rest-server/src/auth.rs::AuthConfig`
 ships HS256 JWT validation (with optional `iss`/`aud`) and constant-
 time API-key comparison; OIDC issuer-URL discovery, asymmetric JWKS,
-and a generic per-route RBAC engine are tracked in
+and the generic per-route RBAC engine that resolves `Claims::roles` into the
+§3.4.1 permission set are tracked in
 [Credentials-Integration-Audit.md §§2-3](Credentials-Integration-Audit.md#2-authn-surfaces).
-The `Claims::roles` field is parsed but no production handler reads
-it for an authorization decision today. Tenant isolation
-(`crates/ah-rest-server/src/middleware/tenant.rs`) is the only authz
-gate in the REST layer.
+Tenant isolation (`crates/ah-rest-server/src/middleware/tenant.rs`) is the
+per-tenant scoping gate; the named-verb matrix below layers on top of it.
+
+#### 3.4.1 Executor route-level RBAC (named per-verb matrix)
+
+`user → executor → verb` is normative, not advisory: every executor-facing
+route is gated by a **named permission** from a fixed verb set, and
+`Claims::roles` maps to those permissions through the tenant's role bindings.
+The canonical verbs:
+
+| Permission                  | Gates                                                                        |
+| --------------------------- | ---------------------------------------------------------------------------- |
+| `executor.ssh`              | HTTP CONNECT tunnel (§5.1) and browser SSH terminal (§5.2) to an executor    |
+| `executor.exec`             | ad-hoc command execution over the tunnel                                     |
+| `executor.launch_session`   | `LaunchSession` placement onto an executor (§6.3)                            |
+| `executor.dispatch_process` | `DispatchProcess` / `ah session run` against a live session (§6.3)           |
+| `executor.read_logs`        | reading session logs / live-tail / recordings                                |
+| `executor.stop`             | stop / cancel / terminate a session or executor (cost + safety path)         |
+| `executor.admin`            | enroll / revoke / reconfigure an executor, feature reannounce, mutate labels |
+
+**Enforcement points.** Every executor-facing entry point checks the matching
+permission **before** any side effect: the HTTP **CONNECT** handler, the
+**WebSocket** upgrade, every **REST** route under `/api/v1/executors/*` and the
+session-control routes, and every **server→executor RPC** (`LaunchSession`,
+`DispatchProcess`, `PauseSession`, `StopSession`, `CancelSession`). The check is
+evaluated on the receiving server against **current DB membership + roles**,
+never from a cached role or a forwarded claim — matching the owner-side
+re-check rule for destructive actions in
+[Durable-Execution-State-and-HA.md §4](Durable-Execution-State-and-HA.md#4-ha-team-sharded-ownership--executor-gateways).
+
+**Decision log.** Each decision — **allow and deny** — for a privileged verb
+appends a `policy_decision_log` row pinning `policy_version`, `access_epoch`,
+principal, tenant, executor, verb, and outcome:
+
+```sql
+CREATE TABLE policy_decision_log (
+  decision_id    TEXT PRIMARY KEY,
+  request_id     TEXT NOT NULL,
+  principal      TEXT NOT NULL,        -- user/service SPIFFE or OIDC subject
+  tenant_id      TEXT NOT NULL,
+  executor_id    TEXT,
+  verb           TEXT NOT NULL,        -- executor.ssh|exec|launch_session|dispatch_process|read_logs|stop|admin
+  decision       TEXT NOT NULL,        -- allow|deny
+  reason         TEXT,
+  policy_version TEXT NOT NULL,
+  access_epoch   BIGINT NOT NULL,      -- tenant membership/permission revocation epoch
+  decided_at     TIMESTAMPTZ NOT NULL
+);
+```
+
+`access_epoch` is the tenant's membership/permission generation, bumped when a
+user's roles change or they are removed from the org; it is the same epoch the
+emergency-stop degraded mint binds (see
+[Durable-Execution-State-and-HA.md §4](Durable-Execution-State-and-HA.md#4-ha-team-sharded-ownership--executor-gateways)),
+so a stale grant is detectable and replayable.
+
+**Release gate.** The named matrix + `policy_decision_log` are a
+**hosted/commercial release gate**. The gate suite includes **same-tenant
+negative tests** — a user with `executor.read_logs` but not
+`executor.dispatch_process` is denied `DispatchProcess`; a user removed from the
+org at `access_epoch e` is denied at `e+1` even holding a still-cached token —
+alongside the cross-tenant negatives from the
+[Durable-Execution-State-and-HA.md §9](Durable-Execution-State-and-HA.md#9-how-the-gates-run-local-multi-node-cell-harness)
+cell harness.
 
 ### 3.7 Ephemeral cloud-VM enrollment (one-shot bootstrap token)
 
@@ -447,65 +511,79 @@ injection mechanism, Stage-C teardown, server endpoints, per-provider
 templates, and recording-coverage caveats — lives in
 [Managed-Agent-Sandbox-Executor.md](Managed-Agent-Sandbox-Executor.md).
 
-### 3.9 Enrollment-agent daemon as per-(executor, server) multiplexer
+### 3.9 Enrollment-agent daemon as per-host multiplexer
 
-The enrollment-agent daemon — `ah server enrollment-agent
---remote-server <url> --name <id>` per §2.1 — is **one process per
-`(executor, remote-server)` pair**, not one per session. A single
-executor host running multiple parallel enrollment-agent processes
-(one per server, per §2.2) has one such mediator per server. Each
-process mediates between the local agent processes targeting its
-enrollment and that enrollment's remote server:
+The enrollment-agent daemon is **one process per executor host**, not
+one per session and not one per server. Per §2.2 it multiplexes **all**
+of the host's enrollments: the single process holds **N parallel
+per-enrollment connection loops** — one per `(this executor, remote-server)`
+enrollment — each with its own SVID, IdentityProvider context, and outbound
+QUIC connection, but sharing one systemd unit, one state directory, one set
+of local IPC sockets, and one router. Adding a server (`ah enroll install`)
+adds a connection loop inside the running daemon; it does **not** spawn a
+second daemon process. The daemon mediates between the local agent processes
+on the host and whichever enrollment each targets (via the record's
+`enrollment` selector, §2.2):
 
 ```
 ┌──────────────────────────── executor (host or VM) ──────────────────────────┐
 │                                                                             │
-│  ah agent start (session 1) ─┐                                              │
-│  ah agent start (session 2) ─┼─→ UNIX socket (task_manager_sock)            │
-│  codex CLI         (sess 3) ─┘    + notification_socket                     │
-│                                       │                                     │
+│  ah agent start (session 1, --enrollment prod)    ─┐                        │
+│  ah agent start (session 2, --enrollment prod)    ─┼─→ UNIX socket           │
+│  codex CLI      (sess 3, AH_ENROLLMENT=staging)   ─┘   (task_manager_sock)   │
+│                                       │               + notification_socket  │
 │                                       ▼                                     │
-│                           ┌─────────────────────────────┐                   │
-│                           │  enrollment-agent daemon    │                   │
-│                           │  - holds the X.509 SVID     │                   │
-│                           │  - owns the QUIC connection │                   │
-│                           │  - batches AHR records      │                   │
-│                           │  - dispatches pull RPCs to  │                   │
-│                           │    the right local service  │                   │
-│                           └─────────────────────────────┘                   │
-│                                       │                                     │
-└───────────────────────────────────────┼─────────────────────────────────────┘
-                                        │
-                                        │  one egress QUIC connection,
-                                        │  mTLS-authenticated, multiplexed
-                                        │  per §4
-                                        ▼
-                              ┌──────────────────────┐
-                              │  ah serve (server)   │
-                              └──────────────────────┘
+│                     ┌───────────────────────────────────┐                   │
+│                     │  enrollment-agent daemon (ONE per host)               │
+│                     │  router picks the connection loop by `enrollment`     │
+│                     │  ┌───────────── loop: prod ─────────────┐             │
+│                     │  │ SVID_prod · QUIC conn · AHR batcher  │───────┐     │
+│                     │  └───────────────────────────────────────┘       │     │
+│                     │  ┌──────────── loop: staging ───────────┐        │     │
+│                     │  │ SVID_stg · QUIC conn · AHR batcher   │──────┐ │     │
+│                     │  └───────────────────────────────────────┘     │ │     │
+│                     └─────────────────────────────────────────────────┼─┼───┘
+└───────────────────────────────────────────────────────────────────────┼─┼───┘
+                                                                        │ │
+                          one egress QUIC connection per enrollment,    │ │
+                          mTLS-authenticated, multiplexed per §4        ▼ ▼
+                                  ┌──────────────────┐   ┌───────────────────────┐
+                                  │ ah serve (prod)  │   │ ah serve (staging)    │
+                                  └──────────────────┘   └───────────────────────┘
 ```
 
-The mediator role yields several properties the per-session
-alternative would not:
+The per-host multiplexer yields several properties the per-session (and the
+one-process-per-server) alternatives would not:
 
-- **One identity per executor.** The SVID and its key material live
-  in one process, not N. Compromise blast radius and SVID-rotation
-  signaling both scale with executor count, not session count.
-- **One QUIC connection per executor.** Multiplexing is at the
-  stream layer (per §4.1), not the connection layer; per-session
-  setup latency is zero after the first session lands.
-- **Cross-session batching of AHR records.** The daemon's outbound
-  batcher can coalesce frames from multiple sessions, dedup
-  repeated metadata, and apply a single backpressure policy.
+- **One identity per enrollment, all in one process.** Each enrollment's SVID
+  and key material live in a single host daemon, not N daemons and not N
+  per-session copies; the daemon enforces strict per-enrollment isolation
+  (§2.2) so a compromised SVID for one enrollment cannot reach another's
+  connection or state. Compromise blast radius and SVID-rotation signaling
+  scale with enrollment count, not session count.
+- **One QUIC connection per enrollment.** Session multiplexing is at the
+  stream layer (per §4.1), not the connection layer; per-session setup latency
+  is zero after the first session on that enrollment lands.
+- **Cross-session batching of AHR records.** Each enrollment's outbound
+  batcher coalesces frames from multiple sessions, dedups repeated metadata,
+  and applies a single backpressure policy.
 - **Survives session crashes.** If a local `ah agent start` session
   crashes, the daemon's on-disk buffer for that session's
   unacknowledged AHR records remains; the next reconnect replays
   from the last acknowledged offset (per
   [Auto-Daemonization.md §AHR streaming upstream](Auto-Daemonization.md#ahr-streaming-upstream)).
-- **One presence-tracking subject.** The server tracks one heartbeat
-  stream per executor; per-session liveness comes from each
-  session's own status events on the same connection. The presence
-  state machine in §6.7.1 is per-executor, not per-session.
+- **One presence-tracking subject per enrollment.** Each server tracks one
+  heartbeat stream for this executor over that enrollment's connection;
+  per-session liveness comes from each session's own status events on the same
+  connection. The presence state machine in §6.7.1 is per-executor (per
+  enrollment), not per-session.
+
+A legacy **one-process-per-server** layout is retained only as a
+compatibility mode for hosts that cannot run the multiplexing daemon; when
+used it MUST give each process a **distinct state directory and IPC socket
+set** and accepts the weaker failure semantics (N units to monitor, N logs,
+no cross-enrollment batching). It is not the default and new deployments use
+the single host daemon.
 
 The UNIX-socket protocol between local processes and the daemon is
 the same one Auto-Daemonization already specifies (`task_manager_sock`
@@ -606,7 +684,8 @@ If UDP/QUIC is blocked, provide an alternate TCP transport (e.g., TLS + HTTP/2 w
     ```
 
 - **Server implementation:** an `axum`/`hyper` handler for CONNECT that:
-  - validates Bearer token and executor ACLs;
+  - validates the Bearer token and the `executor.ssh` permission (§3.4.1)
+    against current DB membership, logging the decision to `policy_decision_log`;
   - opens a QUIC stream to the executor;
   - `tokio::io::copy_bidirectional(client_tcp, quic_stream)`.
 
@@ -1186,7 +1265,12 @@ The scheduler reads this table for placement; it is refreshed by the
 
 - **mTLS** between aw‑agent and aw‑serve via SPIFFE SVIDs and trust bundles.
 - **Least‑privilege OpenTcp:** Agent only accepts **allow‑listed destinations** (default: `127.0.0.1:22`).
-- **Per‑request AuthZ:** aw‑serve enforces `user → executor → verb` for CONNECT, WebSocket, and RPC.
+- **Per‑request AuthZ:** aw‑serve enforces the §3.4.1 named per-verb permission
+  matrix (`executor.ssh`/`exec`/`launch_session`/`dispatch_process`/`read_logs`/
+  `stop`/`admin`) for CONNECT, WebSocket, REST, and server→executor RPC, checked
+  against current DB membership and recorded (allow and deny) in
+  `policy_decision_log` with `policy_version` + `access_epoch`. Tenant isolation
+  alone is not an authorization decision.
 - **Key management:**
   - Executors use OS `sshd` host keys as usual (rotate per your policy).
   - aw‑serve’s SSH client for web terminal uses short‑lived ephemeral keys or a managed keyring.
@@ -1261,40 +1345,43 @@ in {
 { config, pkgs, lib, ... }:
 {
   services.openssh.enable = true;                 # executor's sshd (on 127.0.0.1:22 allowed)
-  services.spire-agent.enable = true;             # fetch SVID for the enrollment-agent daemon
+  services.spire-agent.enable = true;             # fetch SVID(s) for the enrollment-agent daemon
 
-  systemd.services.ah-enrollment-prod = {
-    wantedBy = [ "multi-user.target" ];
-    after    = [ "network-online.target" "spire-agent.service" "sshd.service" ];
-    serviceConfig = {
-      Environment = [
-        "SPIFFE_ENDPOINT_SOCKET=/run/spire/sockets/agent.sock"
-      ];
-      ExecStart = ''
-        ${pkgs.ah}/bin/ah server enrollment-agent \
-          --remote-server https://ap.example.com \
-          --name prod \
-          --identity-provider spiffe \
-          --identity-spiffe-socket /run/spire/sockets/agent.sock \
-          --expected-server-id spiffe://example.org/ah/serve
-      '';
-      DynamicUser = true;
-      Restart = "always";
+  # ONE host-wide enrollment daemon (§2.2). It multiplexes every enrollment
+  # inside a single process — adding a server does NOT add a unit; it appends
+  # an entry to enrollments.toml and the daemon hot-reloads (§2.3). The module
+  # renders exactly one `ah-enrollment-daemon.service`.
+  services.agent-harbor.enrollment-daemon = {
+    enable = true;
+    spiffeSocket = "/run/spire/sockets/agent.sock";
+    enrollments = {
+      prod = {
+        remote-server     = "https://ap.example.com";
+        identity-provider = "spiffe";
+        expected-server-id = "spiffe://example.org/ah/serve";
+        default = true;
+      };
+      # A second enrollment is just another entry — NOT a second unit.
+      staging.remote-server = "https://ap-staging.example.com";
     };
   };
-
-  # For a second enrollment (e.g. a staging cluster) declare a second unit
-  # ah-enrollment-staging with its own --remote-server / --name. The two are
-  # fully independent per Executor-Enrollment.md §2.2.
 }
 ```
 
-> Equivalent imperative form: `ah enroll install --system
---remote-server https://ap.example.com --name prod
---identity-provider spiffe --start` — generates the same systemd
-> unit content as above. Use the declarative NixOS module on
-> Nix-managed hosts; use `ah enroll` on hosts where the operator
-> manages services imperatively.
+> Equivalent imperative form (identical end state — one daemon, two
+> enrollments in `enrollments.toml`):
+>
+> ```sh
+> ah enroll daemon enable
+> ah enroll install --remote-server https://ap.example.com --name prod \
+>   --identity-provider spiffe --identity-spiffe-socket /run/spire/sockets/agent.sock --default
+> ah enroll install --remote-server https://ap-staging.example.com --name staging
+> ```
+>
+> Use the declarative `services.agent-harbor.enrollment-daemon` module on
+> Nix-managed hosts; use `ah enroll` on hosts where the operator manages
+> services imperatively. Both drive the same single host daemon (§2.2/§2.3.2);
+> neither declares a per-server unit.
 >
 > In SPIRE, define registration entries so that processes matching `ah server enrollment-agent` and `ah server start` receive the intended SPIFFE IDs. Choose appropriate node/workload attestors (e.g., `x509pop`, cloud IID, k8s) for your environment.
 

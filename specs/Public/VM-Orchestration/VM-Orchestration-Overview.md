@@ -162,6 +162,7 @@ pub trait VmOrchestrator: Send + Sync {
 - **Optional snapshots**: Some backends have robust snapshot support (VirtualBox, Hyper-V, QEMU with qcow2). Others may not. Making these optional preserves portability.
 - **SSH as common interface**: Most VM orchestrators provide SSH access; this gives a reliable exec path when native exec isn't available.
 - **Sync Result API**: Keeps CLI/TUI code straightforward. Implementations internally enforce timeouts and non-blocking behavior.
+- **`exec` is a low-level utility, not the agent-execution path**: The sync `fn exec(...) -> Result<ExecResult>` buffers `stdout`/`stderr` in full and returns only on completion, which is fine for short provisioning/health commands (`ah health --self-check`, one-shot setup) but insufficient for a long-running agent session — no incremental streaming, no mid-run control, unbounded buffers. Agent sessions MUST NOT be driven through `exec`; they run over the enrollment-channel `ExecutorControl` path (`LaunchSession` / `DispatchProcess`) defined in [Executor-Enrollment.md](../Executor-Enrollment.md), which streams output, supports cancellation, and carries the `ExecutionPrincipalContext`. A future revision MAY add an async `GuestSession` handle (`fn open_session(&self, vm: &VmId) -> Result<GuestSession>` yielding a streaming, cancellable process handle) as the low-level counterpart, but even then agent orchestration stays on the `ExecutorControl` path; `exec` remains the buffered convenience call.
 
 ### High-Level AH Adapter (in `ah-vm` crate)
 

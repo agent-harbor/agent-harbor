@@ -1,6 +1,6 @@
 # State Persistence
 
-This document specifies how Agent Harbor (AH) persists CLI/TUI state locally and how it aligns with a remote server. It defines selection rules, storage locations, and the canonical SQL schema used by the local state database and mirrored (logically) by the server.
+This document specifies how Agent Harbor (AH) persists CLI/TUI state locally and how it aligns with a remote server. It defines selection rules, storage locations, and the **base local SQL schema** used by the local state database and mirrored (logically) by a single-node server. It is **not** the whole-system schema authority: the durable-HA tables (instance leases, shards/gateways, operations/commands, retirements, inventory leases, routing, policy-decision log, salvage-window extensions, event spool) are owned by [Durable-Execution-State-and-HA.md](Durable-Execution-State-and-HA.md) and related specs. The [schema-ownership index](#schema-ownership-index) below names each table's owner.
 
 ## Overview
 
@@ -41,14 +41,45 @@ The `AH_HOME` environment variable can override the default database location. W
 
 Earlier drafts described PID‑like JSON session records and a local daemon. These are no longer part of the design. The SQLite database is the sole local source of truth; the CLI talks directly to it.
 
+## Schema-ownership index
+
+This file defines the **base local schema only**. Every durable table lives in
+exactly one owning spec + migration; nothing below is duplicated in the HA
+tables and vice-versa. The `user_version` here tracks only the base-local
+migrations; the HA tables carry their own migration lineage in the HA spec.
+
+| Table(s)                                                                                                                                                                            | Owner spec / migration                                                                                          |
+| ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------- |
+| `repos`, `workspaces`, `agents`, `runtimes`, `sessions`, `tasks`, `events`, `drafts`, `kv`                                                                                          | **this file** (base local schema)                                                                               |
+| `executors`, `executor_capabilities`, `executor_metadata`, `executor_history`                                                                                                       | **this file** (server executor state)                                                                           |
+| `executor_features`                                                                                                                                                                 | [Executor-Enrollment.md §6.8](Executor-Enrollment.md)                                                           |
+| `policy_decision_log`                                                                                                                                                               | [Executor-Enrollment.md §3.4.1](Executor-Enrollment.md) (route-level RBAC)                                      |
+| `instance_leases`, `server_nodes`, `shards`, `executor_gateways`, `operations`, `commands`, `shard_retirements`, `inventory_leases`, `salvage_window_extensions`, `org_cell_routes` | [Durable-Execution-State-and-HA.md](Durable-Execution-State-and-HA.md) (durable-HA layer, PostgreSQL-normative) |
+
+**Hosted forced-RLS / security-scoped-tables coverage.** In hosted
+multi-tenant mode every table that carries tenant-scoped rows — the base local
+tenant tables **and** every durable-HA table above — MUST be registered in the
+hosted forced-RLS / security-scoped-tables set and enforced under the forced-RLS
+
+- membership-checked-org model (see the forced-RLS design in
+  [Durable-Execution-State-and-HA.md §4](Durable-Execution-State-and-HA.md#4-ha-team-sharded-ownership--executor-gateways)
+  and the forced-RLS boot assertions in
+  [Durable-Execution-State-and-HA.milestones.org](Durable-Execution-State-and-HA.milestones.org)).
+  A new HA table cannot ship without its RLS-registry entry and a cross-tenant
+  negative test; a table present in the schema but absent from the registry fails
+  the hosted boot assertion.
+
 ## SQL Schema (SQLite dialect)
 
-This schema models repositories, workspaces, tasks, sessions, runtimes, agents, events, and server executor state. Filesystem snapshots are provider‑authoritative (ZFS/Btrfs/Git/AgentFS) and are not duplicated in SQLite; the CLI may record minimal references in session events for convenience.
+This schema models repositories, workspaces, tasks, sessions, runtimes, agents, events, and server executor state. Filesystem snapshots are provider‑authoritative (ZFS/Btrfs/Git/AgentFS) and are not duplicated in SQLite; the CLI may record minimal references in session events for convenience. It is the **base local schema**; the durable-HA tables are defined and versioned in their owning specs (see the [schema-ownership index](#schema-ownership-index)), not here.
 
 ````sql
--- Schema versioning (incremented to 3 for the durable instance-lease
--- layer: instance_leases + server_nodes + shards, see "Durable instance
--- leases" below and Durable-Execution-State-and-HA.md M1)
+-- Base-local schema versioning. `user_version` tracks ONLY the base-local
+-- migrations in this file. The durable-HA tables (instance_leases, server_nodes,
+-- shards, and the rest of the schema-ownership index) are authoritative in
+-- Durable-Execution-State-and-HA.md and carry their own migration lineage;
+-- in single-node SQLite mode they are materialized from that spec's migration
+-- (20260618000002_add_instance_leases and successors), not redefined here.
 PRAGMA user_version = 3;
 
 -- Repositories known to the system (local path and/or remote URL)
@@ -257,7 +288,7 @@ table _before_ it is created, and only marked terminal _after_ the
 substrate confirms it is gone. This binding is **not** ephemeral: it must
 survive a server crash or hot upgrade so a reconciler can re-adopt live
 work and reap orphans (otherwise a crash mid-session leaks a billing
-instance). The lease/`commands`/`server_nodes`/`executor_connections`
+instance). The lease/`commands`/`server_nodes`/`executor_gateways`
 schema, the crash-safe write-ahead invariants, the tag-based reaper, and
 the fencing tokens that make this safe under multiple active-active
 replicas are specified in
@@ -282,7 +313,7 @@ reconciler can re-adopt live work and reap orphans.
 Runtime state that can be cheaply _reconstructed_ from durable data is
 held in memory only:
 
-- **Connection State**: Active QUIC connection handles, connection quality metrics (the _fact_ of which replica owns a connection is durable — see `executor_connections` in the HA spec)
+- **Connection State**: Active QUIC connection handles, connection quality metrics (the _fact_ of which replica owns a connection is durable — see `executor_gateways` in the HA spec)
 - **Heartbeat Data**: Recent timestamps, latency measurements, connection counters
 - **Caches/indexes**: in-memory projections of the executor and lease tables for fast lookup
 

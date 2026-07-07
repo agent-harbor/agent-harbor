@@ -110,19 +110,23 @@ CREATE TABLE instance_leases (
   vm_id               TEXT,                      -- adapter-level id
   executor_id         TEXT,                      -- SPIFFE id once enrolled (joins `executors`)
   region              TEXT,
-  -- shard key (see §4): the lease is owned by whichever replica currently
-  -- owns this team's shard. Ownership + fencing live on the `shards` row,
-  -- not per-lease.
-  team_id             TEXT NOT NULL,             -- shard key (joins shards.team_id)
+  -- shard key + fencing identity (see §4 canonical tuple): the lease is owned
+  -- by whichever replica currently owns `(cell_id, shard_id)`. Ownership +
+  -- epoch live on the `shards` row, not per-lease. `(cell_id, shard_id)` is the
+  -- fencing key; `org_id` is scoping/authorization only.
+  cell_id             TEXT NOT NULL,             -- cell scope
+  org_id              TEXT NOT NULL,             -- scoping/authorization only (never a fencing key)
+  shard_id            TEXT NOT NULL,             -- org_id:shard_kind:partition_id (joins shards)
   -- bookkeeping
   cost_estimate_usd_per_hr REAL,
   last_seen_at        TEXT,                      -- last time the reconciler confirmed it alive via `list`/heartbeat
   attributes          TEXT,                      -- JSON: instance type, image ref, starting-point id, etc.
   created_at          TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
-  updated_at          TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+  updated_at          TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+  FOREIGN KEY (cell_id, shard_id) REFERENCES shards(cell_id, shard_id)
 );
 CREATE INDEX idx_leases_desired_state ON instance_leases(desired, state);
-CREATE INDEX idx_leases_team ON instance_leases(team_id);
+CREATE INDEX idx_leases_shard ON instance_leases(cell_id, shard_id);
 CREATE INDEX idx_leases_session ON instance_leases(session_id);
 ```
 
@@ -224,7 +228,33 @@ A control loop — running on each replica **for the team shards it owns**
 running a full `list` per owned shard duplicates calls and hits provider
 rate limits. A single inventory worker per `(provider, account, region)`
 lists resources filtered by `ah-owner=<deployment-id>` and feeds them to
-the relevant team's reconcile logic. Then, per lease:
+the relevant team's reconcile logic.
+
+That single-worker property is enforced **durably across replicas**, not by
+convention: an inventory worker must hold a **durable inventory lease** keyed
+`(provider, account, region, deployment_id)` — a **separate ownership axis** from
+team shards (axis 1) and executor gateways (axis 2), because inventory is scoped
+to a cloud account, not to a tenant. Replicas claim it leaderlessly (`SELECT …
+FOR UPDATE SKIP LOCKED`, DB-time `lease_deadline`, monotonic `epoch`) exactly
+like a shard lease; the holder is the **only** process that calls that account's
+`list`, and it draws from a **shared per-`(provider, account, region)`
+rate-limit budget** so concurrent reconcile passes across replicas cannot
+collectively exceed the provider's API quota. On holder death a peer reclaims
+the lease and resumes.
+
+```sql
+CREATE TABLE inventory_leases (          -- single inventory worker per cloud account (not per tenant)
+  provider TEXT NOT NULL, account TEXT NOT NULL, region TEXT NOT NULL,
+  deployment_id TEXT NOT NULL,
+  owner_node TEXT REFERENCES server_nodes(node_id),  -- NULL = claimable
+  epoch INTEGER NOT NULL DEFAULT 0,
+  lease_deadline TIMESTAMPTZ NOT NULL,   -- DB time, never host clocks
+  rate_budget_per_min INTEGER,           -- shared provider-API budget for this account/region
+  PRIMARY KEY (provider, account, region, deployment_id)
+);
+```
+
+Then, per lease:
 
 - **lease present, resource present, session alive** → renew
   `last_seen_at`; ensure `state=running`.
@@ -353,6 +383,22 @@ executor-side epoch checks) applies to _both_ models; under the first-release
 model the "epoch" is simply the CAS `version` rather than an owner-lease
 epoch.
 
+**Deployment-mode matrix (which process writes, and whether owner routing is
+live).** Exactly one write model is active per deployment, and each is a
+coherent point on the same schema — the columns and fencing tuple never change
+between them:
+
+| Mode                                                               | Who writes a session/shard row                | Concurrency control                                                   | `OwnerRouter` (internal owner routing)                                                       |
+| ------------------------------------------------------------------ | --------------------------------------------- | --------------------------------------------------------------------- | -------------------------------------------------------------------------------------------- |
+| **single-node** (`SingleNodeCoordinator`, open-source default)     | the one replica                               | none needed (no peers)                                                | inactive                                                                                     |
+| **db-claimed active-active** (first hosted release)                | **any** API replica                           | **optimistic CAS on `shards.epoch`** — the CAS version _is_ the epoch | implemented + tested, not on the live REST path (no concurrent in-process actor to proxy to) |
+| **actor-owned shard** (`PostgresShardCoordinator`, load-triggered) | the shard's owning replica (in-process actor) | single-writer owner lease + epoch                                     | **live**                                                                                     |
+
+There is no single-writer _owner lease_ in the first hosted release: correctness
+comes from the CAS, not from one replica holding a long-lived shard lease. The
+owner-lease + actor model is a later, load-justified addition, not the launch
+posture.
+
 **Shard leases + fencing (both axes).** A durable `shards` row (team) and
 `executor_gateways` row (executor) each carry `owner_node`, a monotonic
 `epoch`, and a `lease_deadline` the owner renews by heartbeat. Replicas
@@ -371,7 +417,7 @@ owner + epoch:
 ```sql
 UPDATE shards
    SET lease_deadline = transaction_timestamp() + $ttl
- WHERE shard_id = $id AND owner_node = $node AND epoch = $epoch;
+ WHERE cell_id = $cell AND shard_id = $id AND owner_node = $node AND epoch = $epoch;
 ```
 
 A claim treats a row as expired only when `lease_deadline < transaction_timestamp()`
@@ -407,7 +453,24 @@ at the provider via a provider-native idempotency token plus reconciliation:
   is weak or absent, the operation **must** use deterministic naming + a
   durable operation tag + inventory lookup + operator quarantine instead of
   a blind retry. An editable cloud tag alone is never treated as proof a
-  resource is safe to delete.
+  resource is safe to delete. Each adapter also derives a
+  **`safe_for_crash_recovery`** capability flag — `true` only when it exposes at
+  least one crash-durable discovery path: native provider idempotency (a token
+  that survives a create/crash race) **or** a durable-tag inventory whose `list`
+  reliably returns the resource by its `lease_id`/`ah-owner` tag. Providers that
+  offer neither (e.g. no server-side idempotency token _and_ no queryable
+  creation tag — the OVH / no-tag orphan case) report `false`.
+- **Launch admission for a `session_instance` lease (paid per-session
+  substrate) MUST reject any orchestrator whose adapter reports
+  `safe_for_crash_recovery = false`.** A crash between "create returned on the
+  substrate" and "id persisted in the lease" would otherwise leak a billing VM
+  with no way to rediscover it, defeating the I1/I2 write-ahead guarantee. Such
+  adapters are admissible only for non-billable or explicitly best-effort kinds
+  where an undiscoverable orphan cannot cost money. This flag is derived from the
+  per-field idempotency declaration in the
+  [Cloud-VM-Adapter-Protocol §3.2.4](Cloud-VM-Adapter-Protocol.md) idempotency
+  descriptor (`idempotency_key` / `provider_client_token` / canonical
+  ownership tags) and the §4 capability bits.
 - **Executor-side validation:** every executor RPC carries the canonical
   tuple `{cell_id, shard_id, shard_epoch, operation_id}`, and the executor
   **rejects any `shard_epoch` lower than the highest it has accepted _for
@@ -423,12 +486,33 @@ at the provider via a provider-native idempotency token plus reconciliation:
   **old** `shard_id`, and the executor, having seen no newer epoch for that
   now-defunct shard, would accept it — split-brain against a session the new
   partition owner now safely holds. So the split/merge state machine, gated by
-  `shards.split_state` / `split_cutover_epoch`, **broadcasts an explicit
-  `RetireShard` (a tombstone epoch bump to `MAX_INT`) for every retiring
-  `shard_id` to all executors that ever accepted it, and confirms retirement,
-  BEFORE the new partition owners begin dispatching.** A retired `shard_id` is
+  `shards.split_state` / `split_cutover_epoch`, retires every old `shard_id`
+  with a **tombstone epoch bump to `MAX_INT`**. A retired `shard_id` is
   permanently fenced: any later command under it is rejected as below-epoch, and
   the session's authority lives only under the new `(cell_id, shard_id)`.
+
+  Because an executor can be **offline** at the instant of the split, a live
+  broadcast can never be the fence — an offline executor could never confirm it.
+  Retirement is therefore **durable**, not broadcast-gated: the split/merge state
+  machine writes a **retirement tombstone** to `shard_retirements` keyed
+  `(cell_id, retired_shard_id, retire_epoch)` **in the same transaction** that
+  advances `split_state`, and:
+  - new partition owners may begin dispatching once the tombstone is **durably
+    committed** and a **bounded drain** of in-flight commands under the old
+    `shard_id` has completed (or the drain deadline elapsed) — **not** after every
+    executor has ack'd, which an offline recipient could never do;
+  - a live `RetireShard` broadcast to currently-connected executors is a
+    best-effort fast path only;
+  - on **every executor reconnect / `Hello`**, the gateway syncs the set of
+    retirement tombstones for shards that executor has ever accepted **before it
+    dispatches any command**, so an executor that missed the broadcast still
+    learns the shard is retired;
+  - the executor **persists** retired `shard_id`s (alongside its per-`(cell_id,
+shard_id)` accepted-epoch state) and rejects any command under a retired
+    `shard_id` as below-epoch even if it never saw the live broadcast;
+  - the `offline_reconnect_after_split` gate proves an executor disconnected
+    across the split rejects a buffered old-`shard_id` command on reconnect and
+    accepts work only under the new `(cell_id, shard_id)`.
 
 **Command delivery — durable queue between session workflows and gateways.** A
 session workflow enqueues a `commands` row (idempotent on `command_id`); the
@@ -495,13 +579,16 @@ a forwarded request is an authenticated _hint_, never the authorization.
 mechanism (`OwnerRouter`/`OwnerHandler`: authenticated internal proxy, signed
 service principal, stale-owner retry-once, owner-side membership re-check) is
 implemented and exercised by the durable-HA test suite, but in the
-**first-release single-writer model it is not yet on the live REST request
-path** — correctness is provided by the single-writer shard lease + DB
-serialization (one writer per shard at a time), so a second replica does not
-need to proxy a concurrent writer. The router activates when **axis-1 in-process
-actor ownership** lands (multiple replicas holding live actors for distinct
-shards); until then the library + its tests guarantee the mechanism is correct
-and ready, not that it is on the hot path. This is the intended staging, not a
+**first-release db-claimed active-active model it is not yet on the live REST
+request path** — correctness is provided by **optimistic compare-and-swap on
+`shards.epoch`** (the epoch _is_ the CAS version, per the deployment-mode
+matrix above), so concurrent writers landing on different replicas are
+serialized by the CAS rather than by routing to a single owner, and a second
+replica never needs to proxy a concurrent writer. The router activates when
+**axis-1 in-process actor ownership** (`PostgresShardCoordinator`) lands
+(multiple replicas holding live actors for distinct shards); until then the
+library + its tests guarantee the mechanism is correct and ready, not that it is
+on the hot path. This is the intended staging, not a
 gap. Either way, the **no-client-`307`** invariant holds: the first-release path
 never redirects clients across replicas.
 
@@ -512,19 +599,29 @@ CREATE TABLE server_nodes (             -- replica registry + liveness
 );
 CREATE TABLE shards (                   -- team/session ownership (axis 1)
   cell_id TEXT NOT NULL,
-  shard_id TEXT PRIMARY KEY,            -- org_id : shard_kind : partition_id (splittable)
+  shard_id TEXT NOT NULL,              -- org_id : shard_kind : partition_id (splittable)
   org_id TEXT NOT NULL, partition_id TEXT NOT NULL,
   owner_node TEXT REFERENCES server_nodes(node_id),  -- NULL = claimable
-  epoch INTEGER NOT NULL DEFAULT 0,     -- the shard_epoch: meaningful ONLY for this shard_id
+  epoch INTEGER NOT NULL DEFAULT 0,     -- the shard_epoch: meaningful ONLY for this (cell_id, shard_id)
   -- lease_deadline is set/compared in DB time, never host clocks (see below)
   lease_deadline TIMESTAMPTZ NOT NULL,
-  split_state TEXT, split_cutover_epoch INTEGER  -- non-NULL during a split/merge
+  split_state TEXT, split_cutover_epoch INTEGER,  -- non-NULL during a split/merge
+  PRIMARY KEY (cell_id, shard_id)       -- composite: the fencing key is (cell_id, shard_id)
 );
 CREATE TABLE executor_gateways (        -- connection ownership (axis 2)
   cell_id TEXT NOT NULL,
-  executor_id TEXT PRIMARY KEY,
+  executor_id TEXT NOT NULL,
   owner_node TEXT REFERENCES server_nodes(node_id),
-  epoch INTEGER NOT NULL DEFAULT 0, lease_deadline TIMESTAMPTZ NOT NULL
+  epoch INTEGER NOT NULL DEFAULT 0, lease_deadline TIMESTAMPTZ NOT NULL,
+  PRIMARY KEY (cell_id, executor_id)
+);
+CREATE TABLE shard_retirements (        -- durable RetireShard tombstones (offline-safe fencing, see split/merge)
+  cell_id TEXT NOT NULL,
+  retired_shard_id TEXT NOT NULL,
+  retire_epoch INTEGER NOT NULL,        -- tombstone epoch (MAX_INT sentinel); permanently fences the old shard_id
+  move_id TEXT, split_cutover_epoch INTEGER,
+  created_at TIMESTAMPTZ NOT NULL,
+  PRIMARY KEY (cell_id, retired_shard_id, retire_epoch)
 );
 CREATE TABLE operations (               -- outbox: at-least-once delivery, effectively-once via idempotency token + reconcile
   operation_id TEXT PRIMARY KEY,
@@ -535,7 +632,8 @@ CREATE TABLE operations (               -- outbox: at-least-once delivery, effec
   state TEXT NOT NULL,                                     -- queued|running|succeeded|uncertain|failed
   attempt INTEGER NOT NULL DEFAULT 0, next_attempt_at TEXT,
   provider_handle TEXT, result TEXT,
-  created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+  created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+  FOREIGN KEY (cell_id, shard_id) REFERENCES shards(cell_id, shard_id)  -- composite FK on the fencing key
 );
 CREATE TABLE commands (                 -- session workflow → executor gateway delivery (work queue)
   command_id TEXT PRIMARY KEY, executor_id TEXT NOT NULL,
@@ -548,9 +646,19 @@ CREATE TABLE commands (                 -- session workflow → executor gateway
   attempt_count INTEGER NOT NULL DEFAULT 0, next_attempt_at TIMESTAMPTZ,
   priority INTEGER NOT NULL DEFAULT 0, expires_at TIMESTAMPTZ,
   result TEXT, error_class TEXT,          -- error_class drives retry vs dead-letter
-  created_at TIMESTAMPTZ NOT NULL, completed_at TIMESTAMPTZ
+  created_at TIMESTAMPTZ NOT NULL, completed_at TIMESTAMPTZ,
+  FOREIGN KEY (cell_id, shard_id) REFERENCES shards(cell_id, shard_id)  -- composite FK on the fencing key
 );
 ```
+
+**Schema fencing invariant (enforced by test).** Every HA table that carries a
+`shard_epoch` column MUST also carry both `(cell_id, shard_id)` and reference
+`shards(cell_id, shard_id)`; and every `shard_epoch` comparison MUST be keyed by
+`(cell_id, shard_id)` — never by team, never by `org_id`, never globally. A
+schema-lint gate (`ha_schema_fencing_invariant`) fails CI if any table declares
+`shard_epoch` without both fencing-key columns, if any HA table carrying
+`shard_epoch` lacks the composite FK, or if a lease/operation/command/executor
+dedupe path compares an epoch on any key other than `(cell_id, shard_id)`.
 
 **Canonical identity tuple (Finding from review).** An epoch is meaningful
 _only_ relative to the exact shard whose ownership generated it: "epoch 12
@@ -565,9 +673,12 @@ cell_id · org_id · shard_id (= org_id:shard_kind:partition_id) · shard_epoch 
 
 `org_id` is for scoping/authorization; **`(cell_id, shard_id)` is the
 fencing key** and `shard_epoch` is only ever compared _within the same
-`(cell_id, shard_id)`_. `instance_leases` shards on `shard_id` (carrying
-`team_id`/`org_id` for scoping); per-lease `owner_node`/`fence` are dropped —
-ownership/fencing live on `shards`, external-effect fencing on `operations`.
+`(cell_id, shard_id)`_. `instance_leases` carries `(cell_id, shard_id)` (its
+shard key, composite-FK'd to `shards`) plus `org_id` for scoping; per-lease
+`owner_node`/`fence` are dropped — ownership/fencing live on `shards`,
+external-effect fencing on `operations`. There is no `team_id` fencing column
+anywhere: "team" is a scoping synonym for `org_id`, and the shard key is always
+the composite `(cell_id, shard_id)`.
 
 **Command-delivery contract (Finding from review).** The `commands` table is
 a real work queue, with explicit rules rather than a bare insert/consume:
@@ -733,6 +844,52 @@ trait SafetyActionStore {
 }
 ```
 
+The action ledger above is only half the emergency path; the **safety resource
+descriptor** it reads (item 2 below) needs its own write/update/invalidation
+contract, because a stale or forged descriptor would let a degraded stop hit the
+wrong resource. That contract is the `SafetyDescriptorStore`, kept **atomic with
+the lease/`resource_generation` change** that produced the descriptor:
+
+```rust
+trait SafetyDescriptorStore {
+    // Conditional put fenced on the descriptor generation. MUST be written in
+    // the same transaction / conditional operation as the lease's
+    // `resource_generation` change, so the store can never point at a
+    // generation the lease layer never had.
+    async fn put_if_generation(&self, executor_id: ExecutorId, expected: Generation,
+        desc: SignedSafetyDescriptor) -> Result<Generation, SafetyStoreError>;
+    async fn get(&self, executor_id: ExecutorId)
+        -> Result<Option<SignedSafetyDescriptor>, SafetyStoreError>;
+    // Invalidate at teardown (terminal generation) so a delayed stop cannot
+    // target a replacement resource that reused the executor id.
+    async fn invalidate(&self, executor_id: ExecutorId, at: Generation)
+        -> Result<(), SafetyStoreError>;
+    // Reconcile descriptors back into Postgres on primary recovery.
+    async fn import_on_recovery(&self, cursor: Option<String>)
+        -> Result<Page<SafetyDescriptorRecord>, SafetyStoreError>;
+}
+```
+
+Contract:
+
+- **Conditional-put + generation CAS.** A descriptor is created/updated only via
+  `put_if_generation` against the expected `resource_generation`; a mismatch
+  aborts, so two racing writers cannot both install a descriptor.
+- **Signing + rotation.** Each descriptor is signed with the current safety
+  signing key; the verifier accepts a bounded key ring so a mid-rotation
+  descriptor still validates, and rotation never invalidates a live resource's
+  descriptor.
+- **Atomic with the lease.** The descriptor write is atomic with the
+  lease/`resource_generation` transition that created or replaced the resource —
+  they commit together or not at all — so the safety store and the durable lease
+  can never disagree about which generation is current.
+- **Invalidation on teardown.** `invalidate` removes the descriptor at the
+  terminal generation, closing the reused-executor-id window (the safety
+  controller already rejects an action whose expected `resource_generation`
+  doesn't match, below).
+- **Import on recovery.** On Postgres recovery, descriptors are imported/
+  reconciled the same way `SafetyActionStore` results are.
+
 A new emergency stop/terminate proceeds **only when all four hold**, else only
 already-persisted stop/terminate workflows continue (no provider mutation
 without a durable record):
@@ -749,10 +906,24 @@ without a durable record):
    read-replica** for the membership/permission join, or, if no replica is
    reachable, (b) **cryptographically verifiable claims in the user's OIDC/session
    JWT** (membership + `executor.stop`/`terminate` permission asserted in the
-   signed token) with **no live DB join**. Because the capability grants only
+   signed token) with **no live DB join**. The degraded mint is additionally
+   bounded so it cannot become a standing revocation hole: (i) a **hard maximum
+   capability age** independent of the ≤5-min TTL — a `degraded_mint` is refused
+   once the outage exceeds `max_degraded_mint_window` (a hosted-policy value), so
+   an indefinitely-partitioned replica cannot keep minting; (ii) every degraded
+   capability **binds the tenant's `access_epoch`** (the membership/permission
+   revocation epoch, shared with the [Executor-Enrollment.md §3.4.1](Executor-Enrollment.md)
+   route-RBAC decision log): the mint stamps the highest `access_epoch` it can
+   prove (from the replica read or the signed JWT claim), and the safety
+   controller rejects a capability whose `access_epoch` is below the tenant's
+   current epoch on recovery — so a user removed from the org at epoch `e` cannot
+   wield a stop capability minted or replayed at `e+1`; (iii) it is
+   **tenant-policy-gated** — an org may forbid JWT-only degraded minting entirely
+   (fail-closed), trading the ≤5-min stop availability for stricter revocation.
+   Because the capability grants only
    cost-reducing stop/terminate — never anything that creates cost or moves
    billing — this bounded, audited relaxation is safe; it is recorded as a
-   `degraded_mint` for reconciliation on recovery;
+   `degraded_mint` (with its `access_epoch`) for reconciliation on recovery;
 2. a current **safety resource descriptor** in the store (encrypted+signed
    projection carrying `resource_generation` + encrypted provider URI);
 3. a successful **conditional write** to the `SafetyActionStore`;
@@ -808,9 +979,40 @@ the sole durable copy of an acked event. On a full spool the drop policy is by
 **data class**: audit / command-outcome / lifecycle events are _never_
 dropped; required AHR/PTY recording _pauses or safely stops the session_
 rather than dropping; best-effort metrics aggregate-or-drop with counters;
-reconstructable UI projections are dropped and rebuilt. (Concrete per-session/
-per-org spool limits + high/critical/hard marks are a hosted profile in the
-platform spec.)
+reconstructable UI projections are dropped and rebuilt.
+
+**Hosted event-spool profile (default numeric envelope).** The bounds above are
+concrete, not left to the platform spec to invent. The default hosted profile,
+per stream class:
+
+| Stream class                        | Per-session cap | Per-tenant cap | Max age | On cap                                           |
+| ----------------------------------- | --------------- | -------------- | ------- | ------------------------------------------------ |
+| audit / command-outcome / lifecycle | 64 MiB          | 4 GiB          | 14 d    | **never dropped**; blocks lower classes first    |
+| structured events                   | 256 MiB         | 8 GiB          | 72 h    | backpressure, then pause session                 |
+| AHR / PTY recording (required)      | 2 GiB           | 64 GiB         | 24 h    | pause or safely stop session (never silent drop) |
+| best-effort metrics                 | 32 MiB          | 1 GiB          | 6 h     | aggregate-or-drop with a counter                 |
+| reconstructable UI projections      | 32 MiB          | 512 MiB        | 1 h     | drop + rebuild                                   |
+
+- **Fill marks.** 70 % / 85 % / 95 % of the per-tenant cap are the
+  high / critical / hard marks: high propagates backpressure gateway→executor,
+  critical stops admitting new work, hard triggers the class-ordered drop policy
+  (recordings pause before any never-drop class is touched).
+- **Key source.** Each spool segment is encrypted with a per-session
+  data-encryption key wrapped by the executor's enrollment identity / KMS,
+  rotated per session and on runner recreation (the `producer_epoch` bump).
+- **Secure deletion.** Segments are `fsync`+unlinked and their keys destroyed
+  once past the cumulative ack cursor or at session teardown; no plaintext
+  segment or key survives teardown.
+- **Backpressure.** Propagates gateway→executor at the high mark, per stream
+  class, so a slow durable sink throttles the producer rather than overrunning
+  the bound.
+
+The platform spec MAY tighten these for a specific hosted tier, but never below
+the never-drop guarantee for the audit/command-outcome/lifecycle class. Gates:
+fill each class to its cap and assert the class-ordered drop policy; prove
+audit/command-outcome frames are never dropped; prove backpressure reaches the
+executor at the high mark; prove keys are destroyed on teardown (no surviving
+plaintext segment).
 
 ### Scaling evolution: a cell-based topology (target)
 

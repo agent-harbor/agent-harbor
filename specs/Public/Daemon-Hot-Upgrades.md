@@ -442,6 +442,37 @@ that is itself under a runner, daemon upgrades do not interrupt the terminal
 command. If a future daemon path owns terminal executors directly, those
 executors must become child runners or be hosted by the session runner.
 
+### Upgrade Adoptability Classification
+
+"Direct ACP is not hot-upgrade-safe" is a rule the upgrade path must be able to
+**enforce**, not merely state. Every live session therefore carries an
+`upgrade_adoptability` class the daemon can enumerate before it agrees to a
+handoff:
+
+| Class                      | Meaning                                                                                                        | Upgrade behavior                                                          |
+| -------------------------- | -------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------- |
+| `runner_adoptable`         | owned by a survivable session runner with a control socket + sequenced frames                                  | adopted normally (Phase 4)                                                |
+| `legacy_event_only`        | pre-runner recorder that only speaks `RegisterSession { last_event_seq }`                                      | events survive; interactive control may briefly drop; adopted best-effort |
+| `remote_lease_salvageable` | backed by provisioned remote substrate, carried by the instance-lease salvage window (Phase 4b)                | re-adopted by reconcile, not by local handoff                             |
+| `daemon_owned_unsafe`      | live agent I/O owned directly in daemon memory (direct `AcpAgentSession`, daemon-thread `PassthroughRecorder`) | **blocks a hot upgrade**                                                  |
+
+The upgrade command **enumerates every live session's class during Phase 2**.
+If any session is `daemon_owned_unsafe`, the upgrade must do one of:
+
+- **block** the hot upgrade by default, with a diagnostic naming the offending
+  sessions; or
+- **downgrade to a disruptive restart** only with explicit operator consent
+  (`--force` / `--allow-disruptive`), recorded as an interrupted-session event.
+
+There is no silent path that hot-upgrades away a `daemon_owned_unsafe` session —
+doing so would drop its agent I/O. To keep that set empty by construction, the
+daemon **refuses new direct-ACP launches (and any new direct daemon-owned
+agent-I/O launch) unless they are runner-wrapped** (`ah agent record` or a
+runner process); a direct launch request returns a structured error pointing at
+the runner-wrapped form. `daemon_owned_unsafe` is thus reachable only for legacy
+in-flight sessions, never for newly started ones, and every green-field
+deployment upgrades cleanly.
+
 ### Session Runner Manifest
 
 Each runner writes a manifest before it starts the third-party agent:
@@ -566,6 +597,21 @@ daemon generation in its manifest. During upgrade, the old daemon sends
 adoption succeeds, the runner rejects mutating control requests from the old
 generation with `StaleDaemonGeneration`.
 
+**Idempotency is mandatory for every mutating runner command.** An ack alone is
+not enough: an `InjectInput` redelivered across a reconnect would double-type
+into the agent. So `SendPrompt`, `InjectInput`, `PtyResize`, `Signal`, and
+`Stop` each carry a `control_command_id` (stable across reconnect/retry) plus a
+`payload_hash`. The runner keeps a **durable** dedupe table keyed by
+`control_command_id`, retained for **at least the maximum drain + reconnect +
+retry window** (not a short TTL), and applies each command **at most once**: a
+redelivered command (same id) is ack'd from the dedupe record and **never
+re-applied to the agent**, while a delivered-but-unacked command is safely
+retried because the runner recognizes the id. Commands are applied in
+**monotonic per-session order** (`control_command_seq`), so a retried older
+command cannot overwrite a newer applied one. A duplicate `control_command_id`
+arriving with a mismatched `payload_hash` is rejected as a client bug rather than
+double-applied.
+
 ### Compatibility with the Current Local Task-Manager Socket
 
 During migration, a runner may still open the old per-daemon
@@ -621,6 +667,48 @@ The daemon PID file gains generation and upgrade fields:
 
 PID file updates are atomic write plus rename, as in
 `crates/ah-daemon/src/pidfile.rs`.
+
+### Durable Upgrade Transaction
+
+The PID file alone cannot make commit atomic across two processes. If the
+successor writes `state=active` and then crashes **before** the predecessor
+durably records that it has yielded, the PID file and the predecessor's on-disk
+state disagree, and recovery cannot tell which generation owns the listeners.
+So every hot upgrade is tracked by a **durable upgrade-transaction record**
+(atomic write+rename next to the PID file; a row in the shared DB for the
+multi-replica server), advanced through explicit states:
+
+```json
+{
+  "upgrade_id": "01JZ...",
+  "old_pid": 1234,
+  "old_generation": 12,
+  "new_pid": 5678,
+  "new_generation": 13,
+  "state": "prepared",
+  "owner_pid": 1234,
+  "owner_generation": 12,
+  "updated_at": "2026-05-22T12:00:01Z"
+}
+```
+
+`state` advances `prepared → listeners_transferred → adoption_validated →
+committed | rolled_back`. Rules:
+
+- Each transition is a **compare-and-swap on `(owner_pid, owner_generation)`**: a
+  process may advance the record only while it still holds the expected owner
+  tuple, so two processes can never both believe they serve.
+- The successor advances to `committed` and flips `owner_*` to itself **only
+  after the predecessor has durably acknowledged `CommitGeneration`** (Phase 6).
+  The PID file's `state=active` at the new generation is published **after** the
+  record reaches `committed`, never before — so a successor crash mid-commit
+  leaves a recoverable record, not a lying PID file.
+- On startup any daemon reads the upgrade-transaction record first: a record
+  stuck in `prepared`/`listeners_transferred`/`adoption_validated` with a dead
+  successor is **rolled back** to the predecessor's ownership; a `committed`
+  record with a dead successor triggers normal rediscovery/restart of the
+  committed generation. Owning the listeners and publishing `active` are gated on
+  the **same** durable record, which closes the two-process window.
 
 ### Phase 0: Installer Stages the New Binary
 
@@ -690,6 +778,9 @@ The old daemon validates:
 - New process executable path is under an allowed install root.
 - Handoff protocol version is compatible.
 - The old daemon is not already handing off to another process.
+- No live session is `daemon_owned_unsafe` (see Upgrade Adoptability
+  Classification). If one is, the old daemon rejects the hot handoff unless the
+  request carries an explicit disruptive-restart override.
 
 The old daemon replies with:
 
@@ -804,8 +895,22 @@ the new daemon.
 
 ### Phase 6: Commit
 
-The new daemon atomically writes the PID file with `state = "active"` and the
-new generation. It then sends `CommitGeneration` to the old daemon.
+Commit is ordered so the PID file never advertises a generation the predecessor
+has not durably yielded:
+
+1. The new daemon sends `CommitGeneration` to the old daemon and **waits for a
+   durable ack**.
+2. The old daemon durably records its yield — fsyncs final drain markers,
+   advances the upgrade-transaction record (CAS from the old owner tuple toward
+   `committed`), stops accepting — and only then replies `CommitAck`.
+3. The new daemon completes the record to `committed` (CAS to its own `owner_*`)
+   and **only then** atomically writes the PID file `state=active` at the new
+   generation.
+
+If the old daemon dies before `CommitAck`, the successor does **not** publish
+`active`; recovery reads the durable record and either re-drives commit (the old
+owner is already gone, so the CAS advances) or rolls back. Publishing `active`
+and owning the listeners are thus gated on the same durable record.
 
 The old daemon:
 
@@ -828,9 +933,14 @@ Rollback cases:
 - Session adoption fails for some runners: new daemon may still commit if
   listener handoff succeeded and unreachable runners are marked
   `reconnecting`.
-- New daemon exits before commit: old daemon marks itself `active` again.
-- New daemon exits after commit: normal daemon discovery starts another daemon;
-  runners reconnect through their retry loop.
+- New daemon exits before commit: the upgrade-transaction record is still
+  `prepared`/`listeners_transferred`/`adoption_validated` with `owner_*` at the
+  old generation, so the old daemon rolls the record back and marks itself
+  `active` again.
+- New daemon exits after commit: the record is `committed` with `owner_*` at the
+  new (now-dead) generation, so the predecessor does **not** falsely resume as
+  `active`; normal daemon discovery restarts the committed generation and runners
+  reconnect through their retry loop.
 
 The installer must report rollback status but should not kill active runners
 unless explicitly uninstalling Agent Harbor.
@@ -843,25 +953,38 @@ Control requests that mutate state need stable idempotency keys. The existing
 connection-local `request_id` is not enough for retry after reconnect because
 it is scoped to one stream.
 
-Add an optional `operation_id` to mutating requests:
+Every mutating client→daemon request carries a **mandatory** `control_command_id`
+(stable across reconnect/retry) plus a `payload_hash` — not an optional field on
+a hand-picked subset. This covers at least:
 
 - `SaveDraft`
 - `PrepareSession`
 - `RegisterExternalSession`
-- `LaunchCommands` if it starts reserving resources
+- `LaunchCommands`
 - `PrepareWorkspace`
 - `CleanupWorkspace`
 - `StopTask`
 - `SendPrompt`
+- `InjectInput`
+- `Signal`
+- `PtyResize`
 
-The daemon stores completed `operation_id` results for a short TTL and returns
-the same result if a client retries after a drain close.
+The daemon stores completed `control_command_id` results with a dedupe
+retention **≥ the maximum drain + reconnect + retry window** (not a short TTL)
+and returns the same result if a client retries after a drain close. A duplicate
+`control_command_id` presented with a mismatched `payload_hash` is rejected
+rather than re-executed.
 
 ### REST and SSE
 
 REST clients must treat daemon upgrade as a retryable local service event.
-SSE clients must reconnect with a `since` cursor or `Last-Event-Id`
-equivalent. Session event streams replay from `events.ahr` plus runner backlog.
+Mutating REST routes (`POST`/`DELETE` — e.g. session stop/cancel, prompt
+injection, workspace prepare/cleanup) carry the same `control_command_id` (as an
+`Idempotency-Key` header) plus `payload_hash`, and the daemon dedupes them
+through the same store, so a client retry across an upgrade drain does not
+double-apply the mutation. SSE clients must reconnect with a `since` cursor or
+`Last-Event-Id` equivalent. Session event streams replay from `events.ahr` plus
+runner backlog.
 
 ### ACP
 

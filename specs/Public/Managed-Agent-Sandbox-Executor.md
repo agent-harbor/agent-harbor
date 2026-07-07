@@ -160,7 +160,8 @@ brokered LLM request succeeds with per-process trust and no root.
                                         ▲
                                         │ POST /executors/sandbox-attach
                                         │ Authorization: Bearer <attach_token>
-                                        │ → { session_id, ahr_stream_url, mitm_ca_chain }
+                                        │ request carries sandbox_ca_cert_pem (audit only)
+                                        │ → { session_id, ahr_stream_url, per_task_token }
                                         │
 ┌─────────────────────────────────────────────────────────────────────────┐
 │ Managed sandbox (Codex Cloud / Jules / GitHub Coding Agent / Claude.ai) │
@@ -258,9 +259,13 @@ per_task_token }`. The per-task token scopes the rest of the
    and starts forwarding command-trace + LLM-API records to the
    AHR stream over QUIC (or HTTPS-over-TCP fallback if the
    sandbox blocks UDP-443).
-6. Exits 0 _while leaving the interpose layer running in the
-   parent_. The agent resumes its task; recording is live from
-   this moment forward.
+6. Runs the **coverage canary** (§4.4): drives a sentinel shell
+   command and a sentinel HTTPS request and confirms both surface in
+   the AHR stream. Only on a passing canary does it exit 0 _while
+   leaving the interpose layer running in the parent_; a failed
+   canary exits non-zero (`coverage_canary_failed`) so the preamble
+   STOPs the run instead of proceeding un-recorded. The agent resumes
+   its task; recording is live from this moment forward.
 
 **Stage C — Per-task teardown** _(automatic on agent exit)_.
 The interpose layer's atexit handler flushes the AHR buffer,
@@ -343,6 +348,20 @@ falls back. Implementation order:
    with the `injection_blocked` error code. The agent's preamble
    policy MUST tell it to STOP rather than proceed with no recording.
 
+**Fresh-per-command-shell failure mode.** Mechanisms 2 and 3 assume
+the agent runs its tool commands **through one persistent shell**
+whose environment the `eval "$(…)"` line mutates. Some agents
+instead spawn **a brand-new `/bin/sh -c "<cmd>"` per tool call** (or
+call `execve` directly with a clean environment). Such an agent runs
+`inject-into-parent` in one throwaway shell, whose mutated `PATH` /
+`LD_PRELOAD` die with that subshell — every subsequent tool command
+starts from the un-instrumented parent environment and **escapes the
+interpose layer entirely**, while `inject-into-parent` still exited 0. Neither `LD_PRELOAD`-via-eval nor the PATH shim can cover this
+agent shape; only `ptrace` (mechanism 1, which attaches to the
+process, not a shell env) or the entrypoint-wrap mode (§4.4) does.
+The coverage canary (§4.4) exists to **detect** this at attach time
+rather than discovering it as silently-missing records after the run.
+
 The portability per known provider (from public docs +
 experimentation; subject to change):
 
@@ -401,6 +420,56 @@ the default protects accidental capture of secrets in prompts.
   channel just like a Class-2 executor. The difference vs Class-2
   is identity, not data flow.
 
+### 4.4 Coverage canary and entrypoint-wrap fallback
+
+A clean exit from `inject-into-parent` does **not** prove the
+interpose layer actually covers the agent's subsequent work — the
+fresh-per-command-shell mode (§4.1) exits 0 yet covers nothing.
+Stage B therefore ends with a **runtime coverage canary** before the
+agent is allowed to proceed:
+
+1. After attaching, `inject-into-parent` drives a **known probe**
+   through the same path the agent will use — it runs one sentinel
+   shell command (a unique `echo`/`true` with a nonce) **and** issues
+   one sentinel HTTPS request through the loopback MITM proxy.
+2. It then waits (bounded, a few hundred ms) for **both** sentinels
+   to appear in the AHR stream: the shell command as a command-trace
+   record and the HTTPS request as an LLM-API record.
+3. **Only if both land** does `inject-into-parent` exit 0 and let the
+   run continue. If the shell sentinel is missing, the interpose
+   layer is not on the agent's command path (fresh-per-command shell,
+   or PATH shim that the agent bypasses); if only the HTTPS sentinel
+   is missing, MITM capture is not wired (proxy env not honored). The
+   canary result is reported to the server with the achieved level so
+   the coverage banner (§7) reflects reality.
+4. On a failed canary the preamble policy (§6.5) applies: the command
+   exits non-zero with `coverage_canary_failed` and the agent STOPs
+   rather than running un-recorded — the same fail-closed stance as
+   `injection_blocked`.
+
+**Entrypoint-wrap attach mode.** For providers where the canary shows
+the in-shell mechanisms cannot cover the agent (fresh-per-command
+shells, no `ptrace`, no persistent shell env), AH offers a stronger
+attach that wraps the agent **as its entrypoint** rather than
+injecting into an already-running parent:
+
+```
+ah managed-sandbox run [--task <task-id>] -- <agent> [agent-args…]
+```
+
+Here `ah` is the process the provider starts (configured as the
+sandbox's agent command); it performs the Stage B attach **first**,
+establishes the interpose layer / MITM proxy / AHR stream, then
+`exec`s (or spawns under `ptrace`) the real `<agent>` as its child so
+**every** command the agent issues — including each fresh
+`/bin/sh -c` — inherits the instrumented environment from a parent
+that does not exit. This is the recommended mode for **fallback-only
+providers** whose sandboxes can be configured to launch an arbitrary
+entrypoint but cannot expose `ptrace` on an already-running agent. It
+requires the provider to let the user set the agent launch command;
+where that is not possible, `inject-into-parent` + the canary remain
+the only option and the banner surfaces the reduced coverage.
+
 ## 5. Server-side endpoint and configuration
 
 ### 5.1 `POST /api/v1/executors/sandbox-attach`
@@ -419,9 +488,22 @@ Request:
     "agent_pid": 412
   },
   "ephemeral_attach_pubkey": "ssh-ed25519 AAAA…",
-  "injection_level_achieved": "ptrace"
+  "injection_level_achieved": "ptrace",
+  "sandbox_ca_cert_pem": "-----BEGIN CERTIFICATE-----…",
+  "sandbox_ca_fingerprint": "sha256:0a1b2c…"
 }
 ```
+
+The attach request carries the sandbox's own MITM CA **certificate**
+(the public half only) as `sandbox_ca_cert_pem`, with
+`sandbox_ca_fingerprint` its SHA-256. This flows **sandbox → server
+for audit only**: the server records which locally-generated CA a
+session's MITM proxy is using so an operator can correlate captured
+LLM-API records with the intercept CA, and can flag a sandbox whose
+CA fingerprint changes unexpectedly. **The private key never leaves
+the sandbox, and the server never receives, holds, or signs with any
+MITM CA key** (see the §2 security note). The CA is generated fresh
+in Stage A (`ah managed-sandbox install-ca --generate-local`).
 
 Response `200 OK`:
 
@@ -430,10 +512,30 @@ Response `200 OK`:
   "session_id": "01HVZK74E8…",
   "ahr_stream_url": "quic://ap.example.com:443/sessions/01HVZK74E8/recording",
   "per_task_token": "eyJ…",
-  "mitm_ca_chain": "-----BEGIN CERTIFICATE-----…",
   "rotation_window_seconds": 600
 }
 ```
+
+The response carries **no** `mitm_ca_chain`: the MITM CA is
+sandbox-local, so there is nothing for the server to return. A server
+that returned a CA chain here would be distributing a MITM CA, which
+§2 forbids.
+
+**Epoch binding.** Both the long-lived `attach_token` and the
+per-task `per_task_token` carry the user's `ExecutionPrincipalContext`
+(`{tenant_id, principal_id, access_epoch, policy_version, session_id}`,
+canonical definition in
+[Cloud-VM-Bootstrap-Wire.md §11](Cloud-VM-Bootstrap-Wire.md#11-execution-principal-context-and-epoch-threading)).
+The `sandbox-attach` ingress re-runs the `authorize_principal`
+contract — exact `access_epoch` match against the live
+per-`(tenant, principal)` entitlement, plus an `active` state —
+before returning a session, so a managed sandbox is not a bypass
+around the enterprise epoch barrier. When the principal's
+`access_epoch` is bumped, the server applies the **same synchronous
+teardown as a token `DELETE`** (§5.2): future attach is rejected at
+once and the token's active sessions have their live QUIC/AHR
+transport dropped. Epoch-bump revocation and explicit `DELETE`
+revocation are the one teardown path.
 
 Rate limits: per `attach_token` (default 60 attaches / hour;
 operator-configurable), per source IP (default 600 attaches /
@@ -610,8 +712,9 @@ Crate-level placement:
   the MITM proxy, the AHR routing into the enrollment channel.
 - `crates/ah-cli/src/agent/inject_into_parent.rs` — the CLI
   command surface; thin wrapper around the crate above.
-- `crates/ah-cli/src/managed_sandbox/{install_ca,probe}.rs` —
-  Stage A helpers.
+- `crates/ah-cli/src/managed_sandbox/{install_ca,probe,run}.rs` —
+  Stage A helpers plus the `ah managed-sandbox run -- <agent>`
+  entrypoint-wrap attach mode (§4.4).
 - `crates/ah-rest-server/src/handlers/managed_sandbox.rs` —
   `sandbox-attach` endpoint + the user-scoped token CRUD from
   §5.2.
@@ -641,9 +744,10 @@ as a sixth track parallel to CB/BI/QC/LS/LR:
 - **MS2** — `POST /api/v1/executors/sandbox-attach` handler with
   rate-limits + anomaly review queue (§5.1, §5.3).
 - **MS3** — `crates/ah-managed-sandbox/` crate with the
-  injection-fallback chain (§4.1) and MITM proxy (§4.2); ships
+  injection-fallback chain (§4.1), the coverage canary and
+  entrypoint-wrap mode (§4.4), and MITM proxy (§4.2); ships
   the `ah agent inject-into-parent` and `ah managed-sandbox {install-ca,
-probe}` commands.
+probe, run}` commands.
 - **MS4** — Per-provider setup-snippet templates served by the
   WebUI's Managed-Sandbox page (§6).
 - **MS5** — WebUI coverage banner + injection-level surfacing in

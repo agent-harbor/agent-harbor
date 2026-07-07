@@ -28,6 +28,19 @@ A cloud VM works transparently like a local one:
   (Dev-VM-Sessions.md §AHR streaming).
 - Starting points and snapshots are managed by the daemon.
 
+> **Legacy transport — local-dev only.** The SSH-tunnel callback
+> shown in this Summary and in the architecture diagram below is the
+> interim Dev-VM-Sessions transport, retained for single-workstation
+> local development. It is **not** the normative model for public
+> clouds. The normative transport is the first-boot enrollment
+> handshake plus the long-lived egress **QUIC** enrollment channel;
+> the authoritative contracts are
+> [Cloud-VM-Adapter-Protocol.md](Cloud-VM-Adapter-Protocol.md) (wire
+> protocol) and
+> [Cloud-VM-Bootstrap-Wire.md](Cloud-VM-Bootstrap-Wire.md)
+> (credential bootstrap + enrollment). Read the SSH-tunnel references
+> in this document as legacy context, not as the target design.
+
 ## Why external executables (not in-tree backends)
 
 Each cloud has its own SDK, auth model, and quirks. Embedding all of
@@ -119,7 +132,24 @@ guarantee:
                  └──────────────┘
 ```
 
+_Diagram is **legacy (local-dev only)**: the SSH-tunnel callback is
+the interim Dev-VM-Sessions transport. In the normative design the
+cloud VM enrolls at first boot and opens an egress **QUIC**
+enrollment channel back to the server — see
+[Cloud-VM-Adapter-Protocol.md §8](Cloud-VM-Adapter-Protocol.md#8-in-vm-enrollment-handshake)
+and [Cloud-VM-Bootstrap-Wire.md §9](Cloud-VM-Bootstrap-Wire.md#9-bootstrap-lifecycle-and-handoff-to-the-enrollment-agent-daemon)._
+
 ## Adapter protocol (draft — finalized in Phase 2 milestones)
+
+> **Non-normative overview.** The op table and the `provision.bootstrap`
+> shape in this section are an illustrative early sketch. The
+> **normative** wire protocol — canonical op set, request/response
+> schemas, and the one true `BootstrapPayload`/`SecondStageDescriptor`
+> shape — lives in
+> [Cloud-VM-Adapter-Protocol.md](Cloud-VM-Adapter-Protocol.md) and
+> [Cloud-VM-Bootstrap-Wire.md](Cloud-VM-Bootstrap-Wire.md), backed by
+> the [`crates/ah-cloud-adapter-proto/`](../../crates/ah-cloud-adapter-proto/)
+> type battery. Where this document and those disagree, they win.
 
 Every adapter speaks a versioned JSON protocol over stdin/stdout.
 **Operations** the daemon may request:
@@ -151,7 +181,11 @@ the equivalent metadata mount for local Tart/Lima/QEMU). The
 in-image bootstrap services consume the payload at known paths
 and discard it after first boot.
 
-Bootstrap payload shape:
+Bootstrap payload shape (illustrative — **non-normative**; the
+canonical field names and structure are the `BootstrapPayload` of
+[Cloud-VM-Bootstrap-Wire.md §2](Cloud-VM-Bootstrap-Wire.md#2-canonical-bootstrap-payload),
+where `creator_ssh_pubkey`/`creator_ssh_from` appear as the nested
+`creator.ssh_authorized_key`/`creator.ssh_from_cidrs`):
 
 ```json
 {

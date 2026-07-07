@@ -64,6 +64,62 @@ Named, versioned confinement profiles (enforceable, conformance‑gated):
     unless it is aliased to a **passing** `third_party_native_minimal_v1` conformance
     artifact.
 
+Conformance artifact format (`SandboxConformanceArtifact`):
+
+The "versioned conformance artifact" above is a **signed, machine-readable**
+object — JSON or its CBOR encoding — that the grant router consumes as the
+gate for third-party native/local routing. It is not free-form prose; the
+router matches on its fields exactly.
+
+```jsonc
+{
+  "profile_name": "third_party_native_minimal_v1",
+  "profile_version": "1.0.0",
+  "os": "linux", // "linux" | "macos" | "windows"
+  "kernel_build": "6.12.85-1-ah", // exact OS/kernel build the suite ran on
+  "sandbox_impl_digest": "sha256:…", // digest of the profile implementation under test
+  "test_suite_digest": "sha256:…", // digest of the conformance test suite that produced this result
+  "result": "pass", // "pass" | "fail"
+  "produced_at": "2026-07-01T00:00:00Z",
+  "expires_at": "2026-10-01T00:00:00Z", // staleness horizon; router treats an expired artifact as absent
+}
+```
+
+The object is signed by the build/CI signing key in the operator's trust
+root (a detached signature or COSE_Sign1 for the CBOR encoding); the grant
+router **verifies the signature before reading any field**.
+
+**Grant-router gate (exact-match, fail-closed).** Before routing a
+third-party grant to native/local execution the router requires an artifact
+that is **all** of:
+
+1. **signature-valid** against the operator trust root;
+2. **exact-match** on `(profile_name, profile_version, os, kernel_build)`
+   for the host it is about to run on — a different kernel build, OS, or
+   profile version does **not** satisfy the gate;
+3. `result == "pass"`;
+4. **non-expired** (`now < expires_at`) and non-stale relative to the
+   configured maximum artifact age;
+5. produced by a `test_suite_digest` on the operator's accepted-suite list
+   and describing the `sandbox_impl_digest` actually deployed on that host.
+
+If any condition fails — artifact absent, signature invalid, mismatched
+OS/build/profile, `result == "fail"`, expired, or stale — native/local
+routing for the third-party grant is **disabled on that platform**: the
+grant falls back to a stronger executor or is refused, never silently
+downgraded (matching the gate described above). A generic
+`local`/`container`/`disabled` selection is accepted for a third-party grant
+only when it aliases to a **passing, matching, non-stale**
+`third_party_native_minimal_v1` artifact.
+
+**Negative tests (required).** The conformance suite that emits a `pass`
+MUST include negative cases that fail the build if the profile does **not**
+block them: an attempt to read host `$HOME`/keychain, a `ptrace` of another
+process, a direct (non-brokered) network egress, and a loopback/link-local
+reach. A suite that cannot demonstrate these denials MUST emit
+`result: "fail"`, and the router MUST NOT treat a `pass` artifact lacking
+the negative-test coverage (per `test_suite_digest`) as acceptable.
+
 Configuration:
 
 - See [Configuration](Configuration.md) for `[[sandbox]]` entries (name, type, and options) and selecting a profile via `--sandbox`/fleet or by name in config.

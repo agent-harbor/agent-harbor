@@ -29,6 +29,17 @@ operation the adapter must perform. Every response object carries a
 implements) and either a `result` payload or a structured `error`
 payload — never both.
 
+**One op runs under a distinct streaming invocation contract.**
+`watch_events` (§3.10) is a long-lived stream, not a
+single-request/single-response call. For that op the daemon does
+**not** close the write side after the request: `stdin` stays open
+as a control channel, the adapter emits an initial `stream_ready`
+frame followed by NDJSON event frames on `stdout`, and the stream
+terminates on SIGTERM or an explicit control frame — never on
+`stdin` EOF. The single-request/single-response rules in this
+section apply to the other twelve ops; §3.10 is authoritative for
+the streaming contract.
+
 ### Exit codes
 
 Exit codes coarsely classify outcomes; the structured `error.code`
@@ -127,13 +138,19 @@ that the draft did not name.
 
 ### 3.2 `provision`
 
-Request shape (TypeScript-style, see §A for canonical JSON Schema):
+Request shape (TypeScript-style; the canonical machine-readable JSON
+Schema is the wire-type battery in
+[`crates/ah-cloud-adapter-proto/`](../../crates/ah-cloud-adapter-proto/),
+not Appendix A — §A is the op↔research-item mapping, not a schema):
 
 ```ts
 {
   op: "provision",
   protocol_version: 1,
   request_id: string,                          // adapter logs echo this back
+  idempotency_key: string,                     // §3.2.4: stable per-attempt key; adapter MUST make provision idempotent under it
+  provider_client_token?: string,              // §3.2.4: pass-through to the provider's native idempotency token (EC2 ClientToken, GCP requestId, …) where one exists
+  owner_nonce: string,                         // §3.2.4/§11: unforgeable AH-minted proof of ownership, stamped into canonical tags
   async?: boolean,                             // GCP-2: return operation_handle instead of waiting
   image_ref: {
     kind: "concrete" | "family" | "marketplace" | "container_disk" | "url",
@@ -144,7 +161,7 @@ Request shape (TypeScript-style, see §A for canonical JSON Schema):
   locality: Locality,                          // §7
   bootstrap: BootstrapPayload,                 // §3.2.3, replaces ssh_pubkey + user_data
   user_data_extra?: string,                    // optional: caller-supplied cloud-init fragment merged with the AH-rendered bootstrap (e.g. extra Packer-grade write_files); adapter MUST refuse if combined size > bootstrap_max_user_data_bytes (see §4.1)
-  tags?: Record<string,string>,                // canonical KV; adapter encodes via ":" / "_" / metadata as needed
+  tags?: Record<string,string>,                // extra caller KV; MERGED with (never overriding) the mandatory canonical tags of §3.2.4
   ttl?: TtlRequest,                            // §4.2
   session_group_id?: string,                   // AZ-3 / OCI-5 group-lifecycle unit
   network?: NetworkSpec,                       // KS-7 enum
@@ -221,10 +238,23 @@ Adapters that do not support a kind MUST respond with
 
 The full payload shape, per-platform wire mapping, in-guest read
 paths, payload-too-large fallback, and IMDS-leak guards are
-normative in
-[Cloud-VM-Bootstrap-Wire.md](Cloud-VM-Bootstrap-Wire.md). This
-section gives the protocol-level type and the adapter's
-responsibilities.
+**normative in
+[Cloud-VM-Bootstrap-Wire.md](Cloud-VM-Bootstrap-Wire.md)**, which is
+the single canonical home of both wire shapes below. This section
+gives the protocol-level types and the adapter's responsibilities;
+where the two documents restate a field, Bootstrap-Wire wins.
+
+The Stage-1 first-boot channel carries **exactly one** of two
+documents, discriminated by their top-level shape:
+
+- a full `BootstrapPayload` (in-band delivery), or
+- a `SecondStageDescriptor` (`method: "second_stage"` at the **top
+  level**, not nested under `enrollment`) when the rendered payload
+  would exceed the carrier's ceiling — see
+  [Cloud-VM-Bootstrap-Wire.md §5](Cloud-VM-Bootstrap-Wire.md#5-payload-too-large-fallback-second-stage-fetch).
+  The in-guest reader then fetches the full `BootstrapPayload` and
+  proceeds identically. `second_stage` is therefore **not** a member
+  of the `enrollment.method` union.
 
 ```ts
 type BootstrapPayload = {
@@ -232,6 +262,8 @@ type BootstrapPayload = {
   vm_id: string;
   tenant_id: string;
   project_id?: string;
+
+  principal: ExecutionPrincipalContext; // §11 of Bootstrap-Wire; epoch-checked at every ingress
 
   creator: {
     ssh_authorized_key: string; // ephemeral per-VM ED25519 pubkey
@@ -246,7 +278,7 @@ type BootstrapPayload = {
         server_url: string;
         server_spiffe_id: string;
         server_tls_pin_sha256: string;
-        token: string; // single-use, ≤15min expiry
+        token: string; // single-use, ≤15min expiry; binds the ExecutionPrincipalContext epoch
         token_jti: string;
         token_expires_at: string; // ISO-8601
         feature_set_hint?: string[];
@@ -263,16 +295,20 @@ type BootstrapPayload = {
         server_spiffe_id: string;
         server_tls_pin_sha256: string;
         feature_set_hint?: string[];
-      }
-    | {
-        method: 'second_stage';
-        pickup_url: string; // §5 of Bootstrap-Wire
-        pickup_token: string; // ≤5min expiry
-        pickup_token_expires_at: string;
-        server_tls_pin_sha256: string;
       };
 
   telemetry?: { session_id?: string; trace_id?: string };
+};
+
+// Stage-1 stand-in when the full payload exceeds the carrier ceiling.
+// Canonical definition: Cloud-VM-Bootstrap-Wire.md §5.
+type SecondStageDescriptor = {
+  schema_version: 1;
+  method: 'second_stage';
+  pickup_url: string;
+  pickup_token: string; // ≤5min expiry, single-use
+  pickup_token_expires_at: string; // ISO-8601
+  server_tls_pin_sha256: string;
 };
 ```
 
@@ -280,8 +316,8 @@ Adapter responsibilities at `provision` time:
 
 1. Reject if the rendered payload exceeds
    `capabilities.bootstrap_max_user_data_bytes` (§4.1) — the daemon
-   is responsible for switching to `method: "second_stage"` before
-   sending.
+   is responsible for switching to the `SecondStageDescriptor`
+   (top-level `method: "second_stage"`) before sending.
 2. Render the payload into the platform's first-boot configuration
    channel per
    [Cloud-VM-Bootstrap-Wire.md §3](Cloud-VM-Bootstrap-Wire.md#3-per-platform-wire-mapping).
@@ -295,6 +331,129 @@ Adapter responsibilities at `provision` time:
    `PERMANENT_ERROR` — falling back to baked-in secrets is not
    permitted.
 
+#### 3.2.4 Crash-safe lifecycle: idempotency, canonical tags, and the `vm_lifecycle` state machine
+
+Cloud VMs cost money from the instant the provider accepts the call,
+so `provision` MUST be crash-safe: a daemon that dies between "cloud
+API accepted" and "row durably updated" must be able to recover the
+VM on restart rather than leaking it. This requires an idempotency
+contract and a shared lifecycle vocabulary, not merely a logged
+`request_id`.
+
+**Idempotency.** The daemon supplies `idempotency_key` on every
+`provision`. The key is stable across daemon-crash retries of the
+same logical attempt (the daemon derives it from
+`(tenant_id, session_id, attempt, owner_nonce)` and persists it in
+the `vm_lifecycle` row **before** the first cloud call). The adapter
+MUST make `provision` idempotent under it:
+
+- If the adapter (or the provider, via `provider_client_token`) has
+  already created a VM for this `idempotency_key`, it MUST return that
+  VM's identifiers instead of creating a second one.
+- Where the provider exposes a native client-token
+  (EC2 `ClientToken`, GCP `requestId`, OCI `opc-retry-token`), the
+  adapter MUST forward `provider_client_token` into it so the
+  provider deduplicates server-side even if the adapter itself
+  crashed mid-call.
+- The provisioned resource's **name is deterministic**, derived from
+  the canonical tags below (e.g. `ah-<ah_tenant>-<ah_session>-<ah_attempt>`),
+  so a recovery `list` can find a half-created VM by name even before
+  its tags are queryable.
+
+**Canonical tags (mandatory).** Regardless of the optional caller
+`tags`, the adapter MUST stamp every provisioned resource with the
+canonical set, and MUST NOT let caller `tags` override them:
+
+| Tag              | Value                                                                                                             |
+| ---------------- | ----------------------------------------------------------------------------------------------------------------- |
+| `ah_tenant`      | `bootstrap.tenant_id`.                                                                                            |
+| `ah_session`     | the AH session id (`session_group_id` when present).                                                              |
+| `ah_attempt`     | the provisioning-attempt ordinal for this session.                                                                |
+| `ah_owner_nonce` | the request's `owner_nonce` — an unforgeable AH-minted value proving AH created this resource (§11 relies on it). |
+
+On clouds whose tag grammar forbids the `_`/`:` characters the
+adapter encodes them per §3.4's tag-encoding rules, but the logical
+keys above are fixed. `owner_nonce` is never derived from a
+user-editable cloud tag; it originates in the daemon's durable
+`vm_lifecycle` row (below).
+
+**`vm_lifecycle` state machine.** The daemon persists one row per
+provisioning attempt; the adapter never owns this row but its op
+results drive the transitions. The schema (the durable projection
+the daemon reconciles against) is:
+
+```ts
+type VmLifecycle = {
+  idempotency_key: string; // primary key
+  tenant_id: string;
+  session_id: string; // == session_group_id when grouped
+  attempt: number;
+  adapter: string; // provider name (§12)
+  cloud_account: string; // adapter auth identity the row was created under
+  owner_nonce: string; // stamped into ah_owner_nonce; ownership proof for §11
+  created_by_ah: true; // literal; only AH-created rows exist here
+  state:
+    | 'planned'
+    | 'creating'
+    | 'cloud_seen'
+    | 'enrolling'
+    | 'ready'
+    | 'destroying'
+    | 'destroyed'
+    | 'orphaned';
+  vm_id?: string; // filled once the cloud returns it
+  cloud_resource_uri?: string;
+  deterministic_name: string;
+  updated_at: string; // ISO-8601
+};
+```
+
+State transitions:
+
+```
+planned ──► creating ──► cloud_seen ──► enrolling ──► ready
+   │            │             │              │            │
+   │            ▼             ▼              ▼            ▼
+   └────────► destroying ◄────┴──────────────┴────────► destroying
+                  │
+                  ▼
+              destroyed
+
+(any state whose cloud resource is confirmed lost, or a `creating`
+ row whose cloud side cannot be found after the recovery window,
+ transitions to ──► orphaned)
+```
+
+- `planned` — row persisted; **no cloud call issued yet**. A crash
+  here leaks nothing.
+- `creating` — the cloud call is in flight under `idempotency_key`.
+  A crash here is the dangerous window; recovery re-drives
+  `provision` with the same key (idempotent) or `list` by
+  `deterministic_name`/`ah_owner_nonce`.
+- `cloud_seen` — the provider has acknowledged the resource
+  (`vm_id` known), enrollment not yet complete.
+- `enrolling` — the in-VM executor is running the
+  [Cloud-VM-Bootstrap-Wire.md §9](Cloud-VM-Bootstrap-Wire.md#9-bootstrap-lifecycle-and-handoff-to-the-enrollment-agent-daemon)
+  handshake.
+- `ready` — executor enrolled and presence-reporting.
+- `destroying` / `destroyed` — teardown in progress / confirmed.
+- `orphaned` — a resource AH is unsure it still controls; the
+  sweeper (§3.4) reconciles it by `ah_owner_nonce`.
+
+Both the sync and async `provision` responses carry the current
+`state`; the daemon maps the adapter's `"provisioning" | "running"`
+onto `cloud_seen`/`ready` and advances the row. Because
+`owner_nonce` and the canonical tags are written at `creating` time,
+every later `list`/`destroy` can prove AH ownership without trusting
+any editable cloud tag.
+
+**Execution-principal threading.** The `provision` request also
+carries the caller's `ExecutionPrincipalContext`
+([Cloud-VM-Bootstrap-Wire.md §11](Cloud-VM-Bootstrap-Wire.md#11-execution-principal-context-and-epoch-threading));
+its `access_epoch` is checked at this ingress and stamped into the
+bootstrap token the adapter renders, so a superseded principal
+cannot provision fleet capacity.
+
 ### 3.3 `destroy`
 
 ```ts
@@ -303,15 +462,69 @@ Adapter responsibilities at `provision` time:
   protocol_version: 1,
   request_id: string,
   vm_id?: string,                              // OR session_group_id
-  session_group_id?: string,                   // AZ-3: cascade-delete a whole group
+  session_group_id?: string,                   // AZ-3: group-scoped teardown (see ownership guard below)
+  owner_nonce?: string,                        // REQUIRED whenever session_group_id is set: the ah_owner_nonce the group was created with
+  plan_destroy?: boolean,                      // dry-run: compute and return the deletion plan, delete nothing
   force?: boolean,                             // skip graceful shutdown
   async?: boolean,
 }
-→ { destroyed_at: string, billing_seconds?: number, cost?: CostReport }
+→ {
+  plan: DestroyPlan,                           // ALWAYS returned; the only content when plan_destroy=true
+  destroyed_at?: string,                       // omitted when plan_destroy=true
+  billing_seconds?: number,
+  cost?: CostReport,
+}
 ```
 
 Adapters that support group-delete MUST advertise
 `capabilities.session_group_destroy: true`.
+
+**Group destroy is ownership-guarded (never tag-trusting).** A
+`destroy` scoped by `session_group_id` MUST NOT blanket-delete the
+mapped native container (Azure Resource Group / OCI Compartment /
+GCP Project / KubeVirt or Nomad Namespace, §11) on the strength of a
+cloud tag alone — **an editable cloud tag is never proof of
+ownership.** The adapter resolves ownership in one of two modes:
+
+1. **AH-created container.** When the daemon's durable `vm_lifecycle`
+   rows (§3.2.4) record `created_by_ah: true` for this
+   `session_group_id` with a matching `owner_nonce`, and the request
+   carries that same `owner_nonce`, the adapter MAY cascade-delete the
+   whole native container.
+2. **Pre-existing native container.** When the container predates AH
+   (AH placed VMs into an operator's existing Resource Group /
+   Compartment / Project / Namespace), the adapter MUST **degrade to
+   tag-scoped deletion**: it deletes only the resources inside the
+   container that carry a matching `ah_owner_nonce` tag, and leaves
+   every other resource — and the container itself — untouched.
+
+The `owner_nonce` in the request MUST match the value the resources
+were stamped with at `provision` (§3.2.4). A `session_group_id`
+destroy with a missing or mismatched `owner_nonce` is rejected with
+`error.code = "owner_nonce_mismatch"` (permanent).
+
+**Mandatory pre-destroy plan.** Every group `destroy` computes a
+`DestroyPlan` the caller MUST be able to inspect before anything is
+deleted; `plan_destroy: true` returns the plan and deletes nothing.
+
+```ts
+type DestroyPlan = {
+  mode: 'ah_created_container' | 'tag_scoped'; // which ownership mode resolved
+  container_deleted: boolean; // false in tag_scoped mode
+  resources: {
+    id: string;
+    cloud_resource_uri?: string;
+    ah_owner_nonce_matched: boolean; // only matched resources are deleted
+    action: 'delete' | 'skip_not_ah_owned';
+  }[];
+  skipped_not_ah_owned: number; // count left untouched
+};
+```
+
+The adapter MUST delete only resources whose `action` is `delete`
+(i.e. `ah_owner_nonce_matched: true`), and MUST surface every skipped
+foreign resource in the plan so the daemon can audit that no
+operator-owned resource was in the blast radius.
 
 ### 3.4 `list`
 
@@ -338,6 +551,20 @@ Adapters that support group-delete MUST advertise
 The adapter **must** transparently handle providers whose tag-filter
 predicate count is bounded (DO-5 `tag_query_max_predicates`); the
 adapter does client-side fan-out + filter rather than failing.
+
+**Orphan recovery.** `list` is the sweeper's reconciliation surface
+for the `orphaned` state of §3.2.4. Filtering by the canonical AH
+tags — `ah_owner_nonce` alone, or `{ah_tenant, ah_session}` — MUST
+return every resource AH ever stamped, including a half-created VM
+whose provisioning attempt crashed before its `vm_lifecycle` row was
+finalized. The daemon cross-references the returned
+`ah_owner_nonce`/`ah_session` against its durable rows: a resource
+with a matching `ah_owner_nonce` and no live row is an orphan the
+sweeper reaps; a durable row with no matching cloud resource is a
+`creating` attempt whose cloud side never materialized. Because the
+`deterministic_name` (§3.2.4) is derivable from the canonical tags,
+`list` also recovers orphans on clouds whose tags are not yet
+queryable immediately after creation by matching on name.
 
 ### 3.5 `attach_disk`
 
@@ -378,7 +605,8 @@ mount request out of band over the AH_DAEMON_URL channel (§8).
 }
 → {
   snapshots: [{ snapshot_id, volume_id, size_gib, created_at,
-                incremental: boolean }],
+                incremental: boolean,
+                consistency: ConsistencyLevel }],   // §3.8.1: never stronger than the in-VM agent acknowledged
 }
 ```
 
@@ -400,6 +628,7 @@ mount request out of band over the AH_DAEMON_URL channel (§8).
   source_vm_id: string,
   source_vm_state_after: "running" | "destroyed",   // honest about AZ-5
   brief_downtime_seconds?: number,             // DO-1 capability bit also surfaced
+  consistency: ConsistencyLevel,               // §3.8.1: honest snapshot-consistency level
 }
 ```
 
@@ -419,9 +648,58 @@ mount request out of band over the AH_DAEMON_URL channel (§8).
   size_class?: string,                         // optional override
   async?: boolean,
 }
-→ ({ vm_id: string, new_vm_id_differs_from_target: boolean, … }   // NM-7: restore-is-new is a normal outcome
-   | { disk_handle: string, attached_to_vm_id?: string })
+→ ({ vm_id: string, new_vm_id_differs_from_target: boolean,
+     restored_consistency: ConsistencyLevel, … }                  // NM-7: restore-is-new is a normal outcome; §3.8.1: surfaces the source snapshot's consistency
+   | { disk_handle: string, attached_to_vm_id?: string,
+       restored_consistency: ConsistencyLevel })
 ```
+
+`restore` MUST surface the `consistency` recorded on the source
+snapshot as `restored_consistency`, so the caller knows whether the
+recovered state is application-consistent or merely crash-consistent
+(and may need in-VM log replay / fsck) — the adapter never launders a
+crash-consistent snapshot into a stronger claim on restore.
+
+#### 3.8.1 Snapshot quiescence and consistency
+
+A provider-level block snapshot with no in-VM coordination captures
+whatever was on disk at that instant — **crash-consistent** at best,
+with unflushed application buffers and in-flight writes lost. To let
+the daemon obtain stronger guarantees, snapshot ops are bracketed by
+two in-VM control operations delivered over the enrollment channel
+([Cloud-VM-Bootstrap-Wire.md §9](Cloud-VM-Bootstrap-Wire.md#9-bootstrap-lifecycle-and-handoff-to-the-enrollment-agent-daemon)),
+not by the adapter directly:
+
+- **`SnapshotPrepare`** — the daemon asks the in-VM agent to quiesce:
+  flush application state, `fsync`/`sync` filesystems, optionally
+  freeze filesystems (`fsfreeze`) and pause writers. The agent
+  replies with the **highest level it actually achieved**.
+- **`SnapshotCommit`** — after the provider snapshot returns, the
+  daemon tells the in-VM agent to thaw/resume.
+
+```ts
+type ConsistencyLevel =
+  | 'application_consistent' // agent quiesced apps AND froze fs before the snapshot
+  | 'fs_consistent' // filesystems synced/frozen; apps not app-quiesced
+  | 'crash_consistent' // provider snapshot only; no in-VM coordination
+  | 'failed'; // quiesce was requested but the agent could not achieve it
+```
+
+Normative rules:
+
+1. The `consistency` an adapter reports on `snapshot_volume` /
+   `snapshot_vm` MUST NOT be **stronger** than the level the in-VM
+   agent acknowledged in its `SnapshotPrepare` reply. An adapter with
+   no enrollment-channel path to an in-VM agent MUST report
+   `crash_consistent` — it may not assume application consistency.
+2. If `SnapshotPrepare` returns `failed` and the caller requested an
+   application/fs-consistent snapshot, the adapter MUST either fall
+   back to `crash_consistent` and report it honestly, or return
+   `error.code = "not_supported"` — never silently overstate.
+3. `SnapshotCommit` (thaw) MUST run even if the provider snapshot
+   call fails, so a frozen filesystem is never left frozen.
+4. `restore` propagates the source snapshot's level as
+   `restored_consistency` (§3.8).
 
 ### 3.9 `get_console` (OCI-3 multi-shape + AZ-4 expiring URLs)
 
@@ -445,30 +723,75 @@ carry `expires_at`.
 ```ts
 { op: "watch_events", protocol_version: 1, vm_ids?: string[],
   session_group_id?: string,
-  since?: string }                                                // ISO-8601 resume cursor
+  since_cursor?: string }                                         // opaque resume cursor (see below)
 ```
 
-This is the **one op that breaks the single-request/single-response
-rule**: after the JSON request, the adapter streams **newline-delimited
-JSON events** on `stdout` until it receives SIGTERM or EOF on stdin.
-Each event:
+This is the **one op that runs under the streaming invocation
+contract** flagged in §1: it does **not** obey the
+single-request/single-response rule. After parsing the request the
+adapter keeps `stdin` open as a control channel and streams
+**newline-delimited JSON frames** on `stdout`. Two frame kinds share
+the stream, discriminated by the `frame` field:
+
+1. **`stream_ready`** — the **first** frame the adapter emits, before
+   any event, acknowledging the subscription and echoing the cursor
+   the stream resumes from (or `null` for a fresh subscription):
+
+   ```ts
+   { frame: "stream_ready", resumed_from_cursor: string | null,
+     protocol_version: 1 }
+   ```
+
+   The daemon MUST wait for `stream_ready` before treating the
+   subscription as live; an adapter that exits before emitting it is
+   a failed subscription the daemon retries.
+
+2. **`event`** — one cloud event:
+
+   ```ts
+   {
+     frame: "event",
+     cursor: string,                                              // opaque; monotonic resume token for this subscription
+     sequence: number,                                            // gap-detectable per-subscription counter, from 1
+     provider_event_id?: string,                                  // cloud-native id for idempotent de-dup across resumes
+     ts: string,                                                  // ISO-8601 (informational; NOT the resume key)
+     vm_id: string,
+     kind: "spot_interruption" | "scheduled_maintenance"
+         | "capacity_throttle" | "ip_changed"
+         | "state_changed"      | "snapshot_disrupted"
+         | "billing_alert"      | "generic",
+     details: Record<string, unknown>,
+     warning_seconds?: number,                                    // e.g. spot 30 s notice
+   }
+   ```
+
+The daemon resumes a dropped subscription by passing the last
+`cursor` it durably consumed as `since_cursor`; the adapter replays
+from just after it. `cursor` is opaque and adapter-defined
+(provider watermark, page token, or a synthesized monotonic value) —
+resume is **cursor-based, not timestamp-based**, so events sharing a
+`ts` are never lost or double-counted at a resume boundary.
+`provider_event_id` lets the daemon de-duplicate idempotently when a
+resume overlaps; `sequence` lets it detect a gap and re-subscribe
+from the last good cursor.
+
+**Termination.** The stream ends on SIGTERM or on a control frame the
+daemon writes to the adapter's `stdin`:
 
 ```ts
 {
-  ts: string,                                                     // ISO-8601
-  vm_id: string,
-  kind: "spot_interruption" | "scheduled_maintenance"
-      | "capacity_throttle" | "ip_changed"
-      | "state_changed"      | "snapshot_disrupted"
-      | "billing_alert"      | "generic",
-  details: Record<string, unknown>,
-  warning_seconds?: number,                                       // e.g. spot 30 s notice
-}
+  frame: 'stop';
+} // graceful drain request
 ```
 
-When the adapter exits cleanly it writes a single closing event
-`{kind:"stream_end"}` and exits 0. SIGTERM aborts cleanly with exit 0. Any other exit means the daemon must re-issue `watch_events` with
-the last-seen `ts` as `since`.
+On either signal the adapter flushes any buffered events, writes a
+single closing frame `{ frame: "stream_end" }`, and exits 0. The
+stream MUST NOT terminate on `stdin` EOF alone — under the streaming
+contract the daemon holds `stdin` open for the `stop` control frame,
+so an EOF is treated as a transport fault, not a clean close. Any
+exit without a `stream_end` frame means the daemon re-issues
+`watch_events` with the last durably-consumed `cursor` as
+`since_cursor`.
 
 ### 3.11 `build_image` (DO-3 / OS-5 / CV1 gap)
 
@@ -707,24 +1030,26 @@ type Error = {
 
 ### 5.1 Canonical error codes
 
-| Code                           | Permanent? | Typical cause                                                                                          |
-| ------------------------------ | ---------- | ------------------------------------------------------------------------------------------------------ |
-| `quota_exceeded`               | false      | Per-region vCPU / IP / volume quota hit. Daemon backs off + may retry in another region.               |
-| `capacity_unavailable`         | false      | Cloud has no inventory for the requested shape in this zone. Retry in another zone / shape.            |
-| `auth_failed`                  | true       | Credentials rejected by the cloud (4xx auth).                                                          |
-| `permission_denied`            | true       | Credentials authenticated but IAM denied the action.                                                   |
-| `not_found`                    | true       | Referenced `vm_id`/`snapshot_id`/`image_id` does not exist.                                            |
-| `conflict`                     | false      | Concurrent mutation; daemon should retry after `retry_hint_ms`.                                        |
-| `transient`                    | false      | 5xx / connection reset / DNS hiccup; retry.                                                            |
-| `throttled`                    | false      | Cloud-side rate limit hit (Hetzner 3600 req/h, OCI throttle). `retry_hint_ms` honoured.                |
-| `not_supported`                | true       | Op is mandatory but the adapter cannot perform it on this cloud (e.g. `snapshot_volume` on Hetzner).   |
-| `network_kind_unsupported`     | true       | Specific `NetworkSpec.kind` not implemented.                                                           |
-| `license_acceptance_required`  | true       | Marketplace image requires manual acceptance.                                                          |
-| `protocol_error`               | true       | Request did not validate against the schema for `op`/version.                                          |
-| `protocol_version_unsupported` | true       | Adapter does not implement the requested protocol version.                                             |
-| `bootstrap_consent_required`   | true       | OVH-4: the adapter needs the operator to visit a URL to authorise it. `details.consent_url` populated. |
-| `adapter_misconfigured`        | true       | Local config (env vars, files) is missing or malformed.                                                |
-| `internal_error`               | false      | Adapter bug / unexpected SDK failure; daemon retries with backoff.                                     |
+| Code                           | Permanent? | Typical cause                                                                                                                             |
+| ------------------------------ | ---------- | ----------------------------------------------------------------------------------------------------------------------------------------- |
+| `quota_exceeded`               | false      | Per-region vCPU / IP / volume quota hit. Daemon backs off + may retry in another region.                                                  |
+| `capacity_unavailable`         | false      | Cloud has no inventory for the requested shape in this zone. Retry in another zone / shape.                                               |
+| `auth_failed`                  | true       | Credentials rejected by the cloud (4xx auth).                                                                                             |
+| `permission_denied`            | true       | Credentials authenticated but IAM denied the action.                                                                                      |
+| `not_found`                    | true       | Referenced `vm_id`/`snapshot_id`/`image_id` does not exist.                                                                               |
+| `conflict`                     | false      | Concurrent mutation; daemon should retry after `retry_hint_ms`.                                                                           |
+| `transient`                    | false      | 5xx / connection reset / DNS hiccup; retry.                                                                                               |
+| `throttled`                    | false      | Cloud-side rate limit hit (Hetzner 3600 req/h, OCI throttle). `retry_hint_ms` honoured.                                                   |
+| `not_supported`                | true       | Op is mandatory but the adapter cannot perform it on this cloud (e.g. `snapshot_volume` on Hetzner).                                      |
+| `network_kind_unsupported`     | true       | Specific `NetworkSpec.kind` not implemented.                                                                                              |
+| `owner_nonce_mismatch`         | true       | Group `destroy` presented a missing/mismatched `owner_nonce`; the adapter refuses to touch resources it cannot prove AH owns (§3.3, §11). |
+| `idempotency_conflict`         | false      | A `provision` reused an `idempotency_key` with a different request body than the persisted attempt (§3.2.4).                              |
+| `license_acceptance_required`  | true       | Marketplace image requires manual acceptance.                                                                                             |
+| `protocol_error`               | true       | Request did not validate against the schema for `op`/version.                                                                             |
+| `protocol_version_unsupported` | true       | Adapter does not implement the requested protocol version.                                                                                |
+| `bootstrap_consent_required`   | true       | OVH-4: the adapter needs the operator to visit a URL to authorise it. `details.consent_url` populated.                                    |
+| `adapter_misconfigured`        | true       | Local config (env vars, files) is missing or malformed.                                                                                   |
+| `internal_error`               | false      | Adapter bug / unexpected SDK failure; daemon retries with backoff.                                                                        |
 
 Adapters MAY add cloud-specific codes by prefixing them with
 `vendor_<provider>_` (e.g. `vendor_aws_spot_capacity_unavailable`).
@@ -752,6 +1077,15 @@ identity** (env vars, well-known config files, IMDS). The `probe`
 op's response includes `accepted_auth_kinds` so the daemon can
 serialise an `auth` block in the shape the adapter knows how to
 consume; mismatches yield `auth_failed`.
+
+Because the `auth` block delivers real cloud credentials into a
+separate executable, an adapter binary the daemon does not trust is a
+credential-exfiltration primitive. In enterprise/hosted mode the
+daemon MUST resolve adapters through the pinned, signed allowlist of
+[§12.1](#121-trusted-adapter-resolution-enterprise--hosted-mode) and
+MUST pass only **short-lived, session-scoped** credentials here —
+never a long-lived cloud key or its own ambient identity — so a
+compromised adapter is bounded to one session's time-boxed access.
 
 ## 7. Locality bundle
 
@@ -833,9 +1167,10 @@ Adapters MUST emit at minimum:
   surfaces them.
 
 Adapters that genuinely cannot deliver any of these events MAY
-return immediately with a single `{kind:"stream_end"}`; the
-`capabilities.watch_events_kinds: []` advertisement tells the
-daemon not to bother.
+emit the mandatory `{frame:"stream_ready", resumed_from_cursor:null}`
+frame immediately followed by `{frame:"stream_end"}` and exit 0; the
+`capabilities.watch_events_kinds: []` advertisement tells the daemon
+not to bother subscribing in the first place.
 
 ## 10. Restore semantics
 
@@ -873,7 +1208,17 @@ native group:
 | Nomad              | Job namespace                                          |
 | Hetzner / DO / OVH | Tag-by-label sweeper (no native primitive)             |
 
-`destroy` with only `session_group_id` set cascades the deletion.
+`destroy` scoped by `session_group_id` tears the group down under
+the **ownership guard in §3.3**: an AH-created native container
+(recorded `created_by_ah` in the `vm_lifecycle` rows of §3.2.4, with
+a matching request `owner_nonce`) may be cascade-deleted whole; a
+pre-existing operator container degrades to **tag-scoped deletion**
+of only the resources stamped with the matching `ah_owner_nonce`,
+never the container. The mapping above names the native group a
+cascade _could_ target, but the editable cloud tag that names the
+group is never accepted as proof of ownership — the `owner_nonce`
+and the mandatory `DestroyPlan` are. A group `destroy` without a
+matching `owner_nonce` is rejected `owner_nonce_mismatch`.
 
 ## 12. Discoverability and filesystem layout
 
@@ -895,6 +1240,49 @@ which adapter to invoke for a given config without spawning the
 binary first. The manifest is informational; the binary's `version`
 
 - `probe` response remain authoritative.
+
+### 12.1 Trusted-adapter resolution (enterprise / hosted mode)
+
+The resolution order above is convenient for local development but
+is unsafe for enterprise/hosted deployments: an adapter is handed
+real cloud credentials at `provision` time (§6), so a binary planted
+on `PATH` or in `$AH_CLOUD_ADAPTER_DIR` is a credential-exfiltration
+primitive. When the daemon runs in enterprise/hosted mode
+(`adapter_trust = "pinned"`, the default for `ah serve`) the loose
+discovery of steps 1–3 is **disabled** and adapters resolve only
+through a signed, pinned allowlist:
+
+1. **Absolute pinned paths only.** Each usable adapter is named in
+   config by an **absolute** path; `PATH` and
+   `$AH_CLOUD_ADAPTER_DIR` lookup are ignored. There is no implicit
+   discovery.
+2. **Signed manifest + content hash.** Each entry pins the adapter
+   binary's SHA-256 and requires a `<binary>.manifest.sig` — a
+   detached signature over the manifest and the binary digest by a
+   key in the operator's adapter-signing trust root. The daemon
+   verifies the signature and recomputes the binary digest at
+   **config-load time**, pins the resolved `(path, digest)`, and
+   refuses to spawn any adapter whose on-disk digest no longer
+   matches the pin (defeating a swap after load).
+3. **Operator approval.** Adding or changing a pinned adapter is an
+   explicit operator action recorded in config; there is no
+   auto-adoption of a newly-appearing binary.
+4. **Least-privilege credentials.** The daemon passes only
+   **short-lived, session-scoped** credentials in the `auth` block
+   (§6) — never a long-lived cloud key — scoped to the single
+   `provision`/`destroy` the adapter is being asked to perform, so a
+   compromised adapter's blast radius is one session's worth of
+   access, time-boxed.
+5. **Sandboxed execution + digest audit.** The adapter process runs
+   under the daemon's confinement profile (no ambient host
+   credentials, egress limited to the provider endpoints). Every
+   spawn emits an audit record carrying the resolved adapter
+   `{path, digest, adapter_version}` so the exact code that touched
+   cloud credentials is attributable after the fact.
+
+`adapter_trust = "path"` (loose discovery, steps 1–3 of §12) remains
+available for single-user local development, but MUST NOT be selected
+by a multi-tenant `ah serve`; the two modes are mutually exclusive.
 
 ## A. Op-by-op research-item mapping
 
