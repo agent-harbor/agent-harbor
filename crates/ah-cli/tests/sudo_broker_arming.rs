@@ -1,6 +1,12 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
+// Every test in this file wires up unix-only APIs (std::os::unix,
+// PermissionsExt, UnixStream, tokio::net::UnixStream); nothing here
+// runs on Windows in practice, so gate the whole test target on unix
+// to keep the Windows workspace build green.
+#![cfg(unix)]
+
 //! M3 verification: either sudo launch flag arms the broker and results in the
 //! `AH_SUDO_SOCKET` env var (and the PATH shim) being set for the agent.
 //!

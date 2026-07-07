@@ -20,6 +20,13 @@
 //! (`legacy_vm_transport_flag_uses_old_path`) alongside the legacy
 //! transport module itself.
 
+// The whole file drives the Tart macOS-VM orchestrator through the
+// unix-only permissions API (`PermissionsExt::mode`, `bootstrap.json` unix
+// mode bits). There is no Windows equivalent for either surface, and the
+// dispatcher path under test never runs on Windows in practice, so
+// disable the entire test target on non-unix hosts to keep the workspace
+// build green there.
+#![cfg(unix)]
 #![allow(clippy::disallowed_methods)]
 
 use std::os::unix::fs::PermissionsExt;
