@@ -3738,7 +3738,7 @@
        - Completed: explicit cross-environment `--starting-point dirty` no longer falls through to the legacy filesystem `dirty` selector when no source-matching dirty image-backed record exists.
        - Completed prerequisite: `ah-container-runtime::lifecycle::ContainerConfig` now carries an argv-preserving `command` override, Docker/Podman append it after the image reference, and managed devcontainer starts use a POSIX keepalive command so future concrete devcontainer provider-native launchers can keep the container alive while bootstrapping the REST access point.
        - Completed: default REST task-launch dependencies now wire a concrete devcontainer/OCI provider-native launcher for `RuntimeType::Devcontainer` + `StartingPointArtifactKind::OciImage`. It validates supported OCI provider refs, starts a managed devcontainer without a host `/workspace` bind mount, bootstraps the REST access point, retains the running manager, and returns the target REST URL plus `/workspace` image-workspace identity.
-       - Completed: default REST task-launch dependencies now also register an explicit local-VM route for `RuntimeType::Local` + `StartingPointArtifactKind::LocalVmImage` with qemu/qemu-linux/qemu-kvm/qemu-default provider aliases. The route uses an unavailable launcher in production until a concrete QEMU/KVM launcher is configured, so server dependency construction does not probe QEMU or create `~/.ah-vm/qemu`. The launcher seam is backed by `ah_vm::VmOrchestrator`, has mock-backed create/start/retain/delete tests, preserves explicit `targetRestUrl`/`targetWorkspaceIdentity` metadata handoff, and now deterministically bootstraps missing-metadata image artifacts by generating cloud-init user-data for an in-guest `ah webui --host 127.0.0.1 --port <guestPort>`, discovering the started VM's SSH endpoint, retaining an SSH `127.0.0.1:<hostPort> -> 127.0.0.1:<guestPort>` tunnel with `ExitOnForwardFailure=yes`, and returning `http://127.0.0.1:<hostPort>` plus `/workspace`.
+       - Completed: default REST task-launch dependencies now also register an explicit local-VM route for `RuntimeType::Local` + `StartingPointArtifactKind::LocalVmImage` with qemu/qemu-linux/qemu-kvm/qemu-default provider aliases. The route uses an unavailable launcher in production until a concrete QEMU/KVM launcher is configured, so server dependency construction does not probe QEMU or create `~/.ah-vm/qemu`. The launcher seam is backed by `ah_vm::VmOrchestrator`, has mock-backed create/start/retain/delete tests, preserves explicit `targetRestUrl`/`targetWorkspaceIdentity` metadata handoff, and now deterministically bootstraps missing-metadata image artifacts by generating cloud-init user-data for an in-guest `ah server start --no-access-point-loop` with user-scoped AH/XDG/daemon socket state plus an explicit ACP UDS, discovering the started VM's SSH endpoint, retaining an SSH `127.0.0.1:<hostPort> -> 127.0.0.1:<guestPort>` tunnel with `ExitOnForwardFailure=yes`, and returning `http://127.0.0.1:<hostPort>` plus `/workspace`.
        - Completed: default REST task-launch dependencies now also register an explicit cloud-VM route for `RuntimeType::Local` + `StartingPointArtifactKind::CloudVmImage` with the CLI cloud orchestrator ids (`aws-ec2`, `gcp-compute`, `azure-vm`, `oci-compute`, `hetzner-cloud`, `digitalocean`, `ovh-cloud`, `openstack`, `kube-pod`, `kubevirt`, and `nomad-job`). The production default remains fail-closed with a cloud-launcher-unavailable configuration error until a concrete provider launcher is wired, but supported cloud image artifacts no longer fall through as a generic unregistered route.
        - Completed: provider-native launchers now expose an idempotent cleanup hook. The devcontainer/OCI launcher removes retained launches by session id, dropping the retained manager handle, and `TaskExecutor` calls the hook from completed-handle cleanup, stop, cancel, and failed start paths after provider-native launch or remote dispatch errors. Unit tests cover retained-handle drop, unknown-id idempotency, terminal executor cleanup, remote dispatch failure cleanup, and the successful remote-dispatch non-cleanup guard with fakes.
        - Completed prerequisite: devcontainer/OCI provider-native launches now use deterministic runtime container names derived from a stable hash of the session/launch id instead of raw session text. The cleanup hook first removes any retained in-process launch and, after a registry miss such as a process restart, attempts Docker/Podman cleanup by recomputing the deterministic container name. This makes crash/restart cleanup discoverable enough for a future reconciler, but does not yet provide durable restart reconciliation by itself.
@@ -4309,10 +4309,10 @@
 
 *** Outstanding Tasks
     - Wire richer native Docker/QEMU/cloud Layer-4 builders into daemon production branch-maintenance and launch dependencies. DB-backed branch maintenance and default launch-time build-on-miss now have a local command bridge for devcontainer/OCI and local-VM/local-vm-image local checkouts when the configured database is shareable, but cloud-vm-image and native in-process builders remain outstanding.
-    - Wire cloud provider-native image launchers into REST/default production dependencies and finish production REST-client local-VM target-task validation. The REST default dependency graph now installs explicit routed provider-native image launchers for devcontainer/OCI, local-VM/qemu-compatible, and supported cloud-vm-image artifacts; the default local-VM route intentionally remains unavailable until a configured concrete QEMU/KVM launcher exists, and the default cloud route intentionally remains unavailable until a concrete cloud provider launcher is configured. The `ah_vm::VmOrchestrator` seam can consume explicit target REST metadata and now has deterministic cloud-init plus SSH loopback tunnel bootstrap for missing-metadata local-VM images; bounded live QEMU/KVM smokes prove launcher REST health, exact-ID TaskExecutor handoff to the live loopback target REST URL, fake-dispatch retention while remote status is running, and VM/tunnel cleanup after fake remote terminal status. Production `RestClientRemoteRestTaskDispatcher` execution of a real VM-backed target task remains outstanding. Cloud-vm-image artifacts now fail closed with a cloud-launcher-unavailable configuration error rather than a generic no-route error, while live cloud VM task launch remains outstanding.
+    - Wire cloud provider-native image launchers into REST/default production dependencies and finish production REST-client local-VM target-task validation. The REST default dependency graph now installs explicit routed provider-native image launchers for devcontainer/OCI, local-VM/qemu-compatible, and supported cloud-vm-image artifacts; the default local-VM route intentionally remains unavailable until a configured concrete QEMU/KVM launcher exists, and the default cloud route intentionally remains unavailable until a concrete cloud provider launcher is configured. The `ah_vm::VmOrchestrator` seam can consume explicit target REST metadata and now has deterministic cloud-init plus SSH loopback tunnel bootstrap for missing-metadata local-VM images; bounded live QEMU/KVM smokes prove launcher REST health, exact-ID TaskExecutor handoff to the live loopback target REST URL, fake-dispatch retention while remote status is running, VM/tunnel cleanup after fake remote terminal status, and production `RestClientRemoteRestTaskDispatcher` execution of a real VM-backed target task/session to terminal with retained VM/tunnel cleanup. Cloud-vm-image artifacts now fail closed with a cloud-launcher-unavailable configuration error rather than a generic no-route error, while live cloud VM task launch remains outstanding.
     - Add live Docker/Podman E2E coverage for the devcontainer/OCI launcher; unit tests cover validation, launch construction, no-host-mount semantics, retention, and executor cleanup hooks without requiring a daemon.
     - Add durable restart/reconciler cleanup for successful remote-dispatch retained target launches. In-process monitoring now keeps the retained devcontainer/OCI launch alive after successful remote REST handoff and cleans it up once all returned remote session IDs become terminal. The REST task executor now performs a startup reconciliation pass over completed source-session delegation events, restarts missing remote REST handoff cleanup monitors for valid remote metadata, handles terminal empty-session handoffs as retryable cleanup monitors, and records a cleanup-completed delegation marker only after provider-native cleanup reports that it removed the launch. Deterministic devcontainer/OCI container names and registry-miss cleanup provide the provider-native removal primitive for a restarted process. Remaining work: live daemon restart/fault-injection coverage, crash-safe launch discovery outside the persisted delegation event stream, and equivalent launch cleanup reconciliation for non-devcontainer providers.
-    - Wire cloud provider-native launchers to return real target REST access-point metadata and compatible workspace identities for remote handoffs; the REST executor dispatcher seam is wired, the devcontainer/OCI launcher now returns concrete REST handoff metadata, and the local-VM launcher can consume explicit metadata or bootstrap a missing-metadata REST access point through cloud-init plus SSH loopback tunneling with bounded live QEMU/KVM validation. Production REST-client target-task execution inside a live VM remains outstanding.
+    - Wire cloud provider-native launchers to return real target REST access-point metadata and compatible workspace identities for remote handoffs; the REST executor dispatcher seam is wired, the devcontainer/OCI launcher now returns concrete REST handoff metadata, and the local-VM launcher can consume explicit metadata or bootstrap a missing-metadata REST access point through cloud-init plus SSH loopback tunneling with bounded live QEMU/KVM validation, including production REST-client target-task execution inside a live VM.
     - Wire legacy `ah agent start` through the same resolver or retire the divergent resolver so `auto`, specific image-backed IDs, and artifact metadata behave consistently.
     - Wire cloud provider-native launchers to expose target REST access metadata for `/api/v1/delta/apply`; the REST source-only delta client/applier path is implemented, devcontainer/OCI now has a concrete target URL path, and local-VM metadata-backed or deterministic SSH-tunneled handoff is implemented with live QEMU/KVM REST health validation but without live QEMU/KVM delta-apply validation.
     - Add richer provider-native successful launch metadata once concrete image-backed starting points can be materialized across all runtime families; current REST metadata for this slice covers selected artifact identity, target REST URL, and `/workspace` image workspace identity.
@@ -4837,7 +4837,8 @@
          enabled config launches and cleans a retained mock-QEMU VM through the
          configured path. A bounded live QEMU/KVM launcher smoke now creates a
          scoped VM from the AH NixOS base QCOW2 image, applies cloud-init that
-         starts `ah webui` as the recipe-provided `agent` user, opens the
+         starts `ah server start --no-access-point-loop` as the recipe-provided
+         `agent` user with user-scoped AH/XDG/daemon socket state, opens the
          loopback SSH tunnel, observes `GET /api/v1/healthz` return 200 through
          the host handoff URL, and verifies retained-launch cleanup removes the
          VM and tunnel. A bounded live TaskExecutor smoke now records a
@@ -4848,9 +4849,14 @@
          `/workspace` identity with a fake remote REST dispatcher, verifies
          target health and retained VM/tunnel state while the fake remote
          session is running, and observes monitor-driven VM/tunnel cleanup plus
-         registry removal after the fake remote session becomes terminal.
-         Production `RestClientRemoteRestTaskDispatcher` execution of a real
-         VM-backed target task to terminal remains unproven.
+         registry removal after the fake remote session becomes terminal. A
+         production REST-client live QEMU/KVM smoke now installs only a
+         deterministic ACP mock-agent fixture into the launched VM, dispatches
+         through `RestClientRemoteRestTaskDispatcher` to the real guest AH REST
+         server, verifies the target session runs in `/workspace` in-place
+         without recursive source repo provisioning, reaches terminal status
+         through normal target task/session machinery, and then observes
+         monitor-driven retained VM/tunnel cleanup.
        - Partial: the AH-bearing NixOS QEMU base image now evaluates through the
          enrollment-daemon/AgentFS service composition; live QCOW2 build and
          launch validation remain outstanding.
@@ -4995,14 +5001,14 @@
        status: passed
 
      - test_name: local_vm_image_missing_access_metadata_bootstraps_rest_tunnel_and_cleanup
-       description: Local-VM provider-native launcher bootstraps missing explicit REST metadata by passing recipe-provided `targetSshUser=agent` into VM creation/cloud-init, starting guest `ah webui` with user-scoped AH/XDG state, opening a loopback SSH tunnel to the guest REST port, and closing the retained tunnel when cleanup deletes the VM
+       description: Local-VM provider-native launcher bootstraps missing explicit REST metadata by passing recipe-provided `targetSshUser=agent` into VM creation/cloud-init, starting guest `ah server start --no-access-point-loop` with user-scoped AH/XDG/daemon socket state and an explicit ACP UDS, opening a loopback SSH tunnel to the guest REST port, and closing the retained tunnel when cleanup deletes the VM
        test_type: focused deterministic unit/integration
        mocks: ah-vm MockVmOrchestrator and recording SSH tunnel opener; no live QEMU/KVM runtime
-       command: timeout 900s just test-rust-single local_vm_image_missing_access_metadata_bootstraps_rest_tunnel_and_cleanup
+       command: timeout 900s just test-rust-package ah-rest-server local_vm_image_missing_access_metadata_bootstraps_rest_tunnel_and_cleanup
        status: passed
 
      - test_name: local_vm_image_launcher_live_smoke_bootstraps_rest_and_cleans_qemu_vm
-       description: Live local-VM provider-native launcher smoke creates a scoped QEMU/KVM VM from the AH NixOS base QCOW2 image, bootstraps guest `ah webui` as the `agent` user via cloud-init, opens the retained loopback SSH tunnel, verifies host reachability of target `GET /api/v1/healthz`, then cleans up the retained VM/tunnel with no scoped QEMU VMs left
+       description: Live local-VM provider-native launcher smoke creates a scoped QEMU/KVM VM from the AH NixOS base QCOW2 image, bootstraps guest `ah server start --no-access-point-loop` as the `agent` user via cloud-init with user-scoped AH/XDG/daemon socket state, opens the retained loopback SSH tunnel, verifies host reachability of target `GET /api/v1/healthz`, then cleans up the retained VM/tunnel with no scoped QEMU VMs left
        test_type: package-scoped live integration smoke (QEMU/KVM)
        mocks: none for VM runtime; real local QEMU/KVM, real AH NixOS base QCOW2 image, real SSH tunnel, and guest AH REST health endpoint
        command: AH_TEST_LOCAL_VM_IMAGE=$HOME/.ah-vm/qemu/images/ah-linux-nixos-base.qcow2 timeout 900s just test-rust-package ah-rest-server local_vm_image_launcher_live_smoke_bootstraps_rest_and_cleans_qemu_vm
@@ -5013,6 +5019,13 @@
        test_type: package-scoped live integration smoke (QEMU/KVM)
        mocks: fake remote REST task dispatcher/status reads only; real local QEMU/KVM, real AH NixOS base QCOW2 image, real SSH tunnel, guest AH REST health endpoint, TaskExecutor selection/dispatch, and provider cleanup
        command: AH_TEST_LOCAL_VM_IMAGE=$HOME/.ah-vm/qemu/images/ah-linux-nixos-base.qcow2 timeout 900s just test-rust-package ah-rest-server local_vm_image_task_launch_live_cleans_retained_qemu_vm_after_remote_terminal
+       status: passed
+
+     - test_name: local_vm_image_task_launch_live_uses_production_rest_client_real_ah_target
+       description: Live local-VM TaskExecutor smoke records a Layer-4 `LocalVm`/`local-vm-image` artifact with provider `qemu`, launches the real QEMU/KVM-backed `LocalVmImageLauncher`, installs only a deterministic ACP mock-agent fixture into the guest over SSH/SCP, dispatches through production `RestClientRemoteRestTaskDispatcher` to the real guest AH REST server, verifies the target session runs from `/workspace` in-place without recursive source repo provisioning while preserving commit/runtime, waits for terminal target status, and then observes monitor-driven VM/tunnel cleanup plus registry removal
+       test_type: package-scoped live integration smoke (QEMU/KVM)
+       mocks: deterministic `mock-agent` ACP binary as the target agent only; real local QEMU/KVM, real AH NixOS base QCOW2 image, real guest AH server, real SSH/SCP fixture installation, production REST client dispatch/status polling, target task/session execution, retention, and cleanup
+       command: AH_TEST_LOCAL_VM_IMAGE=$HOME/.ah-vm/qemu/images/ah-linux-nixos-base.qcow2 timeout 900s just test-rust-package ah-rest-server local_vm_image_task_launch_live_uses_production_rest_client_real_ah_target
        status: passed
 
      - test_name: local_vm provider-native route and launcher seam
@@ -5179,6 +5192,10 @@
      - tests/integration/starting_points_vm.rs
      - crates/ah-cli/tests/gc_starting_points.rs
      - crates/ah-rest-server/tests/local_vm_image_launcher_live.rs
+     - crates/ah-rest-server/tests/local_vm_image_task_launch_live.rs
+     - crates/ah-rest-server/tests/support/local_vm_live.rs
+     - crates/ah-rest-server/src/local_vm_image_launcher.rs
+     - crates/ah-rest-server/src/executor.rs
      - tests/mock-cloud/
      - crates/ah-cli/src/browser.rs
      - crates/ah-cli/src/browser_playwright_runtime.js
@@ -5240,7 +5257,8 @@
        provider metadata for local-VM images only. The REST local-VM launcher
        validates this `targetSshUser` before VM creation, rejects option-like
        values, uses it for the QEMU SSH endpoint and cloud-init bootstrap, and
-       starts guest `ah webui` with user-scoped AH/XDG state. A bounded live
+       starts guest `ah server start --no-access-point-loop` with user-scoped
+       AH/XDG/daemon socket state plus an explicit ACP UDS. A bounded live
        QEMU/KVM smoke proves the AH NixOS base image can be launched, tunneled
        to, health-checked, and cleaned up through this path. A second bounded
        live TaskExecutor smoke now exact-ID selects a Layer-4 local-VM image
@@ -5248,14 +5266,15 @@
        dispatches to the live loopback target REST handoff and `/workspace`
        identity through a fake remote REST dispatcher, retains the VM/tunnel
        while the fake remote session is running, and cleans the retained
-       VM/tunnel after the fake remote session reaches terminal status.
+       VM/tunnel after the fake remote session reaches terminal status. A third
+       bounded live TaskExecutor smoke uses the production
+       `RestClientRemoteRestTaskDispatcher` against the real guest AH server,
+       installs only the deterministic ACP mock-agent fixture into the VM, runs
+       a real delegated target session in `/workspace` without recursive source
+       repo provisioning, observes terminal target status, and cleans the
+       retained VM/tunnel through the cleanup monitor.
 
 *** Outstanding Tasks
-     - Add production REST-client live QEMU/KVM task-launch validation from
-       image-backed VM artifacts, where the target VM creates a real AH target
-       task/session through `RestClientRemoteRestTaskDispatcher`, that target
-       session reaches terminal status, and the cleanup monitor removes the
-       retained VM/tunnel without a fake remote dispatcher.
      - Add live Linux QEMU/KVM coverage for Layer-3/Layer-4 image build, launch,
        reuse, and cleanup rather than only the deterministic mock-orchestrator
        QEMU-style path.

@@ -417,24 +417,6 @@ fn remote_rest_create_task_request_for_session(
     session: &Session,
     target_workspace_identity: &str,
 ) -> Result<CreateTaskRequest> {
-    let repo_url =
-        session
-            .vcs
-            .repo_url
-            .as_deref()
-            .map(url::Url::parse)
-            .transpose()
-            .with_context(|| {
-                format!(
-                    "parse repository URL from source session '{}' for remote REST dispatch",
-                    session.id
-                )
-            })?;
-    let repo_mode = if repo_url.is_some() {
-        RepoMode::Git
-    } else {
-        RepoMode::None
-    };
     let mut agent = session.agent.clone();
     agent.count = 1;
     let output = OutputConfig {
@@ -447,8 +429,13 @@ fn remote_rest_create_task_request_for_session(
         project_id: session.project_id.clone(),
         prompt: session.task.prompt.clone(),
         repo: RepoConfig {
-            mode: repo_mode,
-            url: repo_url,
+            // The provider-native image launch has already materialized the
+            // requested source into the target workspace. Sending the source
+            // repository URL to the target would make the target executor try
+            // its own starting-point selection/build-on-miss path instead of
+            // running in the mounted workspace.
+            mode: RepoMode::None,
+            url: None,
             branch: session.vcs.branch.clone(),
             commit: session.vcs.commit.clone(),
         },
@@ -10558,9 +10545,10 @@ mod tests {
         assert_eq!(delegated.prompt, request.prompt);
         assert_eq!(
             delegated.repo.url.as_ref().map(|url| url.as_str()),
-            Some(repo_url)
+            None,
+            "remote REST handoff must not ask the target executor to provision the source repository again"
         );
-        assert_eq!(delegated.repo.mode, RepoMode::Git);
+        assert_eq!(delegated.repo.mode, RepoMode::None);
         assert_eq!(delegated.repo.branch.as_deref(), Some("main"));
         assert_eq!(delegated.repo.commit.as_deref(), Some(commit));
         assert_eq!(delegated.runtime.runtime_type, RuntimeType::Devcontainer);
@@ -10734,6 +10722,14 @@ mod tests {
             delegated.project_id.as_deref(),
             Some("project-m66-local-vm")
         );
+        assert_eq!(
+            delegated.repo.url.as_ref().map(|url| url.as_str()),
+            None,
+            "local-VM remote REST handoff must not ask the target executor to provision the source repository again"
+        );
+        assert_eq!(delegated.repo.mode, RepoMode::None);
+        assert_eq!(delegated.repo.branch.as_deref(), Some("main"));
+        assert_eq!(delegated.repo.commit.as_deref(), Some(commit));
         assert_eq!(delegated.runtime.runtime_type, RuntimeType::Local);
         assert_eq!(
             delegated.labels.get("purpose").map(String::as_str),

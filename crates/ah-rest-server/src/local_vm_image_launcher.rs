@@ -644,12 +644,18 @@ fn reserve_loopback_port() -> Result<u16> {
 
 fn local_vm_rest_bootstrap_cloud_init_user_data(guest_port: u16, guest_user: &str) -> String {
     let home = format!("/home/{guest_user}");
+    let ah_home = format!("{home}/.local/share/agent-harbor");
+    let ah_state = format!("{home}/.local/state/agent-harbor");
+    let socket_dir = format!("{ah_state}/sockets");
+    let runtime_dir = format!("{ah_state}/runtime");
+    let control_sock = format!("{socket_dir}/daemon.sock");
+    let acp_sock = format!("{socket_dir}/acp.sock");
     format!(
         r#"#cloud-config
 runcmd:
-  - [ mkdir, -p, /var/log/agent-harbor, /run/agent-harbor, {home}/.cache, {home}/.config, {home}/.local/share, {home}/.local/state, {home}/.local/share/agent-harbor, {home}/.local/state/agent-harbor ]
-  - [ chown, -R, '{guest_user}:', /var/log/agent-harbor, /run/agent-harbor, {home}/.cache, {home}/.config, {home}/.local ]
-  - [ sh, -lc, 'sudo -H -u {guest_user} env HOME={home} AH_HOME={home}/.local/share/agent-harbor AH_SOCKET_DIR=/run/agent-harbor XDG_CACHE_HOME={home}/.cache XDG_CONFIG_HOME={home}/.config XDG_DATA_HOME={home}/.local/share XDG_STATE_HOME={home}/.local/state nohup ah webui --host 127.0.0.1 --port {guest_port} >/var/log/agent-harbor/local-vm-rest.log 2>&1 & echo $! >/run/agent-harbor/local-vm-rest.pid' ]
+  - [ mkdir, -p, /workspace, /var/log/agent-harbor, /run/agent-harbor, {home}/.cache, {home}/.config, {home}/.local/share, {home}/.local/state, {ah_home}, {ah_state}, {socket_dir}, {runtime_dir} ]
+  - [ chown, -R, '{guest_user}:', /workspace, /var/log/agent-harbor, /run/agent-harbor, {home}/.cache, {home}/.config, {home}/.local ]
+  - [ sh, -lc, 'sudo -H -u {guest_user} env HOME={home} AH_HOME={ah_home} AH_SOCKET_DIR={socket_dir} AH_DAEMON_CONTROL_SOCK={control_sock} XDG_RUNTIME_DIR={runtime_dir} XDG_CACHE_HOME={home}/.cache XDG_CONFIG_HOME={home}/.config XDG_DATA_HOME={home}/.local/share XDG_STATE_HOME={home}/.local/state nohup ah server start --no-access-point-loop --acp-uds {acp_sock} --rest-host 127.0.0.1 --rest-port {guest_port} >/var/log/agent-harbor/local-vm-rest.log 2>&1 & echo $! >/run/agent-harbor/local-vm-rest.pid' ]
 "#
     )
 }
@@ -1270,9 +1276,9 @@ mod tests {
             .expect("mock should capture bootstrap cloud-init user-data");
         assert!(
             user_data.contains(&format!(
-                "ah webui --host 127.0.0.1 --port {BOOTSTRAPPED_GUEST_REST_PORT}"
+                "ah server start --no-access-point-loop --acp-uds /home/{bootstrap_user}/.local/state/agent-harbor/sockets/acp.sock --rest-host 127.0.0.1 --rest-port {BOOTSTRAPPED_GUEST_REST_PORT}"
             )),
-            "cloud-init must start loopback ah webui on the guest port. user_data={user_data:?}; {}",
+            "cloud-init must start a loopback AH server on the guest port. user_data={user_data:?}; {}",
             log.context()
         );
         assert!(
@@ -1285,6 +1291,37 @@ mod tests {
                 "AH_HOME=/home/{bootstrap_user}/.local/share/agent-harbor"
             )),
             "cloud-init must give the target REST process user-scoped AH state. user_data={user_data:?}; {}",
+            log.context()
+        );
+        assert!(
+            user_data.contains(&format!(
+                "AH_SOCKET_DIR=/home/{bootstrap_user}/.local/state/agent-harbor/sockets"
+            )),
+            "cloud-init must keep daemon sockets under the VM user's writable state directory. user_data={user_data:?}; {}",
+            log.context()
+        );
+        assert!(
+            user_data.contains(&format!(
+                "AH_DAEMON_CONTROL_SOCK=/home/{bootstrap_user}/.local/state/agent-harbor/sockets/daemon.sock"
+            )),
+            "cloud-init must keep the daemon control socket under the VM user's writable state directory. user_data={user_data:?}; {}",
+            log.context()
+        );
+        assert!(
+            user_data.contains(&format!(
+                "XDG_RUNTIME_DIR=/home/{bootstrap_user}/.local/state/agent-harbor/runtime"
+            )),
+            "cloud-init must give the daemon a user-writable runtime directory. user_data={user_data:?}; {}",
+            log.context()
+        );
+        assert!(
+            user_data.contains("mkdir, -p, /workspace,"),
+            "cloud-init must create the advertised task workspace. user_data={user_data:?}; {}",
+            log.context()
+        );
+        assert!(
+            user_data.contains(&format!("'{bootstrap_user}:', /workspace,")),
+            "cloud-init must make the advertised task workspace writable by the target user. user_data={user_data:?}; {}",
             log.context()
         );
         assert!(

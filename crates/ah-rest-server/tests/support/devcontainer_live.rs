@@ -384,7 +384,7 @@ if __name__ == "__main__":
 "#;
 
 #[allow(dead_code)]
-const REAL_AH_TARGET_ACP_SCENARIO: &str = r#"name: devcontainer_real_ah_target_complete
+pub const REAL_AH_TARGET_ACP_SCENARIO: &str = r#"name: devcontainer_real_ah_target_complete
 tags: [acp, devcontainer, real-ah-target]
 acp:
   capabilities:
@@ -691,7 +691,7 @@ fn write_real_ah_image_context(
 }
 
 #[allow(dead_code)]
-fn local_test_binary_path(env_var: &str, binary_name: &str) -> Result<PathBuf> {
+pub fn local_test_binary_path(env_var: &str, binary_name: &str) -> Result<PathBuf> {
     let candidate = std::env::var_os(env_var)
         .map(PathBuf::from)
         .unwrap_or_else(|| workspace_root().join("target").join("debug").join(binary_name));
