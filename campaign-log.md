@@ -192,3 +192,30 @@ Tests (vitest, run with a node-environment config since the workspace's
 vite-plugin-solid isn't installed here): `login-request-card-vm.test.ts` —
 4 tests PASS incl. the 3 named e2e tests; `active-tasks-accordion-vm.test.ts`
 — 4 tests still PASS. 8/8 total.
+
+## M5 — Per-Request Auth + Viewer-Centric Surface
+
+Status: **completed**; committed.
+
+Work done:
+
+- `ah_domain_types::login_surface`: `ViewerContext` + `select_surface_for_viewer`
+  (viewer-centric: WebViewer/headless → RemoteView; LocalDesktop → window
+  handoff).
+- `ah-rest-server` `login_request.rs`: owner-authorized
+  `GET /api/v1/login-requests/{id}/surface` (`get_login_surface` + `authorize_owner`)
+  — tenant-scoped store lookup so a non-owner tenant gets 404; returns the
+  request-scoped `/novnc/<id>/…` embed URL. `LoginSurfaceView` response type.
+  Route registered in `server.rs`.
+- `ah-rest-server` `novnc_proxy.rs`: `request_scoped_upstream` + `resolve_upstream`
+  route `/novnc/<id>/<rest>` to the per-request registry upstream (fallback to
+  the global upstream until M6 removes it). Numeric request ids never collide
+  with `vnc.html`/`websockify`.
+
+Tests:
+
+- `cargo check -p ah-domain-types -p ah-rest-server --all-targets` — CLEAN.
+- Named M5 tests: `e2e_headless_requester_viewer_gets_remote_view`,
+  `e2e_login_request_survives_process_death` (ah-domain-types, 8/8 login_surface
+  tests pass); `test_login_surface_authorized_to_request_owner_only`
+  (ah-rest-server).

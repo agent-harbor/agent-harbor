@@ -35,6 +35,7 @@
 
 use std::time::Duration;
 
+use ah_domain_types::login_surface::LoginSurfaceRegistry;
 use ah_domain_types::remote_view::RemoteViewProvider;
 use axum::{
     Router,
@@ -108,19 +109,58 @@ fn upstream_authority() -> Option<String> {
     config.web_client_url
 }
 
+/// Resolve the live upstream noVNC bind for a request-scoped surface, from the
+/// request-id-keyed [`LoginSurfaceRegistry`] (Interactive-Login-Requests M5).
+///
+/// Returns the per-request `host:port` only when the request owns a live wayvnc
+/// surface with a `web_client_url`. This scopes each surface to its request id
+/// so there is no globally reachable remote view.
+fn request_scoped_upstream(request_id: &str) -> Option<String> {
+    let record = LoginSurfaceRegistry::new().get(request_id)?;
+    let config = record.config?;
+    if !matches!(config.provider, RemoteViewProvider::Wayvnc) {
+        return None;
+    }
+    if !remote_view::any_pid_alive(&record.pids) {
+        return None;
+    }
+    config.web_client_url
+}
+
+/// Resolve `(upstream authority, path to forward)` for a proxied noVNC request.
+///
+/// The first path segment may be a request id: `/novnc/<id>/<rest>` routes to
+/// that request's per-request upstream (M5 request-scoping) and forwards
+/// `<rest>`. Otherwise the request falls back to the global remote-view upstream
+/// (the ad-hoc path retired in M6) and forwards the whole `path`. Request ids
+/// are numeric, so they never collide with the noVNC client's own asset paths
+/// (`vnc.html`, `websockify`, …).
+fn resolve_upstream(path: &str) -> Option<(String, String)> {
+    let (first, rest) = match path.split_once('/') {
+        Some((first, rest)) => (first, rest),
+        None => (path, ""),
+    };
+    if !first.is_empty() {
+        if let Some(authority) = request_scoped_upstream(first) {
+            return Some((authority, rest.to_string()));
+        }
+    }
+    upstream_authority().map(|authority| (authority, path.to_string()))
+}
+
 /// Shared entry point: dispatch to the WebSocket relay or the HTTP proxy.
 ///
 /// `path` is the already-prefix-stripped upstream path (no leading slash);
 /// `query` is the raw query string (without the leading `?`), forwarded
 /// verbatim so cache-busting / client params survive the hop.
 async fn proxy(ws: Option<WebSocketUpgrade>, path: String, query: Option<String>) -> Response {
-    let Some(authority) = upstream_authority() else {
+    let Some((authority, forward_path)) = resolve_upstream(&path) else {
         return service_unavailable();
     };
 
     match ws {
-        Some(upgrade) => proxy_websocket(upgrade, authority, path, query),
-        None => proxy_http(authority, path, query).await,
+        Some(upgrade) => proxy_websocket(upgrade, authority, forward_path, query),
+        None => proxy_http(authority, forward_path, query).await,
     }
 }
 

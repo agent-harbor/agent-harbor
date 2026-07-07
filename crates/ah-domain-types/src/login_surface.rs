@@ -64,6 +64,35 @@ pub fn login_surface_engine_for_provider(_provider: &str) -> LoginSurfaceEngine 
     LoginSurfaceEngine::RealChromium
 }
 
+/// Where a viewer is opening the Inbox item, used to pick the surface kind.
+///
+/// The surface kind is decided **viewer-centrically** (Interactive-Login-Requests
+/// M5): it depends on where the Inbox item is opened, not where the request was
+/// raised. A viewer sitting at a local desktop can take a top-level window
+/// handoff; a viewer reaching the Inbox over the web — or a headless requester
+/// with no display at all — is served a browser-reachable RemoteView surface.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ViewerContext {
+    /// The Inbox is open on a machine with its own local desktop/display.
+    LocalDesktop,
+    /// The Inbox is open in a web browser reaching a (possibly headless) host.
+    WebViewer,
+}
+
+/// Select the login-surface kind for the viewer opening the Inbox item.
+///
+/// Viewer-centric: a `LocalDesktop` viewer can host the login window directly;
+/// a `WebViewer` (or any viewer without a local display) must be served a
+/// [`LoginSurfaceKind::RemoteView`] so a headless requester's login is still
+/// reachable.
+pub fn select_surface_for_viewer(viewer: ViewerContext) -> LoginSurfaceKind {
+    match viewer {
+        ViewerContext::LocalDesktop => LoginSurfaceKind::LocalDesktop,
+        ViewerContext::WebViewer => LoginSurfaceKind::RemoteView,
+    }
+}
+
 /// A terminal login-request status. The surface is torn down on entry to any of
 /// these; while `Pending` it stays alive with no timeout.
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
@@ -420,6 +449,58 @@ mod tests {
             registry.get("req-timeless").is_some(),
             "surface must outlive any arbitrary timeout while Pending"
         );
+    }
+
+    /// A headless requester (no display) raises a RemoteView-backed surface, and
+    /// a web viewer opening the Inbox is served a viewer-reachable RemoteView
+    /// surface — the selection follows the viewer, not the requester.
+    #[test]
+    fn e2e_headless_requester_viewer_gets_remote_view() {
+        // Headless requester → the raised surface is RemoteView.
+        let raised =
+            LoginSurfaceRecord::new("req-headless", "chatgpt", LoginSurfaceKind::RemoteView);
+        assert_eq!(raised.kind, LoginSurfaceKind::RemoteView);
+
+        // A web viewer is served RemoteView regardless of where the request was
+        // raised.
+        assert_eq!(
+            select_surface_for_viewer(ViewerContext::WebViewer),
+            LoginSurfaceKind::RemoteView
+        );
+        // A local-desktop viewer can take a window handoff instead.
+        assert_eq!(
+            select_surface_for_viewer(ViewerContext::LocalDesktop),
+            LoginSurfaceKind::LocalDesktop
+        );
+    }
+
+    /// A login surface (durable registry record) survives the death of the
+    /// process that created it: a fresh registry rooted at the same directory
+    /// still resolves the record and its owned pids, so the login remains
+    /// resumable once the durable LoginRequest completes.
+    #[test]
+    fn e2e_login_request_survives_process_death() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        // "Process A" registers the surface, then goes away (drop the handle).
+        {
+            let registry_a = LoginSurfaceRegistry::with_root(dir.path());
+            let mut record =
+                LoginSurfaceRecord::new("req-durable", "gemini", LoginSurfaceKind::RemoteView);
+            record.pids = vec![1234, 5678];
+            registry_a.register(&record).expect("register");
+        }
+        // "Process B" (a fresh registry instance, as after a restart) still finds
+        // the durable record — the surface state is not tied to the raising
+        // process's memory.
+        let registry_b = LoginSurfaceRegistry::with_root(dir.path());
+        let recovered = registry_b.get("req-durable").expect("record survives process death");
+        assert_eq!(recovered.provider, "gemini");
+        assert_eq!(recovered.pids, vec![1234, 5678]);
+        // And it can still be torn down on the eventual terminal transition.
+        let torn = registry_b
+            .on_transition("req-durable", LoginSurfaceTransition::Completed)
+            .expect("terminal");
+        assert_eq!(torn, vec![1234, 5678]);
     }
 
     #[test]

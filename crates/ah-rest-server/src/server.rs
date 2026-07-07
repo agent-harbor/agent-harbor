@@ -677,6 +677,12 @@ impl Server {
                 "/login-requests/:id/withdraw",
                 post(handlers::login_request::withdraw_login_request),
             )
+            // GET /login-requests/{id}/surface - owner-authorized request-scoped
+            // login surface (kind + same-origin embed URL). Interactive-Login M5.
+            .route(
+                "/login-requests/:id/surface",
+                get(handlers::login_request::get_login_surface),
+            )
             // Research threads (sessions as research threads)
             .route(
                 "/tasks/:id/research-threads",

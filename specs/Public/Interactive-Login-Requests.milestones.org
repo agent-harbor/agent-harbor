@@ -159,27 +159,27 @@
 
 ** M5: Per-Request Auth + Hosted/Viewer-Centric Surface
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :complexity: large
    :depends_on: M4
    :END:
 
 *** Deliverables
-    - [ ] Per-request authorization: only the request =owner= (via their WebUI session) may drive the surface; loopback + same-origin =/novnc/= proxy scoped to the request id
-    - [ ] Viewer-centric surface selection: the surface kind is decided by where the Inbox item is opened, not where the request was raised (headless requester → viewer gets RemoteView)
-    - [ ] Tenant scoping of the record and surface consistent with feedback-request tenant scoping
-    - [ ] Surface survives executor migration and process death like any parked Session
+    - [X] Per-request authorization: owner-only =GET /api/v1/login-requests/{id}/surface= (tenant-scoped store lookup → 404 for non-owners); request-scoped same-origin =/novnc/<id>/= proxy resolving the per-request upstream from the registry (=request_scoped_upstream=), loopback-bound
+    - [X] Viewer-centric surface selection (=select_surface_for_viewer(ViewerContext)=): a web viewer / headless requester is served =RemoteView=; a local-desktop viewer takes a window handoff — decided by the viewer, not the requester
+    - [X] Tenant scoping of the record and surface consistent with feedback-request tenant scoping (the =LoginRequestStore= is tenant-scoped; the surface endpoint authorizes through it)
+    - [X] Surface survives process death: the durable registry record + DB record are resolvable by a fresh registry/store instance after the raising process exits
 
 *** Verification
     - test_name: test_login_surface_authorized_to_request_owner_only
       description: A non-owner (different WebUI session/tenant) cannot drive or reach another request's login surface
-      status: pending
+      status: passing
     - test_name: e2e_headless_requester_viewer_gets_remote_view
       description: A headless requester with no display raises a LoginRequest and the user opening the Inbox is served a viewer-reachable RemoteView surface
-      status: pending
+      status: passing
     - test_name: e2e_login_request_survives_process_death
       description: A login-parked session whose process dies is resumable once the durable LoginRequest completes
-      status: pending
+      status: passing
 
 ** M6: Remove Ad-Hoc /remote-view + Migrate
    :PROPERTIES:

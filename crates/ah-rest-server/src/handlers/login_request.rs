@@ -15,7 +15,9 @@
 
 use crate::error::{ServerError, ServerResult};
 use crate::state::AppState;
-use ah_domain_types::login_surface::{LoginSurfaceRegistry, LoginSurfaceTransition};
+use ah_domain_types::login_surface::{
+    LoginSurfaceKind, LoginSurfaceRegistry, LoginSurfaceTransition,
+};
 use ah_local_db::{
     CreateLoginRequestParams, LoginRequestFilter, LoginRequestId, LoginRequestRecord,
     LoginRequestStore, LoginStatus, TenantContext,
@@ -247,6 +249,85 @@ pub async fn withdraw_login_request(
         id: record.id.0.to_string(),
         status: db_to_contract_status(&record.status),
         message: Some("Login request withdrawn successfully".to_string()),
+    }))
+}
+
+/// Owner-authorized view of a request's login surface (Interactive-Login-Requests
+/// M5). Returned only to the request owner (the tenant that raised it).
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct LoginSurfaceView {
+    /// The owning request id.
+    pub request_id: String,
+    /// `remote_view` or `local_desktop`.
+    pub kind: String,
+    /// Whether a live surface host is currently registered for this request.
+    pub active: bool,
+    /// Same-origin, request-scoped noVNC embed URL for a RemoteView surface.
+    /// Absent for a LocalDesktop surface (top-level window handoff).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub embed_url: Option<String>,
+}
+
+/// The same-origin, request-scoped noVNC embed URL. Mirrors the WebUI card's
+/// `loginSurfaceEmbedUrl` so the iframe + its VNC WebSocket stay same-origin and
+/// are routed by the request-scoped proxy to the per-request upstream.
+fn request_scoped_embed_url(request_id: &str) -> String {
+    format!(
+        "/novnc/{request_id}/vnc.html?path=novnc/{request_id}/websockify&autoconnect=1&resize=remote"
+    )
+}
+
+/// Authorize the caller as the request owner and return the record.
+///
+/// Authorization is tenant-scoped: the store only returns a record when the
+/// caller's tenant owns it, so a different tenant / WebUI session gets
+/// `LoginRequestNotFound` (never learns the request even exists, let alone
+/// reaches its surface).
+async fn authorize_owner(
+    store: &LoginRequestStore<'_>,
+    id: LoginRequestId,
+    id_str: &str,
+) -> ServerResult<LoginRequestRecord> {
+    store
+        .get(id)
+        .await?
+        .ok_or_else(|| ServerError::LoginRequestNotFound(id_str.to_string()))
+}
+
+/// `GET /api/v1/login-requests/{id}/surface` — the owner's request-scoped
+/// login surface (kind + same-origin embed URL). Only the request owner (via
+/// their tenant-scoped session) may reach it.
+pub async fn get_login_surface(
+    Extension(tenant_ctx): Extension<TenantContext>,
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> ServerResult<Json<LoginSurfaceView>> {
+    let rid = parse_login_request_id(&id)?;
+    let store = LoginRequestStore::new(state.db.pool(), &tenant_ctx);
+
+    // Owner-only: cross-tenant callers get 404 here.
+    let _record = authorize_owner(&store, rid, &id).await?;
+
+    // Resolve the live surface for this request, if a host is registered.
+    let surface = LoginSurfaceRegistry::new().get(&id);
+    let (kind, active) = match &surface {
+        Some(record) => (record.kind, true),
+        // No host registered yet (surface not up): default to RemoteView, the
+        // viewer-reachable kind, and report inactive.
+        None => (LoginSurfaceKind::RemoteView, false),
+    };
+
+    let (kind_str, embed_url) = match kind {
+        LoginSurfaceKind::RemoteView => ("remote_view", Some(request_scoped_embed_url(&id))),
+        LoginSurfaceKind::LocalDesktop => ("local_desktop", None),
+    };
+
+    Ok(Json(LoginSurfaceView {
+        request_id: id,
+        kind: kind_str.to_string(),
+        active,
+        embed_url,
     }))
 }
 
@@ -590,5 +671,59 @@ mod tests {
         let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
         let list: LoginRequestListResponse = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(list.total, 0);
+    }
+
+    /// M5: only the request owner (same tenant) may reach the login surface; a
+    /// different tenant/session gets 404 (never learns the request exists).
+    #[tokio::test]
+    async fn test_login_surface_authorized_to_request_owner_only() {
+        use ah_local_db::TenantId;
+
+        let state = crate::mock_dependencies::MockServerDependencies::new(
+            crate::config::ServerConfig::default(),
+        )
+        .await
+        .unwrap()
+        .into_state();
+
+        let owner =
+            TenantContext::new(TenantId::new("11111111-1111-1111-1111-111111111111").unwrap());
+        let other =
+            TenantContext::new(TenantId::new("22222222-2222-2222-2222-222222222222").unwrap());
+
+        // The owner raises a login request.
+        let created = create_login_request(
+            Extension(owner.clone()),
+            State(state.clone()),
+            Json(CreateLoginRequest {
+                provider: "chatgpt".to_string(),
+                task_id: None,
+                session_id: None,
+                profile_path: "/tmp/profiles/chatgpt".to_string(),
+                expires_at: None,
+            }),
+        )
+        .await
+        .expect("owner create")
+        .0;
+        let id = created.id;
+
+        // The owner may reach the surface.
+        let owner_view = get_login_surface(
+            Extension(owner.clone()),
+            State(state.clone()),
+            Path(id.clone()),
+        )
+        .await;
+        assert!(owner_view.is_ok(), "owner must reach their surface");
+        assert_eq!(owner_view.unwrap().0.request_id, id);
+
+        // A different tenant may NOT — resolves to 404 (owner-only isolation).
+        let other_view =
+            get_login_surface(Extension(other), State(state.clone()), Path(id.clone())).await;
+        assert!(
+            matches!(other_view, Err(ServerError::LoginRequestNotFound(_))),
+            "a non-owner tenant must be denied the surface"
+        );
     }
 }
