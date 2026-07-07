@@ -74,18 +74,27 @@
 //! calls once the handler observes enrollment and once the agent run
 //! completes.
 
+use std::mem::ManuallyDrop;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use ah_cloud_bootstrap::{
     BootstrapPayload, CreatorCredential, EnrollmentDetails, EnrollmentMethod,
 };
-use ah_cloud_vm::CloudOrchestrator;
+use ah_cloud_vm::{
+    BuildImageOutcome, BuildImageRequest, CloudOrchestrator, IdempotencyCapability, ListFilter,
+    OpKind, TaggedResource,
+};
 use ah_local_db::{
     AnyPool, DEFAULT_CELL_ID, DEFAULT_PARTITION_ID, DEFAULT_SHARD_KIND, EnqueueOp, IdentityTuple,
     IntendParams, LeaseKind, LeaseStore, OperationsStore, ShardStore, lease_tags, shard_id_for,
 };
 use ah_rest_server::vm_session_launcher::{VmLaunchSpec, VmSessionLauncher};
-use ah_vm::VmCreateOptions;
+use ah_vm::{
+    ExecOptions, ExecResult, SshEndpoint, VmCreateOptions, VmError, VmId, VmImageSize, VmInfo,
+    VmOrchestrator,
+};
 use async_trait::async_trait;
 use tracing::{debug, info};
 
@@ -993,6 +1002,249 @@ pub struct CloudLaunchHandle {
     pub vm_id: String,
 }
 
+struct AsyncSafeCloudOrchestratorDrop {
+    inner: Option<Box<dyn CloudOrchestrator + Send + Sync>>,
+}
+
+impl AsyncSafeCloudOrchestratorDrop {
+    fn new(inner: Box<dyn CloudOrchestrator + Send + Sync>) -> Self {
+        Self { inner: Some(inner) }
+    }
+
+    fn inner(&self) -> &(dyn CloudOrchestrator + Send + Sync) {
+        self.inner.as_deref().expect("cloud orchestrator accessed after drop")
+    }
+}
+
+impl Drop for AsyncSafeCloudOrchestratorDrop {
+    fn drop(&mut self) {
+        let Some(inner) = self.inner.take() else {
+            return;
+        };
+        let mut inner = ManuallyDrop::new(inner);
+        let thread = std::thread::Builder::new().name("ah-cloud-orchestrator-drop".to_string());
+        match thread.spawn(move || {
+            // SAFETY: `inner` is moved into this helper thread exactly once so
+            // provider clients with blocking runtime internals are not dropped
+            // from a Tokio worker. If spawning fails, the `ManuallyDrop`
+            // wrapper prevents a synchronous drop on the caller thread.
+            unsafe {
+                ManuallyDrop::drop(&mut inner);
+            }
+        }) {
+            Ok(handle) => {
+                if handle.join().is_err() {
+                    tracing::warn!(
+                        "cloud orchestrator panicked while dropping on async-safe helper thread"
+                    );
+                }
+            }
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    "failed to spawn async-safe cloud orchestrator drop helper; leaking orchestrator"
+                );
+            }
+        }
+    }
+}
+
+impl VmOrchestrator for AsyncSafeCloudOrchestratorDrop {
+    fn id(&self) -> &'static str {
+        self.inner().id()
+    }
+
+    fn name(&self) -> &'static str {
+        self.inner().name()
+    }
+
+    fn supported_platforms(&self) -> &'static [&'static str] {
+        self.inner().supported_platforms()
+    }
+
+    fn is_available(&self) -> bool {
+        self.inner().is_available()
+    }
+
+    fn list_images(&self) -> Result<Vec<String>, VmError> {
+        self.inner().list_images()
+    }
+
+    fn import_image(&self, source: &Path, alias: &str) -> Result<String, VmError> {
+        self.inner().import_image(source, alias)
+    }
+
+    fn delete_image(&self, image: &str) -> Result<(), VmError> {
+        self.inner().delete_image(image)
+    }
+
+    fn create_vm(&self, opts: &VmCreateOptions) -> Result<VmId, VmError> {
+        self.inner().create_vm(opts)
+    }
+
+    fn start_vm(&self, vm: &VmId) -> Result<(), VmError> {
+        self.inner().start_vm(vm)
+    }
+
+    fn stop_vm(&self, vm: &VmId, force: bool) -> Result<(), VmError> {
+        self.inner().stop_vm(vm, force)
+    }
+
+    fn stop_vm_with_timeout(
+        &self,
+        vm: &VmId,
+        force: bool,
+        graceful_timeout: Option<Duration>,
+    ) -> Result<(), VmError> {
+        self.inner().stop_vm_with_timeout(vm, force, graceful_timeout)
+    }
+
+    fn delete_vm(&self, vm: &VmId, force: bool) -> Result<(), VmError> {
+        self.inner().delete_vm(vm, force)
+    }
+
+    fn collect_diagnostics(&self, vm: &VmId, dest_dir: &Path) -> Result<Option<PathBuf>, VmError> {
+        self.inner().collect_diagnostics(vm, dest_dir)
+    }
+
+    fn get_vm(&self, vm: &VmId) -> Result<VmInfo, VmError> {
+        self.inner().get_vm(vm)
+    }
+
+    fn list_vms(&self) -> Result<Vec<VmInfo>, VmError> {
+        self.inner().list_vms()
+    }
+
+    fn vm_image(&self, vm: &VmId) -> Result<Option<String>, VmError> {
+        self.inner().vm_image(vm)
+    }
+
+    fn exec(&self, vm: &VmId, cmd: &[&str], opts: &ExecOptions) -> Result<ExecResult, VmError> {
+        self.inner().exec(vm, cmd, opts)
+    }
+
+    fn copy_to_vm(&self, vm: &VmId, host_path: &Path, guest_path: &str) -> Result<(), VmError> {
+        self.inner().copy_to_vm(vm, host_path, guest_path)
+    }
+
+    fn copy_from_vm(&self, vm: &VmId, guest_path: &str, host_path: &Path) -> Result<(), VmError> {
+        self.inner().copy_from_vm(vm, guest_path, host_path)
+    }
+
+    fn ssh_endpoint(&self, vm: &VmId) -> Result<SshEndpoint, VmError> {
+        self.inner().ssh_endpoint(vm)
+    }
+
+    fn snapshot(&self, vm: &VmId, name: &str) -> Result<String, VmError> {
+        self.inner().snapshot(vm, name)
+    }
+
+    fn restore_snapshot(&self, vm: &VmId, snapshot: &str) -> Result<(), VmError> {
+        self.inner().restore_snapshot(vm, snapshot)
+    }
+
+    fn list_snapshots(&self, vm: &VmId) -> Result<Vec<String>, VmError> {
+        self.inner().list_snapshots(vm)
+    }
+
+    fn provision_baseline(&self, source_image: Option<&str>) -> Result<(), VmError> {
+        self.inner().provision_baseline(source_image)
+    }
+
+    fn revert_to_baseline(
+        &self,
+        baseline_name: &str,
+        create_opts: &VmCreateOptions,
+    ) -> Result<VmId, VmError> {
+        self.inner().revert_to_baseline(baseline_name, create_opts)
+    }
+
+    fn finalize_as_image(&self, vm: &VmId, image_name: &str) -> Result<String, VmError> {
+        self.inner().finalize_as_image(vm, image_name)
+    }
+
+    fn suspend_to_image(&self, base_image: &str, suspended_image: &str) -> Result<String, VmError> {
+        self.inner().suspend_to_image(base_image, suspended_image)
+    }
+
+    fn image_digest(&self, image: &str) -> Result<String, VmError> {
+        self.inner().image_digest(image)
+    }
+
+    fn tag_image(&self, image: &str, tag: &str) -> Result<(), VmError> {
+        self.inner().tag_image(image, tag)
+    }
+
+    fn image_created_at(&self, image: &str) -> Result<chrono::DateTime<chrono::Utc>, VmError> {
+        self.inner().image_created_at(image)
+    }
+
+    fn image_size(&self, image: &str) -> Result<VmImageSize, VmError> {
+        self.inner().image_size(image)
+    }
+}
+
+impl CloudOrchestrator for AsyncSafeCloudOrchestratorDrop {
+    fn cloud_id(&self) -> &'static str {
+        self.inner().cloud_id()
+    }
+
+    fn create_vm_with_bootstrap(
+        &self,
+        opts: &VmCreateOptions,
+        bootstrap: &BootstrapPayload,
+        tags: &std::collections::BTreeMap<String, String>,
+    ) -> Result<VmId, VmError> {
+        self.inner().create_vm_with_bootstrap(opts, bootstrap, tags)
+    }
+
+    fn create_vm_with_idempotency(
+        &self,
+        opts: &VmCreateOptions,
+        bootstrap: &BootstrapPayload,
+        tags: &std::collections::BTreeMap<String, String>,
+        idempotency_token: &str,
+    ) -> Result<VmId, VmError> {
+        self.inner()
+            .create_vm_with_idempotency(opts, bootstrap, tags, idempotency_token)
+    }
+
+    fn idempotency_capability(&self, op: OpKind) -> IdempotencyCapability {
+        self.inner().idempotency_capability(op)
+    }
+
+    fn list_tagged(&self, filter: &ListFilter) -> Result<Vec<TaggedResource>, VmError> {
+        self.inner().list_tagged(filter)
+    }
+
+    fn list_regions(&self) -> Result<Vec<String>, VmError> {
+        self.inner().list_regions()
+    }
+
+    fn describe_quota(&self) -> Result<serde_json::Value, VmError> {
+        self.inner().describe_quota()
+    }
+
+    fn delete_image_in_region(&self, image: &str, region: Option<&str>) -> Result<(), VmError> {
+        self.inner().delete_image_in_region(image, region)
+    }
+
+    fn upload_image(&self, local_path: &Path, name: &str) -> Result<String, VmError> {
+        self.inner().upload_image(local_path, name)
+    }
+
+    fn build_image(&self, req: &BuildImageRequest) -> Result<BuildImageOutcome, VmError> {
+        self.inner().build_image(req)
+    }
+}
+
+pub(crate) fn async_safe_cloud_orchestrator<T>(orchestrator: T) -> Arc<dyn CloudOrchestrator>
+where
+    T: CloudOrchestrator + Send + Sync + 'static,
+{
+    Arc::new(AsyncSafeCloudOrchestratorDrop::new(Box::new(orchestrator)))
+}
+
 /// Construct the [`CloudOrchestrator`] for a cloud orchestrator id from
 /// the deployment's environment, mirroring
 /// `agent::start::Args::create_vm_orchestrator`'s cloud arm. The `*_ENDPOINT`
@@ -1013,7 +1265,7 @@ pub fn resolve_cloud_orchestrator(id: &str) -> anyhow::Result<Arc<dyn CloudOrche
                 _ => AwsEc2Orchestrator::from_default_chain(),
             }
             .map_err(|e| anyhow::anyhow!("AWS EC2 orchestrator failed to initialize: {e}"))?;
-            Arc::new(o)
+            async_safe_cloud_orchestrator(o)
         }
         "gcp-compute" => {
             use ah_cloud_vm::gcp::{GcpComputeConfig, GcpComputeOrchestrator};
@@ -1026,7 +1278,7 @@ pub fn resolve_cloud_orchestrator(id: &str) -> anyhow::Result<Arc<dyn CloudOrche
             let zone = var("GCP_ZONE").unwrap_or_else(|_| "us-central1-a".to_string());
             let mut cfg = GcpComputeConfig::new(project, zone);
             cfg.endpoint_override = var("GCP_COMPUTE_ENDPOINT").ok().filter(|s| !s.is_empty());
-            Arc::new(
+            async_safe_cloud_orchestrator(
                 GcpComputeOrchestrator::new(cfg)
                     .map_err(|e| anyhow::anyhow!("GCP Compute orchestrator: {e}"))?,
             )
@@ -1041,7 +1293,9 @@ pub fn resolve_cloud_orchestrator(id: &str) -> anyhow::Result<Arc<dyn CloudOrche
             let mut cfg = AzureVmConfig::new(sub, rg, loc);
             cfg.bearer_token = var("AZURE_ACCESS_TOKEN").ok();
             cfg.endpoint_override = var("AZURE_ENDPOINT").ok().filter(|s| !s.is_empty());
-            Arc::new(AzureVmOrchestrator::new(cfg).map_err(|e| anyhow::anyhow!(e))?)
+            async_safe_cloud_orchestrator(
+                AzureVmOrchestrator::new(cfg).map_err(|e| anyhow::anyhow!(e))?,
+            )
         }
         "oci-compute" => {
             use ah_cloud_vm::oci::OciComputeOrchestrator;
@@ -1056,7 +1310,7 @@ pub fn resolve_cloud_orchestrator(id: &str) -> anyhow::Result<Arc<dyn CloudOrche
                 }
                 _ => OciComputeOrchestrator::new(tenancy, compartment, region),
             };
-            Arc::new(o)
+            async_safe_cloud_orchestrator(o)
         }
         "hetzner-cloud" => {
             use ah_cloud_vm::hetzner::HetznerCloudOrchestrator;
@@ -1067,7 +1321,7 @@ pub fn resolve_cloud_orchestrator(id: &str) -> anyhow::Result<Arc<dyn CloudOrche
                 Ok(ep) if !ep.is_empty() => HetznerCloudOrchestrator::with_endpoint(tok, loc, ep),
                 _ => HetznerCloudOrchestrator::new(tok, loc),
             };
-            Arc::new(o)
+            async_safe_cloud_orchestrator(o)
         }
         "digitalocean" => {
             use ah_cloud_vm::digitalocean::DigitalOceanOrchestrator;
@@ -1081,7 +1335,7 @@ pub fn resolve_cloud_orchestrator(id: &str) -> anyhow::Result<Arc<dyn CloudOrche
                 }
                 _ => DigitalOceanOrchestrator::new(tok, region),
             };
-            Arc::new(o)
+            async_safe_cloud_orchestrator(o)
         }
         "ovh-cloud" => {
             use ah_cloud_vm::ovh::OvhCloudOrchestrator;
@@ -1100,7 +1354,7 @@ pub fn resolve_cloud_orchestrator(id: &str) -> anyhow::Result<Arc<dyn CloudOrche
                 ),
                 _ => OvhCloudOrchestrator::new(appkey, appsecret, consumer, project, region),
             };
-            Arc::new(o)
+            async_safe_cloud_orchestrator(o)
         }
         "openstack" => {
             use ah_cloud_vm::openstack::{OpenStackConfig, OpenStackOrchestrator};
@@ -1115,7 +1369,7 @@ pub fn resolve_cloud_orchestrator(id: &str) -> anyhow::Result<Arc<dyn CloudOrche
             let region = var("OS_REGION_NAME").unwrap_or_else(|_| "RegionOne".to_string());
             let mut cfg = OpenStackConfig::new(auth_url, project, username, password, region);
             cfg.nova_endpoint_override = var("OS_NOVA_ENDPOINT").ok().filter(|s| !s.is_empty());
-            Arc::new(OpenStackOrchestrator::new(cfg))
+            async_safe_cloud_orchestrator(OpenStackOrchestrator::new(cfg))
         }
         "kube-pod" => {
             use ah_cloud_vm::kubernetes::{KubernetesConfig, KubernetesOrchestrator};
@@ -1129,7 +1383,7 @@ pub fn resolve_cloud_orchestrator(id: &str) -> anyhow::Result<Arc<dyn CloudOrche
             let ns = var("KUBE_NAMESPACE").unwrap_or_else(|_| "default".to_string());
             let mut cfg = KubernetesConfig::new(api, ns);
             cfg.bearer_token = var("KUBE_TOKEN").ok();
-            Arc::new(KubernetesOrchestrator::new(cfg))
+            async_safe_cloud_orchestrator(KubernetesOrchestrator::new(cfg))
         }
         "kubevirt" => {
             use ah_cloud_vm::kubevirt::{KubeVirtConfig, KubeVirtOrchestrator};
@@ -1143,7 +1397,7 @@ pub fn resolve_cloud_orchestrator(id: &str) -> anyhow::Result<Arc<dyn CloudOrche
             let ns = var("KUBE_NAMESPACE").unwrap_or_else(|_| "default".to_string());
             let mut cfg = KubeVirtConfig::new(api, ns);
             cfg.bearer_token = var("KUBE_TOKEN").ok();
-            Arc::new(KubeVirtOrchestrator::new(cfg))
+            async_safe_cloud_orchestrator(KubeVirtOrchestrator::new(cfg))
         }
         "nomad-job" => {
             use ah_cloud_vm::nomad::{NomadConfig, NomadOrchestrator};
@@ -1152,7 +1406,7 @@ pub fn resolve_cloud_orchestrator(id: &str) -> anyhow::Result<Arc<dyn CloudOrche
             cfg.token = var("NOMAD_TOKEN").ok();
             cfg.datacenter = var("NOMAD_DC").unwrap_or_else(|_| "dc1".to_string());
             cfg.driver = var("NOMAD_DRIVER").unwrap_or_else(|_| "docker".to_string());
-            Arc::new(NomadOrchestrator::new(cfg))
+            async_safe_cloud_orchestrator(NomadOrchestrator::new(cfg))
         }
         other => anyhow::bail!("'{other}' is not a cloud orchestrator id"),
     };
@@ -1209,19 +1463,27 @@ impl DaemonCloudVmSessionLauncher {
     /// `launch` / `on_enrolled` / `teardown` so all three drive the SAME
     /// durable lease (the lease id is deterministic from the spec, and the
     /// pool is shared, so a fresh per-call launcher resolves the same row).
-    fn launcher_for(&self, spec: &VmLaunchSpec) -> Result<Arc<CloudVmSessionLauncher>, String> {
+    async fn launcher_for(
+        &self,
+        spec: &VmLaunchSpec,
+    ) -> Result<Arc<CloudVmSessionLauncher>, String> {
         if !is_cloud_orchestrator(&spec.vm_orchestrator) {
             return Err(format!(
                 "DaemonCloudVmSessionLauncher: expected a cloud orchestrator id; got '{}'",
                 spec.vm_orchestrator
             ));
         }
-        let orchestrator = resolve_cloud_orchestrator(&spec.vm_orchestrator).map_err(|e| {
-            format!(
-                "resolving cloud orchestrator '{}': {e}",
-                spec.vm_orchestrator
-            )
-        })?;
+        let orchestrator_id = spec.vm_orchestrator.clone();
+        let orchestrator =
+            tokio::task::spawn_blocking(move || resolve_cloud_orchestrator(&orchestrator_id))
+                .await
+                .map_err(|e| format!("cloud orchestrator resolver task failed: {e}"))?
+                .map_err(|e| {
+                    format!(
+                        "resolving cloud orchestrator '{}': {e}",
+                        spec.vm_orchestrator
+                    )
+                })?;
         // M7: when the deployment configured a multi-cloud placement fleet,
         // build the per-launch launcher via `with_placement` so the
         // `PlacementPolicy` actually runs in production (the `compute_placement`
@@ -1250,7 +1512,7 @@ impl DaemonCloudVmSessionLauncher {
 #[async_trait]
 impl VmSessionLauncher for DaemonCloudVmSessionLauncher {
     async fn launch(&self, spec: &VmLaunchSpec) -> Result<(), String> {
-        self.launcher_for(spec)?.launch(spec).await
+        self.launcher_for(spec).await?.launch(spec).await
     }
 
     async fn on_enrolled(
@@ -1258,12 +1520,12 @@ impl VmSessionLauncher for DaemonCloudVmSessionLauncher {
         spec: &VmLaunchSpec,
         executor_id: Option<&str>,
     ) -> Result<(), String> {
-        let launcher = self.launcher_for(spec)?;
+        let launcher = self.launcher_for(spec).await?;
         VmSessionLauncher::on_enrolled(launcher.as_ref(), spec, executor_id).await
     }
 
     async fn teardown(&self, spec: &VmLaunchSpec) -> Result<(), String> {
-        let launcher = self.launcher_for(spec)?;
+        let launcher = self.launcher_for(spec).await?;
         VmSessionLauncher::teardown(launcher.as_ref(), spec).await
     }
 }

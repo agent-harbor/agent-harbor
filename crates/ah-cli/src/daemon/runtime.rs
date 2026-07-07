@@ -464,7 +464,9 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
                 let image_gc_reconciliation_store =
                     ah_local_db::ImageGcReconciliationStore::new(db.pool(), &tenant);
                 let image_gc_started_at = Utc::now();
-                match crate::gc::ProductionImageGcBackend::with_default_backends(&db, &tenant) {
+                match crate::gc::ProductionImageGcBackend::with_default_backends_async(&db, &tenant)
+                    .await
+                {
                     Ok(backend) => {
                         match crate::gc::reconcile_image_artifacts(
                             &starting_point_store,

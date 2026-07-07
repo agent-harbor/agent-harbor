@@ -76,6 +76,7 @@ use serde::Serialize;
 use sqlx::Row;
 use tracing::{debug, info, warn};
 
+use crate::agent::cloud_vm_session_launcher::async_safe_cloud_orchestrator;
 use crate::starting_points::{format_bytes, format_size};
 
 // ---------------------------------------------------------------------------
@@ -685,10 +686,13 @@ pub fn default_provider_cloud_image_operations() -> Vec<Arc<dyn ProviderCloudIma
     let mut operations: Vec<Arc<dyn ProviderCloudImageOperations>> = Vec::new();
 
     match AwsEc2Orchestrator::from_default_chain() {
-        Ok(orchestrator) => match CloudOrchestratorImageOperations::new(Arc::new(orchestrator)) {
-            Ok(adapter) => operations.push(Arc::new(adapter)),
-            Err(err) => warn!("AWS cloud image GC adapter unavailable: {err:#}"),
-        },
+        Ok(orchestrator) => {
+            match CloudOrchestratorImageOperations::new(async_safe_cloud_orchestrator(orchestrator))
+            {
+                Ok(adapter) => operations.push(Arc::new(adapter)),
+                Err(err) => warn!("AWS cloud image GC adapter unavailable: {err:#}"),
+            }
+        }
         Err(err) => debug!("AWS cloud image GC adapter not configured: {err}"),
     }
 
@@ -708,12 +712,12 @@ pub fn default_provider_cloud_image_operations() -> Vec<Arc<dyn ProviderCloudIma
             config.bearer_token = bearer_token;
             config.endpoint_override = endpoint_override;
             match GcpComputeOrchestrator::new(config) {
-                Ok(orchestrator) => {
-                    match CloudOrchestratorImageOperations::new(Arc::new(orchestrator)) {
-                        Ok(adapter) => operations.push(Arc::new(adapter)),
-                        Err(err) => warn!("GCP cloud image GC adapter unavailable: {err:#}"),
-                    }
-                }
+                Ok(orchestrator) => match CloudOrchestratorImageOperations::new(
+                    async_safe_cloud_orchestrator(orchestrator),
+                ) {
+                    Ok(adapter) => operations.push(Arc::new(adapter)),
+                    Err(err) => warn!("GCP cloud image GC adapter unavailable: {err:#}"),
+                },
                 Err(err) => warn!("GCP cloud image GC adapter unavailable: {err}"),
             }
         } else {
@@ -742,12 +746,12 @@ pub fn default_provider_cloud_image_operations() -> Vec<Arc<dyn ProviderCloudIma
             config.endpoint_override = endpoint_override;
             config.bearer_token = Some(token);
             match AzureVmOrchestrator::new(config) {
-                Ok(orchestrator) => {
-                    match CloudOrchestratorImageOperations::new(Arc::new(orchestrator)) {
-                        Ok(adapter) => operations.push(Arc::new(adapter)),
-                        Err(err) => warn!("Azure managed image GC adapter unavailable: {err:#}"),
-                    }
-                }
+                Ok(orchestrator) => match CloudOrchestratorImageOperations::new(
+                    async_safe_cloud_orchestrator(orchestrator),
+                ) {
+                    Ok(adapter) => operations.push(Arc::new(adapter)),
+                    Err(err) => warn!("Azure managed image GC adapter unavailable: {err:#}"),
+                },
                 Err(err) => warn!("Azure managed image GC adapter unavailable: {err}"),
             }
         }
@@ -767,7 +771,8 @@ pub fn default_provider_cloud_image_operations() -> Vec<Arc<dyn ProviderCloudIma
                     }
                     None => HetznerCloudOrchestrator::new(token, location),
                 };
-            match CloudOrchestratorImageOperations::new(Arc::new(orchestrator)) {
+            match CloudOrchestratorImageOperations::new(async_safe_cloud_orchestrator(orchestrator))
+            {
                 Ok(adapter) => operations.push(Arc::new(adapter)),
                 Err(err) => warn!("Hetzner Cloud image GC adapter unavailable: {err:#}"),
             }
@@ -785,7 +790,8 @@ pub fn default_provider_cloud_image_operations() -> Vec<Arc<dyn ProviderCloudIma
                 Some(endpoint) => DigitalOceanOrchestrator::with_endpoint(token, region, endpoint),
                 None => DigitalOceanOrchestrator::new(token, region),
             };
-            match CloudOrchestratorImageOperations::new(Arc::new(orchestrator)) {
+            match CloudOrchestratorImageOperations::new(async_safe_cloud_orchestrator(orchestrator))
+            {
                 Ok(adapter) => operations.push(Arc::new(adapter)),
                 Err(err) => warn!("DigitalOcean image GC adapter unavailable: {err:#}"),
             }
@@ -948,13 +954,31 @@ impl<S> ProductionImageGcBackend<S> {
 
 impl ProductionImageGcBackend<SqliteCloudImageIntentStore> {
     pub fn with_default_backends(db: &Database, tenant: &TenantContext) -> Result<Self> {
+        Self::with_default_backends_from_pool(db.pool().clone(), tenant.clone())
+    }
+
+    pub fn with_default_backends_from_pool(
+        pool: sqlx::AnyPool,
+        tenant: TenantContext,
+    ) -> Result<Self> {
         Ok(Self::new(
             LocalImageGcBackend::with_default_local_adapters()?,
             CloudImageGcBackend::new(
-                SqliteCloudImageIntentStore::new(db.pool(), tenant),
+                SqliteCloudImageIntentStore::new(&pool, &tenant),
                 default_provider_cloud_image_operations(),
             ),
         ))
+    }
+
+    pub async fn with_default_backends_async(
+        db: &Database,
+        tenant: &TenantContext,
+    ) -> Result<Self> {
+        let pool = db.pool().clone();
+        let tenant = tenant.clone();
+        tokio::task::spawn_blocking(move || Self::with_default_backends_from_pool(pool, tenant))
+            .await
+            .context("constructing production image GC backend on blocking worker")?
     }
 }
 
@@ -1415,7 +1439,8 @@ impl GcStartingPointsArgs {
         let verifier = DefaultSnapshotVerifier;
         let tenant = TenantContext::default();
         let checker = SessionStoreInUseChecker::new(db, &tenant);
-        let image_backend = ProductionImageGcBackend::with_default_backends(db, &tenant)?;
+        let image_backend =
+            ProductionImageGcBackend::with_default_backends_async(db, &tenant).await?;
         self.run_with_db_and_deps(db, &verifier, &checker, &image_backend).await
     }
 
