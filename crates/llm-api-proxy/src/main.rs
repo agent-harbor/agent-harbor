@@ -2758,6 +2758,70 @@ async fn handle_cursor_run_sse(
     cursor_connect_stream_response(rx)
 }
 
+/// A single Cursor tool invocation resolved from a scenario tool call: either the
+/// in-process `write_file` tool or the self-exec'd `shell` tool. Both flow through
+/// the SAME `ExecServerMessage`/`ExecClientMessage` exchange and bookkeeping; the
+/// only differences are the server-frame encoding (`write_args` vs `shell_args`),
+/// whether a filesystem path is asserted, and the synthesized tool-result text.
+enum CursorToolDispatch {
+    Write(llm_api_proxy::cursor_proto::CursorWriteCommand),
+    Shell(llm_api_proxy::cursor_proto::CursorShellCommand),
+}
+
+impl CursorToolDispatch {
+    fn from_tool_call(tool_call: &serde_json::Value, exec_id: u32) -> Option<Self> {
+        if let Some(command) =
+            llm_api_proxy::cursor_proto::cursor_write_from_openai_tool_call(tool_call, exec_id)
+        {
+            return Some(Self::Write(command));
+        }
+        llm_api_proxy::cursor_proto::cursor_shell_from_openai_tool_call(tool_call, exec_id)
+            .map(Self::Shell)
+    }
+
+    /// A `CursorWriteCommand`-shaped record used only for pending-tool tracking and
+    /// expected-event broadcasting (both keyed by `exec_id`). For the shell arm the
+    /// `path` field is empty and `tool_name` is `shell`.
+    fn bookkeeping(&self) -> llm_api_proxy::cursor_proto::CursorWriteCommand {
+        match self {
+            Self::Write(command) => command.clone(),
+            Self::Shell(command) => llm_api_proxy::cursor_proto::CursorWriteCommand {
+                exec_id: command.exec_id,
+                tool_call_id: command.tool_call_id.clone(),
+                tool_name: "shell".to_string(),
+                path: String::new(),
+                file_text: String::new(),
+                expected_args: command.expected_args.clone(),
+            },
+        }
+    }
+
+    fn encode_server_frame(&self) -> Vec<u8> {
+        match self {
+            Self::Write(command) => {
+                llm_api_proxy::cursor_proto::encode_agent_write_command(command)
+            }
+            Self::Shell(command) => {
+                llm_api_proxy::cursor_proto::encode_agent_shell_command(command)
+            }
+        }
+    }
+
+    fn tool_result_content(&self) -> String {
+        match self {
+            Self::Write(command) => format!("Created {}", command.path),
+            Self::Shell(_) => "Command completed".to_string(),
+        }
+    }
+
+    fn kind_label(&self) -> &'static str {
+        match self {
+            Self::Write(_) => "write",
+            Self::Shell(_) => "shell",
+        }
+    }
+}
+
 async fn drive_cursor_run_sse(
     state: CursorMockState,
     request_id: String,
@@ -2800,48 +2864,63 @@ async fn drive_cursor_run_sse(
 
         let mut advanced_after_tool = false;
         for tool_call in tool_calls {
-            let Some(command) = llm_api_proxy::cursor_proto::cursor_write_from_openai_tool_call(
-                &tool_call, exec_id,
-            ) else {
+            // A scenario tool call maps either to Cursor's in-process `write_file`
+            // tool (`write_args`) or to its `shell` tool (`shell_args`). The shell
+            // arm is what lets the native launch route the effect to the remote FS:
+            // the real cursor-agent self-execs the command, so the command-trace
+            // shim rewrites that exec to the remote command-exec daemon.
+            let dispatch = CursorToolDispatch::from_tool_call(&tool_call, exec_id);
+            let Some(dispatch) = dispatch else {
                 tracing::warn!("Cursor mock cannot translate tool call: {}", tool_call);
                 continue;
             };
 
-            state.insert_pending_tool(&request_id, &command, event_index).await;
-            broadcast_cursor_expected_event(&request_id, &command, event_index, &state.event_tx);
-            send_cursor_message(
-                tx,
-                llm_api_proxy::cursor_proto::encode_agent_write_command(&command),
-            )
-            .await?;
+            let bookkeeping = dispatch.bookkeeping();
+            state.insert_pending_tool(&request_id, &bookkeeping, event_index).await;
+            broadcast_cursor_expected_event(
+                &request_id,
+                &bookkeeping,
+                event_index,
+                &state.event_tx,
+            );
+            send_cursor_message(tx, dispatch.encode_server_frame()).await?;
 
             let Some(result) = state
-                .wait_for_write_result(&request_id, command.exec_id, Duration::from_secs(30))
+                .wait_for_write_result(&request_id, bookkeeping.exec_id, Duration::from_secs(30))
                 .await
             else {
                 return Err(format!(
-                    "Timed out waiting for Cursor write result id={}",
-                    command.exec_id
+                    "Timed out waiting for Cursor tool result id={}",
+                    bookkeeping.exec_id
                 ));
             };
 
             let result_path = result.status.success_path().unwrap_or("");
-            if !result.status.is_success()
-                || !llm_api_proxy::cursor_proto::cursor_paths_match(&command.path, result_path)
-            {
+            let path_ok = match &dispatch {
+                CursorToolDispatch::Write(command) => {
+                    llm_api_proxy::cursor_proto::cursor_paths_match(&command.path, result_path)
+                }
+                // The shell tool has no path to match; a successful exit is enough.
+                CursorToolDispatch::Shell(_) => true,
+            };
+            if !result.status.is_success() || !path_ok {
                 return Err(format!(
-                    "Cursor write result did not complete expected path: id={} expected={} actual={} status={:?}",
-                    command.exec_id, command.path, result_path, result.status
+                    "Cursor tool result did not complete: id={} kind={} expected_path={} actual={} status={:?}",
+                    bookkeeping.exec_id,
+                    dispatch.kind_label(),
+                    bookkeeping.path,
+                    result_path,
+                    result.status
                 ));
             }
-            state.remove_pending_tool(&request_id, command.exec_id).await;
+            state.remove_pending_tool(&request_id, bookkeeping.exec_id).await;
 
             let tool_result_payload = serde_json::json!({
                 "model": "gpt-4o",
                 "messages": [{
                     "role": "tool",
-                    "tool_call_id": command.tool_call_id,
-                    "content": format!("Created {}", command.path),
+                    "tool_call_id": bookkeeping.tool_call_id,
+                    "content": dispatch.tool_result_content(),
                 }],
             });
             response = match cursor_proxy_openai_request(

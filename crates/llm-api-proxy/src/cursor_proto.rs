@@ -23,6 +23,21 @@ pub struct CursorWriteCommand {
     pub expected_args: JsonValue,
 }
 
+/// A Cursor **shell / terminal** tool invocation, driven over the same
+/// `agent.v1.ExecServerMessage` envelope as [`CursorWriteCommand`] but selecting
+/// the `shell_args` (field 2) oneof arm instead of `write_args` (field 3). When
+/// the real `cursor-agent` receives this it self-execs the command through its
+/// shell exec handler (`shellArgs` → `shellResult`), so on the native launch
+/// path the command-trace shim rewrites that exec to the remote command-exec
+/// daemon and the effect lands on the real remote FS.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CursorShellCommand {
+    pub exec_id: u32,
+    pub tool_call_id: String,
+    pub command: String,
+    pub expected_args: JsonValue,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedBidiAppend {
     pub request_id: String,
@@ -147,6 +162,35 @@ pub fn encode_agent_write_command(command: &CursorWriteCommand) -> Vec<u8> {
         &format!("agent-harbor-{}", command.exec_id),
     );
     encode_len_field(&mut exec_message, 3, &write_args);
+
+    let mut server_message = Vec::new();
+    encode_len_field(&mut server_message, 2, &exec_message);
+    server_message
+}
+
+/// Encode a Cursor **shell** tool call as a streamed `RunSSE` server frame,
+/// mirroring [`encode_agent_write_command`] but populating the
+/// `agent.v1.ShellArgs` message on `ExecServerMessage.shell_args` (field 2).
+///
+/// Reverse-engineered from `cursor-agent` (unstable-2026-04-08):
+/// `agent.v1.ShellArgs { 1: command, 4: tool_call_id, 12: skip_approval }` and
+/// `agent.v1.ExecServerMessage { 1: id, 15: exec_id, 2: shell_args (oneof) }`.
+/// `skip_approval = true` lets the non-interactive CLI run the command without an
+/// approval round-trip.
+pub fn encode_agent_shell_command(command: &CursorShellCommand) -> Vec<u8> {
+    let mut shell_args = Vec::new();
+    encode_string_field(&mut shell_args, 1, &command.command);
+    encode_string_field(&mut shell_args, 4, &command.tool_call_id);
+    encode_bool_field(&mut shell_args, 12, true);
+
+    let mut exec_message = Vec::new();
+    encode_varint_field(&mut exec_message, 1, u64::from(command.exec_id));
+    encode_string_field(
+        &mut exec_message,
+        15,
+        &format!("agent-harbor-{}", command.exec_id),
+    );
+    encode_len_field(&mut exec_message, 2, &shell_args);
 
     let mut server_message = Vec::new();
     encode_len_field(&mut server_message, 2, &exec_message);
@@ -326,11 +370,23 @@ fn parse_exec_client_message(bytes: &[u8]) -> Option<CursorWriteResult> {
         }
     })?;
 
-    for field in fields {
+    // `agent.v1.ExecClientMessage` carries the tool outcome in a `message` oneof:
+    // field 3 = write_result, field 2 = shell_result. Both `agent.v1.WriteResult`
+    // and `agent.v1.ShellResult` place `success` at field 1, so `parse_write_result`
+    // classifies either uniformly.
+    for field in &fields {
         if let (3, ProtoValue::LengthDelimited(write_result)) = (field.number, field.value) {
             return Some(CursorWriteResult {
                 exec_id,
                 status: parse_write_result(write_result),
+            });
+        }
+    }
+    for field in &fields {
+        if let (2, ProtoValue::LengthDelimited(shell_result)) = (field.number, field.value) {
+            return Some(CursorWriteResult {
+                exec_id,
+                status: parse_write_result(shell_result),
             });
         }
     }
@@ -351,10 +407,14 @@ fn parse_write_result(bytes: &[u8]) -> CursorWriteResultStatus {
         }
     }
 
+    // Failure arms: WriteResult uses 3..=6 (permission_denied/no_space/error/
+    // rejected); ShellResult uses 2..=7 (failure/timeout/rejected/spawn_error/
+    // permission_denied). `success` (field 1) is matched above, so a non-success
+    // populated arm in this range means the tool failed.
     for field in &fields {
-        if matches!(field.number, 3..=6) {
+        if matches!(field.number, 2..=7) {
             return CursorWriteResultStatus::Failed {
-                reason: format!("write_result failure field {}", field.number),
+                reason: format!("tool_result failure field {}", field.number),
             };
         }
     }
@@ -407,6 +467,55 @@ pub fn cursor_write_from_openai_tool_call(
             "path": path,
             "file_text": file_text,
         }),
+    })
+}
+
+/// Translate a scripted-scenario OpenAI-style tool call into a Cursor **shell**
+/// command. The scenario engine maps the canonical `runCmd` tool to the cursor
+/// `shell` function (see `scenario::tool_profiles::initialize_cursor_cli_tools`),
+/// carrying the command string in the `command`/`cmd` argument. Returns `None`
+/// for tool calls that are not shell/terminal invocations so the caller can fall
+/// through to [`cursor_write_from_openai_tool_call`].
+pub fn cursor_shell_from_openai_tool_call(
+    tool_call: &JsonValue,
+    exec_id: u32,
+) -> Option<CursorShellCommand> {
+    let id = tool_call
+        .get("id")
+        .and_then(|value| value.as_str())
+        .unwrap_or("cursor-shell-call")
+        .to_string();
+    let function = tool_call.get("function")?;
+    let raw_name = function.get("name").and_then(|value| value.as_str()).unwrap_or("unknown");
+    let args_text = function.get("arguments").and_then(|value| value.as_str()).unwrap_or("{}");
+    let args: JsonValue = serde_json::from_str(args_text).unwrap_or(JsonValue::Null);
+
+    let is_shell_tool = matches!(
+        raw_name.to_ascii_lowercase().as_str(),
+        "shell"
+            | "run_command"
+            | "runcommand"
+            | "run_terminal_cmd"
+            | "run_terminal_command"
+            | "terminal"
+            | "terminal_command"
+            | "bash"
+            | "runcmd"
+    );
+    if !is_shell_tool {
+        return None;
+    }
+
+    let command = first_string_arg(&args, &["command", "cmd", "shell_command", "script"])?;
+    if command.trim().is_empty() {
+        return None;
+    }
+
+    Some(CursorShellCommand {
+        exec_id,
+        tool_call_id: id,
+        command: command.clone(),
+        expected_args: serde_json::json!({ "command": command }),
     })
 }
 
@@ -834,6 +943,96 @@ mod tests {
         ));
         assert!(!cursor_paths_match("test.txt", "/tmp/work/other.txt"));
         assert!(!cursor_paths_match("", "/tmp/work/test.txt"));
+    }
+
+    fn encode_test_shell_success(exec_id: u32, command: &str) -> Vec<u8> {
+        // agent.v1.ShellSuccess { 1: command, ... } inside ShellResult.success (1)
+        let mut success = Vec::new();
+        encode_string_field(&mut success, 1, command);
+
+        let mut shell_result = Vec::new();
+        encode_len_field(&mut shell_result, 1, &success);
+
+        // agent.v1.ExecClientMessage { 1: id, 2: shell_result }
+        let mut exec_client = Vec::new();
+        encode_varint_field(&mut exec_client, 1, u64::from(exec_id));
+        encode_len_field(&mut exec_client, 2, &shell_result);
+
+        // agent.v1.AgentClientMessage { 2: exec_client_message }
+        let mut client_message = Vec::new();
+        encode_len_field(&mut client_message, 2, &exec_client);
+        client_message
+    }
+
+    #[test]
+    fn converts_openai_shell_tool_to_cursor_shell_command() {
+        let tool_call = serde_json::json!({
+            "id": "cursor-shell-test",
+            "type": "function",
+            "function": {
+                "name": "shell",
+                "arguments": "{\"command\":\"printf hi > m.txt\"}"
+            }
+        });
+
+        let command =
+            cursor_shell_from_openai_tool_call(&tool_call, 5).expect("shell command");
+        assert_eq!(command.exec_id, 5);
+        assert_eq!(command.tool_call_id, "cursor-shell-test");
+        assert_eq!(command.command, "printf hi > m.txt");
+    }
+
+    #[test]
+    fn does_not_convert_write_tool_to_cursor_shell_command() {
+        let tool_call = serde_json::json!({
+            "id": "cursor-write-test",
+            "type": "function",
+            "function": {
+                "name": "file_editor",
+                "arguments": "{\"path\":\"test.txt\",\"content\":\"hi\"}"
+            }
+        });
+        assert!(cursor_shell_from_openai_tool_call(&tool_call, 1).is_none());
+    }
+
+    #[test]
+    fn encoded_shell_command_uses_shell_args_field() {
+        let command = CursorShellCommand {
+            exec_id: 9,
+            tool_call_id: "cursor-shell".to_string(),
+            command: "sh -c 'printf marker > m.txt'".to_string(),
+            expected_args: serde_json::json!({ "command": "sh -c 'printf marker > m.txt'" }),
+        };
+        let frame = encode_agent_shell_command(&command);
+        // outer server message field 2 = ExecServerMessage
+        let exec = length_field(&frame, 2).expect("exec server message");
+        let exec_fields = parse_proto_fields(exec).expect("exec fields");
+        // id (field 1) = exec_id
+        assert!(exec_fields.iter().any(|f| matches!(
+            (f.number, f.value),
+            (1, ProtoValue::Varint(9))
+        )));
+        // shell_args at field 2 (NOT write_args at field 3)
+        let shell_args = length_field(exec, 2).expect("shell_args field 2");
+        assert!(length_field(exec, 3).is_none(), "must not set write_args");
+        assert_eq!(string_field(shell_args, 1).as_deref(), Some(command.command.as_str()));
+        assert_eq!(string_field(shell_args, 4).as_deref(), Some("cursor-shell"));
+    }
+
+    #[test]
+    fn parses_cursor_shell_success_from_bidi_append() {
+        let body = encode_test_bidi_append(
+            "cursor-request",
+            &encode_test_shell_success(11, "sh -c 'printf marker'"),
+        );
+
+        let parsed = parse_bidi_append_request_body(&body).expect("parse append");
+        assert_eq!(parsed.request_id, "cursor-request");
+        let CursorClientMessage::WriteResult(result) = parsed.message else {
+            panic!("expected shell (write) result variant");
+        };
+        assert_eq!(result.exec_id, 11);
+        assert!(result.status.is_success());
     }
 
     #[test]
