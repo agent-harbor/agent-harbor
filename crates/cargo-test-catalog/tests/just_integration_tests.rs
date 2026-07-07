@@ -227,11 +227,17 @@ fn rust_test_binary_env_respects_cargo_target_dir() -> anyhow::Result<()> {
         let expected_debug = expected_target_root.join("debug");
         let expected_ah = expected_debug.join("ah").display().to_string();
         let expected_mock_agent = expected_debug.join("mock-agent").display().to_string();
+        let expected_llm_api_proxy = expected_debug.join("llm-api-proxy").display().to_string();
 
         for (key, expected) in [
             ("AH_CLI_BINARY", expected_ah.as_str()),
             ("CARGO_BIN_EXE_ah", expected_ah.as_str()),
             ("CARGO_BIN_EXE_mock-agent", expected_mock_agent.as_str()),
+            ("LLM_API_PROXY_BIN", expected_llm_api_proxy.as_str()),
+            (
+                "CARGO_BIN_EXE_llm-api-proxy",
+                expected_llm_api_proxy.as_str(),
+            ),
         ] {
             let Some(actual) =
                 stdout.lines().find_map(|line| line.strip_prefix(&format!("{key}=")))
@@ -328,7 +334,7 @@ fn just_build_rust_test_binaries_includes_required_tui_helpers() -> anyhow::Resu
         &format!("CARGO_BUILD_RUST_TEST_BINARIES={shared_flags}"),
     )?;
 
-    for package in ["mock-tui-dashboard", "mock-session-viewer"] {
+    for package in ["llm-api-proxy", "mock-tui-dashboard", "mock-session-viewer"] {
         let expected_flag = format!("-p {package}");
         if !includes_package_flag(&shared_flags, package) {
             append_to_log(
@@ -354,7 +360,7 @@ fn just_build_rust_test_binaries_includes_required_tui_helpers() -> anyhow::Resu
     // `cfg(unix)`-gated. Asserting the helpers on the unix-only platform list
     // matches that real coverage matrix.
     #[cfg(unix)]
-    for package in ["mock-tui-dashboard", "mock-session-viewer"] {
+    for package in ["llm-api-proxy", "mock-tui-dashboard", "mock-session-viewer"] {
         let expected_flag = format!("-p {package}");
         if !includes_package_flag(&platform_flags, package) {
             append_to_log(

@@ -32,6 +32,8 @@ exec env \
   "AH_CLI_BINARY=$target_debug/ah" \
   "CARGO_BIN_EXE_ah=$target_debug/ah" \
   "CARGO_BIN_EXE_mock-agent=$target_debug/mock-agent" \
+  "LLM_API_PROXY_BIN=$target_debug/llm-api-proxy" \
+  "CARGO_BIN_EXE_llm-api-proxy=$target_debug/llm-api-proxy" \
   "CARGO_BIN_EXE_ah-access-pointd=$target_debug/ah-access-pointd" \
   "CARGO_BIN_EXE_ah-fleetctl=$target_debug/ah-fleetctl" \
   "CARGO_BIN_EXE_ah-followerd=$target_debug/ah-followerd" \
