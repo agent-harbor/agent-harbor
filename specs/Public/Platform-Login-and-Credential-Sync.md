@@ -137,10 +137,10 @@ ah login [--server <NAME|URL>] [--device-name <NAME>]
      other enrolled device is elsewhere), the pending request waits until the
      user runs **`ah credentials device approve <fingerprint>`** on any enrolled
      device, which wraps the UMK to the new device's public key and signs it.
-   The new device polls, receives its wrapped UMK once the request is approved,
-   and only then proceeds to sync. The headless box still never types an unlock
-   secret interactively; it simply waits for the wrap from a device that can
-   actually produce it.
+     The new device polls, receives its wrapped UMK once the request is approved,
+     and only then proceeds to sync. The headless box still never types an unlock
+     secret interactively; it simply waits for the wrap from a device that can
+     actually produce it.
 4. **Sync** the user's and teams' encrypted credential objects to the local
    registry, then verify they decrypt under the unlocked key.
 
@@ -482,7 +482,7 @@ membership/device metadata layer.
   or any server clock** (clock skew between executors could let an older token
   overwrite a newer one). Instead every write carries a small **plaintext,
   authenticated freshness envelope** — `{object_id, expiresAt, last_refresh,
-  writer_version}` — that the `authorized_refresher` **Ed25519-signs** alongside
+writer_version}` — that the `authorized_refresher` **Ed25519-signs** alongside
   the ciphertext. The server resolves the last-writer-wins comparison **blindly
   from the signed envelope** (rejecting a write whose `last_refresh` is older than
   the stored one), and clients re-verify the signature against the
@@ -629,6 +629,33 @@ binding, the device id/name, and the background sync interval. Secret material i
 never written in plaintext to config; only wrapped blobs and non-secret metadata.
 
 ## Security Considerations
+
+### Enterprise credential-storage policy (override)
+
+An enterprise tenant policy — the offline-vault policy of
+[`Enterprise-Control-Plane.md`](../../platform/specs/Enterprise-Control-Plane.md)
+§2.2 — **overrides** the individual-user storage defaults (plaintext registry
+entries and long-lived persistent native credential files are the personal-use
+posture, never the enterprise posture). Under enterprise credential storage:
+
+- No plaintext registry entries and no persistent native credential files holding
+  long-lived secrets; only vault-wrapped blobs and short-lived, lease-bound material
+  touch disk.
+- Every projected credential is served through a **vault-backed helper/proxy that
+  requires a fresh server-signed `credential_use_permit`** (max 15-minute TTL) before
+  each unwrap/use, rather than a bare file copy that outlives the session.
+- Unavoidable local material is **OS/TPM-bound** (sealed, non-exportable), with
+  **mandatory wipe-on-next-contact** after lease expiry or deprovision.
+- Because a cached plaintext secret cannot be cryptographically un-read, **true
+  revocation is upstream rotation**: the deprovision cascade eagerly drives the
+  `rotation_required` path (see [Membership and rotation](#membership-and-rotation))
+  for every cached or team-shared credential. The [ECP erasure
+  inventory](../../platform/specs/Enterprise-Control-Plane.md) §5.2 enumerates the
+  per-store erasure obligations these caches carry.
+
+The individual-user defaults in
+[Credentials-Management.md](./Credentials-Management.md#enterprise-credential-storage-policy-override)
+remain unchanged for personal workstations.
 
 - The platform is untrusted for confidentiality; correctness of the zero-knowledge
   property rests on: per-secret DEKs, the commitment tag, Ed25519 provenance

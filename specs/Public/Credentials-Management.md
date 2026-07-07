@@ -883,6 +883,42 @@ Recommendations:
 - **Session cleanup**: Ensure no persistent credential storage in temp directories
 - **Validation**: Verify acquired credentials before storage
 
+### Enterprise Credential Storage (policy override)
+
+Under an enterprise tenant policy (the offline-vault policy of
+[`Enterprise-Control-Plane.md`](../../platform/specs/Enterprise-Control-Plane.md) §2.2), the
+plaintext and persistent-home defaults above are **overridden** — they are the
+convenience posture for individual users, never the enterprise posture. When the
+active tenant enforces enterprise credential storage:
+
+- **No plaintext registry entries.** The `encryption-enabled = false` default does
+  not apply; every registry credential is stored only as a vault-wrapped blob, and a
+  plaintext `accounts.toml` credential payload is refused.
+- **No persistent native credential files holding long-lived secrets.** The
+  AH-managed agent home may hold only short-lived, lease-bound material; a
+  long-lived provider token is never written to a persistent native credential file
+  on disk.
+- **Vault-backed projection via a helper/proxy.** Credentials are projected into an
+  agent session only through a vault-backed credential helper/proxy that requires a
+  **fresh server-signed `credential_use_permit`** (max 15-minute TTL, ECP §2.2)
+  before each unwrap/use — never a bare file copy that outlives the session.
+- **OS/TPM-bound storage for unavoidable local material.** Any local material that
+  genuinely must persist is sealed to the OS secure enclave / TPM (non-exportable),
+  not left as a world-of-the-user readable file.
+- **Mandatory wipe-on-next-contact.** Lease-bound offline entries are wiped on the
+  next contact after lease expiry or on deprovision, and the cleanup is mandatory,
+  not best-effort.
+- **Upstream rotation for every cached/shared credential.** Because a cached
+  plaintext secret cannot be cryptographically un-read, every credential that may
+  have been cached or team-shared is driven through the provider-side **upstream
+  rotation** workflow (the `rotation_required` path, ECP §2.2) on membership change
+  or deprovision.
+
+This overrides the [Credential Protection](#credential-protection) and
+[AH-Managed Agent Homes](#ah-managed-agent-homes-and-subscription-token-refresh)
+defaults for enterprise tenants; personal-workstation behavior is unchanged. The
+erasure obligations for these stores are enumerated in ECP §5.2.
+
 ## Configuration
 
 ### Credential Storage Settings
