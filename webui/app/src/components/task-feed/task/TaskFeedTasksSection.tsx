@@ -160,14 +160,14 @@ export const TaskFeedTasksSection = (props: TaskFeedTasksSectionProps) => {
     <Show when={sortedTasks().length > 0}>
       <div class="mt-1">
         <ul
-          role="listbox"
+          role="list"
           class={
             size() === 'hero' ? 'grid grid-cols-1 gap-3' : 'grid grid-cols-1 lg:grid-cols-2 gap-3'
           }
         >
           <For each={sortedTasks()}>
             {task => (
-              <li role="option">
+              <li>
                 <TaskCard {...taskCardProps(task)} />
               </li>
             )}
