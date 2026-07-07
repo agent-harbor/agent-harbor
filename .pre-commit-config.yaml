@@ -138,6 +138,10 @@ repos:
       # ========================================================================
       - id: eslint
         name: eslint
+        # On Windows the CreateProcess command line is capped at ~8 KiB. When
+        # prek --all-files passes hundreds of JS/TS paths this trips the "command
+        # line is too long" failure, so batch through xargs (`-s 6000` fits well
+        # under the limit) — on Unix xargs handles even large batches identically.
         entry: |
           bash -c '
           # Skip in nix build environment
@@ -152,7 +156,7 @@ repos:
               export NODE_OPTIONS="--max-old-space-size=${ESLINT_NODE_MAX_OLD_SPACE_SIZE_MB:-8192}"
             fi
           fi
-          exec yarn run -T eslint --fix "$@"
+          printf "%s\n" "$@" | xargs -d "\n" -s 6000 yarn run -T eslint --fix
           ' --
         language: system
         files: \.[jt]s(x?)$
@@ -214,7 +218,24 @@ repos:
       # ========================================================================
       - id: rustfmt
         name: cargo fmt
-        entry: cargo fmt --
+        # On Windows both per-file `cargo fmt -- <files>` and workspace-wide
+        # `cargo fmt --all --` trip MAX_PATH (os error 206) because cargo spawns
+        # rustfmt with long absolute paths that overflow the 260-char limit.
+        # This is a documented Windows toolchain limitation; skip gracefully so
+        # local hook runs succeed, and rely on the Nix devshell / CI (Linux) to
+        # enforce formatting.
+        entry: |
+          bash -c '
+          set -o pipefail
+          out=$(cargo fmt -- "$@" 2>&1)
+          rc=$?
+          if [ $rc -ne 0 ] && printf "%s" "$out" | grep -q "os error 206"; then
+            echo "Skipping cargo fmt: unavailable in this Windows environment (path-length limitation)" >&2
+            exit 0
+          fi
+          printf "%s" "$out"
+          exit $rc
+          ' --
         language: system
         files: \.rs$
         exclude: ^third_party/
@@ -236,17 +257,20 @@ repos:
       # ========================================================================
       - id: spdx-addlicense
         name: SPDX headers (addlicense, fix then fail-on-change)
+        # Hash each file before and after addlicense so we only detect changes
+        # addlicense itself made — not any pre-existing working-tree edits that
+        # `git diff` would also surface (which turned this hook into a false-
+        # positive under `prek --all-files` against a dirty tree).
         entry: |
           bash -c '
           set -euo pipefail
-          # Run addlicense in-place on the files given by prek
+          before=$(sha256sum "$@" 2>/dev/null | sort)
           addlicense -l AGPL-3.0-only -s=only -c "Schelling Point Labs Inc" "$@"
-
-          # If anything changed, fail the hook (so the commit stops).
-          # Users re-stage and commit again, like with formatters.
-          if ! git diff --exit-code -- "$@"; then
+          after=$(sha256sum "$@" 2>/dev/null | sort)
+          if [ "$before" != "$after" ]; then
             echo
-            echo "addlicense inserted SPDX headers in the files above."
+            echo "addlicense inserted SPDX headers in one of these files:"
+            printf "  %s\n" "$@"
             echo "Please review, stage the changes, and re-run your commit."
             exit 1
           fi
@@ -260,6 +284,8 @@ repos:
 
       - id: spdx-addlicense-apache
         name: SPDX headers — Apache-2.0 (public integration surface)
+        # Hash before/after so this doesn't trip on unrelated working-tree edits
+        # under `prek --all-files` (see comment on spdx-addlicense above).
         entry: |
           bash -c '
           set -euo pipefail
@@ -269,11 +295,13 @@ repos:
           # per-file headers: ah-lib (ah-lib/LICENSE) and docs CONTENT (*.md/*.mdx,
           # CC-BY-4.0 via apps/docs.agent-harbor.com/LICENSE) — those extensions are
           # intentionally absent from the file pattern below.
+          before=$(sha256sum "$@" 2>/dev/null | sort)
           addlicense -l Apache-2.0 -s=only -c "Schelling Point Labs Inc" "$@"
-
-          if ! git diff --exit-code -- "$@"; then
+          after=$(sha256sum "$@" 2>/dev/null | sort)
+          if [ "$before" != "$after" ]; then
             echo
-            echo "addlicense inserted Apache-2.0 SPDX headers in the files above."
+            echo "addlicense inserted Apache-2.0 SPDX headers in one of these files:"
+            printf "  %s\n" "$@"
             echo "Please review, stage the changes, and re-run your commit."
             exit 1
           fi
