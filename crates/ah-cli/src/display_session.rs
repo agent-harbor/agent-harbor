@@ -419,8 +419,14 @@ impl DisplaySession {
         // Locate the sway config shipped with the project
         let sway_config = Self::find_sway_config();
 
-        // Snapshot existing wayland-* sockets before launch
-        let existing_sockets = Self::list_wayland_sockets(runtime_dir);
+        // Snapshot the *live* wayland-* sockets before launch. We deliberately
+        // ignore dead leftover sockets: sway auto-assigns the lowest free
+        // `wayland-N` name and will reuse the name of a crashed/leaked
+        // predecessor (libwayland only skips names whose lock a live process
+        // still holds). If we snapshotted such a stale name as "existing", the
+        // set-difference below would never see sway's reused name appear and we
+        // would wrongly fall back to weston — which wayvnc cannot attach to.
+        let existing_sockets = Self::list_live_wayland_sockets(runtime_dir);
 
         let mut cmd = Command::new("sway");
         cmd.env("WLR_BACKENDS", "headless")
@@ -436,15 +442,28 @@ impl DisplaySession {
             cmd.arg("-c").arg(config_path);
         }
 
-        let child = cmd.spawn().context("Failed to spawn sway")?;
+        let mut child = cmd.spawn().context("Failed to spawn sway")?;
 
         debug!(
             pid = child.id(),
             "Launched sway (headless), detecting socket..."
         );
 
-        // Wait for sway to create a new wayland-N socket (up to 5 seconds)
-        let socket_name = Self::detect_new_wayland_socket(runtime_dir, &existing_sockets)?;
+        // Wait for sway to publish its wayland-N socket. If detection fails we
+        // must reap the sway we just spawned: a std `Child` does NOT kill the
+        // process on drop, so returning `Err` here would otherwise leak an
+        // orphan compositor. That orphan keeps its `wayland-N` socket bound,
+        // which is exactly what makes the *next* launch misdetect and fall back
+        // to weston — so failing to clean it up turns a one-off failure into a
+        // persistent one.
+        let socket_name = match Self::detect_new_wayland_socket(runtime_dir, &existing_sockets) {
+            Ok(name) => name,
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(error);
+            }
+        };
 
         debug!(socket = %socket_name, "Detected sway socket");
 
@@ -528,7 +547,37 @@ impl DisplaySession {
         .collect()
     }
 
-    /// Wait for a new wayland-N socket to appear that wasn't in `existing`.
+    /// Whether a `wayland-*` display socket currently has a live compositor
+    /// accepting clients.
+    ///
+    /// A leftover socket *file* from a crashed or leaked compositor still exists
+    /// on disk but refuses connections, so a filename-only check cannot tell a
+    /// live display from a dead one. Probing with a real `connect()` does: a
+    /// success means some compositor is listening. (The connection is dropped
+    /// immediately; a client connect+disconnect is harmless to the compositor.)
+    #[cfg(target_os = "linux")]
+    fn wayland_socket_is_live(runtime_dir: &str, name: &str) -> bool {
+        let path = std::path::Path::new(runtime_dir).join(name);
+        std::os::unix::net::UnixStream::connect(path).is_ok()
+    }
+
+    /// List `wayland-*` display sockets that currently have a live compositor
+    /// listening. Dead leftover sockets are excluded so they can never mask a
+    /// freshly launched compositor that happens to reuse their name.
+    #[cfg(target_os = "linux")]
+    fn list_live_wayland_sockets(runtime_dir: &str) -> Vec<String> {
+        Self::list_wayland_sockets(runtime_dir)
+            .into_iter()
+            .filter(|name| Self::wayland_socket_is_live(runtime_dir, name))
+            .collect()
+    }
+
+    /// Wait for a wayland-N socket with a *live* compositor to appear that
+    /// wasn't in `existing` (which is itself a live-only snapshot). Requiring
+    /// liveness — rather than mere file presence — is what lets us correctly
+    /// detect sway rebinding the name of a dead predecessor: the stale socket
+    /// file is present the whole time but only starts accepting connections once
+    /// sway has finished binding it.
     #[cfg(target_os = "linux")]
     fn detect_new_wayland_socket(runtime_dir: &str, existing: &[String]) -> Result<String> {
         // Wait up to 45s: under load (e.g. a remote-view session also starting a
@@ -540,16 +589,16 @@ impl DisplaySession {
             std::thread::sleep(std::time::Duration::from_millis(100));
             let current = Self::list_wayland_sockets(runtime_dir);
             for socket in &current {
-                if !existing.contains(socket) {
+                if !existing.contains(socket) && Self::wayland_socket_is_live(runtime_dir, socket) {
                     return Ok(socket.clone());
                 }
             }
         }
 
-        // Fallback: if detection failed, try wayland-0
+        // Fallback: if detection failed, try wayland-0 — but only if a live
+        // compositor is actually listening on it, never a stale socket file.
         let fallback = "wayland-0".to_string();
-        let fallback_path = std::path::Path::new(runtime_dir).join(&fallback);
-        if fallback_path.exists() {
+        if Self::wayland_socket_is_live(runtime_dir, &fallback) {
             debug!("Socket detection failed, falling back to wayland-0");
             return Ok(fallback);
         }

@@ -906,6 +906,92 @@ export abstract class ChatServiceAdapter
     return id;
   }
 
+  // ============================================================================
+  // Thread enumeration & extraction (`ah threads list` / `ah threads get`)
+  // ============================================================================
+
+  /**
+   * Reveal the history sidebar when the service keeps it collapsed by default.
+   *
+   * Some services (e.g. Gemini) render the recent-conversation list only after
+   * the left "side panel" is expanded; scraping without expanding it yields an
+   * empty list. The base implementation is a no-op (services whose sidebar is
+   * always present — like ChatGPT at desktop widths — need nothing here);
+   * override to click the menu/hamburger control.
+   *
+   * @param _frame - The Playwright Frame containing the chat UI.
+   */
+  protected async revealHistorySidebar(_frame: Frame): Promise<void> {
+    // Default: nothing to do.
+  }
+
+  /**
+   * Enumerate the existing conversation threads from the history sidebar.
+   *
+   * Backs `ah threads list`: opens/expands the sidebar, then returns the
+   * threads with their service id (parsed from the `/c/{id}` or `/app/{id}`
+   * URL), title, and last-updated timestamp when the UI exposes one. The base
+   * implementation reveals the sidebar (if the service overrides
+   * {@link revealHistorySidebar}) and delegates to {@link listChats}; adapters
+   * with a non-anchor sidebar override this with a DOM scraper.
+   *
+   * @param frame - The Playwright Frame containing the chat UI.
+   * @param options - Optional listing options (e.g. `limit`).
+   */
+  async listThreads(frame: Frame, options?: ListChatsOptions): Promise<ChatSummary[]> {
+    await this.revealHistorySidebar(frame).catch(() => undefined);
+    // Give the async-rendered sidebar a chance to populate before scraping.
+    try {
+      const chatItem = this.chatItemSelector() as SelectorBuilder;
+      await chatItem.waitOn(frame, { timeout: 15000 });
+    } catch {
+      // Fall through: listChats may still find items via a fallback selector,
+      // and an empty result is a legitimate "no history" answer.
+    }
+    return this.listChats(frame, options);
+  }
+
+  /**
+   * Navigate the frame so that conversation `conversationId` is loaded and
+   * ready to extract. The base implementation does a direct URL navigation to
+   * {@link conversationUrl}; adapters whose SPA renders a zero-state on a
+   * cold direct-URL load (e.g. Gemini) override this to route through the app
+   * shell (open home → reveal sidebar → click the thread) instead.
+   *
+   * @param frame - The Playwright Frame to navigate.
+   * @param conversationId - The service conversation id to open.
+   */
+  async openConversation(frame: Frame, conversationId: string): Promise<void> {
+    await frame.goto(this.conversationUrl(conversationId), { waitUntil: 'domcontentloaded' });
+  }
+
+  /**
+   * Extract the full conversation currently loaded in the frame as Markdown.
+   *
+   * Backs `ah threads get`: after navigating to a conversation URL, render every
+   * turn (user + assistant) into a single Markdown document. The base
+   * implementation formats {@link enumerateMessages}; adapters whose message DOM
+   * is not covered by `enumerateMessages` (e.g. Gemini's `<user-query>` /
+   * `<model-response>` custom elements) override this.
+   *
+   * @param frame - The Playwright Frame containing the loaded conversation.
+   */
+  async extractConversationMarkdown(frame: Frame): Promise<string> {
+    const messages = await this.enumerateMessages(frame);
+    return messages
+      .filter(m => m.content.trim().length > 0)
+      .map(m => {
+        const who =
+          m.role === MessageRole.User
+            ? 'User'
+            : m.role === MessageRole.Assistant
+              ? 'Assistant'
+              : 'System';
+        return `## ${who}\n\n${m.content.trim()}`;
+      })
+      .join('\n\n');
+  }
+
   /**
    * Type text into the input field.
    * Handles both regular inputs and contenteditable divs.

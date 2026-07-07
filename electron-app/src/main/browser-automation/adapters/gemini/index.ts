@@ -1027,6 +1027,315 @@ export class GeminiAdapter extends ChatServiceAdapter implements GeminiService {
   }
 
   /**
+   * Expand the Gemini left "side panel" so the recent-conversation list is in
+   * the DOM. Gemini collapses the panel by default (and on narrow/headless
+   * widths), rendering an empty history until the hamburger "Main menu" button
+   * is clicked. Idempotent and best-effort — if the panel is already open (the
+   * conversation list is present) we do nothing.
+   *
+   * @param frame - The Playwright Frame containing the Gemini UI
+   */
+  protected async revealHistorySidebar(frame: Frame): Promise<void> {
+    // "Open" for scraping purposes means the recent-conversation rows are in
+    // the DOM — the rail may still carry a `collapsed` class (hover-expand)
+    // while the pinned Recents list is rendered, so we key off the rows only.
+    const isOpen = () =>
+      frame
+        .evaluate(
+          () =>
+            !!document.querySelector(
+              'a[href*="/app/"], [data-test-id="conversation"], .conversation-items-container',
+            ),
+        )
+        .catch(() => false);
+
+    if (await isOpen()) {
+      return;
+    }
+
+    // Gemini's left rail is collapsed by default and renders the recent
+    // conversation list only after (a) the rail is expanded via the "Open
+    // sidebar" control and (b) the "Recents" section is toggled open. The exact
+    // aria-labels have drifted across revisions, so match by keyword. Both
+    // clicks are retried (a click can land before Angular wires the handler).
+    // Use a REAL Playwright click (full pointer-event sequence) — Angular
+    // Material's ripple/click handlers ignore a synthetic dispatched MouseEvent,
+    // so `.dispatchEvent(new MouseEvent('click'))` silently no-ops on the rail.
+    const clickButtonMatching = async (keywords: string[]): Promise<boolean> => {
+      const handles = await frame
+        .$$('button[aria-label], [role="button"][aria-label]')
+        .catch(() => []);
+      for (const h of handles) {
+        const label = ((await h.getAttribute('aria-label').catch(() => '')) || '')
+          .trim()
+          .toLowerCase();
+        if (keywords.some(k => label.includes(k))) {
+          // `force` skips Playwright actionability (visible/stable) checks: the
+          // automation window renders offscreen, so those checks otherwise time
+          // out and the click never fires.
+          await h.scrollIntoViewIfNeeded({ timeout: 2000 }).catch(() => undefined);
+          await h.click({ force: true, timeout: 3000 }).catch(() => undefined);
+          return true;
+        }
+      }
+      return false;
+    };
+
+    for (let attempt = 0; attempt < 4; attempt++) {
+      // Expand the rail if still collapsed.
+      const stillCollapsed = await frame
+        .evaluate(() => !!document.querySelector('.sidenav-with-history-container.collapsed'))
+        .catch(() => false);
+      if (stillCollapsed) {
+        await clickButtonMatching(['open sidebar', 'expand', 'main menu']);
+        await new Promise(r => setTimeout(r, 700));
+      }
+
+      // Ensure the "Recents" section is expanded so its conversations render.
+      // "Toggle Recents" flips state, so only click when no conversations show.
+      const hasConversations = await frame
+        .evaluate(
+          () =>
+            !!document.querySelector(
+              'a[href*="/app/"], [data-test-id="conversation"], .conversation-items-container',
+            ),
+        )
+        .catch(() => false);
+      if (!hasConversations) {
+        await clickButtonMatching(['toggle recents', 'recents', 'show more']);
+        await frame
+          .waitForSelector(
+            '.conversation-items-container, [data-test-id="conversation"], a[href*="/app/"]',
+            { state: 'attached', timeout: 6000 },
+          )
+          .catch(() => undefined);
+      }
+
+      if (await isOpen()) {
+        return;
+      }
+      await new Promise(r => setTimeout(r, 700));
+    }
+  }
+
+  /**
+   * Enumerate existing Gemini conversation threads from the side panel.
+   *
+   * Backs `ah threads list --service gemini`. The current Gemini UI does not
+   * render conversation items as plain `<a href="/app/{id}">` anchors, so the
+   * base anchor-scraping `listChats` finds nothing; instead each item is a
+   * `.conversation` / `[data-test-id="conversation"]` element whose conversation
+   * id (`c_…`) is embedded in a `jslog` / `data-*` attribute. This scrapes those
+   * items directly. On an empty result it raises a diagnostic error listing
+   * candidate sidebar elements rather than silently returning `[]`.
+   *
+   * @param frame - The Playwright Frame containing the Gemini UI
+   * @param options - Optional listing options (`limit`)
+   */
+  async listThreads(frame: Frame, options?: ListChatsOptions): Promise<ChatSummary[]> {
+    await this.revealHistorySidebar(frame).catch(() => undefined);
+
+    const scraped = await frame.evaluate(() => {
+      const CONV_ID = /\bc_[a-zA-Z0-9]+/;
+      const norm = (s: string | null | undefined) => (s || '').replace(/\s+/g, ' ').trim();
+
+      // Find candidate conversation rows across UI revisions.
+      const rows = Array.from(
+        document.querySelectorAll(
+          'a[href*="/app/"], [data-test-id="conversation"], div.conversation, ' +
+            '[role="listitem"] .conversation-title, .conversation-items-container',
+        ),
+      ) as HTMLElement[];
+
+      const seen = new Set<string>();
+      const out: { id: string; title?: string; url?: string }[] = [];
+
+      const idFromElement = (el: HTMLElement): string | undefined => {
+        // 1. Anchor href (best case).
+        const anchor =
+          (el.tagName === 'A' ? (el as HTMLAnchorElement) : null) ??
+          (el.querySelector('a[href*="/app/"]') as HTMLAnchorElement | null) ??
+          (el.closest('a[href*="/app/"]') as HTMLAnchorElement | null);
+        const href = anchor?.getAttribute('href') || '';
+        const hrefMatch = href.match(/\/app\/([^/?#]+)/);
+        if (hrefMatch) return hrefMatch[1];
+
+        // 2. Any attribute on the element or an ancestor carrying a `c_…` id
+        //    (Gemini encodes it in `jslog`, `data-conversation-id`, `id`, …).
+        for (let node: HTMLElement | null = el; node; node = node.parentElement) {
+          for (const attr of Array.from(node.attributes)) {
+            const m = attr.value.match(CONV_ID);
+            if (m) return m[0];
+          }
+        }
+        return undefined;
+      };
+
+      const titleFromElement = (el: HTMLElement): string | undefined => {
+        const titleEl = el.matches('.conversation-title')
+          ? el
+          : el.querySelector('.conversation-title');
+        return norm(titleEl?.textContent ?? el.getAttribute('aria-label') ?? el.textContent);
+      };
+
+      for (const row of rows) {
+        const id = idFromElement(row);
+        if (!id || seen.has(id)) continue;
+        seen.add(id);
+        out.push({
+          id,
+          title: titleFromElement(row) || undefined,
+          url: `https://gemini.google.com/app/${id}`,
+        });
+      }
+      return out;
+    });
+
+    if (scraped.length === 0) {
+      const diag = await frame
+        .evaluate(() => {
+          const collapsed = !!document.querySelector('.sidenav-with-history-container.collapsed');
+          const appHrefs = (
+            Array.from(document.querySelectorAll('a[href*="/app/"]')) as HTMLAnchorElement[]
+          )
+            .slice(0, 5)
+            .map(a => a.getAttribute('href'));
+          const convCounts = {
+            dataTestConversation: document.querySelectorAll('[data-test-id="conversation"]').length,
+            conversationClass: document.querySelectorAll('.conversation').length,
+            itemsContainer: document.querySelectorAll('.conversation-items-container').length,
+            conversationsContainer: document.querySelectorAll('.conversations-container').length,
+          };
+          return { collapsed, appHrefs, convCounts };
+        })
+        .catch(() => ({ collapsed: null, appHrefs: [], convCounts: {} }));
+      throw ChatError.elementNotFound(
+        'Gemini conversation list',
+        `No conversation rows found in the side panel (collapsed=${diag.collapsed}, ` +
+          `counts=${JSON.stringify(diag.convCounts)}, hrefs=${JSON.stringify(diag.appHrefs)}). ` +
+          `The Recents sidebar may not have expanded.`,
+      );
+    }
+
+    const chats: ChatSummary[] = scraped.map(s => ({ id: s.id, title: s.title, url: s.url }));
+    if (options?.limit !== undefined && options.limit >= 0) {
+      return chats.slice(0, options.limit);
+    }
+    return chats;
+  }
+
+  /**
+   * Open an existing Gemini conversation via the SPA rather than a cold
+   * direct-URL load.
+   *
+   * Navigating straight to `/app/{id}` in a freshly-opened automation tab races
+   * Gemini's app bootstrap: the history fetch loses the race and the UI settles
+   * on its empty "zero-state" (a new-chat landing) instead of the thread. So we
+   * open the app home, reveal the Recents sidebar (which lists threads as
+   * `<a href="/app/{id}">` anchors), and click the matching anchor — the
+   * Angular router then loads the conversation the same way a human click does.
+   * Falls back to a direct navigation if the thread isn't in the sidebar.
+   *
+   * @param frame - The Playwright Frame to navigate
+   * @param conversationId - The Gemini conversation id (`/app/{id}`)
+   */
+  async openConversation(frame: Frame, conversationId: string): Promise<void> {
+    await frame.goto(this.primaryUrl, { waitUntil: 'domcontentloaded' });
+    await this.revealHistorySidebar(frame).catch(() => undefined);
+
+    const anchorSel = `a[href$="/app/${conversationId}"], a[href*="/app/${conversationId}"]`;
+    const anchor = await frame
+      .waitForSelector(anchorSel, { state: 'attached', timeout: 8000 })
+      .catch(() => null);
+    if (anchor) {
+      await anchor.scrollIntoViewIfNeeded({ timeout: 2000 }).catch(() => undefined);
+      await anchor.click({ force: true, timeout: 4000 }).catch(() => undefined);
+    } else {
+      // Not in the visible Recents window — fall back to a direct load.
+      await frame
+        .goto(this.conversationUrl(conversationId), { waitUntil: 'domcontentloaded' })
+        .catch(() => undefined);
+    }
+  }
+
+  /**
+   * Extract the full loaded Gemini conversation as Markdown.
+   *
+   * The current Gemini UI renders user turns as `<user-query>` (`.query-text`)
+   * and model turns as `<model-response>` (`.markdown-main-panel`) custom
+   * elements — the legacy `[data-message-role]` attributes that
+   * {@link enumerateMessages} relies on are gone — so the base extractor yields
+   * nothing. This walks both turn types in document order.
+   *
+   * @param frame - The Playwright Frame containing the loaded conversation
+   */
+  async extractConversationMarkdown(frame: Frame): Promise<string> {
+    // Poll for the conversation turns to render. Opening an existing thread in
+    // the offscreen automation tab can take a while to fetch + hydrate (large
+    // threads keep a <chat-loading-animation> up), so wait up to 60s for a real
+    // turn to appear AND the loading spinner to clear, rather than a single
+    // fixed check.
+    const turnSelector = 'user-query, model-response, .model-response, .query-text';
+    const deadline = Date.now() + 60000;
+    while (Date.now() < deadline) {
+      const state = await frame
+        .evaluate(sel => {
+          const hasTurn = !!document.querySelector(sel);
+          const loading = !!document.querySelector('chat-loading-animation');
+          return { hasTurn, loading };
+        }, turnSelector)
+        .catch(() => ({ hasTurn: false, loading: true }));
+      if (state.hasTurn && !state.loading) break;
+      await new Promise(r => setTimeout(r, 1000));
+    }
+
+    const result = await frame.evaluate(() => {
+      const norm = (s: string | null | undefined) =>
+        (s || '')
+          .replace(/[ \t]+\n/g, '\n')
+          .replace(/\n{3,}/g, '\n\n')
+          .trim();
+      // Walk user + model turns in DOM order. Both custom elements share the
+      // conversation container, so a single ordered querySelectorAll preserves
+      // the turn sequence.
+      const turns = Array.from(
+        document.querySelectorAll('user-query, model-response, .model-response'),
+      );
+      const parts: string[] = [];
+      for (const turn of turns) {
+        const tag = turn.tagName.toLowerCase();
+        if (tag === 'user-query') {
+          const q = turn.querySelector('.query-text') || turn;
+          const text = norm(q.textContent);
+          if (text) parts.push(`## User\n\n${text}`);
+        } else {
+          const panel =
+            turn.querySelector('.markdown-main-panel') ||
+            turn.querySelector('[class*="markdown"]') ||
+            turn.querySelector('message-content') ||
+            turn;
+          const text = norm(panel.textContent);
+          if (text) parts.push(`## Assistant\n\n${text}`);
+        }
+      }
+      return parts.join('\n\n');
+    });
+
+    if (result.trim().length === 0) {
+      // Distinguish "still loading" (the offscreen tab never finished fetching
+      // the thread — surface an actionable error) from a genuinely empty
+      // conversation (return '' so the caller reports it plainly).
+      const stillLoading = await frame
+        .evaluate(() => !!document.querySelector('chat-loading-animation'))
+        .catch(() => false);
+      if (stillLoading) {
+        throw ChatError.timeout('Gemini conversation history load', 60000);
+      }
+    }
+    return result;
+  }
+
+  /**
    * Load a specific chat by ID.
    *
    * @param frame - The Playwright Frame to navigate

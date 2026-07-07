@@ -942,6 +942,86 @@ export class ChatGptAdapter extends ChatServiceAdapter {
   }
 
   /**
+   * Enumerate existing ChatGPT conversation threads from the history sidebar.
+   *
+   * Backs `ah threads list --service chatgpt`. ChatGPT renders each thread as an
+   * `<a href="/c/{id}">` in the "Chat history" nav, but the list is lazily
+   * rendered/virtualized, so we scroll the nav to load more entries before
+   * scraping. Falls back to a diagnostic error (listing sidebar candidates) when
+   * nothing is found, rather than silently returning `[]`.
+   *
+   * @param frame - The Playwright Frame containing the ChatGPT UI
+   * @param options - Optional listing options (`limit`)
+   */
+  async listThreads(frame: Frame, options?: ListChatsOptions): Promise<ChatSummary[]> {
+    // Wait for at least one history anchor to attach (auth + React render race).
+    await frame
+      .waitForSelector('a[href^="/c/"]', { state: 'attached', timeout: 15000 })
+      .catch(() => undefined);
+
+    // Scroll the history nav to pull in lazily-rendered/virtualized rows.
+    await frame
+      .evaluate(async () => {
+        const nav =
+          document.querySelector('nav[aria-label="Chat history"]') || document.querySelector('nav');
+        if (!nav) return;
+        for (let i = 0; i < 12; i++) {
+          nav.scrollTop = nav.scrollHeight;
+          await new Promise(r => setTimeout(r, 250));
+        }
+      })
+      .catch(() => undefined);
+
+    const scraped = await frame.evaluate(() => {
+      const norm = (s: string | null | undefined) => (s || '').replace(/\s+/g, ' ').trim();
+      const anchors = Array.from(
+        document.querySelectorAll('a[href^="/c/"]'),
+      ) as HTMLAnchorElement[];
+      const seen = new Set<string>();
+      const out: { id: string; title?: string; url?: string }[] = [];
+      for (const a of anchors) {
+        const href = a.getAttribute('href') || '';
+        const m = href.match(/\/c\/([^/?#]+)/);
+        if (!m) continue;
+        const id = m[1];
+        if (seen.has(id)) continue;
+        seen.add(id);
+        out.push({
+          id,
+          title: norm(a.getAttribute('aria-label') ?? a.textContent) || undefined,
+          url: `https://chatgpt.com/c/${id}`,
+        });
+      }
+      return out;
+    });
+
+    if (scraped.length === 0) {
+      const diag = await frame
+        .evaluate(() => {
+          const els = Array.from(document.querySelectorAll('nav *')).slice(0, 40);
+          return els
+            .map(e => {
+              const tag = e.tagName.toLowerCase();
+              const cls = (e.getAttribute('class') || '').slice(0, 30);
+              return `${tag}.${cls}`;
+            })
+            .filter(Boolean);
+        })
+        .catch(() => [] as string[]);
+      throw ChatError.elementNotFound(
+        'ChatGPT conversation list',
+        `No /c/ history anchors found in the sidebar. Sidebar candidates: ${JSON.stringify(diag)}`,
+      );
+    }
+
+    const chats: ChatSummary[] = scraped.map(s => ({ id: s.id, title: s.title, url: s.url }));
+    if (options?.limit !== undefined && options.limit >= 0) {
+      return chats.slice(0, options.limit);
+    }
+    return chats;
+  }
+
+  /**
    * Load a specific chat by ID.
    *
    * Loads a chat conversation by:
