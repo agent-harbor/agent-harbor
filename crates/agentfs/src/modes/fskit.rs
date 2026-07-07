@@ -153,6 +153,35 @@ pub(crate) mod fskit_impl {
         _temp_dir: TempDir,
     }
 
+    impl Drop for FSKitState {
+        /// Best-effort safety net for the case where a mount is dropped without
+        /// a successful `teardown()` — e.g. a panic between `setup()` and
+        /// `teardown()`. Without this, the raw `hdiutil` attachment leaks into
+        /// macOS `fskitd`, which leaks a file descriptor per attached image and
+        /// eventually wedges every FSKit mount (it is SIP-protected and cannot
+        /// be restarted, so recovery then requires a reboot).
+        ///
+        /// `teardown()` clears `device_path` after detaching, so this is a
+        /// no-op on the normal path. This runs synchronously (`Drop` cannot
+        /// await) and cannot help when the process is hard-killed (SIGKILL) —
+        /// the shared `scripts/cleanup-leaked-fskit-attachments.sh` sweep covers
+        /// that remaining case.
+        fn drop(&mut self) {
+            if self.device_path.is_empty() {
+                return;
+            }
+            warn!(
+                "FSKitState dropped without teardown; detaching leaked device {}",
+                self.device_path
+            );
+            let _ = std::process::Command::new("umount").arg("-f").arg(&self.mount_point).output();
+            let _ = std::process::Command::new("hdiutil")
+                .args(["detach", "-force"])
+                .arg(&self.device_path)
+                .output();
+        }
+    }
+
     struct MountCommandOutcome {
         status_code: Option<i32>,
         stdout: String,
@@ -784,6 +813,19 @@ pub(crate) mod fskit_impl {
             let guard = self.state.lock().unwrap();
             guard.as_ref().map(|s| (s.device_path.clone(), s.backing_image.clone()))
         }
+
+        /// Disarm the [`FSKitState`] `Drop` safety net after the backing
+        /// device's ownership has been transferred elsewhere — e.g. saved to
+        /// the resource pool for reuse via [`device_info`](Self::device_info).
+        ///
+        /// Without this, dropping the mode after saving the device to the pool
+        /// would `hdiutil detach` the very device the pool intends to reuse,
+        /// silently invalidating the pooled entry.
+        pub fn release_device_ownership(&self) {
+            if let Some(state) = self.state.lock().unwrap().as_mut() {
+                state.device_path.clear();
+            }
+        }
     }
 
     impl Default for FSKitMode {
@@ -959,7 +1001,7 @@ pub(crate) mod fskit_impl {
                 guard.take()
             };
 
-            if let Some(state) = state_opt {
+            if let Some(mut state) = state_opt {
                 info!(
                     "Tearing down FSKit mount: mount_point={}, device={}",
                     state.mount_point.display(),
@@ -983,6 +1025,10 @@ pub(crate) mod fskit_impl {
                     }
                     return Err(err);
                 }
+
+                // Detach succeeded: disarm the `Drop` safety net so the state
+                // drop below does not issue a redundant `hdiutil detach`.
+                state.device_path.clear();
 
                 // Step 3: _temp_dir is dropped here, cleaning up the backing
                 // image and mount point directory automatically.
@@ -1025,6 +1071,9 @@ mod fskit_impl {
         pub fn device_info(&self) -> Option<(String, std::path::PathBuf)> {
             None
         }
+
+        /// Stub: no-op on non-macOS platforms (no backing device exists).
+        pub fn release_device_ownership(&self) {}
     }
 
     impl Default for FSKitMode {

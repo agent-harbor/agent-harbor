@@ -2296,6 +2296,17 @@ impl AgentFsProvider {
             let saved_to_pool = Self::preserve_owned_fskit_mounts_in_pool()
                 && self.try_save_fskit_to_pool(&fskit_session);
 
+            if saved_to_pool {
+                // The backing device's ownership has been handed to the resource
+                // pool for reuse, so the mount is intentionally left attached.
+                // Disarm the FSKitMode `Drop` safety net; otherwise dropping
+                // `fskit_session` below would detach the device out from under
+                // the pooled entry.
+                if let Some(ref fskit_mode) = fskit_session.fskit_mode {
+                    fskit_mode.release_device_ownership();
+                }
+            }
+
             if !saved_to_pool {
                 tracing::debug!(
                     mount_point = %fskit_session.mount_point.display(),

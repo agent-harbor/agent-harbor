@@ -1561,6 +1561,13 @@ check-test-filesystems:
 cleanup-test-filesystems:
     scripts/cleanup-test-filesystems.sh
 
+# Detach leaked agentfs-fskit disk-image attachments (macOS). These accumulate
+# when FSKit test processes are killed before teardown and eventually wedge
+# macOS fskitd (see scripts/cleanup-leaked-fskit-attachments.sh). Safe to run
+# any time; run it after a reboot to reclaim wedged attachments.
+cleanup-leaked-fskit-attachments:
+    scripts/cleanup-leaked-fskit-attachments.sh
+
 # Launch the AH filesystem snapshots daemon for testing (requires sudo)
 legacy-start-ah-fs-snapshots-daemon:
     legacy/scripts/launch-ah-fs-snapshots-daemon.sh

@@ -213,23 +213,20 @@ if [[ "$(uname -s)" == "Darwin" ]]; then
     echo "WARNING: $AH_BIN not built; skipping FSKit teardown. Run \`just build-rust-test-binaries\` first." >&2
   fi
 
-  # --- Clean up orphaned agentfs-fskit-* temp mounts ---
-  # These are created by the Rust FSKitMode::setup() via tempfile and may
-  # be leaked when tests panic or processes are killed before teardown runs.
-  ORPHAN_MOUNTS=$(mount | grep 'agentfs-fskit-' | awk '{print $1 " " $3}' || true)
-  if [ -n "$ORPHAN_MOUNTS" ]; then
-    ORPHAN_COUNT=$(echo "$ORPHAN_MOUNTS" | wc -l | tr -d ' ')
-    echo "Found $ORPHAN_COUNT orphaned agentfs-fskit temp mount(s), cleaning up..."
-    echo "$ORPHAN_MOUNTS" | while read -r device mountpoint; do
-      echo "  Unmounting $mountpoint (device $device)..."
-      if ! umount "$mountpoint" 2>/dev/null; then
-        umount -f "$mountpoint" 2>/dev/null || echo "  WARNING: Failed to unmount $mountpoint" >&2
-      fi
-      hdiutil detach "$device" 2>/dev/null || hdiutil detach -force "$device" 2>/dev/null || echo "  WARNING: Failed to detach $device" >&2
-    done
-    # Clean up leftover temp directories
-    find "${TMPDIR:-/tmp}" -maxdepth 1 -name 'agentfs-fskit-*' -type d -exec rm -rf {} + 2>/dev/null || true
-  fi
+  # --- Clean up orphaned agentfs-fskit-* attachments ---
+  # FSKitMode::setup() attaches a raw disk image per mount; a test process that
+  # is killed before teardown runs leaks the attachment (and its backing image).
+  # These leaks are attached-but-not-mounted, so they are invisible to mount(8);
+  # the shared sweep enumerates them via `hdiutil info` and detaches them, which
+  # is critical because macOS `fskitd` leaks a descriptor per attached image and
+  # wedges every FSKit mount once it hits its file-descriptor ceiling. The sweep
+  # also reaps orphaned ah-remote-session-daemon processes from killed runs.
+  "$SCRIPT_DIR/cleanup-leaked-fskit-attachments.sh" || true
+
+  # Also clean up any leftover temp directories under $TMPDIR (the sweep removes
+  # the per-attachment backing dirs, but a directory whose attachment was
+  # already gone is only cleaned here).
+  find "${TMPDIR:-/tmp}" -maxdepth 1 -name 'agentfs-fskit-*' -type d -exec rm -rf {} + 2>/dev/null || true
 
   # Clean up capacity-mode BumpAllocator backing files. New development/test
   # builds place them under the worktree-local AGENTFS_BUMP_BACKING_DIR. Older
