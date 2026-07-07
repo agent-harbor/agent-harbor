@@ -436,7 +436,15 @@ fn recognize_claude(lines: &[String]) -> Option<RecognizedQuestion> {
             selected: focused,
         });
     }
-    if options.is_empty() {
+    // A genuine Claude `AskUserQuestion` always presents at least two options
+    // (the scripted choices plus the client's auto-added "Other"). Requiring ≥2
+    // options rejects Claude's COMPOSER — a single `❯ <text>` input line with no
+    // question above it — which otherwise false-matches as a 1-option "question"
+    // (empty prompt, the echoed user text as the sole option). Without this the
+    // recorder pipe could inject an answer into the composer, and the post-hoc
+    // recognizer would report a bogus `rendered=true` for a run where no real
+    // question was ever asked.
+    if options.len() < 2 {
         return None;
     }
 

@@ -997,16 +997,65 @@
 
 ** RA-Claude: real Claude native-TUI AskUserQuestion round-trip continues
    :PROPERTIES:
-   :status: planned
+   :status: in_progress
    :depends_on: RA-Codex
    :END:
-   Real claude-code 2.1.123 renders =AskUserQuestion= (default mode). Prove the
-   native-TUI round-trip continues; reuse the RA-Codex driver-validation approach
-   for Claude's actual AskUserQuestion TUI.
+   IN PROGRESS (2026-07-07) — the harness now DRIVES real claude-code 2.1.123
+   correctly (isolated, past all onboarding, session found), and the mock proxy is
+   told the right version, but a GENUINE =AskUserQuestion= round-trip is NOT yet
+   achieved: on the current tree real Claude does NOT render a recognizable
+   question TUI under the recorder (=rendered=false=, no question text in the
+   =.ahr=), so the test HONESTLY SKIPS (it does not — and must not — pass on the
+   earlier false signal). BE HONEST: an earlier "GENUINE PASS" claim here was WRONG
+   — =continued=true= was a proxy-timeline artifact (the follow-up =runCmd= was
+   served even though NO question was emitted), and =rendered=true= was the
+   recognizer false-matching Claude's composer / theme menu. Both are now closed
+   (see below), which is why the honest outcome is a skip, not a pass.
+
+   Genuine harness/model FIXES that landed (all real, none faking the assertion):
+   1. Claude IGNORES =HOME= for its config/session store — it uses
+      =CLAUDE_CONFIG_DIR= (else the developer's real =~/.claude=). The recorder
+      command sets =CLAUDE_CONFIG_DIR=<working_dir>/.claude= so each run is
+      isolated (previously claude read the real =~/.claude.json=, its onboarding
+      state leaked in, and every run polluted the real =~/.claude/projects=).
+   2. The onboarding-skip =.claude.json= was only written on the NON-recorder
+      path; the recorder string builder now writes it too, INCLUDING a =theme=
+      field (Claude's first-run THEME PICKER is a SEPARATE gate from
+      =hasCompletedOnboarding=).
+   3. The native-TUI live-question flow must NOT seed a Claude session +
+      =--continue= ("No conversation found to continue"); it starts FRESH.
+   4. Claude gets the same ~5s startup settle as Codex; =find_session_file=
+      timeout raised 30s→90s so a loaded host is not misread as "no session".
+   5. Claude's project-dir name encodes BOTH =/= AND =.= as =-=; the watcher's
+      encoding was fixed to match.
+   6. The mock proxy's question-capability model is version-EXACT for Claude
+      (=AskUserQuestion= absent from =-acp= builds). The proxy was resolving the
+      version to "unknown" (→ =classify= Invalid → the scripted =AskUserQuestion=
+      tool call was NEVER emitted → the false "continue"). Fixed by (a) adding
+      2.1.123 to the Claude capability =VersionScope= and (b) threading the REAL
+      native-agent version to the proxy (=--agent-version=, detected from
+      =claude --version=). The proxy now logs =Agent version: 2.1.123=.
+   7. =recognize_claude= now requires ≥2 options, so Claude's single-line composer
+      no longer false-matches as a 1-option "question" (this also stops the live
+      pipe injecting into the composer).
+
+   OPEN BLOCKER: with version 2.1.123 threaded, =continued= flipped to =false=
+   (consistent with the proxy now GATING the follow-up on a real answer), yet
+   Claude still does not render the =AskUserQuestion= list in its terminal (no
+   =JWT=/=Sessions= text in the =.ahr=; session shows the =UserMessage= but no
+   assistant =tool_use=). NEXT: confirm whether the proxy actually SERVES the
+   =AskUserQuestion= tool_use for this request (enable proxy response logging), and
+   if so why native Claude does not render it interactively under the recorder PTY
+   (tool-input schema shape vs Claude's expectation, or Claude auto-handling it).
+
+   A session-file-timeout diagnostic (dumps the projects-root contents) and an
+   opt-in =AH_DEBUG_AHR= screen/recognized-question dump were added to the harness
+   to nail these down and to speed the remaining RA-<agent> milestones.
 *** Verification
     - test_name: e2e_native_tui_question_real_agent_claude
-      description: Real Claude renders AskUserQuestion, the recorder pipe detects + answers, and the SAME Claude continues to the post-answer step; LLM-only mocked.
+      description: Real Claude renders AskUserQuestion, the recorder pipe detects + answers, and the SAME Claude continues to the post-answer step (rendered=true AND continued=true); LLM-only mocked. A genuine PASS, not a rendered-but-not-continued skip. CURRENTLY SKIPS — the genuine question does not yet render under the recorder (see OPEN BLOCKER).
       status: pending
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/matrix_native_tui.rs
 
 ** RA-Gemini: real Gemini native-TUI ask_user round-trip continues
    :PROPERTIES:

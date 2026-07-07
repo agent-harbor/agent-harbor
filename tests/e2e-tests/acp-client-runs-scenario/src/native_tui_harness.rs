@@ -172,6 +172,38 @@ const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(5);
 /// keep it in sync here rather than depending on the agent type's
 /// internal API. The same `.claude.json` shape is also used by the
 /// project's `scripts/manual-test-agent-start.py`.
+/// Detect a native agent CLI's version by running `<bin> --version` and
+/// extracting the first semver-like token (e.g. `2.1.123`, optionally with a
+/// pre-release/build suffix like `1.19.0-rc.1`). Returns `None` if the binary is
+/// absent or prints nothing parseable. Used to thread the real version to the
+/// mock proxy so its version-exact question-capability model classifies the
+/// scripted question as Supported (see the call site in `initialize`).
+fn detect_agent_version(native_bin: &str) -> Option<String> {
+    let output = std::process::Command::new(native_bin).arg("--version").output().ok()?;
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    // Scan for the first `N.N.N` (with optional `-suffix`) token.
+    for token in text.split(|c: char| c.is_whitespace() || c == '(' || c == ')') {
+        let core = token.trim_start_matches('v');
+        let mut parts = core.splitn(3, '.');
+        let (a, b, c) = (parts.next(), parts.next(), parts.next());
+        if let (Some(a), Some(b), Some(c)) = (a, b, c) {
+            let major_ok = !a.is_empty() && a.chars().all(|ch| ch.is_ascii_digit());
+            let minor_ok = !b.is_empty() && b.chars().all(|ch| ch.is_ascii_digit());
+            // Patch may carry a suffix: `123`, `123-rc.1`, `0-acp`.
+            let patch_num = c.split(['-', '+']).next().unwrap_or("");
+            let patch_ok = !patch_num.is_empty() && patch_num.chars().all(|ch| ch.is_ascii_digit());
+            if major_ok && minor_ok && patch_ok {
+                return Some(core.to_string());
+            }
+        }
+    }
+    None
+}
+
 fn write_claude_onboarding_skip(
     home_dir: &Path,
     repo_dir: &Path,
@@ -248,6 +280,13 @@ fn write_claude_onboarding_skip(
         "sonnet45MigrationComplete": true,
         "changelogLastFetched": timestamp_ms,
         "shiftEnterKeyBindingInstalled": true,
+        // Claude's FIRST-RUN theme picker ("Choose the text style…") is a
+        // SEPARATE gate from onboarding: it appears whenever `theme` is unset,
+        // even with hasCompletedOnboarding=true. Without it, real claude under
+        // the recorder PTY blocks on the theme menu (a numbered list the
+        // native-TUI recognizer can even false-match as a question) and never
+        // reaches the actual AskUserQuestion. Pin a theme to skip it.
+        "theme": "dark",
         "hasCompletedOnboarding": true,
         "lastOnboardingVersion": "2.1.138",
         "hasOpusPlanDefault": false,
@@ -665,6 +704,27 @@ impl NativeTuiHarness {
             .arg("--agent-type")
             .arg(self.agent_type.proxy_agent_type());
 
+        // Thread the REAL native-agent version to the proxy. Its question-capability
+        // model is version-EXACT for some agents (e.g. Claude `AskUserQuestion` is
+        // absent from `-acp` builds, so the registry only marks specific CLI
+        // versions Supported). Without the version the proxy resolves it to
+        // "unknown", `classify(...)` returns Invalid, and the scripted question tool
+        // call is NEVER emitted — the agent silently skips straight to the follow-up,
+        // so a native-TUI question round-trip can appear to "continue" without any
+        // real question ever being asked. Detect it from the native binary.
+        if let Some(native_bin) = self.agent_type.native_tui_binary() {
+            if let Some(version) = detect_agent_version(native_bin) {
+                info!(agent = ?self.agent_type, %version, "threading native agent version to proxy");
+                std_cmd.arg("--agent-version").arg(version);
+            } else {
+                warn!(
+                    agent = ?self.agent_type,
+                    "could not detect native agent version; proxy question-capability \
+                     classification may fall back to \"unknown\" and skip the scripted question"
+                );
+            }
+        }
+
         // Spawn the proxy
         let proxy =
             ProxyHandle::spawn(std_cmd, self.proxy_port, self.scenario_path.clone()).await?;
@@ -841,7 +901,12 @@ impl NativeTuiHarness {
         // injected. Codex 0.128's native TUI loads skills/config and paints its
         // composer over several seconds; injecting the prompt before it is ready
         // drops the keystrokes and no turn (and no session file) is ever started.
-        let startup_wait = if matches!(self.agent_type, AgentType::Codex) {
+        // Claude Code likewise loads its full TUI (marketplace/plugins banner,
+        // model line) after clearing the onboarding-skip gates before its composer
+        // accepts input — under the recorder it needs the same generous settle, or
+        // the prompt is dropped and no session `.jsonl` is ever created ("Failed to
+        // find session file").
+        let startup_wait = if matches!(self.agent_type, AgentType::Codex | AgentType::ClaudeCode) {
             Duration::from_millis(5000)
         } else {
             Duration::from_millis(2000)
@@ -1062,8 +1127,37 @@ impl NativeTuiHarness {
                 // anti-hang env vars described in the matching branch of
                 // `build_agent_command` above (telemetry kill-switch,
                 // per-test HOME, and the Nix-wrapper executable override).
+                //
+                // CRITICAL: the recorder path (this string builder) does NOT go
+                // through `build_agent_command`, so it must write the
+                // onboarding-skip `.claude.json` itself. Without it, real claude
+                // launches into a FRESH config and blocks on the theme picker →
+                // API-key approval → login menu, never reaching the actual
+                // AskUserQuestion (and the recognizer can even false-match the
+                // numbered theme menu as a "question").
+                //
+                // Claude Code IGNORES `HOME` for its config/session storage — it
+                // uses `CLAUDE_CONFIG_DIR` (falling back to the developer's REAL
+                // ~/.claude). So HOME-based isolation silently leaks into (and
+                // reads onboarding state from) the real ~/.claude. We isolate via
+                // `CLAUDE_CONFIG_DIR=<working_dir>/.claude`: the onboarding-skip
+                // config is written INSIDE it (`.claude.json`), the trust/project
+                // key is the CWD (`working_dir`), and sessions land in
+                // `<working_dir>/.claude/projects/<encoded-cwd>` where
+                // `get_session_directory` looks. HOME is still set for good measure.
+                let config_dir = self.working_dir.join(".claude");
+                if let Err(e) =
+                    write_claude_onboarding_skip(&config_dir, &self.working_dir, "test-session")
+                {
+                    warn!(
+                        "Failed to pre-write claude onboarding-skip config; \
+                         claude may hang on the welcome/login screen: {}",
+                        e
+                    );
+                }
                 let base_url = format!("http://localhost:{}", self.proxy_port);
                 let home_str = self.working_dir.to_string_lossy().to_string();
+                let config_dir_str = config_dir.to_string_lossy().to_string();
                 let executable_env =
                     if let Some(path) = crate::agent_launcher::find_compatible_claude_binary() {
                         format!(
@@ -1075,9 +1169,10 @@ impl NativeTuiHarness {
                     };
                 let mut cmd = format!(
                     "ANTHROPIC_BASE_URL={} ANTHROPIC_API_KEY=test-session \
-                     CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 \
+                     CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 CLAUDE_CONFIG_DIR={} \
                      HOME={} USERPROFILE={}{} claude",
                     shell_escape::escape(base_url.into()),
+                    shell_escape::escape(config_dir_str.into()),
                     shell_escape::escape(home_str.clone().into()),
                     shell_escape::escape(home_str.into()),
                     executable_env,
@@ -1287,9 +1382,14 @@ impl NativeTuiHarness {
             session_dir.display()
         );
 
-        // Wait for the agent to create a session file
+        // Wait for the agent to create a session file. The timeout is generous
+        // because a real native-TUI agent (esp. Claude) loads its full TUI, calls
+        // the mock LLM, and only THEN writes its first session `.jsonl` — and on a
+        // heavily loaded CI/dev host (build farms can push load past 100) that
+        // whole path runs many× slower. A tight 30s bound turns a slow-but-healthy
+        // startup into a spurious "Failed to find session file" skip.
         let session_file = self
-            .find_session_file(&session_dir, Duration::from_secs(30))
+            .find_session_file(&session_dir, Duration::from_secs(90))
             .await
             .context("Failed to find session file")?;
 
@@ -1338,6 +1438,23 @@ impl NativeTuiHarness {
 
         loop {
             if start.elapsed() > timeout {
+                // Diagnostic: dump what the agent ACTUALLY wrote under its projects
+                // root, so a path-encoding mismatch (expected dir vs the dir the
+                // agent chose) is distinguishable from "agent never started a turn".
+                if let Some(projects_root) = session_dir.parent() {
+                    let siblings: Vec<String> = std::fs::read_dir(projects_root)
+                        .into_iter()
+                        .flatten()
+                        .flatten()
+                        .map(|e| e.file_name().to_string_lossy().to_string())
+                        .collect();
+                    warn!(
+                        expected = %session_dir.display(),
+                        projects_root = %projects_root.display(),
+                        actual_dirs = ?siblings,
+                        "session-file timeout: projects-root contents (path-encoding check)"
+                    );
+                }
                 anyhow::bail!(
                     "Timeout waiting for session file in {} (waited {:?})",
                     session_dir.display(),
@@ -1561,11 +1678,22 @@ impl NativeTuiHarness {
         let path = match self.agent_type {
             AgentType::OpenCode => self.working_dir.join(".local/share/opencode"),
             AgentType::ClaudeCode => {
-                // Claude Code: ~/.claude/projects/<encoded-path>/<session-id>.jsonl
-                // The path encoding replaces '/' with '-', keeping the leading dash.
-                // For example, /tmp/foo becomes -tmp-foo
-                let encoded_path = self.working_dir.to_string_lossy().replace('/', "-");
-                PathBuf::from(&home).join(".claude/projects").join(encoded_path)
+                // Claude Code: $CLAUDE_CONFIG_DIR/projects/<encoded-path>/<session-id>.jsonl.
+                // Claude IGNORES `HOME` for its config/session storage and uses
+                // `CLAUDE_CONFIG_DIR` (falling back to the REAL ~/.claude) — so the
+                // recorder command sets `CLAUDE_CONFIG_DIR=<working_dir>/.claude` to
+                // isolate each test (mirroring the Codex `CODEX_HOME` handling
+                // below). We must therefore look under that per-test config dir, NOT
+                // the harness process's real $HOME/.claude (which would never
+                // contain this run's freshly-created session and also pollutes the
+                // developer's real ~/.claude/projects).
+                // Claude's project-dir encoding replaces BOTH '/' and '.' with '-'
+                // (e.g. `/home/u/.aht/.tmpX` → `-home-u--aht--tmpX`), so a dotted
+                // temp path like `/…/.aht-…/.tmpXXXX` becomes `…--aht-…--tmpXXXX`.
+                // Encoding only '/' misses the dotted segments and the watcher never
+                // finds the freshly-created session file.
+                let encoded_path = self.working_dir.to_string_lossy().replace(['/', '.'], "-");
+                self.working_dir.join(".claude/projects").join(encoded_path)
             }
             AgentType::Codex => {
                 // Codex: $CODEX_HOME/sessions/YYYY/MM/DD/<session-id>.rollout.jsonl.
@@ -2641,9 +2769,17 @@ impl NativeTuiHarnessBuilder {
         };
 
         // Perform session seeding for agents that support it
-        // If the scenario has historical events (before sessionStart), seed them
+        // If the scenario has historical events (before sessionStart), seed them.
+        //
+        // The native-TUI auto-answer question flow is a LIVE interaction: real
+        // claude must start a FRESH conversation, receive the prompt over the
+        // PTY, call the (mock) LLM, and render its genuine AskUserQuestion — the
+        // SAME shape as the Codex native-TUI path (which is never seeded). Seeding
+        // here would launch `claude --continue <id>` against the per-test HOME,
+        // which has no such conversation ("No conversation found to continue"),
+        // so the agent exits before ever asking. Skip seeding in that mode.
         let seeded_session_id = match self.agent_type {
-            AgentType::ClaudeCode => {
+            AgentType::ClaudeCode if !self.native_tui_auto_answer => {
                 let seeder = SessionSeeder::new(&working_dir);
                 seeder
                     .seed_claude_code_session(&scenario)

@@ -284,6 +284,21 @@ impl AgentType {
         self.binary_names().iter().find_map(|binary| which::which(binary).ok())
     }
 
+    /// The NATIVE interactive CLI binary for this agent (as opposed to the ACP
+    /// wrapper in `binary_names`) — the one the native-TUI recorder path actually
+    /// launches, used to detect the agent version reported to the mock proxy.
+    /// `None` for agents without a native interactive binary (MockAgent).
+    pub fn native_tui_binary(&self) -> Option<&'static str> {
+        match self {
+            AgentType::ClaudeCode => Some("claude"),
+            AgentType::Codex => Some("codex"),
+            AgentType::Goose => Some("goose"),
+            AgentType::Grok => Some("grok"),
+            AgentType::OpenCode => Some("opencode"),
+            AgentType::MockAgent => None,
+        }
+    }
+
     /// Get the ACP-specific command line arguments for this agent type
     ///
     /// # Returns

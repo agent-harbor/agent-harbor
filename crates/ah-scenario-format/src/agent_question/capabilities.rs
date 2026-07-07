@@ -356,7 +356,11 @@ pub const REGISTRY: &[AgentCapability] = &[
     // header. free_form via auto-"Other".
     AgentCapability {
         agent: QuestionAgent::Claude,
-        versions: VersionScope::Exact(&["2.1.77", "2.1.137", "2.0.5"]),
+        // 2.1.123 is confirmed by its captured tool profile
+        // (`agent-requests/claude-code/2.1.123/tools.json` declares
+        // `AskUserQuestion`) and by the real-agent RA-Claude round-trip; it sits
+        // between the 2.1.77 and 2.1.137 captures with the same mechanism.
+        versions: VersionScope::Exact(&["2.1.77", "2.1.123", "2.1.137", "2.0.5"]),
         question_tool: Some("AskUserQuestion"),
         mechanism: Some(QuestionMechanism::QuestionTool {
             tool_name: "AskUserQuestion",
