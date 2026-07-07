@@ -952,12 +952,17 @@ pub(crate) fn wrap_command_with_transparent_request_capture(
         wrapper_args.push("--child-env-template".to_string());
         wrapper_args.push("ANTHROPIC_BASE_URL={mitm_url}".to_string());
     }
-    if matches!(agent, AgentSoftware::Grok) {
-        // The packaged Grok Build binary is static-pie linked, so Linux
-        // LD_PRELOAD cannot interpose its own connect(2) calls. It does honor
-        // proxy env vars, so route the static network path through the same
-        // raw MITM listener while retaining the native shim for dynamic wrapper
-        // processes and command tracing.
+    // Grok is static-pie linked (Linux LD_PRELOAD cannot interpose its
+    // connect(2)); it honors proxy env vars instead. This is true whether grok
+    // is launched natively (`--agent grok`) OR over ACP (`--agent acp
+    // --acp-agent-cmd "grok … stdio"`). In the ACP case `agent` is `Acp`, so we
+    // additionally sniff the wrapped `--acp-agent-cmd` for a grok binary and
+    // apply the same static-network routing to the grok subprocess (it inherits
+    // the wrapper child env through `ah tui acp-client`).
+    if matches!(agent, AgentSoftware::Grok) || acp_wrapped_command_is_grok(&args) {
+        // Route the static network path through the same raw MITM listener while
+        // retaining the native shim for dynamic wrapper processes and command
+        // tracing.
         //
         // Its CONNECT+HTTP/2 streaming path currently wedges the raw MITM before
         // the /v1/responses capture is published, so keep only Grok on HTTP/1.1.
@@ -1037,6 +1042,35 @@ pub(crate) fn wrap_command_with_transparent_request_capture(
         wrapper_args,
         notification_socket.to_string_lossy().to_string(),
     ))
+}
+
+/// Detect whether an `--agent acp` launch wraps the static-pie Grok Build
+/// binary. The ACP launcher (`ah_agents::acp::prepare_launch`) passes the real
+/// agent command as `--acp-agent-cmd "<binary> <args…>"`, so we find that flag's
+/// value and check whether its first (program) token has basename `grok`
+/// (`grok`/`grok.exe`). When true, the grok subprocess — which inherits the
+/// wrapper child env through `ah tui acp-client` — must get the same
+/// proxy-env/static-network routing as a native grok launch, because its
+/// static-pie binary ignores the LD_PRELOAD connect-redirect shim.
+fn acp_wrapped_command_is_grok(args: &[String]) -> bool {
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        let cmd_str = if let Some(rest) = arg.strip_prefix("--acp-agent-cmd=") {
+            Some(rest.to_string())
+        } else if arg == "--acp-agent-cmd" {
+            iter.next().cloned()
+        } else {
+            None
+        };
+        if let Some(cmd_str) = cmd_str {
+            if let Some(program) = cmd_str.split_whitespace().next() {
+                let basename =
+                    std::path::Path::new(program).file_name().and_then(|n| n.to_str()).unwrap_or("");
+                return matches!(basename, "grok" | "grok.exe");
+            }
+        }
+    }
+    false
 }
 
 fn request_capture_codex_api_key() -> String {

@@ -2654,29 +2654,33 @@ async fn remote_agent_matrix_cursor_real_agent_over_ssh() {
 }
 
 /// `remote_agent_matrix_grok_real_agent_over_ssh` (M12 / Layer 3, ssh-commands):
-/// the REAL grok agent. `grok` (xAI's Grok Build) IS now provided by the
-/// devshell (nix/package-sets/tools.nix fetches the pinned static binary), so
-/// `resolve_binary()` finds it and the cell runs.
+/// the REAL grok agent over ACP. `grok` (xAI's Grok Build) IS now provided by
+/// the devshell (nix/package-sets/tools.nix fetches the pinned static binary),
+/// so `resolve_binary()` finds it and the cell runs.
 ///
-/// @tag ah-cli ssh-remote-sessions m12 test-a loopback layer3
+/// VERIFIED GREEN end-to-end (grok-build 0.2.82 + scripted proxy, in-place
+/// `RemoteSession` over local sshd; ~17s). grok speaks ACP over stdio via `grok
+/// agent … stdio` and DELEGATES its tool command via ACP (goose-class: it is not
+/// in `agent_self_execs_commands`/`agent_uses_command_allowlist`, so the ACP
+/// client routes its delegated command to the remote command-exec service). The
+/// M19 fix that greened this cell: grok's static-pie binary ignores the
+/// LD_PRELOAD connect-redirect shim, so its provider TLS must be routed via
+/// HTTP(S)_PROXY at the loopback MITM. The `raw-tls-mitm-launch` wrapper already
+/// injected that env for a NATIVE grok launch (`AgentSoftware::Grok`), but the
+/// ACP launch runs under `AgentSoftware::Acp`, so the grok subprocess never got
+/// HTTPS_PROXY and escaped to the REAL `cli-chat-proxy.grok.com` (401
+/// Unauthorized → turn Failed → no tool call → empty marker). The wrapper now
+/// also sniffs the `--acp-agent-cmd` for a grok binary
+/// (`acp_wrapped_command_is_grok`) and applies the same static-network routing,
+/// so the grok subprocess (which inherits the wrapper child env through `ah tui
+/// acp-client`) reaches the MITM, the scripted backend serves /v1/responses, the
+/// turn completes, and the delegated marker command lands on the real remote FS
+/// with the daemon-injected `AH_REMOTE_EXEC_NONCE` (decisive), with loopback-only
+/// sockets and no local leak.
+///
+/// @tag ah-cli ssh-remote-sessions m12 m19 test-a loopback layer3
 /// @spec specs/Public/SSH-Remote-Sessions.md
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "M19: grok's provider routing is now the PRODUCTION connect-redirect + CA-injection \
-            path (NO base-URL override). grok keeps dialing its REAL hosts (cli-chat-proxy.grok.com \
-            / api.x.ai); the `raw-tls-mitm-launch` wrapper engaged via AH_REQUEST_CAPTURE injects \
-            HTTP(S)_PROXY at the loopback MITM (grok's static-pie binary can't be LD_PRELOAD \
-            connect-redirected) so its traffic reaches the MITM, which routes /v1/responses to the \
-            scripted scenario backend — this is what fixes the old base-URL-override hang (grok \
-            IGNORED the override and dialed real api.x.ai, then hung forever). The shell-tool \
-            command path is the goose-proven routing (green 5/5): grok speaks ACP over stdio via \
-            `grok agent … stdio` and delegates the marker command exactly like goose, and \
-            `terminal_executor` wraps the argv-less ACP terminal command in `sh -c`. STILL IGNORED \
-            because it cannot be VERIFIED on THIS host: `grok` is ABSENT here (`which grok` -> not \
-            found; the binary ships via the nix devshell's inputs.llm-agents, which is not present \
-            in this checkout), so the cell which-skips; and on hosts where grok IS present the \
-            real-agent SSH setup has separately hit a load-induced `FileCopyFailed` copying the \
-            daemon over loopback ssh. Un-ignore + verify loopback-only sockets on an unloaded host \
-            that provides grok."]
 async fn remote_agent_matrix_grok_real_agent_over_ssh() {
     assert_real_agent_lands_marker_on_remote(AgentType::Grok).await;
 }
@@ -4107,20 +4111,37 @@ async fn assert_native_real_agent_lands_marker_on_remote(agent: AgentType) {
 /// @tag ah-cli ssh-remote-sessions m12 m19 native-tui loopback layer3
 /// @spec specs/Public/SSH-Remote-Sessions.md
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "M19: grok's provider routing is now the PRODUCTION connect-redirect + CA-injection \
-            path (NO base-URL override). Native launch: `ah agent start --agent grok` engages the \
-            `raw-tls-mitm-launch` wrapper via AH_REQUEST_CAPTURE, which — because grok's static-pie \
-            binary can't be LD_PRELOAD connect-redirected — injects HTTP(S)_PROXY at the loopback \
-            MITM so grok's outbound traffic reaches the MITM (routing /v1/responses to the scripted \
-            scenario backend). This is what fixes the old base-URL-override hang (grok IGNORED the \
-            override, dialed real api.x.ai, and hung forever). The self-exec'd shell tool travels \
-            the same native passthrough-rewrite routing the sibling qwen native cell is verified \
-            green on. STILL IGNORED because it cannot be VERIFIED on THIS host: `grok` is ABSENT \
-            here (`which grok` -> not found; grok ships via the nix devshell's inputs.llm-agents, \
-            absent in this checkout), so the cell which-skips; on hosts where grok IS present the \
-            run has separately hit a load-induced 240s slow-timeout and a `FileCopyFailed \"Copy \
-            timed out after 60s\"` remote-session-setup flake. Verify loopback-only sockets on an \
-            unloaded host that provides grok."]
+#[ignore = "VERIFIED ARCHITECTURAL BLOCKER (ssh-commands, grok-build 0.2.82, hang reproduced to the \
+            600s nextest timeout on an unloaded host that DOES provide grok — NOT a load flake). \
+            grok is a static-pie Rust binary, so on Linux the LD_PRELOAD command-trace shim cannot \
+            load into grok itself — it can NEITHER connect-redirect grok's provider dial NOR \
+            intercept grok's self-exec of its tool command. In the native path the shim is loaded \
+            into grok's PARENT (`ah agent start` under `raw-tls-mitm-launch`), whose exec of grok is \
+            rewritten by the one-shot AH_CMDTRACE_PASSTHROUGH into `ah agent record --passthrough \
+            --headless -- bwrap … grok-launcher -p \"Create the marker file …\"`, which the \
+            AH_REMOTE_COMMAND_EXEC_SOCKET hook routes to the remote command-exec daemon (verified in \
+            the debug log: `record.rs` \"Routing passthrough recording to remote command-exec \
+            service\", command `bwrap … grok-launcher`). So grok's ENTIRE process runs on the remote \
+            under bwrap. But the remote command-exec SpawnRequest env is built by `record.rs` ONLY \
+            from explicit `--env KEY=VALUE` flags (`compose_recorder_env`), while the shim's rewrite \
+            preserves the M19 provider env (HTTPS_PROXY/SSL_CERT_FILE/XAI_API_KEY set by \
+            `raw-tls-mitm-launch`) ONLY via the local process `environ` — which `record.rs` does NOT \
+            propagate into the remote SpawnRequest. The remoted grok therefore receives NONE of the \
+            connect-redirect/CA/key env, dials its REAL provider host without valid credentials, and \
+            never completes a turn -> 600s timeout (this is the redirect-not-reaching-remoted-process \
+            issue, NOT load). Forwarding that env would only work on a LOOPBACK test (the local MITM \
+            at 127.0.0.1 is reachable from the daemon's bwrap because it does not --unshare-net) and \
+            is UNSOUND for a real remote deployment, where 127.0.0.1:<mitm> is the agent host's \
+            loopback, unreachable from the remote daemon. The alternative — keep grok LOCAL so its \
+            LLM leg reaches the local MITM — leaves its tool command (a pure-shell-builtin `printf > \
+            file`) with no exec for the shim to intercept and no ACP terminal/create delegation \
+            channel (the native path has none), so the marker lands LOCALLY and can never reach the \
+            remote FS. A static-pie native-TUI agent thus has no channel that satisfies BOTH the \
+            local-MITM LLM leg AND the remote-FS tool command. grok IS greened over ACP, where it \
+            delegates its tool command via ACP terminal/create (see \
+            `remote_agent_matrix_grok_real_agent_over_ssh`). Un-gate only if grok ships a \
+            dynamically-linked build (so the shim can interpose it) or the native path gains a \
+            non-exec tool-command delegation channel."]
 async fn remote_agent_matrix_grok_native_tui_lands_on_real_remote_fs() {
     assert_native_real_agent_lands_marker_on_remote(AgentType::Grok).await;
 }
