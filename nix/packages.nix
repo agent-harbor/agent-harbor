@@ -407,6 +407,10 @@
           outputHashes = gitDepHashes;
         };
         nativeBuildInputs = [
+          # rookie 0.5.6 runs `git rev-parse --short HEAD` in build.rs. The
+          # Nix source has no .git directory, but providing git lets the build
+          # script complete instead of panicking before it can inspect status.
+          pkgs.gitMinimal
           pkgs.pkg-config
         ];
         buildInputs = [
@@ -446,6 +450,10 @@
           outputHashes = gitDepHashes;
         };
         nativeBuildInputs = [
+          # rookie 0.5.6 runs `git rev-parse --short HEAD` in build.rs. The
+          # Nix source has no .git directory, but providing git lets the build
+          # script complete instead of panicking before it can inspect status.
+          pkgs.gitMinimal
           pkgs.pkg-config
           pkgs.makeWrapper
         ];
@@ -1595,7 +1603,11 @@
           lockFile = ../Cargo.lock;
           outputHashes = gitDepHashes;
         };
-        nativeBuildInputs = [ pkgs.pkg-config ];
+        nativeBuildInputs = [
+          # ah-cli pulls in rookie, whose build.rs shells out to git.
+          pkgs.gitMinimal
+          pkgs.pkg-config
+        ];
         buildInputs = [
           pkgs.openssl
           pkgs.zlib
@@ -1641,7 +1653,11 @@
           lockFile = ../Cargo.lock;
           outputHashes = gitDepHashes;
         };
-        nativeBuildInputs = [ pkgs.pkg-config ];
+        nativeBuildInputs = [
+          # ah-cli pulls in rookie, whose build.rs shells out to git.
+          pkgs.gitMinimal
+          pkgs.pkg-config
+        ];
         buildInputs = [
           pkgs.openssl
           pkgs.zlib
