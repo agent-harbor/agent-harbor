@@ -874,6 +874,13 @@ mod tests {
         assert!(local_daemon_session_probe_failure_is_restartable(&err));
     }
 
+    // Assertions on POSIX `/tmp/...` and `/opt/...` shapes with forward-slash
+    // separators only hold on unix hosts; on Windows,
+    // `PathBuf::with_file_name` inside `local_daemon_acp_socket_path` emits
+    // `/tmp\acp.sock` (Windows separator) so the arg-vector comparison
+    // fails on separator alone. The daemon UDS path being tested here is
+    // itself unix-only, so keep this test unix-scoped.
+    #[cfg(unix)]
     #[test]
     fn session_local_daemon_auto_start_uses_unified_server_recipe() {
         let opts = local_daemon_ensure_options_with(

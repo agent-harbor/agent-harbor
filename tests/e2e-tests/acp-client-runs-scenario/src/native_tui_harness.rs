@@ -3029,11 +3029,14 @@ mod tests {
             "Grok session discovery must use synthetic GROK_HOME, got {}",
             session_dir.display()
         );
+        // The cwd path separator gets URL-encoded on both platforms — POSIX
+        // `/` becomes `%2F`, Windows `\` becomes `%5C`. Accept either so
+        // the same test binary works on both hosts.
         assert!(
             session_dir
                 .file_name()
                 .and_then(|name| name.to_str())
-                .is_some_and(|name| name.contains("%2F")),
+                .is_some_and(|name| name.contains("%2F") || name.contains("%5C")),
             "Grok session discovery must use encoded cwd, got {}",
             session_dir.display()
         );
