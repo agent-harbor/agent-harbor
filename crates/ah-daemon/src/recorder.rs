@@ -27,6 +27,7 @@ use ah_core::task_manager_wire::{
     RegisterSessionPayload, SessionEventSeqPayload, TaskManagerMessage,
     runner_protocol_version_supported,
 };
+use ah_local_db::{AnyPool, RecordingsIndexStore};
 use ah_recorder::format::{EVENT_TAG_AGENT_MESSAGE, RecAgentEvent, Record};
 use ah_recorder::writer::now_ns;
 use ah_rest_api_contract::{SessionEvent, SessionLogLevel, SessionStatus};
@@ -63,12 +64,74 @@ struct RecordingAggregatorInner {
     /// `SessionEventSeq` frames on reconnect. `0` means "no events yet";
     /// the first valid seq is `1`.
     last_seen_seq: Mutex<HashMap<String, u64>>,
+    /// Per-session count of accepted events written to the local
+    /// `events.ahr`. This drives the daemon-local `recordings_index` row
+    /// without forcing readers to rescan the AHR file on every event.
+    event_counts: Mutex<HashMap<String, u64>>,
     /// M10 — when set, every accepted SessionEventSeq is also enqueued on
     /// the upstream AHR uploader.
     uploader: Option<AhrUploader>,
+    recordings_index: Option<RecordingIndexUpdater>,
     next_connection_generation: AtomicU64,
     session_connections: Mutex<HashMap<String, SessionConnectionState>>,
     disconnected_recorder_grace: Duration,
+}
+
+#[derive(Clone)]
+struct RecordingIndexUpdater {
+    pool: AnyPool,
+    recordings_dir: PathBuf,
+}
+
+impl RecordingIndexUpdater {
+    async fn update(
+        &self,
+        session_id: String,
+        acknowledged_seq: u64,
+        finalized: bool,
+    ) -> Result<()> {
+        let events_path = events_ahr_path(&self.recordings_dir, &session_id);
+        let store = RecordingsIndexStore::new(&self.pool);
+        store
+            .ensure_row(&session_id, &events_path.to_string_lossy())
+            .await
+            .with_context(|| format!("ensuring recordings_index row for {session_id}"))?;
+        if acknowledged_seq > 0 {
+            store
+                .bump_acknowledged_seq(&session_id, acknowledged_seq as i64)
+                .await
+                .with_context(|| {
+                    format!(
+                        "bumping recordings_index acknowledged_seq for {session_id} to {acknowledged_seq}"
+                    )
+                })?;
+        }
+        if finalized {
+            store
+                .mark_finalized(
+                    &session_id,
+                    acknowledged_seq as i64,
+                    &chrono::Utc::now().to_rfc3339(),
+                )
+                .await
+                .with_context(|| format!("finalizing recordings_index row for {session_id}"))?;
+        }
+        Ok(())
+    }
+
+    fn spawn_update(&self, session_id: String, acknowledged_seq: u64) {
+        let this = self.clone();
+        tokio::spawn(async move {
+            if let Err(err) = this.update(session_id.clone(), acknowledged_seq, false).await {
+                warn!(
+                    session_id = %session_id,
+                    acknowledged_seq,
+                    error = %err,
+                    "failed to update daemon-local recordings_index row"
+                );
+            }
+        });
+    }
 }
 
 #[derive(Debug)]
@@ -102,10 +165,24 @@ impl RecordingAggregator {
         tray_metrics: Option<Arc<TokenRateAggregator>>,
         uploader: Option<AhrUploader>,
     ) -> Self {
+        Self::with_uploader_and_recordings_index(recordings_dir, tray_metrics, uploader, None)
+    }
+
+    /// Build an aggregator that also mirrors daemon-local recording state into
+    /// the REST server's `recordings_index` table. The indexer is optional so
+    /// embedders that only need local AHR files keep the legacy lightweight
+    /// behavior.
+    pub fn with_uploader_and_recordings_index(
+        recordings_dir: PathBuf,
+        tray_metrics: Option<Arc<TokenRateAggregator>>,
+        uploader: Option<AhrUploader>,
+        recordings_index_pool: Option<AnyPool>,
+    ) -> Self {
         Self::with_uploader_and_disconnect_grace(
             recordings_dir,
             tray_metrics,
             uploader,
+            recordings_index_pool,
             DEFAULT_DISCONNECTED_RECORDER_GRACE,
         )
     }
@@ -114,10 +191,15 @@ impl RecordingAggregator {
         recordings_dir: PathBuf,
         tray_metrics: Option<Arc<TokenRateAggregator>>,
         uploader: Option<AhrUploader>,
+        recordings_index_pool: Option<AnyPool>,
         disconnected_recorder_grace: Duration,
     ) -> Self {
         let registry =
             AhrEventWriterRegistry::new(recordings_dir.clone(), EventStoragePolicy::AhrOnly);
+        let recordings_index = recordings_index_pool.map(|pool| RecordingIndexUpdater {
+            pool,
+            recordings_dir: recordings_dir.clone(),
+        });
         Self {
             inner: Arc::new(RecordingAggregatorInner {
                 registry,
@@ -125,7 +207,9 @@ impl RecordingAggregator {
                 next_event_idx: AtomicU32::new(0),
                 tray_metrics,
                 last_seen_seq: Mutex::new(HashMap::new()),
+                event_counts: Mutex::new(HashMap::new()),
                 uploader,
+                recordings_index,
                 next_connection_generation: AtomicU64::new(0),
                 session_connections: Mutex::new(HashMap::new()),
                 disconnected_recorder_grace,
@@ -140,6 +224,7 @@ impl RecordingAggregator {
     ) -> Self {
         Self::with_uploader_and_disconnect_grace(
             recordings_dir,
+            None,
             None,
             None,
             disconnected_recorder_grace,
@@ -259,6 +344,7 @@ impl RecordingAggregator {
         // within this daemon's lifetime) since it's strictly more
         // up-to-date than disk.
         self.initialize_session_cursor(&session_id, claimed_last_seq);
+        self.sync_recordings_index(&session_id, false).await;
         let connection_generation = self.register_session_connection(&session_id);
 
         debug!(
@@ -289,6 +375,9 @@ impl RecordingAggregator {
         // Flush any buffered events without finalizing — the recorder may
         // reconnect (M9) and continue streaming for the same session.
         self.inner.registry.flush_session(&session_id);
+        let should_finalize =
+            self.session_last_status(&session_id).as_ref().is_some_and(is_terminal_status);
+        self.sync_recordings_index(&session_id, should_finalize).await;
         self.schedule_disconnected_recorder_marker(
             &session_id,
             connection_generation,
@@ -348,11 +437,12 @@ impl RecordingAggregator {
                 &session_id,
                 connection_generation,
                 disconnected_status,
-            );
+            )
+            .await;
         });
     }
 
-    fn mark_disconnected_recorder_if_stale(
+    async fn mark_disconnected_recorder_if_stale(
         &self,
         session_id: &str,
         connection_generation: u64,
@@ -377,6 +467,7 @@ impl RecordingAggregator {
         let event = SessionEvent::status(disconnected_status, ts);
         self.write_event(session_id, &event);
         self.inner.registry.flush_session(session_id);
+        self.sync_recordings_index(session_id, true).await;
     }
 
     fn mark_stale_recordings_stopped(&self) -> usize {
@@ -412,6 +503,7 @@ impl RecordingAggregator {
             let event = SessionEvent::status(SessionStatus::Stopped, ts);
             self.write_event(session_id, &event);
             self.inner.registry.flush_session(session_id);
+            self.spawn_recordings_index_final_update(session_id);
             marked += 1;
         }
         marked
@@ -436,6 +528,14 @@ impl RecordingAggregator {
             last_status: None,
         });
         state.last_status = Some(status);
+    }
+
+    fn session_last_status(&self, session_id: &str) -> Option<SessionStatus> {
+        let guard = match self.inner.session_connections.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard.get(session_id).and_then(|state| state.last_status.clone())
     }
 
     /// On `RegisterSession`, reconcile the recorder's claimed `last_event_seq`
@@ -500,6 +600,98 @@ impl RecordingAggregator {
         };
 
         guard.insert(session_id.to_string(), cursor);
+        drop(guard);
+
+        let mut counts = match self.inner.event_counts.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        counts.entry(session_id.to_string()).or_insert(on_disk_max);
+    }
+
+    fn session_event_count_from_disk(&self, session_id: &str) -> u64 {
+        let path = events_ahr_path(&self.inner.recordings_dir, session_id);
+        if !path.exists() {
+            return 0;
+        }
+        match reconstruct_session_events(&path) {
+            Ok(events) => events.len() as u64,
+            Err(err) => {
+                warn!(
+                    session_id = %session_id,
+                    path = %path.display(),
+                    error = %err,
+                    "failed to read events.ahr while initializing recording index count"
+                );
+                0
+            }
+        }
+    }
+
+    fn ensure_session_event_count_entry(&self, session_id: &str) {
+        let mut counts = match self.inner.event_counts.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if !counts.contains_key(session_id) {
+            let count = self.session_event_count_from_disk(session_id);
+            counts.insert(session_id.to_string(), count);
+        }
+    }
+
+    fn increment_session_event_count(&self, session_id: &str) -> u64 {
+        let mut counts = match self.inner.event_counts.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let entry = counts.entry(session_id.to_string()).or_insert(0);
+        *entry += 1;
+        *entry
+    }
+
+    fn current_session_event_count(&self, session_id: &str) -> u64 {
+        let counts = match self.inner.event_counts.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        counts
+            .get(session_id)
+            .copied()
+            .unwrap_or_else(|| self.session_event_count_from_disk(session_id))
+    }
+
+    fn spawn_recordings_index_ack_update(&self, session_id: &str, acknowledged_seq: u64) {
+        let Some(index) = self.inner.recordings_index.as_ref() else {
+            return;
+        };
+        index.spawn_update(session_id.to_string(), acknowledged_seq);
+    }
+
+    fn spawn_recordings_index_final_update(&self, session_id: &str) {
+        if self.inner.recordings_index.is_none() {
+            return;
+        }
+        let this = self.clone();
+        let session_id = session_id.to_string();
+        tokio::spawn(async move {
+            this.sync_recordings_index(&session_id, true).await;
+        });
+    }
+
+    async fn sync_recordings_index(&self, session_id: &str, finalized: bool) {
+        let Some(index) = self.inner.recordings_index.as_ref() else {
+            return;
+        };
+        let acknowledged_seq = self.current_session_event_count(session_id);
+        if let Err(err) = index.update(session_id.to_string(), acknowledged_seq, finalized).await {
+            warn!(
+                session_id = %session_id,
+                acknowledged_seq,
+                finalized,
+                error = %err,
+                "failed to synchronize daemon-local recordings_index row"
+            );
+        }
     }
 
     /// Returns true if the event was newly accepted (and the cursor was
@@ -631,13 +823,20 @@ impl RecordingAggregator {
         if let Some(tray) = self.inner.tray_metrics.as_ref() {
             tray.record_event(session_id, event);
         }
+        self.ensure_session_event_count_entry(session_id);
         let idx = self.inner.next_event_idx.fetch_add(1, Ordering::Relaxed);
-        if let Err(err) = self.inner.registry.write_event(session_id, event, idx) {
-            warn!(
-                session_id = %session_id,
-                error = %err,
-                "RecordingAggregator: AHR write failed"
-            );
+        match self.inner.registry.write_event(session_id, event, idx) {
+            Ok(()) => {
+                let acknowledged_seq = self.increment_session_event_count(session_id);
+                self.spawn_recordings_index_ack_update(session_id, acknowledged_seq);
+            }
+            Err(err) => {
+                warn!(
+                    session_id = %session_id,
+                    error = %err,
+                    "RecordingAggregator: AHR write failed"
+                );
+            }
         }
     }
 
@@ -1246,9 +1445,50 @@ where
 mod tests {
     use super::*;
     use ah_ipc::IpcListener;
+    use ah_local_db::{Database, RecordingsIndexStore};
     use ah_rest_api_contract::SessionStatus;
     use ah_rest_server::ahr_events::{events_ahr_path, reconstruct_session_events};
+    use std::io::Write;
+    use std::path::PathBuf;
     use tokio::io::AsyncWriteExt;
+
+    struct TestLog {
+        path: PathBuf,
+        file: std::fs::File,
+    }
+
+    impl TestLog {
+        fn new(test_name: &str) -> Self {
+            let dir = PathBuf::from("target/test-logs/ah-daemon");
+            std::fs::create_dir_all(&dir).expect("create ah-daemon test log directory");
+            let path = dir.join(format!(
+                "{test_name}-{}-{}.log",
+                std::process::id(),
+                chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
+            ));
+            let mut file = std::fs::File::create(&path).expect("create ah-daemon test log");
+            writeln!(file, "test_name={test_name}").expect("write ah-daemon test log header");
+            writeln!(file, "pid={}", std::process::id()).expect("write ah-daemon test log pid");
+            Self { path, file }
+        }
+
+        fn write(&mut self, message: impl AsRef<str>) {
+            writeln!(self.file, "{}", message.as_ref()).expect("write ah-daemon test log");
+        }
+    }
+
+    impl Drop for TestLog {
+        fn drop(&mut self) {
+            if std::thread::panicking() {
+                let size = self.file.metadata().map(|m| m.len()).unwrap_or(0);
+                let _ = writeln!(
+                    std::io::stderr().lock(),
+                    "test log: {} ({size} bytes)",
+                    self.path.display()
+                );
+            }
+        }
+    }
 
     #[tokio::test]
     async fn first_frame_must_be_register_session() {
@@ -1398,6 +1638,80 @@ mod tests {
         let path = events_ahr_path(tmp.path(), "sess-A");
         let events = reconstruct_session_events(&path).unwrap();
         assert_eq!(events.len(), 3, "expected 3 events, got {}", events.len());
+    }
+
+    #[tokio::test]
+    async fn local_recorder_indexes_events_ahr_in_database() {
+        let mut log = TestLog::new("local-recorder-indexes-events-ahr-in-database");
+        let tmp = tempfile::tempdir().unwrap();
+        let recordings = tmp.path().join("recordings");
+        std::fs::create_dir_all(&recordings).unwrap();
+        let db_path = tmp.path().join("daemon.sqlite");
+        let db_url = format!("sqlite:{}", db_path.display());
+        let db = Database::open(&db_url, &Default::default())
+            .await
+            .expect("open local recording index test database");
+        log.write(format!("db_url={db_url}"));
+        log.write(format!("recordings_dir={}", recordings.display()));
+
+        let agg = RecordingAggregator::with_uploader_and_recordings_index(
+            recordings.clone(),
+            None,
+            None,
+            Some(db.pool().clone()),
+        );
+
+        let sock_path = tmp.path().join("agg.sock");
+        let mut listener = IpcListener::bind(&sock_path).unwrap();
+
+        let agg_clone = agg.clone();
+        let server = tokio::spawn(async move {
+            let stream = listener.accept().await.unwrap();
+            agg_clone.handle_connection(stream).await
+        });
+
+        let session_id = "sess-indexed";
+        let mut client = ah_ipc::connect(&sock_path).await.unwrap();
+        TaskManagerMessage::RegisterSession(RegisterSessionPayload {
+            session_id: session_id.as_bytes().to_vec(),
+            last_event_seq: 0,
+        })
+        .write_to(&mut client)
+        .await
+        .unwrap();
+        TaskManagerMessage::SessionEvent(SessionEvent::status(SessionStatus::Running, 1))
+            .write_to(&mut client)
+            .await
+            .unwrap();
+        TaskManagerMessage::SessionEvent(SessionEvent::status(SessionStatus::Completed, 2))
+            .write_to(&mut client)
+            .await
+            .unwrap();
+        client.shutdown().await.ok();
+        drop(client);
+
+        server.await.unwrap().unwrap();
+        drop(agg);
+
+        let path = events_ahr_path(&recordings, session_id);
+        let events = reconstruct_session_events(&path).unwrap();
+        assert_eq!(events.len(), 2, "expected two local recording events");
+
+        let store = RecordingsIndexStore::new(db.pool());
+        let row = store
+            .get(session_id)
+            .await
+            .expect("query recordings_index")
+            .expect("local recorder should create recordings_index row");
+        log.write(format!("recordings_index_row={row:?}"));
+        assert_eq!(row.events_ahr_path, path.to_string_lossy().as_ref());
+        assert_eq!(row.acknowledged_seq, events.len() as i64);
+        assert!(
+            row.finalized,
+            "terminal local recording should finalize the row"
+        );
+        assert_eq!(row.final_event_seq, Some(events.len() as i64));
+        db.close().await;
     }
 
     #[tokio::test]

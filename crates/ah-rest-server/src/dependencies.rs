@@ -5,7 +5,7 @@
 
 use crate::{
     agentfs_snapshots::AgentFsSnapshotService,
-    ahr_events::AhrEventWriterRegistry,
+    ahr_events::{self, AhrEventWriterRegistry},
     config::ServerConfig,
     executor::TaskExecutor,
     models::{DatabaseSessionStore, SessionStore},
@@ -22,7 +22,8 @@ use ah_config_types::starting_point::StartingPointConfig;
 use ah_core::channel_registry::{ChannelRegistration, ChannelRegistry};
 use ah_core::communication::ChannelRouter;
 use ah_core::task_manager_wire::TaskManagerMessage;
-use ah_local_db::{Database, TenantContext, TenantId};
+use ah_local_db::{Database, RecordingsIndexStore, TenantContext, TenantId};
+use ah_rest_api_contract::{SessionEvent, SessionStatus};
 use ah_starting_point::branch_maintenance::BranchMaintenanceService;
 use anyhow::Result;
 use async_trait::async_trait;
@@ -196,6 +197,9 @@ impl DefaultServerDependencies {
             };
             Arc::new(Database::open(&db_url, &Default::default()).await?)
         };
+        if let Some(recordings_dir) = config.recordings_dir.as_ref() {
+            backfill_recordings_index_from_events_ahr(&db, recordings_dir).await?;
+        }
 
         // Notification-Routing A.1: open a dedicated SqlitePool against
         // the same DB path and run the embedded migrations.  Failures
@@ -1063,6 +1067,120 @@ async fn supervisor_row_to_registration(
     })
 }
 
+async fn backfill_recordings_index_from_events_ahr(
+    db: &Database,
+    recordings_dir: &Path,
+) -> Result<usize> {
+    let entries = match std::fs::read_dir(recordings_dir) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(err) => {
+            tracing::warn!(
+                path = %recordings_dir.display(),
+                error = %err,
+                "failed to scan recordings directory for recordings_index backfill"
+            );
+            return Ok(0);
+        }
+    };
+
+    let store = RecordingsIndexStore::new(db.pool());
+    let mut backfilled = 0usize;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let Some(session_id) = path.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        if !ahr_events::is_safe_session_id_component(session_id) {
+            tracing::warn!(
+                session_id = %session_id,
+                "skipping unsafe session id while backfilling recordings_index"
+            );
+            continue;
+        }
+
+        let events_path = ahr_events::events_ahr_path(recordings_dir, session_id);
+        let Ok(metadata) = std::fs::symlink_metadata(&events_path) else {
+            continue;
+        };
+        if !metadata.is_file() {
+            tracing::warn!(
+                path = %events_path.display(),
+                "skipping recordings_index backfill candidate that is not a regular file"
+            );
+            continue;
+        }
+
+        let mut latest_status = None;
+        let event_count = match ahr_events::visit_session_events(&events_path, |event| {
+            if let SessionEvent::Status(status) = event {
+                latest_status = Some(status.status);
+            }
+        }) {
+            Ok(0) => continue,
+            Ok(count) => count as i64,
+            Err(err) => {
+                tracing::warn!(
+                    session_id = %session_id,
+                    path = %events_path.display(),
+                    error = %err,
+                    "failed to read events.ahr while backfilling recordings_index"
+                );
+                continue;
+            }
+        };
+
+        let row =
+            store
+                .ensure_row(session_id, &events_path.to_string_lossy())
+                .await
+                .map_err(|err| {
+                    anyhow::anyhow!("recordings_index ensure_row for {session_id}: {err}")
+                })?;
+        let acknowledged_seq = row.acknowledged_seq.max(event_count);
+        if acknowledged_seq > row.acknowledged_seq {
+            store.bump_acknowledged_seq(session_id, acknowledged_seq).await.map_err(|err| {
+                anyhow::anyhow!("recordings_index bump_acknowledged_seq for {session_id}: {err}")
+            })?;
+        }
+        if latest_status.as_ref().is_some_and(recording_status_is_terminal) {
+            store
+                .mark_finalized(
+                    session_id,
+                    acknowledged_seq,
+                    &chrono::Utc::now().to_rfc3339(),
+                )
+                .await
+                .map_err(|err| {
+                    anyhow::anyhow!("recordings_index mark_finalized for {session_id}: {err}")
+                })?;
+        }
+        backfilled += 1;
+    }
+
+    if backfilled > 0 {
+        tracing::info!(
+            count = backfilled,
+            path = %recordings_dir.display(),
+            "backfilled recordings_index rows from local events.ahr files"
+        );
+    }
+    Ok(backfilled)
+}
+
+fn recording_status_is_terminal(status: &SessionStatus) -> bool {
+    matches!(
+        status,
+        SessionStatus::Completed
+            | SessionStatus::Failed
+            | SessionStatus::Cancelled
+            | SessionStatus::Stopped
+    )
+}
+
 /// Test/internal helper: build the deep-link onboarding primitives.
 ///
 /// Returns a tuple of:
@@ -1306,7 +1424,6 @@ mod tests {
 
         Ok(())
     }
-
     #[tokio::test]
     async fn read_only_file_backed_dependencies_do_not_start_executor_or_layer4_commands()
     -> anyhow::Result<()> {
@@ -1763,5 +1880,55 @@ mod tests {
                 ]),
             },
         }
+    }
+
+    #[tokio::test]
+    async fn dependency_build_backfills_recordings_index_from_events_ahr() -> anyhow::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let recordings_dir = tmp.path().join("recordings");
+        let session_id = "backfill-session";
+        let writers = AhrEventWriterRegistry::new(
+            recordings_dir.clone(),
+            ah_core::EventStoragePolicy::AhrOnly,
+        );
+        writers.write_event(
+            session_id,
+            &SessionEvent::status(SessionStatus::Running, 1),
+            1,
+        )?;
+        writers.write_event(
+            session_id,
+            &SessionEvent::status(SessionStatus::Completed, 2),
+            2,
+        )?;
+        writers.flush_session(session_id);
+        writers.finalize_session(session_id);
+        drop(writers);
+
+        let config = ServerConfig {
+            database_path: tmp.path().join("daemon.sqlite").to_string_lossy().to_string(),
+            recordings_dir: Some(recordings_dir.clone()),
+            ..Default::default()
+        };
+
+        let deps = DefaultServerDependencies::new_read_only(config).await?;
+        let (state, _) = deps.into_state_with_abort_handles();
+        let store = RecordingsIndexStore::new(state.db.pool());
+        let row = store
+            .get(session_id)
+            .await?
+            .expect("recordings_index row should be backfilled from local events.ahr");
+
+        assert_eq!(
+            row.events_ahr_path.as_str(),
+            ahr_events::events_ahr_path(&recordings_dir, session_id)
+                .to_string_lossy()
+                .as_ref()
+        );
+        assert_eq!(row.acknowledged_seq, 2);
+        assert!(row.finalized);
+        assert_eq!(row.final_event_seq, Some(2));
+
+        Ok(())
     }
 }

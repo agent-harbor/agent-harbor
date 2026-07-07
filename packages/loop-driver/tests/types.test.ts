@@ -23,7 +23,7 @@ describe('LoopConfigSchema', () => {
     expect(result.prompt).toBe('Test prompt');
     // Check defaults
     expect(result.agentType).toBe('opencode');
-    expect(result.model).toBe('opencode/grok-code');
+    expect(result.model).toBeUndefined();
     expect(result.workingCopyMode).toBe('in_place');
     expect(result.maxIterations).toBe(10);
     expect(result.sessionTimeoutMs).toBe(600000);

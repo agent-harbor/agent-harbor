@@ -237,7 +237,7 @@ pub struct ExecutorConfig {
     /// Whether to run in non-interactive mode.
     pub non_interactive: bool,
 
-    /// Whether to disable the execution sandbox (passes `--no-sandbox`).
+    /// Whether the loop driver should record and propagate explicit no-sandbox intent.
     pub no_sandbox: bool,
 
     /// Optional server port to use (for agent-harbor executor).
@@ -350,7 +350,7 @@ impl ExecutorConfigBuilder {
         self
     }
 
-    /// Disable the execution sandbox (passes `--no-sandbox` to the agent).
+    /// Set explicit no-sandbox mode for loop-driver execution.
     pub fn no_sandbox(mut self, no_sandbox: bool) -> Self {
         self.no_sandbox = no_sandbox;
         self
@@ -846,6 +846,10 @@ impl AgentHarborExecutor {
         if let Some(model) = &config.model {
             args.push(OsString::from("--model"));
             args.push(OsString::from(model));
+        }
+
+        if config.no_sandbox {
+            args.push(OsString::from("--no-sandbox"));
         }
 
         if let Some(task_id) = &config.task_id {
@@ -1441,6 +1445,7 @@ mod tests {
             .task_id("root-task".to_string())
             .task_title("Root task title".to_string())
             .parent_session_id("startup-session".to_string())
+            .no_sandbox(true)
             .build()
             .expect("executor config");
 
@@ -1467,6 +1472,10 @@ mod tests {
         assert_eq!(
             args.windows(2).find(|pair| pair[0] == "--model").map(|pair| pair[1].as_str()),
             Some("gpt-5.5")
+        );
+        assert!(
+            args.iter().any(|arg| arg == "--no-sandbox"),
+            "loop-driver launch should preserve explicit no-sandbox intent"
         );
         assert_eq!(
             args.windows(2).find(|pair| pair[0] == "--task-id").map(|pair| pair[1].as_str()),

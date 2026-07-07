@@ -152,13 +152,63 @@ describe('Task details live wiring', () => {
       [
         `route=${routePath}`,
         `has_selector=${source.includes('data-testid="task-details-session-selector"')}`,
-        `uses_fixed_width=${source.includes('w-56 max-w-full flex-none truncate')}`,
+        `uses_mobile_flex=${source.includes('min-w-0 flex-1 truncate rounded border border-bdr')}`,
+        `uses_desktop_fixed_width=${source.includes('sm:w-56 sm:flex-none')}`,
         `uses_growing_selector=${source.includes('flex-[1_1_14rem]')}`,
       ].join('\n'),
     );
 
     expect(source, `log: ${logPath}`).toContain('data-testid="task-details-session-selector"');
-    expect(source, `log: ${logPath}`).toContain('w-56 max-w-full flex-none truncate');
+    expect(source, `log: ${logPath}`).toContain(
+      'min-w-0 flex-1 truncate rounded border border-bdr',
+    );
+    expect(source, `log: ${logPath}`).toContain('sm:w-56 sm:flex-none');
     expect(source, `log: ${logPath}`).not.toContain('flex-[1_1_14rem]');
+  });
+
+  it('mounts the activity feed only after a focused session is resolved', () => {
+    const testDir = dirname(fileURLToPath(import.meta.url));
+    const routePath = resolve(testDir, '../tasks/[id].tsx');
+    const source = readFileSync(routePath, 'utf8');
+
+    const logPath = writeTestLog(
+      'task-details-activity-feed-focused-session-guard',
+      [
+        `route=${routePath}`,
+        `guards_activity_feed=${source.includes('<Show when={clientMounted() && focusedSessionId()}>')}`,
+        `passes_resolved_session=${source.includes('sessionId={focusedSessionId()!}')}`,
+        `passes_live_initial_events=${source.includes('initialEvents={initialActivityEvents}')}`,
+        `passes_empty_session=${source.includes("sessionId={focusedSessionId() ?? ''}")}`,
+      ].join('\n'),
+    );
+
+    expect(source, `log: ${logPath}`).toContain(
+      '<Show when={clientMounted() && focusedSessionId()}>',
+    );
+    expect(source, `log: ${logPath}`).toContain('sessionId={focusedSessionId()!}');
+    expect(source, `log: ${logPath}`).toContain('initialEvents={initialActivityEvents}');
+    expect(source, `log: ${logPath}`).not.toContain("sessionId={focusedSessionId() ?? ''}");
+  });
+
+  it('prioritizes live activity over secondary controls on phone-sized task details', () => {
+    const testDir = dirname(fileURLToPath(import.meta.url));
+    const routePath = resolve(testDir, '../tasks/[id].tsx');
+    const source = readFileSync(routePath, 'utf8');
+
+    const logPath = writeTestLog(
+      'task-details-mobile-activity-priority',
+      [
+        `route=${routePath}`,
+        `scrubber_secondary=${source.includes('class="hidden border-b border-bdr px-3 py-3 sm:block"')}`,
+        `composer_secondary=${source.includes('class="hidden border-t border-bdr sm:block"')}`,
+        `activity_still_flex=${source.includes('class="min-h-0 flex-1"')}`,
+      ].join('\n'),
+    );
+
+    expect(source, `log: ${logPath}`).toContain(
+      'class="hidden border-b border-bdr px-3 py-3 sm:block"',
+    );
+    expect(source, `log: ${logPath}`).toContain('class="hidden border-t border-bdr sm:block"');
+    expect(source, `log: ${logPath}`).toContain('class="min-h-0 flex-1"');
   });
 });

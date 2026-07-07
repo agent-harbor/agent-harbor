@@ -149,7 +149,7 @@ fn available_rest_overlay_mode() -> Option<&'static str> {
     // for the current worktree if none is running, since REST overlay-mode tests
     // do not exercise privileged daemon RPC operations.
     let capabilities = TestFilesystemCapabilities::detect_for_overlay();
-    if capabilities.agentfs_ready {
+    if capabilities.is_mode_available("overlay") {
         Some("overlay")
     } else if capabilities.fskit_ready {
         Some("overlay_fskit")

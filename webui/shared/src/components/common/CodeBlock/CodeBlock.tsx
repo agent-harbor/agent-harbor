@@ -23,7 +23,7 @@
  * - Animations: 0.2s for interactions
  */
 
-import { createSignal, createResource, Show, For, type JSX } from 'solid-js';
+import { createEffect, createSignal, Show, For, type JSX } from 'solid-js';
 import { highlightCode } from '../../../lib/syntax-highlighter.js';
 
 // =============================================================================
@@ -146,14 +146,33 @@ export function CodeBlock(props: CodeBlockProps): JSX.Element {
   const [isCopied, setIsCopied] = createSignal(false);
   const [isExpanded, setIsExpanded] = createSignal(props.initiallyExpanded ?? true);
 
-  // Async syntax highlighting via Shiki
-  const [highlighted] = createResource(
-    () => ({ code: props.code, lang: props.language }),
-    async ({ code, lang }) => {
-      if (!lang || lang === 'text' || lang === 'plaintext') return null;
-      return highlightCode(code, lang);
-    },
-  );
+  const [highlighted, setHighlighted] = createSignal<string | null>(null);
+  let highlightRequestSeq = 0;
+
+  // Async syntax highlighting via Shiki. This is progressive enhancement:
+  // plain code must render immediately and never suspend a parent route.
+  createEffect(() => {
+    const code = props.code;
+    const lang = props.language;
+    const requestSeq = ++highlightRequestSeq;
+    setHighlighted(null);
+
+    if (!lang || lang === 'text' || lang === 'plaintext') {
+      return;
+    }
+
+    void highlightCode(code, lang)
+      .then(html => {
+        if (requestSeq === highlightRequestSeq) {
+          setHighlighted(html);
+        }
+      })
+      .catch(() => {
+        if (requestSeq === highlightRequestSeq) {
+          setHighlighted(null);
+        }
+      });
+  });
 
   // Default to showing header
   const showHeader = () => props.showHeader !== false;

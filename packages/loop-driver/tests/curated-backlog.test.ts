@@ -316,6 +316,35 @@ describe('renderCuratedBacklogPrompt', () => {
     expect(prompt).toContain('Find SQL injection bugs');
   });
 
+  it('requires campaign context before backlog sections when provided', () => {
+    const prompt = renderCuratedBacklogPrompt({
+      userPrompt: 'Fix tests in repeated passes',
+      backlogRelPath: '.ah/backlog.md',
+      requiredContextRelPaths: ['.ah/issue-fixing-campaign-context.md'],
+      nextIterationId: '1.6',
+      pickedItem: {
+        id: '1',
+        title: 'Refresh baseline',
+        body: 'Run the current baseline first.',
+      },
+      recentIterationNumbers: ['1.5'],
+    });
+
+    expect(prompt).toContain('Open these context file(s) before selecting or changing work');
+    expect(prompt).toContain('`.ah/issue-fixing-campaign-context.md`');
+    expect(prompt).toContain('Context files are authoritative for campaign-wide ground rules');
+    expect(prompt).toContain('If a required context file says a prerequisite is still pending');
+    expect(prompt).toContain('do that prerequisite instead of the picked backlog item');
+    expect(prompt).toContain('do not use newer backlog iteration notes to override the context');
+    expect(prompt).toContain('after any required context-file prerequisites are satisfied');
+    expect(prompt.indexOf('issue-fixing-campaign-context.md')).toBeLessThan(
+      prompt.indexOf('Open `.ah/backlog.md`'),
+    );
+    expect(prompt.indexOf('Context files are authoritative')).toBeLessThan(
+      prompt.indexOf('The backlog file is the persistent campaign state'),
+    );
+  });
+
   it('includes the worked-example git show hint when a SHA is present', () => {
     const prompt = renderCuratedBacklogPrompt({
       userPrompt: 'Migrate panels',
@@ -520,6 +549,38 @@ describe('CuratedBacklogStrategy.buildContextFiles', () => {
   });
 });
 
+describe('CuratedBacklogStrategy.requiredContextRelPaths', () => {
+  let tmpDir: string;
+
+  beforeEach(async () => {
+    tmpDir = await mkdtemp(path.join(os.tmpdir(), 'curated-backlog-context-test-'));
+  });
+
+  afterEach(async () => {
+    await rm(tmpDir, { recursive: true, force: true });
+  });
+
+  it('discovers the issue-fixing campaign context file when present', async () => {
+    const strategy = new CuratedBacklogStrategy();
+    await mkdir(path.join(tmpDir, '.ah'), { recursive: true });
+    await writeFile(
+      path.join(tmpDir, '.ah', 'issue-fixing-campaign-context.md'),
+      'Ground rules and baseline state.',
+      'utf8',
+    );
+
+    await expect(strategy.requiredContextRelPaths(tmpDir)).resolves.toEqual([
+      '.ah/issue-fixing-campaign-context.md',
+    ]);
+  });
+
+  it('keeps generic curated-backlog loops free of campaign-specific context', async () => {
+    const strategy = new CuratedBacklogStrategy();
+
+    await expect(strategy.requiredContextRelPaths(tmpDir)).resolves.toEqual([]);
+  });
+});
+
 describe('CuratedBacklogStrategy instructions inbox', () => {
   let tmpDir: string;
 
@@ -696,6 +757,147 @@ Backlog changed, but no commit was created.
     expect(result.summary).toContain('produced no new commit');
     expect(transitions).toContainEqual(
       expect.objectContaining({ phase: 'failed', decision: 'BLOCKED' }),
+    );
+  });
+
+  it('outer-restarts when a daemon-backed implementation session stops without loop cancellation', async () => {
+    const backlogPath = path.join(tmpDir, '.ah', 'backlog.md');
+    await mkdir(path.dirname(backlogPath), { recursive: true });
+    await writeFile(
+      backlogPath,
+      `# Section 0 — Mission
+
+Dogfood a long-running implementation session.
+
+# Section 5 — Open Items
+
+## 5.1 Establish the fresh Rust baseline
+
+Run the full baseline and archive the result.
+
+# Iterations
+`,
+      'utf8',
+    );
+
+    const strategy = new CuratedBacklogStrategy();
+    (strategy as any).runDispatchedSession = async () => ({
+      success: false,
+      sessionId: 'sess-stopped-before-progress',
+      events: [],
+      finalStatus: 'stopped',
+      error: 'Session ended with status: stopped',
+    });
+
+    let incrementCalls = 0;
+    const transitions: Array<{ phase: string; reason: string; decision?: string }> = [];
+    const result = await strategy.execute({
+      config: {
+        workspace: tmpDir,
+        prompt: 'test prompt',
+        maxIterations: 1,
+        curatedBacklogPath: backlogPath,
+        workingCopyMode: 'in_place',
+      },
+      decision: { strategy: 'CUSTOM', customLoopConfig: { maxIterations: 1 } },
+      state: { loopId: 'loop-test', phase: 'startup', iteration: 0, sessions: [] },
+      apiClient: {},
+      recorder: null,
+      transitionTo: async (phase: string, reason: string, decision?: string) => {
+        transitions.push({ phase, reason, decision });
+      },
+      emit: () => undefined,
+      log: () => undefined,
+      incrementIteration: () => {
+        incrementCalls++;
+      },
+      setCurrentMilestone: () => undefined,
+      addSessionId: () => undefined,
+      setActiveSessionId: () => undefined,
+      setError: () => undefined,
+      setStrategy: () => undefined,
+      isCancelled: () => false,
+      pauseCheckpoint: async () => true,
+      checkAndDeliverFeedback: async () => [],
+    } as any);
+
+    expect(result.success).toBe(true);
+    expect(result.decision).toBe('CONTINUE_DEVELOPMENT');
+    expect(result.summary).toContain("recoverable status 'stopped'");
+    expect(result.summary).toContain('outer restart');
+    expect(incrementCalls).toBe(0);
+    expect(transitions).toContainEqual(
+      expect.objectContaining({ phase: 'paused', decision: 'CONTINUE_DEVELOPMENT' }),
+    );
+  });
+
+  it('does not outer-restart a stopped session after explicit loop cancellation', async () => {
+    const backlogPath = path.join(tmpDir, '.ah', 'backlog.md');
+    await mkdir(path.dirname(backlogPath), { recursive: true });
+    await writeFile(
+      backlogPath,
+      `# Section 0 — Mission
+
+Dogfood a long-running implementation session.
+
+# Section 5 — Open Items
+
+## 5.1 Establish the fresh Rust baseline
+
+Run the full baseline and archive the result.
+
+# Iterations
+`,
+      'utf8',
+    );
+
+    let cancelled = false;
+    const strategy = new CuratedBacklogStrategy();
+    (strategy as any).runDispatchedSession = async () => {
+      cancelled = true;
+      return {
+        success: false,
+        sessionId: 'sess-user-stopped',
+        events: [],
+        finalStatus: 'stopped',
+        error: 'Session ended with status: stopped',
+      };
+    };
+
+    const transitions: Array<{ phase: string; reason: string; decision?: string }> = [];
+    const result = await strategy.execute({
+      config: {
+        workspace: tmpDir,
+        prompt: 'test prompt',
+        maxIterations: 1,
+        curatedBacklogPath: backlogPath,
+        workingCopyMode: 'in_place',
+      },
+      decision: { strategy: 'CUSTOM', customLoopConfig: { maxIterations: 1 } },
+      state: { loopId: 'loop-test', phase: 'startup', iteration: 0, sessions: [] },
+      apiClient: {},
+      recorder: null,
+      transitionTo: async (phase: string, reason: string, decision?: string) => {
+        transitions.push({ phase, reason, decision });
+      },
+      emit: () => undefined,
+      log: () => undefined,
+      incrementIteration: () => undefined,
+      setCurrentMilestone: () => undefined,
+      addSessionId: () => undefined,
+      setActiveSessionId: () => undefined,
+      setError: () => undefined,
+      setStrategy: () => undefined,
+      isCancelled: () => cancelled,
+      pauseCheckpoint: async () => true,
+      checkAndDeliverFeedback: async () => [],
+    } as any);
+
+    expect(result.success).toBe(false);
+    expect(result.decision).toBe('BLOCKED');
+    expect(result.summary).toContain('Session ended with status: stopped');
+    expect(transitions).toContainEqual(
+      expect.objectContaining({ phase: 'failed', decision: undefined }),
     );
   });
 

@@ -433,6 +433,8 @@ pub struct SessionRecord {
     pub id: String,
     /// Reference to parent Task (nullable for backwards compatibility)
     pub task_id: Option<String>,
+    pub role: Option<String>,
+    pub project_id: Option<String>,
     pub repo_id: Option<i64>,
     pub workspace_id: Option<i64>,
     pub agent_id: Option<i64>,
@@ -820,7 +822,7 @@ impl<'a> SessionStore<'a> {
         sqlx::query(
             r#"
             INSERT OR REPLACE INTO sessions (
-                id, tenant_id, task_id, repo_id, workspace_id, agent_id, runtime_id, multiplexer_kind,
+                id, tenant_id, task_id, role, project_id, repo_id, workspace_id, agent_id, runtime_id, multiplexer_kind,
                 mux_session, mux_window, pane_left, pane_right, pid_agent, status,
                 log_path, workspace_path, started_at, ended_at, agent_config, runtime_config,
                 parent_session_ids, continues_from, forked_from_session_id, forked_from_moment_id,
@@ -828,12 +830,14 @@ impl<'a> SessionStore<'a> {
                 starting_point_selection_kind, starting_point_artifact_identity,
                 starting_point_fallback_reason
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             "#,
         )
         .bind(&record.id)
         .bind(self.tenant.tenant_id().as_str())
         .bind(&record.task_id)
+        .bind(&record.role)
+        .bind(&record.project_id)
         .bind(record.repo_id)
         .bind(record.workspace_id)
         .bind(record.agent_id)
@@ -873,7 +877,7 @@ impl<'a> SessionStore<'a> {
     pub async fn get(&self, session_id: &str) -> crate::Result<Option<SessionRecord>> {
         let row = sqlx::query(
             r#"
-            SELECT id, task_id, repo_id, workspace_id, agent_id, runtime_id, multiplexer_kind,
+            SELECT id, task_id, role, project_id, repo_id, workspace_id, agent_id, runtime_id, multiplexer_kind,
                    mux_session, mux_window, pane_left, pane_right, pid_agent, status,
                    log_path, workspace_path, started_at, ended_at, agent_config, runtime_config,
                    parent_session_ids, continues_from, forked_from_session_id, forked_from_moment_id,
@@ -900,7 +904,7 @@ impl<'a> SessionStore<'a> {
     pub async fn list_by_task(&self, task_id: &TaskId) -> crate::Result<Vec<SessionRecord>> {
         let rows = sqlx::query(
             r#"
-            SELECT id, task_id, repo_id, workspace_id, agent_id, runtime_id, multiplexer_kind,
+            SELECT id, task_id, role, project_id, repo_id, workspace_id, agent_id, runtime_id, multiplexer_kind,
                    mux_session, mux_window, pane_left, pane_right, pid_agent, status,
                    log_path, workspace_path, started_at, ended_at, agent_config, runtime_config,
                    parent_session_ids, continues_from, forked_from_session_id, forked_from_moment_id,
@@ -926,36 +930,38 @@ impl<'a> SessionStore<'a> {
     /// Helper function to map a database row to a SessionRecord.
     fn map_row(row: &sqlx::any::AnyRow) -> crate::Result<SessionRecord> {
         Ok(SessionRecord {
-            id: row.try_get(0)?,
-            task_id: row.try_get(1)?,
-            repo_id: row.try_get(2)?,
-            workspace_id: row.try_get(3)?,
-            agent_id: row.try_get(4)?,
-            runtime_id: row.try_get(5)?,
-            multiplexer_kind: row.try_get(6)?,
-            mux_session: row.try_get(7)?,
-            mux_window: row.try_get(8)?,
-            pane_left: row.try_get(9)?,
-            pane_right: row.try_get(10)?,
-            pid_agent: row.try_get(11)?,
-            status: row.try_get(12)?,
-            log_path: row.try_get(13)?,
-            workspace_path: row.try_get(14)?,
-            started_at: row.try_get(15)?,
-            ended_at: row.try_get(16)?,
-            agent_config: row.try_get(17)?,
-            runtime_config: row.try_get(18)?,
-            parent_session_ids: row.try_get(19)?,
-            continues_from: row.try_get(20)?,
-            forked_from_session_id: row.try_get(21)?,
-            forked_from_moment_id: row.try_get(22)?,
-            forked_from_snapshot_id: row.try_get(23)?,
-            agentfs_branch_id: row.try_get(24)?,
-            base_snapshot_id: row.try_get(25)?,
-            head_snapshot_id: row.try_get(26)?,
-            starting_point_selection_kind: row.try_get(27)?,
-            starting_point_artifact_identity: row.try_get(28)?,
-            starting_point_fallback_reason: row.try_get(29)?,
+            id: row.try_get("id")?,
+            task_id: row.try_get("task_id")?,
+            role: row.try_get("role")?,
+            project_id: row.try_get("project_id")?,
+            repo_id: row.try_get("repo_id")?,
+            workspace_id: row.try_get("workspace_id")?,
+            agent_id: row.try_get("agent_id")?,
+            runtime_id: row.try_get("runtime_id")?,
+            multiplexer_kind: row.try_get("multiplexer_kind")?,
+            mux_session: row.try_get("mux_session")?,
+            mux_window: row.try_get("mux_window")?,
+            pane_left: row.try_get("pane_left")?,
+            pane_right: row.try_get("pane_right")?,
+            pid_agent: row.try_get("pid_agent")?,
+            status: row.try_get("status")?,
+            log_path: row.try_get("log_path")?,
+            workspace_path: row.try_get("workspace_path")?,
+            started_at: row.try_get("started_at")?,
+            ended_at: row.try_get("ended_at")?,
+            agent_config: row.try_get("agent_config")?,
+            runtime_config: row.try_get("runtime_config")?,
+            parent_session_ids: row.try_get("parent_session_ids")?,
+            continues_from: row.try_get("continues_from")?,
+            forked_from_session_id: row.try_get("forked_from_session_id")?,
+            forked_from_moment_id: row.try_get("forked_from_moment_id")?,
+            forked_from_snapshot_id: row.try_get("forked_from_snapshot_id")?,
+            agentfs_branch_id: row.try_get("agentfs_branch_id")?,
+            base_snapshot_id: row.try_get("base_snapshot_id")?,
+            head_snapshot_id: row.try_get("head_snapshot_id")?,
+            starting_point_selection_kind: row.try_get("starting_point_selection_kind")?,
+            starting_point_artifact_identity: row.try_get("starting_point_artifact_identity")?,
+            starting_point_fallback_reason: row.try_get("starting_point_fallback_reason")?,
         })
     }
 
@@ -1036,7 +1042,7 @@ impl<'a> SessionStore<'a> {
         sqlx::query(
             r#"
             UPDATE sessions
-            SET task_id = ?, repo_id = ?, workspace_id = ?, agent_id = ?, runtime_id = ?,
+            SET task_id = ?, role = ?, project_id = ?, repo_id = ?, workspace_id = ?, agent_id = ?, runtime_id = ?,
                 multiplexer_kind = ?, mux_session = ?, mux_window = ?, pane_left = ?,
                 pane_right = ?, pid_agent = ?, status = ?, log_path = ?, workspace_path = ?,
                 started_at = ?, ended_at = ?, agent_config = ?, runtime_config = ?,
@@ -1050,6 +1056,8 @@ impl<'a> SessionStore<'a> {
             "#,
         )
         .bind(&record.task_id)
+        .bind(&record.role)
+        .bind(&record.project_id)
         .bind(record.repo_id)
         .bind(record.workspace_id)
         .bind(record.agent_id)
@@ -1103,7 +1111,7 @@ impl<'a> SessionStore<'a> {
     pub async fn list(&self) -> crate::Result<Vec<SessionRecord>> {
         let rows = sqlx::query(
             r#"
-            SELECT id, task_id, repo_id, workspace_id, agent_id, runtime_id, multiplexer_kind,
+            SELECT id, task_id, role, project_id, repo_id, workspace_id, agent_id, runtime_id, multiplexer_kind,
                    mux_session, mux_window, pane_left, pane_right, pid_agent, status,
                    log_path, workspace_path, started_at, ended_at, agent_config, runtime_config,
                    parent_session_ids, continues_from, forked_from_session_id, forked_from_moment_id,
@@ -1134,7 +1142,7 @@ impl<'a> SessionStore<'a> {
     pub async fn list_by_status(&self, status: &str) -> crate::Result<Vec<SessionRecord>> {
         let rows = sqlx::query(
             r#"
-            SELECT id, task_id, repo_id, workspace_id, agent_id, runtime_id, multiplexer_kind,
+            SELECT id, task_id, role, project_id, repo_id, workspace_id, agent_id, runtime_id, multiplexer_kind,
                    mux_session, mux_window, pane_left, pane_right, pid_agent, status,
                    log_path, workspace_path, started_at, ended_at, agent_config, runtime_config,
                    parent_session_ids, continues_from, forked_from_session_id, forked_from_moment_id,

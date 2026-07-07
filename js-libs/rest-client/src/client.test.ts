@@ -76,6 +76,36 @@ describe('ApiClient', () => {
     );
   });
 
+  it('serializes listTasks filters with REST query names', async () => {
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      headers: new Headers({ 'content-type': 'application/json' }),
+      text: async () =>
+        JSON.stringify({
+          tasks: [],
+          total: 0,
+        }),
+    });
+    const client = new ApiClient({
+      baseUrl: 'http://example.test/api/v1',
+      fetch: fetchMock as unknown as typeof fetch,
+    });
+
+    await client.listTasks({
+      status: 'running',
+      loopType: 'CUSTOM',
+      workspacePath: '/workspaces/agent-harbor',
+      limit: 25,
+      offset: 50,
+    });
+
+    const [url] = fetchMock.mock.calls[0] ?? [];
+    expect(url).toBe(
+      'http://example.test/api/v1/tasks?status=running&loop_type=CUSTOM&workspace_path=%2Fworkspaces%2Fagent-harbor&limit=25&offset=50',
+    );
+  });
+
   it('normalizes session list wire fields for WebUI clients', async () => {
     const fetchMock = vi.fn().mockResolvedValue({
       ok: true,

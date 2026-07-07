@@ -631,6 +631,36 @@ export class ApiClient {
             body: JSON.stringify(data),
         });
     }
+    /**
+     * Lists logical tasks with optional filtering.
+     *
+     * @param params - Optional filter and pagination parameters
+     * @returns Paginated task list including loop metadata
+     */
+    async listTasks(params) {
+        const searchParams = new URLSearchParams();
+        if (params?.status)
+            searchParams.set('status', params.status);
+        if (params?.loopType)
+            searchParams.set('loop_type', params.loopType);
+        if (params?.workspacePath)
+            searchParams.set('workspace_path', params.workspacePath);
+        if (params?.limit != null)
+            searchParams.set('limit', params.limit.toString());
+        if (params?.offset != null)
+            searchParams.set('offset', params.offset.toString());
+        const query = searchParams.toString();
+        return this.request(`/tasks${query ? `?${query}` : ''}`);
+    }
+    /**
+     * Gets a logical task by ID.
+     *
+     * @param taskId - Task ID
+     * @returns Task details including loop metadata
+     */
+    async getTask(taskId) {
+        return this.request(`/tasks/${taskId}`);
+    }
     // ===========================================================================
     // Session Operations
     // ===========================================================================

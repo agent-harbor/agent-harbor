@@ -433,6 +433,7 @@ impl CodexSessionWriter {
     ///
     /// This method handles the conversion of observed events to Codex rollout
     /// format, mapping different event types to their corresponding rollout items:
+    /// - `UserMessage` -> Message with role "user"
     /// - `AgentMessage` -> Message with role "assistant"
     /// - `ToolExecution` (Bash) -> LocalShellCall
     /// - `ToolExecution` (other) -> FunctionCall
@@ -481,6 +482,21 @@ impl CodexSessionWriter {
                             payload: CodexMessagePayload {
                                 role: "assistant".to_string(),
                                 content: vec![content_block],
+                            },
+                        },
+                    );
+                    lines.push(line);
+                }
+
+                ObservedEventKind::UserMessage { content } => {
+                    let line = CodexRolloutLine::with_timestamp(
+                        event.started_at,
+                        CodexRolloutItem::Message {
+                            payload: CodexMessagePayload {
+                                role: "user".to_string(),
+                                content: vec![CodexContentBlock::Text {
+                                    text: content.clone(),
+                                }],
                             },
                         },
                     );
@@ -589,7 +605,6 @@ impl CodexSessionWriter {
                 }
 
                 ObservedEventKind::FileModification { .. }
-                | ObservedEventKind::UserMessage { .. }
                 | ObservedEventKind::SessionInfo { .. }
                 | ObservedEventKind::SubAgentStart { .. }
                 | ObservedEventKind::SubAgentEnd { .. }
@@ -1073,6 +1088,46 @@ mod tests {
                 i + 1,
                 line
             );
+        }
+    }
+
+    #[test]
+    fn test_codex_session_writer_preserves_user_messages() {
+        let writer = CodexSessionWriter::new("0.1.0".to_string());
+        let metadata = SessionMetadata::new(
+            "test-session-user-message".to_string(),
+            PathBuf::from("/home/user/project"),
+        );
+        let mut timeline = ObservedEventTimeline::new(AgentType::Codex, metadata);
+        timeline.push_event(ObservedEvent::new(
+            "user-001".to_string(),
+            ObservedEventKind::UserMessage {
+                content: "Please inspect the failing tests.".to_string(),
+            },
+            0,
+        ));
+
+        let content = writer
+            .generate_session_file(&timeline, timeline.len(), &timeline.session)
+            .expect("Failed to generate session file");
+        let content_str = content.as_str().expect("Content should be valid UTF-8");
+        let lines: Vec<CodexRolloutLine> = content_str
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("line should parse"))
+            .collect();
+
+        assert_eq!(lines.len(), 2, "session_meta plus one user message");
+        match &lines[1].item {
+            CodexRolloutItem::Message { payload } => {
+                assert_eq!(payload.role, "user");
+                assert_eq!(
+                    payload.content,
+                    vec![CodexContentBlock::Text {
+                        text: "Please inspect the failing tests.".to_string()
+                    }]
+                );
+            }
+            other => panic!("expected user message line, got {other:?}"),
         }
     }
 

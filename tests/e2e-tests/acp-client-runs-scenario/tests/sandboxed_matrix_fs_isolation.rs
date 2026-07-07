@@ -94,35 +94,9 @@ fn init_tracing() {
         .try_init();
 }
 
-/// Get all available working copy modes for testing.
-///
-/// Returns modes in order of availability:
-/// - in_place: Always available
-/// - git_worktree: Available if git is installed
-/// - overlay: Available if fuse-overlayfs is available
-/// - snapshot: Available if ZFS or Btrfs test filesystem exists
+/// Get all working copy modes that the REST matrix can actually execute.
 fn get_all_working_copy_modes(caps: &TestFilesystemCapabilities) -> Vec<String> {
-    let mut modes = Vec::new();
-
-    // Always include in_place as control
-    modes.push("in_place".to_string());
-
-    // Add git_worktree if git is available
-    if caps.git_ready {
-        modes.push("git_worktree".to_string());
-    }
-
-    // Add overlay if AgentFS daemon is running
-    if caps.agentfs_ready {
-        modes.push("overlay".to_string());
-    }
-
-    // Add snapshot if ZFS or Btrfs is available
-    if caps.zfs_ready || caps.btrfs_ready {
-        modes.push("snapshot".to_string());
-    }
-
-    modes
+    caps.available_working_copy_modes().into_iter().map(String::from).collect()
 }
 
 /// Get sandbox profiles to test based on availability.
@@ -972,15 +946,12 @@ async fn test_cleanup_verification_via_rest_api() {
 
     // Focus on modes that create cleanup artifacts
     let mut modes: Vec<String> = Vec::new();
-    if caps.git_ready {
-        modes.push("git_worktree".to_string());
-    }
-    if caps.agentfs_ready {
-        modes.push("overlay".to_string());
-    }
-    if caps.zfs_ready || caps.btrfs_ready {
-        modes.push("snapshot".to_string());
-    }
+    modes.extend(
+        caps.available_working_copy_modes()
+            .into_iter()
+            .filter(|mode| *mode != "in_place")
+            .map(String::from),
+    );
 
     if modes.is_empty() {
         warn!("SKIP: No cleanup-relevant modes available");
@@ -1235,8 +1206,8 @@ async fn test_git_worktree_isolation_via_rest_api() {
 async fn test_overlay_isolation_via_rest_api() {
     init_tracing();
     let caps = TestFilesystemCapabilities::detect();
-    if !caps.agentfs_ready {
-        warn!("SKIP: Overlay (AgentFS daemon) not available");
+    if !caps.is_mode_available("overlay") {
+        warn!("SKIP: Overlay (AgentFS mount) not available");
         return;
     }
 

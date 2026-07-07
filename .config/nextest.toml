@@ -63,9 +63,12 @@ store-failure-output = true
 
 # Filter syntax: https://nexte.st/book/filter-expressions
 [test-groups]
-# Cap parallelism for FUSE/FSKit tests sharing a pre-existing mount.
-# Each test gets its own subdirectory so there's no data conflict.
-agentfs-shared-mount = { max-threads = 8 }
+# Cap parallelism for FUSE/FSKit tests sharing pre-existing mounts.
+# Each test gets its own subdirectory, but the shared mount transport can still
+# surface EIO under the full-suite I/O burst when several FUSE cases run at
+# once. Queue them before process start so the strict POSIX assertions stay
+# meaningful.
+agentfs-shared-mount = { max-threads = 1 }
 # macOS AgentFS interpose tests share a singleton daemon status endpoint and
 # mutable preload/socket state. `serial_test` only coordinates within a single
 # test binary, so nextest must serialize the cross-binary interpose family.
@@ -92,6 +95,10 @@ windows-sandbox-e2e = { max-threads = 1 }
 # On Windows, concurrent server starts under high parallel load can cause
 # stdout pipe buffering issues (server doesn't report its port in time).
 browser-credentials-e2e = { max-threads = 1 }
+# Browser profile cookie verification tests all open synthetic Chromium cookie
+# stores. Launching the whole unit-test module at once can starve SQLite/open
+# calls under the full workspace run even though each case is tiny in isolation.
+browser-profile-cookie-checks = { max-threads = 1 }
 # PTY and terminal backend tests allocate scarce host PTY devices and often spawn
 # terminal multiplexer/GUI control processes. Each multiplexer test now spawns
 # its own private daemon/socket (TMUX_TEST_SOCKET, ZELLIJ_TEST_SOCKET_DIR,
@@ -99,7 +106,7 @@ browser-credentials-e2e = { max-threads = 1 }
 # run concurrently without sharing state. The group-local cap keeps PTY device
 # usage manageable while exploiting per-test isolation. iTerm2 tests stay
 # serialized inside the binary because iTerm2 is a singleton GUI app.
-pty-terminal-sessions = { max-threads = 4 }
+pty-terminal-sessions = { max-threads = 2 }
 # IDE E2E tests drive real editors, terminal multiplexers, daemon processes,
 # and editor-side protocol timers. Serialize the full editor family under the
 # workspace-wide suite so in-editor daemon discovery and startup deadlines are
@@ -110,7 +117,7 @@ ide-editor-e2e = { max-threads = 1 }
 # socket paths, and AH_HOME, so several can run concurrently without colliding
 # - we just cap parallelism so the host is not flooded with proxy/agent forks
 # during the full-workspace run.
-acp-spawn-heavy = { max-threads = 4 }
+acp-spawn-heavy = { max-threads = 1 }
 # UltimateTestOrchestrator starts an LLM proxy, an in-process REST server, and
 # follower workspace sync. Its Mutagen-backed setup mutates process/system state
 # enough that concurrent orchestrators can deadlock during workspace sync setup.
@@ -137,7 +144,7 @@ ah-tui-fuzz-soak = { max-threads = 1 }
 # many concurrent daemon spawns starve each other's CPU and the PID-file write
 # misses its deadline (they pass cleanly solo / at -j1). Cap concurrency so the
 # whole family stays deterministic under the full-workspace run.
-daemon-spawn-heavy = { max-threads = 2 }
+daemon-spawn-heavy = { max-threads = 1 }
 # The hosted_rls_boot tests drive the REAL hosted-server boot path against
 # PostgreSQL, which provisions/alters the CLUSTER-GLOBAL four roles
 # (ah_schema_owner / ah_request / ah_worker / ah_maintenance) via the platform
@@ -151,6 +158,10 @@ hosted-rls-boot = { max-threads = 1 }
 # binaries. Let nextest queue them before process start so lock wait time does
 # not count against the per-test timeout.
 scheduled-tasks-runtime = { max-threads = 1 }
+# Scheduled task manager-tool integration tests also use a cross-process
+# serial_test file lock. Queue the tool binaries before process start so tests
+# do not burn nextest's timeout while waiting on that lock under the full suite.
+scheduled-tasks-tools = { max-threads = 1 }
 # Delegated-agent lifecycle integration tests each open and migrate an isolated
 # SQLite database, then materialize a workspace. A full-suite default-profile
 # burst of the whole binary can saturate disk/SQLite startup enough that healthy
@@ -167,6 +178,23 @@ test-group = 'agentfs-shared-mount'
 slow-timeout = { period = "60s", terminate-after = 3, grace-period = "10s" }
 
 [[profile.default.overrides]]
+# AgentFS interpose cases (case_1) route through a singleton preload/socket
+# path. Serialize them before process start so lock waits and heavy mmap/fsync
+# operations do not count against the default 60s timeout under full-suite I/O.
+filter = 'package(agentfs) & test(/case_1_interpose/)'
+test-group = 'agentfs-interpose-singleton'
+slow-timeout = { period = "60s", terminate-after = 4, grace-period = "10s" }
+
+[[profile.default.overrides]]
+# agentfs-core passthrough-FD tests exercise host file descriptor sharing and
+# stat/offset behavior through real filesystem calls. They are fast alone but
+# can block behind the full-suite AgentFS/FUSE burst, so queue them with the
+# serialized AgentFS singleton family and give their assertions time to run.
+filter = 'package(agentfs-core) & test(/tests::unix::test_passthrough_fd_(caching_answers_stat|does_not_share_offset)$/)'
+test-group = 'agentfs-interpose-singleton'
+slow-timeout = { period = "60s", terminate-after = 4, grace-period = "10s" }
+
+[[profile.default.overrides]]
 # Serialize the hosted_rls_boot binary: its tests share the cluster-global PG
 # roles (see the `hosted-rls-boot` group note) and otherwise race on
 # `pg_authid` with `tuple concurrently updated`.
@@ -180,6 +208,14 @@ test-group = 'hosted-rls-boot'
 filter = 'package(ah-scheduled-tasks-runtime) & binary(/^(runner_integration|policy_integration|cross_host_wakeup_integration|failure_reason_integration)$/)'
 test-group = 'scheduled-tasks-runtime'
 slow-timeout = { period = "60s", terminate-after = 4, grace-period = "10s" }
+
+[[profile.default.overrides]]
+# These tests already use `serial_test::file_serial(scheduled_tasks_tools)`.
+# Without a nextest group, workspace runs can launch many processes that wait on
+# the same lock and hit the default 60s timeout before the test body starts.
+filter = 'package(ah-scheduled-tasks-tools) & binary(/^(tools_integration|manager_shim_integration)$/)'
+test-group = 'scheduled-tasks-tools'
+slow-timeout = { period = "60s", terminate-after = 5, grace-period = "10s" }
 
 [[profile.default.overrides]]
 # The lifecycle integration binary is healthy in focused runs but expensive
@@ -210,10 +246,18 @@ package(unified-e2e) & (
   binary(complete_rest_harness)
   | binary(complete_rest_m16_final_gate)
   | binary(orchestrator_lifecycle)
-  | binary(ultimate_e2e)
   | binary(voice_audio_channels)
 )
 '''
+test-group = 'unified-e2e-orchestrator'
+slow-timeout = { period = "60s", terminate-after = 4, grace-period = "10s" }
+
+[[profile.default.overrides]]
+# Complete REST M18 black-boxes the CLI against a live REST server. It shares
+# the same server/browser/process pressure profile as the complete REST final
+# gates, so schedule it with the serialized orchestrator family instead of the
+# default unconstrained pool.
+filter = 'package(ah-cli) & binary(complete_rest_m18_cli)'
 test-group = 'unified-e2e-orchestrator'
 slow-timeout = { period = "60s", terminate-after = 4, grace-period = "10s" }
 
@@ -236,6 +280,16 @@ test-group = 'agentfs-interpose-singleton'
 slow-timeout = { period = "180s", terminate-after = 4, grace-period = "20s" }
 
 [[profile.default.overrides]]
+# `repo_init_runs_agent_session_with_mock_provider` drives three pseudo-terminal
+# matrix cells, each with its own 90-second harness timeout before the test can
+# write per-cell log-path diagnostics. Keep nextest's default profile outside
+# that in-test ceiling so hangs fail through the test's own panic path, and make
+# this the first repo_init_integration match so the PTY resource group applies.
+filter = 'package(ah-cli) & test(repo_init_runs_agent_session_with_mock_provider)'
+test-group = 'pty-terminal-sessions'
+slow-timeout = { period = "90s", terminate-after = 4, grace-period = "10s" }
+
+[[profile.default.overrides]]
 # repo_init_integration drives a full mock-provider agent session. It completes
 # comfortably in focused runs, but the workspace-wide schedule can push it past
 # nextest's default 60-second inactivity window.
@@ -243,15 +297,24 @@ filter = 'package(ah-cli) & binary(repo_init_integration)'
 slow-timeout = { period = "60s", terminate-after = 3, grace-period = "10s" }
 
 [[profile.default.overrides]]
+# Grok's sandbox-profile cell is a real-agent matrix case. Under full-suite
+# contention it has crossed the generic sandboxed-matrix 240s ceiling while
+# still making progress. This narrower override must appear before the broad
+# sandboxed-matrix override because nextest uses the first matching slow-timeout.
+filter = 'package(acp-client-runs-scenario) & binary(sandboxed_matrix_sandbox_properties) & test(test_grok_sandbox_profile_matrix_cell)'
+test-group = 'acp-spawn-heavy'
+slow-timeout = { period = "60s", terminate-after = 8, grace-period = "10s" }
+
+[[profile.default.overrides]]
 # Match sandboxed matrix tests that run across multiple working copy modes and sandbox profiles.
 # These tests exercise filesystem isolation (git_worktree, overlay, snapshot) and sandbox
 # configurations (NetworkIsolated, WithNetwork, WithContainers) across multiple matrix cells.
 # Each cell spawns a full REST server, mock-agent, and performs real file operations.
-# Timeout breakdown: 60s period × 4 = 240s total (4 minutes)
+# Timeout breakdown: 60s period x 4 = 240s total (4 minutes)
 # - Setup per cell: ~5-10s (git init, mount, etc.)
 # - Scenario execution: ~10-30s per cell
 # - Cleanup/verification: ~5-10s per cell
-# - Multiple cells (2-4 modes × 1-3 profiles): ~100-180s total
+# - Multiple cells (2-4 modes x 1-3 profiles): ~100-180s total
 # Filter by binary name since tests are in sandboxed_matrix_* binaries
 filter = 'package(acp-client-runs-scenario) & binary(/sandboxed_matrix/)'
 slow-timeout = { period = "60s", terminate-after = 4, grace-period = "10s" }
@@ -390,6 +453,16 @@ filter = 'package(browser-credentials-migration) & binary(e2e_migration)'
 test-group = 'browser-credentials-e2e'
 slow-timeout = { period = "60s", terminate-after = 5, grace-period = "20s" }
 
+[[profile.default.overrides]]
+# Cookie verification unit tests build and inspect synthetic browser cookie
+# stores. The assertions are small, but under the full workspace run launching
+# every SQLite-backed cookie check at once has hit nextest's 60s timeout before
+# the tests could emit logs. Serialize this module and keep the timeout above
+# the full-suite I/O burst.
+filter = 'package(agent-browser-profiles-utils) & test(/cookie_check::tests::/)'
+test-group = 'browser-profile-cookie-checks'
+slow-timeout = { period = "60s", terminate-after = 4, grace-period = "10s" }
+
 [[profile.single.scripts]]
 filter = 'all()'
 setup = 'resource-guard'
@@ -423,6 +496,16 @@ store-failure-output = true
 [[profile.single.overrides]]
 filter = 'package(agentfs) & test(/case_[2345]_/)'
 test-group = 'agentfs-shared-mount'
+
+[[profile.single.overrides]]
+filter = 'package(agentfs) & test(/case_1_interpose/)'
+test-group = 'agentfs-interpose-singleton'
+slow-timeout = { period = "60s", terminate-after = 4, grace-period = "10s" }
+
+[[profile.single.overrides]]
+filter = 'package(agentfs-core) & test(/tests::unix::test_passthrough_fd_(caching_answers_stat|does_not_share_offset)$/)'
+test-group = 'agentfs-interpose-singleton'
+slow-timeout = { period = "60s", terminate-after = 4, grace-period = "10s" }
 
 [[profile.single.overrides]]
 filter = '''
@@ -461,6 +544,16 @@ slow-timeout = { period = "60s", terminate-after = 6, grace-period = "10s" }
 [[profile.single.overrides]]
 filter = 'package(browser-credentials-migration) & binary(e2e_migration)'
 test-group = 'browser-credentials-e2e'
+
+[[profile.single.overrides]]
+filter = 'package(agent-browser-profiles-utils) & test(/cookie_check::tests::/)'
+test-group = 'browser-profile-cookie-checks'
+slow-timeout = { period = "60s", terminate-after = 4, grace-period = "10s" }
+
+[[profile.single.overrides]]
+filter = 'package(ah-scheduled-tasks-tools) & binary(/^(tools_integration|manager_shim_integration)$/)'
+test-group = 'scheduled-tasks-tools'
+slow-timeout = { period = "60s", terminate-after = 5, grace-period = "10s" }
 
 [[profile.single.overrides]]
 # Match all VM tests in ah-harness-vm and ah-vm packages (same as default profile).
@@ -539,11 +632,10 @@ test-group = 'ide-editor-e2e'
 slow-timeout = { period = "60s", terminate-after = 6, grace-period = "10s" }
 
 [[profile.default.overrides]]
-# The M46 saturation matrix runs eleven full editor scenarios in one serial
-# integration test and drives both Emacs and Neovim page-object harnesses for
-# each scenario, including task-bound stream-selection probes. Under workspace-
-# wide load it can exceed the generic PTY test timeout even when all editor
-# assertions are progressing normally.
+# The M46 saturation matrix drives eleven full editor scenarios across split
+# runtime tests in this binary. Each scenario still drives both Emacs and Neovim
+# page-object harnesses, including task-bound stream-selection probes, so keep
+# this binary on the serialized editor budget under workspace-wide load.
 filter = 'package(ide-e2e-harness) & binary(scenarios_saturation_matrix)'
 test-group = 'ide-editor-e2e'
 slow-timeout = { period = "60s", terminate-after = 12, grace-period = "20s" }
@@ -565,7 +657,7 @@ filter = '''
 package(launcher-commands-e2e)
 | package(acp-client-runs-scenario) & (
   binary(/sandboxed_matrix/)
-  | binary(/^(acp_harness_tests|codetracer_contract_m0|live_api_styles)$/)
+  | binary(/^(acp_harness_tests|agent_resume_integration|codetracer_contract_m0|live_api_styles|live_translation|live_translation_matrix|opencode_integration|real_agent_integration|rest_harness_real_agent|rest_task_harness_tests|rest_task_tool_execution|session_completeness_e2e|session_resume_verification)$/)
   | binary(/^(agent_session_capture_matrix|cross_client_resume|deployed_version_real_adapter_activation|event_capture|interrupted_subagent_resume|rest_api_sandbox_matrix|resume_from_ahr_matrix|session_file_ahr_agreement|session_recording_e2e|session_resume_from_ahr)$/)
   | test(/^matrix_/)
   | test(/via_local_harness/)
@@ -578,10 +670,10 @@ package(launcher-commands-e2e)
   | test(/e2e_expected_events_/)
   | test(/e2e_proxy_chain_expected_events_/)
 )
-| package(unified-e2e) & binary(/^(recording_replay_e2e|full_e2e|ultimate_e2e)$/)
+| package(unified-e2e) & binary(/^(recording_replay_e2e|full_e2e)$/)
 '''
 test-group = 'acp-spawn-heavy'
-slow-timeout = { period = "60s", terminate-after = 4, grace-period = "10s" }
+slow-timeout = { period = "60s", terminate-after = 6, grace-period = "10s" }
 
 # SC29 (§8 / AF 3.1): the ah-cli daemon/enrollment/ACP integration tests spawn
 # (or in-process run) a real daemon and wait for its PID file. They pass solo
@@ -701,6 +793,7 @@ test-group = 'ah-tui-fuzz-soak'
 # Timeout breakdown: 60s period × 6 = 360s total (6 minutes)
 [[profile.default.overrides]]
 filter = 'package(unified-e2e) & test(test_ultimate_e2e)'
+test-group = 'unified-e2e-orchestrator'
 slow-timeout = { period = "60s", terminate-after = 6, grace-period = "10s" }
 
 # Serialize all Windows sandbox E2E tests so the residue scanner doesn't see
@@ -770,15 +863,6 @@ package(ah-mux) & (
 '''
 test-group = 'pty-terminal-sessions'
 slow-timeout = { period = "60s", terminate-after = 4, grace-period = "10s" }
-
-[[profile.default.overrides]]
-# `repo_init_runs_agent_session_with_mock_provider` drives three pseudo-terminal
-# matrix cells, each with its own 90-second harness timeout before the test can
-# write per-cell log-path diagnostics. Keep nextest's default profile outside
-# that in-test ceiling so hangs fail through the test's own panic path.
-filter = 'package(ah-cli) & test(repo_init_runs_agent_session_with_mock_provider)'
-test-group = 'pty-terminal-sessions'
-slow-timeout = { period = "90s", terminate-after = 4, grace-period = "10s" }
 
 [[profile.default.overrides]]
 # Keep this after the broad PTY override so snapshot indicator scenarios stay

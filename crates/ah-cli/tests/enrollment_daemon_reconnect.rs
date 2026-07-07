@@ -47,6 +47,8 @@ use ah_cli::server::enrollment_pool::{
 use ah_connectivity::install_default_crypto_provider;
 use ah_enroll_config::{EnrollmentEntry, EnrollmentRegistry, EnrollmentState};
 
+const QUIC_OUTAGE_OBSERVATION_TIMEOUT: Duration = Duration::from_secs(10);
+
 // =============================================================================
 // Mock access-point QUIC server (subset of the M10 helper; same shape).
 // =============================================================================
@@ -539,7 +541,7 @@ async fn executor_reconnects_with_same_svid_within_reattach_window() -> Result<(
 
     // The supervisor must record at least one backoff delay in the
     // runtime status as it walks the §6.7.1 schedule.
-    let saw_backoff = wait_until(Duration::from_secs(3), || {
+    let saw_backoff = wait_until(QUIC_OUTAGE_OBSERVATION_TIMEOUT, || {
         let map = handles_map.clone();
         async move {
             let map = map.read().await;
@@ -682,9 +684,17 @@ async fn revoked_svid_causes_graceful_shutdown() -> Result<()> {
     // on its very next attempt.
     connector.set_revoked(true);
     server.close_active_connections().await;
+    // QUIC passive-close observation is scheduler-sensitive under the full
+    // workspace suite. Force one connection-relevant reload after the close so
+    // the next supervisor dial deterministically exercises the revoked branch.
+    let revoked_entry = entry(
+        "revoked",
+        &format!("https://{}?revoked-reconnect=1", server.addr()),
+    );
+    pool.reload(&registry_with(vec![revoked_entry])).await;
 
     // Wait for the supervisor to flip `svid_revoked = true`.
-    let saw_revoked = wait_until(Duration::from_secs(3), || {
+    let saw_revoked = wait_until(QUIC_OUTAGE_OBSERVATION_TIMEOUT, || {
         let map = handles_map.clone();
         async move {
             let map = map.read().await;

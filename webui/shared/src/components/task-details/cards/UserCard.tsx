@@ -27,6 +27,11 @@ import { createSignal, Show, type JSX } from 'solid-js';
 
 import { ActivityCard } from '../ActivityCard.js';
 
+const LONG_INPUT_LINE_THRESHOLD = 14;
+const LONG_INPUT_CHAR_THRESHOLD = 1200;
+const LONG_INPUT_PREVIEW_LINES = 8;
+const LONG_INPUT_PREVIEW_CHARS = 900;
+
 // =============================================================================
 // Types
 // =============================================================================
@@ -149,6 +154,27 @@ function EditToBranchButton(props: { onClick: () => void; disabled?: boolean }):
   );
 }
 
+function countLines(content: string): number {
+  if (content.length === 0) return 0;
+  return content.split(/\r\n|\r|\n/).length;
+}
+
+function formatContentSize(content: string): string {
+  const bytes = new TextEncoder().encode(content).length;
+  if (bytes < 1024) return `${bytes} B`;
+  return `${(bytes / 1024).toFixed(1)} KB`;
+}
+
+function buildLongInputPreview(content: string): string {
+  const lines = content.split(/\r\n|\r|\n/);
+  const linePreview = lines.slice(0, LONG_INPUT_PREVIEW_LINES).join('\n');
+  const preview =
+    linePreview.length > LONG_INPUT_PREVIEW_CHARS
+      ? linePreview.slice(0, LONG_INPUT_PREVIEW_CHARS).trimEnd()
+      : linePreview.trimEnd();
+  return `${preview}\n...`;
+}
+
 // =============================================================================
 // Main Component
 // =============================================================================
@@ -167,6 +193,7 @@ function EditToBranchButton(props: { onClick: () => void; disabled?: boolean }):
 export function UserCard(props: UserCardProps): JSX.Element {
   // Track hover state for showing edit button
   const [isHovered, setIsHovered] = createSignal(false);
+  const [isExpanded, setIsExpanded] = createSignal(false);
 
   // Handle copy
   const handleCopy = () => {
@@ -185,6 +212,12 @@ export function UserCard(props: UserCardProps): JSX.Element {
     props.onEditToBranch !== undefined &&
     props.editToBranchEnabled !== false &&
     props.isConfirmed !== false;
+  const lineCount = () => countLines(props.content);
+  const shouldCollapse = () =>
+    lineCount() > LONG_INPUT_LINE_THRESHOLD || props.content.length > LONG_INPUT_CHAR_THRESHOLD;
+  const displayedContent = () =>
+    shouldCollapse() && !isExpanded() ? buildLongInputPreview(props.content) : props.content;
+  const longInputSummary = () => `${lineCount()} lines / ${formatContentSize(props.content)}`;
 
   return (
     <div onMouseEnter={() => setIsHovered(true)} onMouseLeave={() => setIsHovered(false)}>
@@ -194,8 +227,16 @@ export function UserCard(props: UserCardProps): JSX.Element {
         timestamp={props.timestamp}
         isDimmed={props.isDimmed ?? false}
         onCopy={handleCopy}
+        onExpand={shouldCollapse() ? setIsExpanded : undefined}
+        collapsedBodyClass={shouldCollapse() ? 'max-h-40 overflow-hidden' : undefined}
       >
         <div data-testid="user-card-content">
+          <Show when={shouldCollapse()}>
+            <div class="mb-2 inline-flex rounded bg-surface-hover px-2 py-0.5 text-[10px] font-medium text-muted">
+              <span data-testid="user-content-long-summary">{longInputSummary()}</span>
+            </div>
+          </Show>
+
           {/* Content — simple and direct, no avatar or type indicator chrome */}
           <div
             class={`
@@ -208,7 +249,7 @@ export function UserCard(props: UserCardProps): JSX.Element {
               class="text-sm text-primary whitespace-pre-wrap break-words"
               data-testid="user-content-text"
             >
-              {props.content}
+              {displayedContent()}
             </p>
           </div>
 

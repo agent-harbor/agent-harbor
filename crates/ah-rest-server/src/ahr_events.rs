@@ -54,6 +54,16 @@ impl AhrEventWriterRegistry {
         }
     }
 
+    /// Return the event-storage policy this registry was configured with.
+    pub fn policy(&self) -> EventStoragePolicy {
+        self.policy
+    }
+
+    /// Return the root directory containing per-session `events.ahr` files.
+    pub fn recordings_dir(&self) -> &Path {
+        &self.recordings_dir
+    }
+
     /// Get or create the AHR writer for a session's events file.
     fn get_or_create_writer(&self, session_id: &str) -> Result<Arc<Mutex<AhrWriter>>> {
         // Defense-in-depth: refuse session_ids that would let an attacker

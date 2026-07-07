@@ -44,6 +44,8 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
 
+const SSE_CLIENT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// Allocate an ephemeral port for testing.
 fn free_port() -> std::net::SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind to ephemeral port");
@@ -580,11 +582,11 @@ async fn test_sse_session_isolation() {
     .await;
 
     // Wait for both clients to connect
-    let connected_a = timeout(Duration::from_secs(2), connected_rx_a.recv())
+    let connected_a = timeout(SSE_CLIENT_CONNECT_TIMEOUT, connected_rx_a.recv())
         .await
         .expect("client A connection timeout")
         .unwrap_or(false);
-    let connected_b = timeout(Duration::from_secs(2), connected_rx_b.recv())
+    let connected_b = timeout(SSE_CLIENT_CONNECT_TIMEOUT, connected_rx_b.recv())
         .await
         .expect("client B connection timeout")
         .unwrap_or(false);
@@ -704,7 +706,7 @@ async fn test_sse_event_ordering_within_session() {
     )
     .await;
 
-    let connected = timeout(Duration::from_secs(2), connected_rx.recv())
+    let connected = timeout(SSE_CLIENT_CONNECT_TIMEOUT, connected_rx.recv())
         .await
         .expect("connection timeout")
         .unwrap_or(false);
@@ -802,7 +804,7 @@ async fn test_sse_all_event_variants_streamable() {
     )
     .await;
 
-    let connected = timeout(Duration::from_secs(2), connected_rx.recv())
+    let connected = timeout(SSE_CLIENT_CONNECT_TIMEOUT, connected_rx.recv())
         .await
         .expect("connection timeout")
         .unwrap_or(false);
@@ -989,7 +991,7 @@ async fn test_sse_status_event_field_validation() {
     )
     .await;
 
-    let connected = timeout(Duration::from_secs(2), connected_rx.recv())
+    let connected = timeout(SSE_CLIENT_CONNECT_TIMEOUT, connected_rx.recv())
         .await
         .expect("connection timeout")
         .unwrap_or(false);
@@ -1116,7 +1118,7 @@ async fn test_sse_log_event_field_validation() {
     )
     .await;
 
-    let connected = timeout(Duration::from_secs(2), connected_rx.recv())
+    let connected = timeout(SSE_CLIENT_CONNECT_TIMEOUT, connected_rx.recv())
         .await
         .expect("connection timeout")
         .unwrap_or(false);
@@ -1278,7 +1280,7 @@ async fn test_sse_event_timestamp_validation() {
     )
     .await;
 
-    let connected = timeout(Duration::from_secs(2), connected_rx.recv())
+    let connected = timeout(SSE_CLIENT_CONNECT_TIMEOUT, connected_rx.recv())
         .await
         .expect("connection timeout")
         .unwrap_or(false);

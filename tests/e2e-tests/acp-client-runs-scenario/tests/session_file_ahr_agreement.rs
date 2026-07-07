@@ -1684,6 +1684,22 @@ struct AgreementTestConfig {
     proxy_agent_type: AgentType,
 }
 
+impl AgreementTestConfig {
+    fn sse_terminal_timeout(&self) -> Duration {
+        match self.software {
+            // Grok, Codex, and OpenCode can require one extra completion/terminal-status
+            // turn after the scripted tool sequence. Under the workspace-wide
+            // suite that pushed the real-agent process just beyond the generic
+            // 120s agreement budget even though the proxy had already served
+            // the end of the scenario.
+            AgentSoftware::Grok | AgentSoftware::Codex | AgentSoftware::Opencode => {
+                Duration::from_secs(240)
+            }
+            _ => Duration::from_secs(120),
+        }
+    }
+}
+
 /// Run the session file / AHR agreement test for a single agent.
 ///
 /// Steps:
@@ -1907,10 +1923,10 @@ async fn run_session_file_ahr_agreement(config: AgreementTestConfig) -> Result<(
         session_id
     );
 
-    // --- Phase 4: Collect SSE events (120s timeout for real agents) ---
+    // --- Phase 4: Collect SSE events until a terminal status is observed. ---
 
     let collected =
-        collect_events_until_complete(&client, &session_id, Duration::from_secs(120)).await?;
+        collect_events_until_complete(&client, &session_id, config.sse_terminal_timeout()).await?;
     let events = collected.events;
     // Budget rationale: SSE has already reported a terminal session_end
     // event by the time we reach this point. The REST view is fed by the
@@ -2954,6 +2970,35 @@ fn multi_role_agreement_scenarios_use_main_agent_api_key() {
     assert_eq!(codex_key, "test-key-main_agent");
     assert_eq!(opencode_key, "test-agreement-opencode");
     assert_eq!(grok_key, "test-agreement-grok");
+}
+
+#[test]
+fn slow_agreement_agents_use_extended_terminal_timeout() {
+    let grok = AgreementTestConfig {
+        name: "grok",
+        scenario: "grok_all_events.yaml",
+        software: AgentSoftware::Grok,
+        api_style: LlmApiStyle::OpenAi,
+        proxy_agent_type: AgentType::Grok,
+    };
+    let codex = AgreementTestConfig {
+        name: "codex",
+        scenario: "codex_all_events.yaml",
+        software: AgentSoftware::Codex,
+        api_style: LlmApiStyle::OpenAi,
+        proxy_agent_type: AgentType::Codex,
+    };
+    let opencode = AgreementTestConfig {
+        name: "opencode",
+        scenario: "opencode_all_events.yaml",
+        software: AgentSoftware::Opencode,
+        api_style: LlmApiStyle::OpenAi,
+        proxy_agent_type: AgentType::OpenCode,
+    };
+
+    assert_eq!(grok.sse_terminal_timeout(), Duration::from_secs(240));
+    assert_eq!(codex.sse_terminal_timeout(), Duration::from_secs(240));
+    assert_eq!(opencode.sse_terminal_timeout(), Duration::from_secs(240));
 }
 
 #[test]

@@ -21,6 +21,7 @@ use ah_command_trace_proto::messages::{
 };
 use ah_core::{
     AgentExecutionConfig, AgentExecutor, ShimEventAdapter, WorkingCopyMode,
+    agent_executor::AgentProcessOutcome,
     expected_events::{ApiFormat, ExpectedEvent},
     expected_events_client::{ExpectedEventRequest, ExpectedEventsClient},
     filtered_snapshot_policy::{FilteredSnapshotPolicy, MatchingConfig, SnapshotDecision},
@@ -40,7 +41,10 @@ use ah_local_db::starting_point_selection::{
     record_created_sort_key, record_matches_runtime, record_matches_source,
     select_image_backed_layer4_record, validate_exact_image_backed_layer4_record,
 };
-use ah_local_db::{Database, StartingPointRecord, StartingPointStore, TenantContext, TenantId};
+use ah_local_db::{
+    Database, SessionRecord, SessionStore as DbSessionStore, StartingPointRecord,
+    StartingPointStore, TaskId, TaskStore, TenantContext, TenantId, UpdateTaskParams,
+};
 use ah_repo::VcsRepo;
 use ah_rest_api_contract::{
     CreateTaskRequest, CreateTaskResponse, LlmProviderConfig, OutputConfig, RepoConfig, RepoMode,
@@ -465,6 +469,35 @@ fn remote_rest_create_task_request_for_session(
     })
 }
 
+fn task_status_is_terminal(status: &str) -> bool {
+    matches!(status, "completed" | "failed" | "cancelled")
+}
+
+fn session_record_status_is_terminal(status: &str) -> bool {
+    matches!(status, "completed" | "failed" | "cancelled" | "stopped")
+}
+
+fn final_task_status_from_session_records(sessions: &[SessionRecord]) -> Option<&'static str> {
+    if sessions.is_empty()
+        || sessions
+            .iter()
+            .any(|session| !session_record_status_is_terminal(&session.status))
+    {
+        return None;
+    }
+
+    if sessions
+        .iter()
+        .any(|session| matches!(session.status.as_str(), "failed" | "stopped"))
+    {
+        Some("failed")
+    } else if sessions.iter().any(|session| session.status == "cancelled") {
+        Some("cancelled")
+    } else {
+        Some("completed")
+    }
+}
+
 /// Parse a working copy mode string to the WorkingCopyMode enum.
 ///
 /// Supports the following modes:
@@ -799,7 +832,7 @@ fn extract_host_url(url: &str) -> String {
 pub struct TaskExecutor {
     db: Arc<Database>,
     session_store: Arc<DatabaseSessionStore>,
-    running_tasks: Arc<RwLock<HashMap<String, tokio::task::JoinHandle<()>>>>,
+    running_tasks: Arc<RwLock<HashMap<String, tokio::task::JoinHandle<AgentProcessOutcome>>>>,
     max_concurrent_tasks: usize,
     /// The starting point provider for workspace provisioning and snapshot management.
     /// This replaces the old SnapshotCache and provides a unified API for creating,
@@ -3640,7 +3673,7 @@ impl TaskExecutor {
 
     /// Clean up completed tasks
     async fn cleanup_completed_tasks(&self) -> Result<()> {
-        let completed_sessions: Vec<String> = {
+        let completed_tasks: Vec<_> = {
             let mut running_tasks = self.running_tasks.write().await;
             let completed_sessions: Vec<String> = running_tasks
                 .iter()
@@ -3653,39 +3686,99 @@ impl TaskExecutor {
                 })
                 .collect();
 
-            for session_id in &completed_sessions {
-                running_tasks.remove(session_id);
-            }
             completed_sessions
+                .into_iter()
+                .filter_map(|session_id| {
+                    running_tasks.remove(&session_id).map(|handle| (session_id, handle))
+                })
+                .collect()
         };
 
-        for session_id in completed_sessions {
+        for (session_id, handle) in completed_tasks {
             info!("Cleaning up completed task {}", session_id);
 
+            let outcome = match handle.await {
+                Ok(outcome) => outcome,
+                Err(err) => AgentProcessOutcome::failure(
+                    None,
+                    format!("agent process task ended without a normal outcome: {err}"),
+                ),
+            };
             self.cleanup_session_socket(&session_id).await;
 
             // Clean up command trace bridge if it exists
             self.cleanup_command_trace_bridge(&session_id).await;
 
-            // Update session status to completed and send status event to SSE stream.
-            // The status event is critical for clients (including test harnesses) that wait
-            // for a terminal state to know when the task has finished.
             if let Some(mut internal_session) = self.session_store.get_session(&session_id).await? {
-                internal_session.session.status = SessionStatus::Completed;
+                if matches!(
+                    internal_session.session.status,
+                    SessionStatus::Completed
+                        | SessionStatus::Failed
+                        | SessionStatus::Cancelled
+                        | SessionStatus::Stopped
+                ) {
+                    continue;
+                }
+
+                let final_status = if outcome.success {
+                    SessionStatus::Completed
+                } else {
+                    SessionStatus::Failed
+                };
+                internal_session.session.status = final_status.clone();
                 internal_session.session.ended_at = Some(chrono::Utc::now());
                 let _ = self.session_store.update_session(&session_id, &internal_session).await;
 
-                // Send status event to SSE stream so clients know the task completed
+                if !outcome.success {
+                    let _ = self
+                        .session_store
+                        .add_session_event(
+                            &session_id,
+                            SessionEvent::log(
+                                SessionLogLevel::Error,
+                                format!("Agent process failed: {}", outcome.description()),
+                                None,
+                                chrono::Utc::now().timestamp_millis() as u64,
+                            ),
+                        )
+                        .await;
+                    if let Some(output_tail) = outcome.output_tail_summary() {
+                        let _ = self
+                            .session_store
+                            .add_session_event(
+                                &session_id,
+                                SessionEvent::log(
+                                    SessionLogLevel::Error,
+                                    format!("Agent process output:\n{output_tail}"),
+                                    None,
+                                    chrono::Utc::now().timestamp_millis() as u64,
+                                ),
+                            )
+                            .await;
+                    }
+                }
+
+                // Send status event to SSE stream so clients know the task reached a terminal state.
                 let _ = self
                     .session_store
                     .add_session_event(
                         &session_id,
                         SessionEvent::status(
-                            SessionStatus::Completed,
+                            final_status,
                             chrono::Utc::now().timestamp_millis() as u64,
                         ),
                     )
                     .await;
+
+                if let Err(err) =
+                    self.reconcile_parent_task_after_session_terminal(&session_id).await
+                {
+                    warn!(
+                        session_id = %session_id,
+                        error = %err,
+                        "Failed to reconcile parent task status after session completion"
+                    );
+                }
             }
 
             self.cleanup_provider_native_image_launch_unless_remote_handoff_pending(&session_id)
@@ -3694,6 +3787,47 @@ impl TaskExecutor {
             // TODO: Clean up workspace, logs, etc.
         }
 
+        Ok(())
+    }
+
+    async fn reconcile_parent_task_after_session_terminal(&self, session_id: &str) -> Result<()> {
+        let tenant_id = DbSessionStore::tenant_id_for_session(self.db.pool(), session_id).await?;
+        let tenant = tenant_id
+            .as_deref()
+            .and_then(|id| TenantId::new(id).ok())
+            .map(TenantContext::new)
+            .unwrap_or_default();
+        let session_store = DbSessionStore::new(self.db.pool(), &tenant);
+        let Some(session_record) = session_store.get(session_id).await? else {
+            return Ok(());
+        };
+        let Some(task_id) = session_record.task_id else {
+            return Ok(());
+        };
+
+        let task_id = TaskId(task_id);
+        let task_store = TaskStore::new(self.db.pool(), &tenant);
+        let Some(task) = task_store.get(&task_id).await? else {
+            return Ok(());
+        };
+        if task_status_is_terminal(&task.status) {
+            return Ok(());
+        }
+
+        let sessions = task_store.get_sessions(&task_id).await?;
+        let Some(final_status) = final_task_status_from_session_records(&sessions) else {
+            return Ok(());
+        };
+
+        task_store
+            .update(
+                &task_id,
+                &UpdateTaskParams {
+                    status: Some(final_status.to_string()),
+                    workspace_path: None,
+                },
+            )
+            .await?;
         Ok(())
     }
 
@@ -4523,7 +4657,7 @@ fn non_empty_json_string(payload: &serde_json::Value, key: &str) -> Option<Strin
 async fn pause_session_core(
     session_store: Arc<dyn SessionStore>,
     recorder_senders: Arc<Mutex<HashMap<String, mpsc::UnboundedSender<TaskManagerMessage>>>>,
-    running_tasks: Arc<RwLock<HashMap<String, tokio::task::JoinHandle<()>>>>,
+    running_tasks: Arc<RwLock<HashMap<String, tokio::task::JoinHandle<AgentProcessOutcome>>>>,
     session_id: &str,
 ) -> anyhow::Result<()> {
     let transition = |status: SessionStatus| {
@@ -4607,7 +4741,7 @@ pub trait RecorderPauseHook: Send + Sync {
 pub struct ExecutorPauseHook {
     pub session_store: Arc<dyn SessionStore>,
     pub recorder_senders: Arc<Mutex<HashMap<String, mpsc::UnboundedSender<TaskManagerMessage>>>>,
-    pub running_tasks: Arc<RwLock<HashMap<String, tokio::task::JoinHandle<()>>>>,
+    pub running_tasks: Arc<RwLock<HashMap<String, tokio::task::JoinHandle<AgentProcessOutcome>>>>,
 }
 
 #[async_trait::async_trait]
@@ -7006,7 +7140,7 @@ mod tests {
         let (started_tx, started_rx) = oneshot::channel();
         let handle = tokio::spawn(async move {
             let _ = started_tx.send(());
-            std::future::pending::<()>().await;
+            std::future::pending::<AgentProcessOutcome>().await
         });
         started_rx.await?;
         executor.running_tasks.write().await.insert(session_id.clone(), handle);
@@ -7048,7 +7182,7 @@ mod tests {
         let (started_tx, started_rx) = oneshot::channel();
         let handle = tokio::spawn(async move {
             let _ = started_tx.send(());
-            std::future::pending::<()>().await;
+            std::future::pending::<AgentProcessOutcome>().await
         });
         started_rx.await?;
         executor.running_tasks.write().await.insert(session_id.clone(), handle);
@@ -7105,6 +7239,153 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn cleanup_completed_tasks_marks_nonzero_agent_outcome_failed() -> anyhow::Result<()> {
+        let (executor, store, session_id) =
+            create_executor_session_with_status(SessionStatus::Running).await?;
+        let (finished_tx, finished_rx) = oneshot::channel();
+        let handle = tokio::spawn(async move {
+            let outcome =
+                AgentProcessOutcome::failure(Some(1), "agent process exited unsuccessfully");
+            let _ = finished_tx.send(());
+            outcome
+        });
+        executor.running_tasks.write().await.insert(session_id.clone(), handle);
+        finished_rx.await?;
+
+        executor.cleanup_completed_tasks().await?;
+
+        assert!(
+            !executor.running_tasks.read().await.contains_key(&session_id),
+            "cleanup should remove finished task handles"
+        );
+        let session =
+            store.get_session(&session_id).await?.expect("session should remain persisted");
+        assert_eq!(session.session.status, SessionStatus::Failed);
+        assert!(
+            session.session.ended_at.is_some(),
+            "failed session should have ended_at"
+        );
+        let events = store.get_session_events(&session_id).await?;
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, SessionEvent::Status(status) if status.status == SessionStatus::Failed)),
+            "cleanup should persist a failed status event: {events:?}"
+        );
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, SessionEvent::Log(log) if log.level == SessionLogLevel::Error && String::from_utf8_lossy(&log.message).contains("agent process exited unsuccessfully"))),
+            "cleanup should persist a diagnostic log event: {events:?}"
+        );
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cleanup_completed_tasks_persists_failed_agent_output_tail() -> anyhow::Result<()> {
+        let (executor, store, session_id) =
+            create_executor_session_with_status(SessionStatus::Running).await?;
+        let (finished_tx, finished_rx) = oneshot::channel();
+        let handle = tokio::spawn(async move {
+            let outcome =
+                AgentProcessOutcome::failure(Some(1), "agent process exited unsuccessfully")
+                    .with_output_tails(
+                        Some("stdout launch diagnostic".to_string()),
+                        Some("stderr account/model diagnostic".to_string()),
+                    );
+            let _ = finished_tx.send(());
+            outcome
+        });
+        executor.running_tasks.write().await.insert(session_id.clone(), handle);
+        finished_rx.await?;
+
+        executor.cleanup_completed_tasks().await?;
+
+        let events = store.get_session_events(&session_id).await?;
+        assert!(
+            events.iter().any(|event| {
+                matches!(
+                    event,
+                    SessionEvent::Log(log)
+                        if log.level == SessionLogLevel::Error
+                            && String::from_utf8_lossy(&log.message)
+                                .contains("stderr account/model diagnostic")
+                            && String::from_utf8_lossy(&log.message)
+                                .contains("stdout launch diagnostic")
+                )
+            }),
+            "cleanup should persist the agent process output tails: {events:?}"
+        );
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cleanup_completed_tasks_marks_parent_task_failed_after_last_session_fails()
+    -> anyhow::Result<()> {
+        let (executor, _store, session_id, task_id) =
+            create_executor_session_linked_to_task("running", SessionStatus::Running).await?;
+        let (finished_tx, finished_rx) = oneshot::channel();
+        let handle = tokio::spawn(async move {
+            let outcome =
+                AgentProcessOutcome::failure(Some(1), "agent process exited unsuccessfully");
+            let _ = finished_tx.send(());
+            outcome
+        });
+        executor.running_tasks.write().await.insert(session_id, handle);
+        finished_rx.await?;
+
+        executor.cleanup_completed_tasks().await?;
+
+        let tenant = TenantContext::default();
+        let task_store = TaskStore::new(executor.db.pool(), &tenant);
+        let task = task_store
+            .get(&TaskId(task_id.clone()))
+            .await?
+            .expect("task should remain persisted");
+        assert_eq!(
+            task.status, "failed",
+            "native task rows must follow the terminal status of their last linked session"
+        );
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cleanup_completed_tasks_preserves_existing_terminal_status() -> anyhow::Result<()> {
+        let (executor, store, session_id) =
+            create_executor_session_with_status(SessionStatus::Failed).await?;
+        let (finished_tx, finished_rx) = oneshot::channel();
+        let handle = tokio::spawn(async move {
+            let outcome = AgentProcessOutcome::success(Some(0));
+            let _ = finished_tx.send(());
+            outcome
+        });
+        executor.running_tasks.write().await.insert(session_id.clone(), handle);
+        finished_rx.await?;
+
+        executor.cleanup_completed_tasks().await?;
+
+        let session =
+            store.get_session(&session_id).await?.expect("session should remain persisted");
+        assert_eq!(
+            session.session.status,
+            SessionStatus::Failed,
+            "cleanup must not rewrite a terminal status already set by the agent path"
+        );
+        let events = store.get_session_events(&session_id).await?;
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, SessionEvent::Status(status) if status.status == SessionStatus::Completed)),
+            "cleanup must not append a synthetic completed event after failure: {events:?}"
+        );
+
+        Ok(())
+    }
+
     async fn create_executor_session_with_status(
         status: SessionStatus,
     ) -> anyhow::Result<(TaskExecutor, Arc<DatabaseSessionStore>, String)> {
@@ -7118,6 +7399,43 @@ mod tests {
         store.update_session(&session_id, &session).await?;
 
         Ok((executor, store, session_id))
+    }
+
+    async fn create_executor_session_linked_to_task(
+        task_status: &str,
+        session_status: SessionStatus,
+    ) -> anyhow::Result<(TaskExecutor, Arc<DatabaseSessionStore>, String, String)> {
+        let (executor, store, session_id) =
+            create_executor_session_with_status(session_status).await?;
+        let task_id = uuid::Uuid::new_v4().to_string();
+        let tenant = TenantContext::default();
+        let task_store = TaskStore::new(executor.db.pool(), &tenant);
+        task_store
+            .create(&ah_local_db::CreateTaskParams {
+                id: Some(TaskId(task_id.clone())),
+                prompt: "linked cleanup task".to_string(),
+                workspace_path: None,
+                created_by_user_id: None,
+            })
+            .await?;
+        if task_status != "pending" {
+            task_store
+                .update(
+                    &TaskId(task_id.clone()),
+                    &UpdateTaskParams {
+                        status: Some(task_status.to_string()),
+                        workspace_path: None,
+                    },
+                )
+                .await?;
+        }
+        sqlx::query("UPDATE sessions SET task_id = ? WHERE id = ?")
+            .bind(&task_id)
+            .bind(&session_id)
+            .execute(executor.db.pool())
+            .await?;
+
+        Ok((executor, store, session_id, task_id))
     }
 
     #[cfg(unix)]
@@ -7209,7 +7527,7 @@ mod tests {
         let (started_tx, started_rx) = oneshot::channel();
         let handle = tokio::spawn(async move {
             let _ = started_tx.send(());
-            std::future::pending::<()>().await;
+            std::future::pending::<AgentProcessOutcome>().await
         });
         started_rx.await?;
         executor.running_tasks.write().await.insert(session_id.clone(), handle);

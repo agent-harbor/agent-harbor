@@ -37,6 +37,8 @@ function statusFromMoment(moment: SessionMoment): string {
 }
 
 function orchestrationKindFromMoment(moment: SessionMoment): string {
+  if (moment.type === 'tool_use') return 'tool_started';
+  if (moment.type === 'tool_result') return 'tool_finished';
   const match = moment.label.match(/^Orchestration\s+(\S+)/i);
   if (match?.[1]) return match[1];
   if (moment.type && moment.type !== 'event') return moment.type;
@@ -56,7 +58,11 @@ export function timelineMomentsToSessionEvents(
   return timeline.moments
     .filter(
       moment =>
-        moment.type === 'status' || moment.type === 'orchestration' || moment.type === 'log',
+        moment.type === 'status' ||
+        moment.type === 'orchestration' ||
+        moment.type === 'log' ||
+        moment.type === 'tool_use' ||
+        moment.type === 'tool_result',
     )
     .map((moment): SessionEvent => {
       const timestampValue = eventTimestampValue(moment);
@@ -72,7 +78,7 @@ export function timelineMomentsToSessionEvents(
       if (moment.type === 'log') {
         return {
           type: 'orchestration',
-          kind: 'session_metadata',
+          kind: 'session_log_info',
           targetSessionId: timeline.sessionId,
           description: moment.description ?? moment.label,
           timestamp: timestampValue,

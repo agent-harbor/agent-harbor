@@ -127,6 +127,22 @@ describe('test_webui_task_details_health_chips_store', () => {
       expect(chips.changesRecorded.label).toBe('3 changes recorded · 0 B');
     });
 
+    it('labels zero recorded changes as snapshots to avoid confusing them with file diffs', () => {
+      const chips = deriveTaskHealthChips({
+        sessionId: 's',
+        preventedHalts: 0,
+        changesRecorded: 0,
+        diskBytes: 0,
+      });
+
+      expect(chips.changesRecorded.count).toBe(0);
+      expect(chips.changesRecorded.label).toBe('0 snapshots recorded · 0 B');
+    });
+
+    it('uses singular grammar for one recorded change', () => {
+      expect(formatChangesRecordedLabel(1, MB)).toBe('1 change recorded · 1.0 MB');
+    });
+
     it('label formatters match the derived labels', () => {
       expect(formatHaltsPreventedLabel(7)).toBe('7 halts prevented');
       expect(formatChangesRecordedLabel(4, 2 * MB)).toBe('4 changes recorded · 2.0 MB');

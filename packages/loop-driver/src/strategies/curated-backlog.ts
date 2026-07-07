@@ -43,7 +43,7 @@ import type {
   StrategyResult,
   CustomLoopConfig,
 } from '../types.js';
-import { parseAcpCmd, buildExecutionModeFields } from './utils.js';
+import { buildAgentSettingsFields, parseAcpCmd, buildExecutionModeFields } from './utils.js';
 import { renderCuratedBacklogPrompt } from '../prompts/curated-backlog-prompt.js';
 import { appendProcessObservation, computeMetrics, type TranscriptEvent } from '../meta-review.js';
 import {
@@ -135,6 +135,7 @@ export class CuratedBacklogStrategy implements ExecutionStrategy {
       : path.join(config.workspace, '.ah/backlog.md');
     const backlogRelPath = overridePath ?? '.ah/backlog.md';
     const maxIterations = customConfig?.maxIterations ?? config.maxIterations;
+    const requiredContextRelPaths = await this.requiredContextRelPaths(config.workspace);
 
     // Build the task-associated context files list once per dispatcher run.
     // This advertises the loop-driver-owned files that the user (and the
@@ -258,6 +259,7 @@ export class CuratedBacklogStrategy implements ExecutionStrategy {
           dispatchPrompt = renderCuratedBacklogPrompt({
             userPrompt: config.prompt,
             backlogRelPath,
+            requiredContextRelPaths,
             nextIterationId,
             pickedItem: picked,
             recentIterationNumbers: backlog.recentIterationNumbers,
@@ -267,6 +269,7 @@ export class CuratedBacklogStrategy implements ExecutionStrategy {
         dispatchPrompt = renderCuratedBacklogPrompt({
           userPrompt: config.prompt,
           backlogRelPath,
+          requiredContextRelPaths,
           nextIterationId,
           pickedItem: picked,
           recentIterationNumbers: backlog.recentIterationNumbers,
@@ -304,6 +307,24 @@ export class CuratedBacklogStrategy implements ExecutionStrategy {
       }
 
       if (!sessionResult.success) {
+        if (
+          this.isRecoverableSessionBoundary(sessionResult.finalStatus) &&
+          !context.isCancelled()
+        ) {
+          const msg =
+            `[curated-backlog] Iteration ${nextIterationId} session ended with recoverable ` +
+            `status '${sessionResult.finalStatus}'; requesting an outer restart so a fresh ` +
+            `agent session can resume from ${backlogRelPath}.`;
+          log(msg);
+          await transitionTo('paused', msg, 'CONTINUE_DEVELOPMENT');
+          return {
+            success: true,
+            decision: 'CONTINUE_DEVELOPMENT',
+            summary: msg,
+            completedMilestones: [],
+          };
+        }
+
         await transitionTo('failed', sessionResult.error ?? 'Dispatched session failed');
         return {
           success: false,
@@ -611,6 +632,10 @@ Leverage: high (unblocks the rest of the campaign).
     return items;
   }
 
+  private isRecoverableSessionBoundary(finalStatus: string | undefined): boolean {
+    return finalStatus === 'stopped';
+  }
+
   // ===========================================================================
   // Session orchestration
   // ===========================================================================
@@ -735,8 +760,8 @@ Leverage: high (unblocks the rest of the campaign).
     const { spawn } = await import('node:child_process');
 
     const sessionId = `direct-codex-${Date.now()}-${Math.floor(Math.random() * 1e6)}`;
-    context.setActiveSessionId(sessionId);
-    context.addSessionId(sessionId);
+    await context.setActiveSessionId(sessionId);
+    await context.addSessionId(sessionId);
 
     emit({
       type: 'session_start',
@@ -765,7 +790,7 @@ Leverage: high (unblocks the rest of the campaign).
       '--cd',
       config.workspace,
     ];
-    if (config.model && config.model !== 'opencode/grok-code') {
+    if (config.model) {
       args.push('-m', config.model);
     }
     args.push(dispatchPrompt);
@@ -836,7 +861,7 @@ Leverage: high (unblocks the rest of the campaign).
           log(`[direct-codex] stderr: ${stderrBuf.slice(0, 500)}`);
         }
 
-        context.setActiveSessionId(null);
+        await context.setActiveSessionId(null);
         emit({
           type: 'session_end',
           loopId: context.state.loopId,
@@ -908,8 +933,8 @@ Leverage: high (unblocks the rest of the campaign).
     const { spawn } = await import('node:child_process');
 
     const sessionId = `direct-${Date.now()}-${Math.floor(Math.random() * 1e6)}`;
-    context.setActiveSessionId(sessionId);
-    context.addSessionId(sessionId);
+    await context.setActiveSessionId(sessionId);
+    await context.addSessionId(sessionId);
 
     emit({
       type: 'session_start',
@@ -940,7 +965,7 @@ Leverage: high (unblocks the rest of the campaign).
       '--include-partial-messages',
       '--no-session-persistence',
     ];
-    if (config.model && config.model !== 'opencode/grok-code') {
+    if (config.model) {
       args.push('--model', config.model);
     }
     args.push(dispatchPrompt);
@@ -1020,7 +1045,7 @@ Leverage: high (unblocks the rest of the campaign).
           log(`[direct] stderr: ${stderrBuf.slice(0, 500)}`);
         }
 
-        context.setActiveSessionId(null);
+        await context.setActiveSessionId(null);
         emit({
           type: 'session_end',
           loopId: context.state.loopId,
@@ -1093,7 +1118,7 @@ Leverage: high (unblocks the rest of the campaign).
     const agentRequest = {
       type: config.agentType,
       version: 'latest',
-      settings: { model: config.model },
+      ...buildAgentSettingsFields(config.model),
       ...(config.acpAgentCmd ? { acpStdioLaunchCommand: parseAcpCmd(config.acpAgentCmd) } : {}),
     };
     const labels = {
@@ -1186,8 +1211,8 @@ Leverage: high (unblocks the rest of the campaign).
     if (!sessionId) {
       return { success: false, error: 'No session ID returned from dispatched session creation' };
     }
-    context.setActiveSessionId(sessionId);
-    context.addSessionId(sessionId);
+    await context.setActiveSessionId(sessionId);
+    await context.addSessionId(sessionId);
 
     emit({
       type: 'session_start',
@@ -1217,7 +1242,7 @@ Leverage: high (unblocks the rest of the campaign).
       log: message => context.log(`[curated-backlog] ${message}`),
     });
 
-    context.setActiveSessionId(null);
+    await context.setActiveSessionId(null);
     emit({
       type: 'session_end',
       loopId: context.state.loopId,
@@ -1318,7 +1343,7 @@ Leverage: high (unblocks the rest of the campaign).
           {
             type: config.agentType,
             version: 'latest',
-            settings: { model: config.model },
+            ...buildAgentSettingsFields(config.model),
             ...(config.acpAgentCmd
               ? { acpStdioLaunchCommand: parseAcpCmd(config.acpAgentCmd) }
               : {}),
@@ -1370,8 +1395,8 @@ Leverage: high (unblocks the rest of the campaign).
         log('[curated-backlog] Synthesizer: no session ID returned, skipping');
         return;
       }
-      context.setActiveSessionId(sessionId);
-      context.addSessionId(sessionId);
+      await context.setActiveSessionId(sessionId);
+      await context.addSessionId(sessionId);
 
       emit({
         type: 'session_start',
@@ -1393,7 +1418,7 @@ Leverage: high (unblocks the rest of the campaign).
       const statusEvents = events.filter(e => e.type === 'status');
       const finalStatus = statusEvents[statusEvents.length - 1]?.status ?? 'unknown';
 
-      context.setActiveSessionId(null);
+      await context.setActiveSessionId(null);
       emit({
         type: 'session_end',
         loopId: context.state.loopId,
@@ -1659,6 +1684,20 @@ Leverage: high (unblocks the rest of the campaign).
     }
 
     return files;
+  }
+
+  async requiredContextRelPaths(workspace: string): Promise<string[]> {
+    const relPaths = ['.ah/issue-fixing-campaign-context.md'];
+    const existing: string[] = [];
+    for (const relPath of relPaths) {
+      try {
+        await fs.access(path.join(workspace, relPath));
+        existing.push(relPath);
+      } catch {
+        // Optional campaign-specific context; absence is normal for generic loops.
+      }
+    }
+    return existing;
   }
 }
 

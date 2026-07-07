@@ -393,6 +393,7 @@ impl RepoInitArgs {
         ah_lib: &AhLib,
         global_config: Option<&str>,
         fs_snapshots: Option<crate::tui::FsSnapshotsType>,
+        json: bool,
     ) -> Result<()> {
         let plan = self.plan(ah_lib)?;
 
@@ -406,6 +407,7 @@ impl RepoInitArgs {
                 global_config,
                 Some(plan.repo_path.to_string_lossy().to_string()),
                 fs_snapshots.unwrap_or(crate::tui::FsSnapshotsType::Disable),
+                json,
             )
             .await
     }
@@ -487,7 +489,7 @@ impl RepoArgs {
                 return run_repo_check(args, self.json).await;
             }
             RepoCommands::Init(args) => {
-                return args.run(ah_lib, config_path, fs_snapshots).await;
+                return args.run(ah_lib, config_path, fs_snapshots, self.json).await;
             }
             _ => {}
         }
@@ -537,7 +539,7 @@ impl RepoArgs {
                 args.run(&registry).await?;
             }
             RepoCommands::Init(args) => {
-                args.run(ah_lib, config_path, fs_snapshots).await?;
+                args.run(ah_lib, config_path, fs_snapshots, self.json).await?;
             }
             RepoCommands::Check(args) => {
                 run_repo_check(&args, self.json).await?;

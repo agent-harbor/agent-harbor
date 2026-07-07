@@ -16,6 +16,7 @@ type ModifiedFilesProps = {
   onFileSelect: (file: ModifiedFile) => void;
   emptyMessage?: string;
   emptyTone?: 'muted' | 'warning';
+  comparisonNote?: string | undefined;
 };
 
 const filters = [
@@ -26,9 +27,19 @@ const filters = [
 ];
 
 export const ModifiedFiles = (props: ModifiedFilesProps) => (
-  <div class="h-auto max-h-[40%] border-b border-bdr p-4">
-    <h3 class="mb-3 text-sm font-semibold text-heading">Modified Files</h3>
-    <div class="mb-3 space-y-2">
+  <div
+    class="flex h-auto max-h-[40%] min-h-0 flex-col overflow-hidden border-b border-bdr p-4"
+    data-testid="modified-files-panel"
+  >
+    <h3 class="mb-3 flex-shrink-0 text-sm font-semibold text-heading">Modified Files</h3>
+    <Show when={props.comparisonNote}>
+      {note => (
+        <p class="mb-3 rounded border border-bdr bg-surface-hover/40 px-2 py-1.5 text-xs leading-5 text-muted">
+          {note()}
+        </p>
+      )}
+    </Show>
+    <div class="mb-3 flex-shrink-0 space-y-2">
       <input
         type="text"
         placeholder="Search files..."
@@ -63,7 +74,7 @@ export const ModifiedFiles = (props: ModifiedFilesProps) => (
         </For>
       </div>
     </div>
-    <div class="max-h-48 space-y-2 overflow-y-auto">
+    <div class="min-h-0 flex-1 space-y-2 overflow-y-auto">
       <For each={props.files}>
         {file => {
           const badge = getStatusBadge(file.status);

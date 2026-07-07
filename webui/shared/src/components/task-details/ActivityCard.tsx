@@ -74,7 +74,9 @@ export interface ActivityCardProps {
   /** Callback when copy button is clicked */
   onCopy?: () => void;
   /** Callback when expand button is clicked */
-  onExpand?: () => void;
+  onExpand?: ((expanded: boolean) => void) | undefined;
+  /** Classes applied to the body while the card is collapsed */
+  collapsedBodyClass?: string | undefined;
 }
 
 // =============================================================================
@@ -170,8 +172,9 @@ export const ActivityCard: ParentComponent<ActivityCardProps> = props => {
 
   // Handle expand toggle
   const handleExpand = () => {
-    setIsExpanded(!isExpanded());
-    props.onExpand?.();
+    const expanded = !isExpanded();
+    setIsExpanded(expanded);
+    props.onExpand?.(expanded);
   };
 
   const accentColor = () => getCardAccentColor(props.type);
@@ -193,8 +196,8 @@ export const ActivityCard: ParentComponent<ActivityCardProps> = props => {
       aria-label={`${props.type} activity card: ${props.title}`}
     >
       {/* Chat-style header: avatar + sender name + action label left, controls right */}
-      <header class="flex items-center justify-between px-3 pt-2 pb-1">
-        <div class="flex items-center gap-2 min-w-0">
+      <header class="flex items-start justify-between gap-2 px-3 pt-2 pb-1">
+        <div class="flex min-w-0 flex-1 flex-wrap items-center gap-x-2 gap-y-1">
           {/* Avatar */}
           <Show when={props.senderName}>
             <div
@@ -229,17 +232,19 @@ export const ActivityCard: ParentComponent<ActivityCardProps> = props => {
               </>
             }
           >
-            <span class="text-xs font-semibold text-primary">{props.senderName}</span>
+            <span class="min-w-0 text-xs font-semibold text-primary break-words">
+              {props.senderName}
+            </span>
             <Show when={props.actionLabel}>
               <span class="text-muted/50 text-[10px]">·</span>
-              <span class="text-[10px] text-muted/50">{props.actionLabel}</span>
+              <span class="min-w-0 text-[10px] text-muted/50 break-words">{props.actionLabel}</span>
             </Show>
           </Show>
         </div>
 
         {/* Controls — visible on hover */}
         <div
-          class="flex items-center gap-1.5 opacity-0 group-hover/card:opacity-100 transition-opacity duration-150"
+          class="flex flex-shrink-0 items-center gap-1.5 opacity-70 transition-opacity duration-150 sm:opacity-0 sm:group-hover/card:opacity-100"
           data-testid="card-control-box"
         >
           <Show when={props.onCopy}>
@@ -250,9 +255,16 @@ export const ActivityCard: ParentComponent<ActivityCardProps> = props => {
               }}
               class="p-0.5 rounded text-muted hover:text-primary transition-colors"
               title={isCopied() ? 'Copied!' : 'Copy'}
+              aria-label={isCopied() ? 'Activity content copied' : 'Copy activity content'}
               data-testid="card-copy-button"
             >
-              <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+              <svg
+                class="w-3.5 h-3.5"
+                fill="none"
+                stroke="currentColor"
+                viewBox="0 0 24 24"
+                aria-hidden="true"
+              >
                 <path
                   stroke-linecap="round"
                   stroke-linejoin="round"
@@ -270,6 +282,7 @@ export const ActivityCard: ParentComponent<ActivityCardProps> = props => {
               }}
               class="p-0.5 rounded text-muted hover:text-primary transition-colors"
               title={isExpanded() ? 'Collapse' : 'Expand'}
+              aria-label={isExpanded() ? 'Collapse activity content' : 'Expand activity content'}
               aria-expanded={isExpanded()}
               data-testid="card-expand-button"
             >
@@ -278,6 +291,7 @@ export const ActivityCard: ParentComponent<ActivityCardProps> = props => {
                 fill="none"
                 stroke="currentColor"
                 viewBox="0 0 24 24"
+                aria-hidden="true"
               >
                 <path
                   stroke-linecap="round"
@@ -296,10 +310,7 @@ export const ActivityCard: ParentComponent<ActivityCardProps> = props => {
 
       {/* Card body — tight padding, content-focused */}
       <div
-        class="px-3 pb-2"
-        classList={{
-          'max-h-96 overflow-hidden': !isExpanded(),
-        }}
+        class={`min-w-0 px-3 pb-3 ${!isExpanded() ? (props.collapsedBodyClass ?? 'max-h-96 overflow-hidden') : ''}`}
         data-testid="card-body"
       >
         {props.children}

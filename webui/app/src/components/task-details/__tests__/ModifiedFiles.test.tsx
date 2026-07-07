@@ -45,4 +45,63 @@ describe('ModifiedFiles', () => {
     expect(state.className, `log: ${logPath}`).toContain('text-muted');
     expect(screen.queryByText('No files match the current filters'), `log: ${logPath}`).toBeNull();
   });
+
+  it('shows comparison context above dirty worktree file lists', () => {
+    const note =
+      'Compared with HEAD and worktree; dirty in-place sessions can include changes that existed before this session.';
+    const logPath = writeTestLog('modified-files-comparison-note', `note=${note}`);
+
+    render(() => (
+      <ModifiedFiles
+        files={[
+          {
+            path: '.ah/backlog.md',
+            status: 'modified',
+            linesAdded: 110,
+            linesRemoved: 41,
+          },
+        ]}
+        searchQuery=""
+        onSearchChange={() => undefined}
+        statusFilter="all"
+        onStatusFilterChange={() => undefined}
+        onFileSelect={() => undefined}
+        comparisonNote={note}
+      />
+    ));
+
+    expect(screen.getByText(note).textContent, `log: ${logPath}`).toBe(note);
+    expect(screen.getByText('.ah/backlog.md'), `log: ${logPath}`).toBeTruthy();
+  });
+
+  it('keeps the file list constrained inside the sidebar section', () => {
+    const logPath = writeTestLog(
+      'modified-files-constrained-layout',
+      'expected flex column root with hidden overflow and scrollable list',
+    );
+
+    render(() => (
+      <ModifiedFiles
+        files={Array.from({ length: 12 }, (_, index) => ({
+          path: `crates/example/src/file_${index}.rs`,
+          status: 'modified',
+          linesAdded: index + 1,
+          linesRemoved: index,
+        }))}
+        searchQuery=""
+        onSearchChange={() => undefined}
+        statusFilter="all"
+        onStatusFilterChange={() => undefined}
+        onFileSelect={() => undefined}
+      />
+    ));
+
+    const panel = screen.getByTestId('modified-files-panel');
+    expect(panel.className, `log: ${logPath}`).toContain('flex');
+    expect(panel.className, `log: ${logPath}`).toContain('overflow-hidden');
+
+    const list = screen.getByText('crates/example/src/file_0.rs').closest('.overflow-y-auto');
+    expect(list?.className, `log: ${logPath}`).toContain('min-h-0');
+    expect(list?.className, `log: ${logPath}`).toContain('flex-1');
+  });
 });

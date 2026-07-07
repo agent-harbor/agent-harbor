@@ -23,6 +23,7 @@
 //! - SSL certificates can be verified via `SslMode::VerifyCa` or `SslMode::VerifyFull`
 //! - Connection strings should never be logged with credentials included
 
+use fs2::FileExt;
 use sha2::{Digest, Sha384};
 use sqlx::{
     AnyPool, ConnectOptions,
@@ -46,6 +47,7 @@ const CURRENT_SQLITE_PLATFORM_SCHEMA_SQL: &[u8] =
     include_bytes!("../migrations/20260419000001_platform_schema.up.sql");
 const CURRENT_POSTGRES_PLATFORM_SCHEMA_SQL: &[u8] =
     include_bytes!("../migrations/postgres/20260419000001_platform_schema.up.sql");
+const SQLITE_MIGRATION_ACQUIRE_TIMEOUT_FLOOR_SECS: u64 = 120;
 
 /// Install sqlx::any drivers if not already installed.
 ///
@@ -93,6 +95,92 @@ fn current_sqlite_platform_schema_checksum() -> Vec<u8> {
 
 fn current_postgres_platform_schema_checksum() -> Vec<u8> {
     sha384_checksum(CURRENT_POSTGRES_PLATFORM_SCHEMA_SQL)
+}
+
+fn sqlite_file_path_from_url(url: &str) -> Option<PathBuf> {
+    let raw_path = url.strip_prefix("sqlite:")?;
+    let (raw_path, query) =
+        raw_path.split_once('?').map_or((raw_path, ""), |(path, query)| (path, query));
+    if query.split('&').any(|part| part == "mode=memory") {
+        return None;
+    }
+    let raw_path = raw_path.strip_prefix("file:").unwrap_or(raw_path);
+    if raw_path.is_empty() || raw_path == ":memory:" || raw_path.starts_with(":memory:?") {
+        return None;
+    }
+    Some(PathBuf::from(raw_path))
+}
+
+fn sqlite_url_is_memory(url: &str) -> bool {
+    let Some(raw_path) = url.strip_prefix("sqlite:") else {
+        return false;
+    };
+    let (raw_path, query) =
+        raw_path.split_once('?').map_or((raw_path, ""), |(path, query)| (path, query));
+    if query.split('&').any(|part| part == "mode=memory") {
+        return true;
+    }
+    let raw_path = raw_path.strip_prefix("file:").unwrap_or(raw_path);
+    raw_path == ":memory:" || raw_path.starts_with(":memory:?")
+}
+
+fn unique_sqlite_memory_url() -> String {
+    format!(
+        "sqlite:file:ah-memory-{}?mode=memory&cache=shared",
+        uuid::Uuid::new_v4().as_simple()
+    )
+}
+
+fn sqlite_migration_acquire_timeout(config: &PoolConfig) -> Duration {
+    Duration::from_secs(config.connect_timeout.max(SQLITE_MIGRATION_ACQUIRE_TIMEOUT_FLOOR_SECS))
+}
+
+fn sqlite_migration_lock_path(db_path: &Path) -> PathBuf {
+    let file_name = db_path.file_name().and_then(|name| name.to_str()).unwrap_or("state.db");
+    db_path.with_file_name(format!("{file_name}.migrate.lock"))
+}
+
+async fn acquire_sqlite_migration_lock(url: &str) -> crate::Result<Option<std::fs::File>> {
+    let Some(db_path) = sqlite_file_path_from_url(url) else {
+        return Ok(None);
+    };
+    let lock_path = sqlite_migration_lock_path(&db_path);
+    tokio::task::spawn_blocking(move || -> crate::Result<Option<std::fs::File>> {
+        if let Some(parent) = lock_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent).map_err(|e| {
+                    crate::Error::generic(format!(
+                        "Failed to create SQLite migration lock directory {}: {}",
+                        parent.display(),
+                        e
+                    ))
+                })?;
+            }
+        }
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .map_err(|e| {
+                crate::Error::generic(format!(
+                    "Failed to open SQLite migration lock {}: {}",
+                    lock_path.display(),
+                    e
+                ))
+            })?;
+        file.lock_exclusive().map_err(|e| {
+            crate::Error::generic(format!(
+                "Failed to lock SQLite migration lock {}: {}",
+                lock_path.display(),
+                e
+            ))
+        })?;
+        Ok(Some(file))
+    })
+    .await
+    .map_err(|e| crate::Error::generic(format!("SQLite migration lock task failed: {e}")))?
 }
 
 async fn repair_known_platform_schema_checksum_for_sqlite(pool: &SqlitePool) -> crate::Result<()> {
@@ -725,18 +813,31 @@ impl Database {
         // For in-memory databases, we use SQLite's shared memory mode to ensure
         // the database persists across connections. The format is:
         // "sqlite:file::memory:?mode=memory&cache=shared"
-        let is_in_memory = backend == DatabaseBackend::Sqlite && url.ends_with(":memory:");
+        let is_in_memory = backend == DatabaseBackend::Sqlite && sqlite_url_is_memory(url);
 
         let migration_url = if backend == DatabaseBackend::Sqlite {
             if is_in_memory {
-                // Convert regular memory URL to shared memory URL
-                // This ensures the database persists across connections within the same process
-                "sqlite:file::memory:?mode=memory&cache=shared".to_string()
+                // Use one named shared-memory database per open. A stable
+                // `file::memory:?cache=shared` name makes every in-process
+                // test database share the same cache; a unique name still lets
+                // the migration pool and runtime AnyPool share this database
+                // without leaking rows across independent server instances.
+                if url.ends_with(":memory:") {
+                    unique_sqlite_memory_url()
+                } else {
+                    url.to_string()
+                }
             } else {
                 url.to_string()
             }
         } else {
             url.to_string()
+        };
+
+        let _sqlite_migration_lock = if backend == DatabaseBackend::Sqlite && !is_in_memory {
+            acquire_sqlite_migration_lock(&migration_url).await?
+        } else {
+            None
         };
 
         let sqlite_pool_keeper =
@@ -780,16 +881,17 @@ impl Database {
                     .busy_timeout(Duration::from_secs(60))
                     .pragma("wal_autocheckpoint", "100");
 
-                // `acquire_timeout(120s)` widens the default 30s budget that sqlx
-                // honours when pre-establishing `min_connections`. Under
-                // `just test-rust` parallel load the first SQLite open can stall on
-                // disk-saturated fsyncs from sibling test daemons; the old 30s
-                // default surfaced as "pool timed out while waiting for an open
-                // connection" before the WAL header could even be written.
+                // Keep a 120s floor above sqlx's default 30s budget when
+                // pre-establishing `min_connections`, and honor a larger
+                // caller-provided `PoolConfig.connect_timeout`. Under
+                // `just test-rust` parallel load the first SQLite open can
+                // stall on disk-saturated fsyncs from sibling test daemons;
+                // too-small budgets surface as "pool timed out while waiting
+                // for an open connection" before the WAL header can be written.
                 let sqlite_pool = SqlitePoolOptions::new()
                     .min_connections(1)
                     .max_connections(1)
-                    .acquire_timeout(Duration::from_secs(120))
+                    .acquire_timeout(sqlite_migration_acquire_timeout(config))
                     .connect_with(sqlite_options)
                     .await
                     .map_err(|e| {
@@ -1403,6 +1505,27 @@ mod tests {
     }
 
     #[test]
+    fn sqlite_migration_acquire_timeout_honors_larger_pool_budget() {
+        let default_timeout = sqlite_migration_acquire_timeout(&PoolConfig::default());
+        assert_eq!(
+            default_timeout,
+            Duration::from_secs(SQLITE_MIGRATION_ACQUIRE_TIMEOUT_FLOOR_SECS),
+            "default SQLite migration startup keeps the historical 120s floor"
+        );
+
+        let configured_timeout = sqlite_migration_acquire_timeout(&PoolConfig {
+            connect_timeout: 240,
+            ..PoolConfig::default()
+        });
+        assert_eq!(
+            configured_timeout,
+            Duration::from_secs(240),
+            "larger caller startup budgets must apply to the migration pool, \
+             not only the final AnyPool"
+        );
+    }
+
+    #[test]
     fn test_backend_detection_from_url() {
         // This is the same as test_database_url_parsing but with a different name
         // to match the test name in the status file
@@ -1438,6 +1561,65 @@ mod tests {
         }
 
         db.close().await;
+    }
+
+    #[tokio::test]
+    async fn concurrent_file_backed_sqlite_opens_serialize_migrations() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let db_path = dir.path().join("concurrent.sqlite");
+        let db_url = format!("sqlite:{}", db_path.display());
+        let first_config = PoolConfig::default();
+        let second_config = PoolConfig::default();
+
+        let (first, second) = tokio::join!(
+            Database::open(&db_url, &first_config),
+            Database::open(&db_url, &second_config)
+        );
+        let first = first.expect("first concurrent open should migrate");
+        let second = second.expect("second concurrent open should wait for migrations");
+
+        for db in [&first, &second] {
+            let task_table_count: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='tasks'",
+            )
+            .fetch_one(db.pool())
+            .await
+            .expect("query migrated schema");
+            assert_eq!(task_table_count, 1, "tasks table should exist");
+        }
+
+        first.close().await;
+        second.close().await;
+    }
+
+    #[tokio::test]
+    async fn open_in_memory_uses_isolated_named_shared_cache() {
+        let first = Database::open_in_memory().await.expect("open first memory db");
+        let second = Database::open_in_memory().await.expect("open second memory db");
+
+        sqlx::query("CREATE TABLE memory_isolation_marker (id INTEGER PRIMARY KEY)")
+            .execute(first.pool())
+            .await
+            .expect("create marker table in first db");
+        sqlx::query("INSERT INTO memory_isolation_marker (id) VALUES (1)")
+            .execute(first.pool())
+            .await
+            .expect("insert marker in first db");
+
+        let missing_in_second =
+            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM memory_isolation_marker")
+                .fetch_one(second.pool())
+                .await
+                .expect_err("second memory db must not share the first db's schema");
+
+        assert!(
+            missing_in_second.to_string().contains("no such table")
+                || missing_in_second.to_string().contains("no such table: memory_isolation_marker"),
+            "unexpected query error: {missing_in_second}"
+        );
+
+        first.close().await;
+        second.close().await;
     }
 
     async fn create_sqlx_migration_metadata_table(pool: &SqlitePool) {

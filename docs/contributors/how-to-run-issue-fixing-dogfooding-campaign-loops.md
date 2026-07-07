@@ -89,6 +89,58 @@ python3 scripts/parse-test-results.py rerun-filter
 
 Do not launch the campaign from stale or guessed failures.
 
+## Create Durable Campaign State
+
+Create one run directory outside build output before launching the server or
+task. Do not place `AH_HOME`, `AH_DAEMON_DB_PATH`, `AH_RECORDINGS_DIR`, browser
+artifacts, or export/import round-trip files under `target/`: `cargo clean` and
+other legitimate build maintenance commands may delete `target/` while the
+campaign is still running.
+
+Use `.ah/issue-fixing-campaign/<run-id>/` for live dogfooding state. `.ah/*` is
+ignored by git, so this keeps durable monitoring evidence near the worktree
+without accidentally committing database or recording files.
+
+```bash
+RUN_ID="$(date -u +%Y%m%dT%H%M%SZ)"
+CAMPAIGN_ROOT="$PWD/.ah/issue-fixing-campaign/$RUN_ID"
+
+export AH_HOME="$CAMPAIGN_ROOT/ah-home"
+export AH_DAEMON_DB_PATH="$AH_HOME/daemon.sqlite"
+export AH_RECORDINGS_DIR="$CAMPAIGN_ROOT/recordings"
+export AH_ARTIFACTS_DIR="$CAMPAIGN_ROOT/artifacts"
+export AH_REST_PORT="${AH_REST_PORT:-3123}"
+
+mkdir -p "$AH_HOME" "$AH_RECORDINGS_DIR" "$AH_ARTIFACTS_DIR"
+
+case "$AH_HOME:$AH_RECORDINGS_DIR:$AH_ARTIFACTS_DIR" in
+  *"$PWD/target/"*)
+    echo "campaign state must not live under target/" >&2
+    exit 1
+    ;;
+esac
+```
+
+If a previous campaign server used state under `target/`, stop it and relaunch
+with the variables above before trusting REST, WebUI, database, or AHR evidence.
+Once a live SQLite database or AHR directory has been deleted, the old campaign
+can no longer prove durable monitoring behavior.
+
+Start the REST server with those environment variables in scope:
+
+```bash
+target/debug/ah server start \
+  --rest-host 127.0.0.1 \
+  --rest-port "$AH_REST_PORT" \
+  --fs-snapshots disable
+```
+
+In a second terminal or agent command, reuse the same exported variables and set:
+
+```bash
+BASE="http://127.0.0.1:$AH_REST_PORT"
+```
+
 ## Seed The Backlog
 
 Create `.ah/backlog.md` before launch if it does not exist. It is the shared
@@ -140,7 +192,7 @@ write this file. The outer supervising agent should append:
 - REST commands and outcomes
 - `ah task` / `ah session` commands and outcomes
 - WebUI URL checked
-- `ah browser` artifacts written under `target/issue-fixing-campaign/`
+- `ah browser` artifacts written under `$AH_ARTIFACTS_DIR`
 - any monitoring-layer defect discovered
 
 ## Seed The Inner Loop Context
@@ -186,6 +238,9 @@ The user-facing shorthand "run `ah task`" maps to the current CLI subcommand
 Use a prompt file so the exact activation prompt is recorded:
 
 ```bash
+export CODEX_MODEL=<verified-codex-model-for-this-account>
+: "${CODEX_MODEL:?Set CODEX_MODEL after verifying a Codex smoke run}"
+
 mkdir -p .ah
 cat > .ah/issue-fixing-campaign-prompt.md <<'PROMPT'
 You are running an Agent Harbor issue-fixing dogfooding campaign.
@@ -227,7 +282,7 @@ PROMPT
 target/debug/ah task create issue-fixing-dogfooding-loop \
   --prompt-file .ah/issue-fixing-campaign-prompt.md \
   --agent codex \
-  --model gpt-5.5 \
+  --model "$CODEX_MODEL" \
   --agent-ui-style ah \
   --sandbox none \
   --working-copy in-place \
@@ -246,7 +301,7 @@ target/debug/ah task create issue-fixing-dogfooding-loop \
   --remote-server "$BASE" \
   --prompt-file .ah/issue-fixing-campaign-prompt.md \
   --agent codex \
-  --model gpt-5.5 \
+  --model "$CODEX_MODEL" \
   --agent-ui-style ah \
   --sandbox none \
   --working-copy in-place \
@@ -255,10 +310,13 @@ target/debug/ah task create issue-fixing-dogfooding-loop \
   --yes
 ```
 
-Use a Codex model accepted by the local account. In this campaign,
-`gpt-5.5` is the known-good model; if another workstation uses different
-Codex account entitlements, replace the `--model` value rather than relying on
-`default`.
+Use a Codex model accepted by the local account. Set `CODEX_MODEL` only after a
+short non-campaign smoke run proves that the account can launch Codex with that
+model. Do not assume model names are portable across accounts: in the July 6
+campaign, explicit `gpt-5` failed with a ChatGPT-account unsupported-model
+error, while default / `gpt-5.5` failed when premium credits were exhausted. If
+no verified model is available, do not relaunch the loop; record the account or
+model blocker in `.ah/issue-fixing-campaign-monitoring.md`.
 
 Do not use `--follow` when an outer supervising agent is responsible for REST,
 CLI, WebUI, and `ah browser` monitoring. Launch detached so the supervisor can
@@ -316,6 +374,7 @@ Also exercise raw REST endpoints with `curl` when debugging contract issues:
 ```bash
 curl -fsS "$BASE/api/v1/tasks/$TASK_ID"
 curl -fsS "$BASE/api/v1/tasks/$TASK_ID/sessions"
+curl -fsS "$BASE/api/v1/tasks/$TASK_ID/events?limit=20"
 curl -fsS "$BASE/api/v1/sessions/$SESSION_ID/events"
 curl -fsS "$BASE/api/v1/sessions/$SESSION_ID/timeline"
 curl -fsS "$BASE/api/v1/sessions/$SESSION_ID/fs-snapshots"
@@ -331,8 +390,96 @@ Expected signals:
 - status/log/tool/file/LLM request events appear without requiring direct DB
   inspection
 - failures are visible as errors, not silent stalls
+- failed agent launches preserve a bounded stdout/stderr tail in session logs,
+  so account, model, sandbox, or credential errors are visible from
+  `ah session logs`, REST timelines, AHR replay, and the WebUI
 
 Append each check and result to `.ah/issue-fixing-campaign-monitoring.md`.
+
+## Outer Database And AHR Validation
+
+The outer supervising agent should periodically verify that the REST and WebUI
+state is backed by durable data, not only in-memory session state. Use a copy of
+the live SQLite database when doing destructive or exploratory checks.
+
+At minimum, validate the active task sessions:
+
+```bash
+DB=<path-to-ah-home>/daemon.sqlite
+TASK_ID=<task-id>
+
+sqlite3 -header -column "$DB" "
+  select s.id, s.task_id, s.status, s.role, s.started_at, s.ended_at,
+         s.parent_session_ids, count(e.seq) as events
+    from sessions s
+    left join session_events e on e.session_id = s.id
+   where s.task_id = '$TASK_ID'
+   group by s.id
+   order by s.started_at;"
+
+sqlite3 -header -column "$DB" "
+  select session_id, acknowledged_seq, finalized, final_event_seq,
+         events_ahr_path
+    from recordings_index
+   where session_id in (<quoted-session-id-list>)
+   order by session_id;"
+```
+
+Also check the AHR files on disk:
+
+```bash
+find <path-to-ah-home>/recordings -maxdepth 2 -name events.ahr \
+  -printf '%P %s bytes\n' | sort
+
+target/debug/ah session-file inspect-ahr \
+  <path-to-ah-home>/recordings/$SESSION_ID/events.ahr
+```
+
+Expected signals:
+
+- every session that appears in REST has `session_events` rows
+- child/implementation sessions retain `parent_session_ids` pointing to their
+  startup/manager session
+- `recordings_index.acknowledged_seq` matches the number of durable events and
+  finalized sessions have `finalized = 1`
+- every `recordings_index.events_ahr_path` exists and has nonzero size
+- AHR files exist for inner sessions created by loop/sub-agent work, not only
+  for the startup wrapper
+
+If REST derives role labels while the raw `sessions.role` column is empty,
+record that as a data-model gap. It is acceptable as a temporary UI fallback,
+but the durable model should eventually store the role explicitly.
+
+### Session Export / Import Smoke
+
+When validating session portability, exercise the current local CLI flow first:
+
+```bash
+mkdir -p "$AH_ARTIFACTS_DIR/session-roundtrip"
+
+target/debug/ah session export \
+  --format codex \
+  --output "$AH_ARTIFACTS_DIR/session-roundtrip/session.codex.jsonl" \
+  <path-to-ah-home>/recordings/$SESSION_ID/events.ahr
+
+target/debug/ah session import \
+  --agent codex \
+  --output "$AH_ARTIFACTS_DIR/session-roundtrip/session.roundtrip.ahr" \
+  "$AH_ARTIFACTS_DIR/session-roundtrip/session.codex.jsonl"
+
+target/debug/ah session-file inspect \
+  "$AH_ARTIFACTS_DIR/session-roundtrip/session.codex.jsonl" \
+  --agent codex
+
+target/debug/ah session-file inspect-ahr \
+  "$AH_ARTIFACTS_DIR/session-roundtrip/session.roundtrip.ahr"
+```
+
+Current Codex native export can be lossy because the native JSONL format may not
+carry all Agent Harbor orchestration, user-input, status, or workspace events.
+Record original and round-tripped event counts. Treat a successful lossy smoke
+as evidence that the conversion path runs, not as proof that server-to-server
+session migration is complete.
 
 ## Outer Monitoring With WebUI And `ah browser`
 
@@ -364,14 +511,21 @@ target/debug/ah browser screenshot \
   --instance "$BROWSER_INSTANCE" \
   --url "$WEBUI/tasks/$TASK_ID" \
   --wait-for "text=Session Timeline" \
-  --output "target/issue-fixing-campaign/task-details.png"
+  --output "$AH_ARTIFACTS_DIR/task-details.png"
+
+target/debug/ah browser screenshot \
+  --instance "$BROWSER_INSTANCE" \
+  --url "$WEBUI/tasks/$TASK_ID" \
+  --viewport-size 390x844 \
+  --wait-for "text=Session Timeline" \
+  --output "$AH_ARTIFACTS_DIR/task-details-mobile.png"
 
 target/debug/ah browser dom \
   --instance "$BROWSER_INSTANCE" \
   --url "$WEBUI/tasks/$TASK_ID" \
   --wait-for "text=Session Timeline" \
   --accessibility \
-  --output "target/issue-fixing-campaign/task-details.a11y.txt"
+  --output "$AH_ARTIFACTS_DIR/task-details.a11y.txt"
 
 target/debug/ah browser eval \
   --instance "$BROWSER_INSTANCE" \
@@ -411,6 +565,17 @@ Judge usability while validating these requirements:
 - file, diff, snapshot, and feedback surfaces are discoverable from the task
   details view
 - dense activity from many iterations still scans cleanly
+- desktop, tablet, and phone-sized viewports do not overlap controls, hide
+  required content behind fixed chrome, or introduce horizontal page overflow
+- long file lists stay inside the files panel and do not collide with context
+  files, diff summaries, or the first file-diff cards
+- durable timeline hydration and live SSE replay do not render duplicate
+  activity cards for the same log/status record
+- default app chrome does not repeat the product/workspace name in cramped
+  monitoring views
+- milestone progress panels show only milestone files associated with the task;
+  a generic `ah task` campaign must not display arbitrary workspace
+  `.milestones.org` files as if they were task progress
 
 If any selector is missing because the implementation uses a different stable
 test id, update the validation script to the local convention. If the content
@@ -486,6 +651,6 @@ The campaign is complete when:
 - Every confirmed bug has regression coverage.
 - REST, `ah session`, WebUI, and `ah browser` evidence for the campaign is
   recorded under `.ah/issue-fixing-campaign-monitoring.md` or
-  `target/issue-fixing-campaign/`.
+  `$AH_ARTIFACTS_DIR`.
 - Any remaining limitation is documented as a real open item with a failing
   command, not hidden by a skip or manual exception.

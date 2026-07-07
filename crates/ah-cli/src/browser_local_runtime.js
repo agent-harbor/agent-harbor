@@ -200,7 +200,8 @@ function elementText(html, selector) {
   return '';
 }
 
-function createDocument(html) {
+function createDocumentWithViewport(html, viewport) {
+  const scrollHeight = Math.max(viewport.height, pageHeightFromHtml(html));
   const title = /<title[^>]*>([\s\S]*?)<\/title>/i.exec(html)?.[1]?.trim() ?? '';
   return {
     title,
@@ -208,8 +209,18 @@ function createDocument(html) {
       innerHTML: /<body[^>]*>([\s\S]*?)<\/body>/i.exec(html)?.[1] ?? html,
       outerHTML: /<body[^>]*>[\s\S]*?<\/body>/i.exec(html)?.[0] ?? html,
       textContent: stripTags(html),
+      clientWidth: viewport.width,
+      clientHeight: viewport.height,
+      scrollWidth: viewport.width,
+      scrollHeight,
     },
-    documentElement: { outerHTML: html },
+    documentElement: {
+      outerHTML: html,
+      clientWidth: viewport.width,
+      clientHeight: viewport.height,
+      scrollWidth: viewport.width,
+      scrollHeight,
+    },
     querySelector(selector) {
       if (!selectorExists(html, selector)) {
         return null;
@@ -230,6 +241,15 @@ function createDocument(html) {
     querySelectorAll(selector) {
       return selectorExists(html, selector) ? [this.querySelector(selector)] : [];
     },
+  };
+}
+
+function normalizeViewport(raw) {
+  const width = Number(raw?.width ?? 1280);
+  const height = Number(raw?.height ?? 900);
+  return {
+    width: Number.isFinite(width) && width > 0 ? Math.floor(width) : 1280,
+    height: Number.isFinite(height) && height > 0 ? Math.floor(height) : 900,
   };
 }
 
@@ -314,6 +334,7 @@ async function main() {
   });
 
   const request = JSON.parse(input);
+  const viewport = normalizeViewport(request.viewport);
   const startedAt = Date.now();
   const configuredMemoryCap = Number(request.options?.memoryCapBytes ?? 256 * 1024 * 1024);
   const memoryCapBytes =
@@ -387,8 +408,11 @@ async function main() {
   const runPageScripts = async () => {
     const context = vm.createContext({
       console: pageConsole,
-      document: createDocument(currentHtml),
+      document: createDocumentWithViewport(currentHtml, viewport),
       window: {},
+      innerWidth: viewport.width,
+      innerHeight: viewport.height,
+      devicePixelRatio: 1,
       setTimeout(callback) {
         try {
           if (typeof callback === 'function') {
@@ -450,8 +474,11 @@ async function main() {
 
   const evaluateInPage = async (jsExprOrFn, args) => {
     const pageContext = vm.createContext({
-      document: createDocument(currentHtml),
+      document: createDocumentWithViewport(currentHtml, viewport),
       window: {},
+      innerWidth: viewport.width,
+      innerHeight: viewport.height,
+      devicePixelRatio: 1,
       console: pageConsole,
       __args: args,
       setTimeout,
@@ -484,8 +511,10 @@ async function main() {
       return accessibilitySnapshot(scopedHtml(currentHtml, opts.selector));
     },
     async screenshot(name, opts = {}) {
-      const height = opts.fullPage ? Math.max(900, pageHeightFromHtml(currentHtml)) : 900;
-      const image = createPng(1280, height);
+      const height = opts.fullPage
+        ? Math.max(viewport.height, pageHeightFromHtml(currentHtml))
+        : viewport.height;
+      const image = createPng(viewport.width, height);
       const path = name || (opts.type === 'jpeg' ? 'screenshot.jpg' : 'screenshot.png');
       return recordArtifact(path, image, opts.type === 'jpeg' ? 'image/jpeg' : 'image/png');
     },

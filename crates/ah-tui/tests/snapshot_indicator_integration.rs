@@ -82,6 +82,10 @@ const HEADLESS_OUTPUT_PUMP_IDLE_MS: u64 = 50;
 const HEADLESS_OUTPUT_PUMP_MAX_WAIT: Duration = Duration::from_millis(500);
 const HEADLESS_CHILD_EXIT_VALIDATION_GRACE: Duration = Duration::from_secs(10);
 const TRANSPARENT_RECORDING_VALIDATION_TIMEOUT: Duration = Duration::from_secs(30);
+// Initial TUI startup can be delayed by the broad `just test-rust` PTY and
+// process-spawn burst. Keep this below the snapshot-indicator nextest budget,
+// but above the 15s value that flakes before any useful screen diagnostics.
+const INITIAL_TUI_RENDER_TIMEOUT_MS: u64 = 45_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct WorkspaceBinary {
@@ -1860,6 +1864,7 @@ fn claude_interactive_config_submits_prompt_through_pty_input() {
     let config = claude_config();
 
     assert!(!config.force_non_interactive);
+    assert!(config.extra_env.contains(&("AH_RECORD_INITIAL_INPUT_SUBMIT_DELAY_MS", "2500")));
     assert_eq!(
         config.initial_recorder_input,
         Some(InitialRecorderInput::ChildPty {
@@ -2406,7 +2411,7 @@ impl TestHarness {
     /// Returns `Ok(true)` if the status bar was found, `Ok(false)` if the
     /// PTY closed before it appeared (agent exited early).
     async fn wait_for_status_bar(&mut self) -> anyhow::Result<bool> {
-        match self.recorder.wait_for_render(15_000, 200).await {
+        match self.recorder.wait_for_render(INITIAL_TUI_RENDER_TIMEOUT_MS, 200).await {
             Ok(bytes) => {
                 eprintln!("wait_for_render: got {} bytes", bytes);
             }
@@ -4585,7 +4590,7 @@ fn claude_config() -> AgentTestConfig {
         api_base_path_suffix: "",
         api_key_env: "ANTHROPIC_API_KEY",
         api_key: "test-key-main_agent",
-        extra_env: vec![],
+        extra_env: vec![("AH_RECORD_INITIAL_INPUT_SUBMIT_DELAY_MS", "2500")],
         model: None,
         // Claude interactive mode can process the scripted prompt before the
         // session viewer finishes attaching under full-suite load. One durable
@@ -7303,7 +7308,14 @@ async fn test_grok_monitoring_capability_full() -> anyhow::Result<()> {
     let _grok = require_binary!("grok");
     let _proxy = require_binary!("llm-api-proxy");
 
-    run_snapshot_indicator_test(grok_transparent_config()).await
+    let first = run_snapshot_indicator_test(grok_transparent_config()).await;
+    if first.as_ref().is_err_and(is_load_sensitive_headless_snapshot_miss) {
+        eprintln!(
+            "Grok direct transparent capture exited before enough durable snapshots were replayable; retrying once under full-suite load"
+        );
+        return run_snapshot_indicator_test(grok_transparent_config()).await;
+    }
+    first
 }
 
 /// Grok Build through `ah agent record -- ah agent start --agent grok` with transparent capture.

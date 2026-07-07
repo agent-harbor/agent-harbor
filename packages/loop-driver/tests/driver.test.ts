@@ -51,4 +51,44 @@ describe('LoopDriver dump persistence', () => {
     expect(startupDecision.strategy).toBe('SPEC_WRITING');
     expect(startupDecision.reasoning).toContain('Strategy forced by caller');
   });
+
+  it('persists active session and session id together for task monitoring', async () => {
+    const workspace = await mkdtemp(path.join(os.tmpdir(), 'loop-driver-workspace-'));
+    const dumpRoot = await mkdtemp(path.join(os.tmpdir(), 'loop-driver-dump-'));
+    tempRoots.push(workspace, dumpRoot);
+
+    const driver = new LoopDriver({
+      apiBaseUrl: 'http://127.0.0.1:9/api/v1',
+      workspace,
+      prompt: 'Run a long issue-fixing campaign',
+      dumpDir: dumpRoot,
+      forceStrategy: 'CUSTOM',
+      maxIterations: 1,
+    });
+    const driverInternals = driver as unknown as {
+      init(): Promise<void>;
+      createStrategyContext(decision: unknown): {
+        setActiveSessionId(sessionId: string | null): Promise<void>;
+        addSessionId(sessionId: string): Promise<void>;
+      };
+    };
+
+    await driverInternals.init();
+    const context = driverInternals.createStrategyContext({
+      strategy: 'CUSTOM',
+      reasoning: 'test',
+      customLoopConfig: { loopType: 'curated_backlog', maxIterations: 1 },
+    });
+
+    await context.setActiveSessionId('session-live');
+    await context.addSessionId('session-live');
+
+    const dumpDir = driver.getDumpDir();
+    expect(dumpDir).toBeTruthy();
+    const statePath = path.join(dumpDir!, 'loop-state.json');
+    const state = JSON.parse(await readFile(statePath, 'utf8'));
+
+    expect(state.activeSessionId).toBe('session-live');
+    expect(state.sessionIds).toEqual(['session-live']);
+  });
 });

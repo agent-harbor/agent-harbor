@@ -96,6 +96,8 @@ import { useSudoApprovals } from '../../../hooks/useSudoApprovals';
 import { SudoApprovalCard } from '../../../components/task-details/cards/SudoApprovalCard';
 import type { StatusFilter } from '../../../viewmodel/modified-files-vm';
 import { TaskDetailsLayoutVM } from '../../../viewmodel/task-details-layout-vm';
+import type { DiffSummaryStats } from '../../../viewmodel/task-diff-summary-vm';
+import { MilestoneProgressVM } from '../../../viewmodel/milestone-progress-vm';
 import type { SessionTimeline as ScrubberTimeline } from '../../../viewmodel/timeline-vm';
 import type {
   FeedbackResponseItem,
@@ -137,11 +139,39 @@ type SnapshotBackedDiffResponse =
   | SnapshotDiffResponse
   | AgentFsBranchDiffResponse
   | SessionDiffResponse;
+type SessionFileDiffState = {
+  diff?: string | undefined;
+  loading?: boolean | undefined;
+  error?: string | undefined;
+};
 type RouteTaskSession = TaskSessionsResponse['sessions'][number] & {
   agent?: string | null;
 };
 
 type TaskHistoryStatus = TaskListItemProps['status'];
+
+function taskSessionRoleTitle(role: string | null | undefined, index: number): string {
+  switch (role) {
+    case 'startup':
+      return 'Startup session';
+    case 'implementation':
+      return 'Implementation session';
+    case 'continuation':
+      return 'Continuation session';
+    default:
+      return role || `Session ${index + 1}`;
+  }
+}
+
+function taskSessionDisplayTitle(
+  session: Pick<RouteTaskSession, 'prompt' | 'role'>,
+  index: number,
+  maxLength = 90,
+): string {
+  const fallback = taskSessionRoleTitle(session.role, index);
+  const title = promptDisplayTitle(session.prompt, fallback, maxLength);
+  return title.trim().toLowerCase() === 'unknown task' ? fallback : title;
+}
 
 function toTaskHistoryStatus(status: string | undefined): TaskHistoryStatus {
   switch (status) {
@@ -248,15 +278,52 @@ function ExportButton(props: {
   );
 }
 
-function TaskDetailsLoadingState(): JSX.Element {
+function TaskDetailsLoadingState(props: { taskId?: string | undefined }): JSX.Element {
   return (
     <div
-      class="flex min-h-screen items-center justify-center bg-surface-page"
+      class="flex h-full min-h-screen min-w-0 flex-col bg-surface-page"
       data-testid="task-details-loading"
     >
-      <div class="inline-flex items-center gap-3 text-secondary">
-        <span class="size-4 animate-spin rounded-full border-2 border-bdr border-t-brand" />
-        <span>Loading task details...</span>
+      <div
+        class="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-2 border-b border-bdr bg-surface-card px-3 py-2 sm:px-4"
+        data-testid="task-details-loading-header"
+      >
+        <span class="size-4 flex-shrink-0 animate-spin rounded-full border-2 border-bdr border-t-brand" />
+        <div class="min-w-0 flex-1">
+          <div class="text-xs font-medium text-secondary">Loading task details</div>
+          <div class="truncate font-mono text-[11px] text-muted">{props.taskId ?? 'task'}</div>
+        </div>
+        <div class="hidden flex-shrink-0 items-center gap-2 sm:flex" aria-hidden="true">
+          <span class="h-6 w-28 rounded bg-surface-hover" />
+          <span class="h-6 w-24 rounded bg-surface-hover" />
+        </div>
+      </div>
+
+      <div
+        class="grid min-h-0 flex-1 grid-cols-1 overflow-hidden md:grid-cols-[15rem_minmax(0,1fr)] xl:grid-cols-[15rem_minmax(0,1fr)_20rem]"
+        aria-hidden="true"
+      >
+        <aside class="hidden min-h-0 border-r border-bdr bg-surface-card md:block">
+          <div class="space-y-2 p-3">
+            <div class="h-8 rounded bg-surface-hover" />
+            <div class="h-12 rounded border border-bdr-subtle bg-surface-page" />
+            <div class="h-12 rounded border border-bdr-subtle bg-surface-page" />
+          </div>
+        </aside>
+        <main class="min-h-0 overflow-hidden">
+          <div class="space-y-3 p-3">
+            <div class="h-20 rounded border border-bdr-subtle bg-surface-card" />
+            <div class="h-24 rounded border border-bdr-subtle bg-surface-card" />
+            <div class="h-24 rounded border border-bdr-subtle bg-surface-card" />
+          </div>
+        </main>
+        <aside class="hidden min-h-0 border-l border-bdr bg-surface-card xl:block">
+          <div class="space-y-2 p-3">
+            <div class="h-9 rounded bg-surface-hover" />
+            <div class="h-16 rounded border border-bdr-subtle bg-surface-page" />
+            <div class="h-16 rounded border border-bdr-subtle bg-surface-page" />
+          </div>
+        </aside>
       </div>
     </div>
   );
@@ -283,13 +350,12 @@ function describeApiError(error: unknown, fallback: string): string {
   return fallback;
 }
 
-// Keep `initialValue` present at runtime so CSR task-detail routes do not
-// suspend the entire page while optional resources are unresolved. The narrowed
-// type preserves createResource's non-initialized return type for callers.
-const clientOnlyResourceOptions = {
-  ssrLoadFrom: 'initial',
-  initialValue: undefined,
-} as { ssrLoadFrom: 'initial' };
+// The route gates resource sources on `clientMounted`, so the server render
+// never calls browser-only REST endpoints. Do not use `ssrLoadFrom: 'initial'`
+// here: in CSR dogfood runs that marks resources as initialized from an empty
+// value and the task/session lookups never fire, leaving the page in the
+// loading fallback.
+const clientOnlyResourceOptions = {};
 
 export default function TaskDetailsPage() {
   const params = useParams();
@@ -592,6 +658,8 @@ export default function TaskDetailsPage() {
     clientOnlyResourceOptions,
   );
 
+  const milestoneProgress = createMemo(() => new MilestoneProgressVM(milestoneData.latest ?? null));
+
   // Fetch pending feedback from the REST API
   const [feedbackData, { refetch: refetchFeedback }] = createResource(
     taskScopedId,
@@ -611,7 +679,7 @@ export default function TaskDetailsPage() {
   });
 
   const taskListProgress = createMemo(() => {
-    const files = milestoneData.latest?.files ?? [];
+    const files = milestoneProgress().files;
     const summaries = files
       .map(file => file.summary)
       .filter(summary => summary.totalMilestones > 0);
@@ -633,7 +701,7 @@ export default function TaskDetailsPage() {
       return sessions.map((session, index) => {
         const item: TaskListItemProps = {
           sessionId: session.id,
-          prompt: promptDisplayTitle(session.prompt, session.role || `Session ${index + 1}`),
+          prompt: taskSessionDisplayTitle(session, index),
           status: toTaskHistoryStatus(session.status),
           isSelected: session.id === focused,
           onClick: id => setSelectedSessionId(id || null),
@@ -674,8 +742,6 @@ export default function TaskDetailsPage() {
   const diffTarget = createMemo(() => {
     const branchId = selectedBranchId();
     if (branchId) return `branch:${branchId}`;
-    const sessionId = focusedSessionId();
-    if (sessionId) return `session:${sessionId}`;
     return undefined;
   });
 
@@ -693,9 +759,6 @@ export default function TaskDetailsPage() {
 
         if (kind === 'branch') {
           return await apiClient.diffAgentFsBranch(id);
-        }
-        if (kind === 'session') {
-          return await apiClient.diffSession(id);
         }
         return null;
       } catch (error) {
@@ -885,6 +948,43 @@ export default function TaskDetailsPage() {
     return files.length > 0 ? files : null;
   });
 
+  const sessionFilesDiffSummary = createMemo((): DiffSummaryStats | null => {
+    if (!sessionFileBrowsingAvailable()) return null;
+    const files = diffModifiedFiles() ?? [];
+    const linesAdded = files.reduce((sum, file) => sum + file.linesAdded, 0);
+    const linesRemoved = files.reduce((sum, file) => sum + file.linesRemoved, 0);
+    return {
+      filesChanged: files.length,
+      linesAdded,
+      linesRemoved,
+      stat: '',
+    };
+  });
+
+  const sessionFilesComparisonNote = createMemo((): string | undefined => {
+    if (!sessionFileBrowsingAvailable()) return undefined;
+    const response = sessionFilesData.latest as
+      | { baseSnapshot?: unknown; snapshot?: unknown; items?: unknown[] }
+      | null
+      | undefined;
+    if (!response?.items?.length) return undefined;
+
+    const base = response.baseSnapshot as Record<string, unknown> | undefined;
+    const snapshot = response.snapshot as Record<string, unknown> | undefined;
+    if (base?.['kind'] === 'git' && base?.['id'] === 'HEAD' && snapshot?.['kind'] === 'git') {
+      const target = typeof snapshot['id'] === 'string' ? snapshot['id'] : 'the current worktree';
+      return `Compared with HEAD and ${target}; dirty in-place sessions can include changes that existed before this session.`;
+    }
+
+    return undefined;
+  });
+
+  const displayedDiffSummary = createMemo((): DiffSummaryStats | null => {
+    const sessionSummary = sessionFilesDiffSummary();
+    if (sessionSummary) return sessionSummary;
+    return (diffData.latest as DiffSummaryStats | null | undefined) ?? null;
+  });
+
   const matchesFileFilters = (file: ModifiedFile): boolean => {
     const query = searchQuery().toLowerCase();
     const status = statusFilter();
@@ -893,46 +993,65 @@ export default function TaskDetailsPage() {
     return matchesSearch && matchesStatus;
   };
 
-  const sessionFileDiffSource = createMemo(() => {
+  const sessionFileDiffCacheScope = createMemo(() => {
     if (!sessionFileBrowsingAvailable()) return undefined;
     const sessionId = focusedSessionId();
     if (!sessionId) return undefined;
-    const paths = (diffModifiedFiles() ?? []).filter(matchesFileFilters).map(file => file.path);
-    const snapshotId = timelineSeek()?.snapshotId;
-    return paths.length > 0 ? { sessionId, paths, snapshotId } : undefined;
+    return `${sessionId}\u0000${timelineSeek()?.snapshotId ?? ''}`;
   });
 
-  const [sessionFileDiffs, setSessionFileDiffs] = createSignal<Record<string, string>>({});
-  let sessionFileDiffRequestSeq = 0;
+  const [sessionFileDiffs, setSessionFileDiffs] = createSignal<
+    Record<string, SessionFileDiffState>
+  >({});
+  let activeSessionFileDiffScope: string | undefined;
   createEffect(() => {
-    const source = sessionFileDiffSource();
-    const requestSeq = ++sessionFileDiffRequestSeq;
-    if (!source) {
-      setSessionFileDiffs({});
-      return;
-    }
+    const scope = sessionFileDiffCacheScope();
+    if (scope === activeSessionFileDiffScope) return;
+    activeSessionFileDiffScope = scope;
+    setSessionFileDiffs({});
+  });
 
-    setSessionFileDiffs(current =>
-      Object.fromEntries(source.paths.map(path => [path, current[path] ?? ''])),
-    );
-    void Promise.all(
-      source.paths.map(async path => {
-        try {
-          const response = await apiClient.diffSessionFile(
-            source.sessionId,
-            path,
-            source.snapshotId ? { snapshotId: source.snapshotId } : undefined,
-          );
-          return [path, response.diff] as const;
-        } catch {
-          return [path, ''] as const;
-        }
-      }),
-    ).then(entries => {
-      if (requestSeq === sessionFileDiffRequestSeq) {
-        setSessionFileDiffs(Object.fromEntries(entries));
-      }
-    });
+  const requestSessionFileDiff = (file: ModifiedFile) => {
+    const scope = sessionFileDiffCacheScope();
+    const sessionId = focusedSessionId();
+    if (!scope || !sessionId || selectedBranchId()) return;
+
+    const path = file.path;
+    const existing = sessionFileDiffs()[path];
+    if (existing?.loading || existing?.diff !== undefined) return;
+
+    setSessionFileDiffs(current => ({
+      ...current,
+      [path]: { ...current[path], loading: true, error: undefined },
+    }));
+
+    const snapshotId = timelineSeek()?.snapshotId;
+    void apiClient
+      .diffSessionFile(sessionId, path, snapshotId ? { snapshotId } : undefined)
+      .then(response => {
+        if (sessionFileDiffCacheScope() !== scope) return;
+        setSessionFileDiffs(current => ({
+          ...current,
+          [path]: { diff: response.diff, loading: false },
+        }));
+      })
+      .catch(error => {
+        if (sessionFileDiffCacheScope() !== scope) return;
+        setSessionFileDiffs(current => ({
+          ...current,
+          [path]: {
+            ...current[path],
+            loading: false,
+            error: describeApiError(error, 'Failed to load diff'),
+          },
+        }));
+      });
+  };
+
+  createEffect(() => {
+    if (!sessionFileBrowsingAvailable()) {
+      setSessionFileDiffs({});
+    }
   });
 
   /**
@@ -940,7 +1059,11 @@ export default function TaskDetailsPage() {
    * Returns an empty string when no diff is available for the file.
    */
   const getDiffForFile = (filePath: string): string => {
-    return sessionFileDiffs()?.[filePath] ?? parsedDiffs().get(filePath) ?? '';
+    return sessionFileDiffs()[filePath]?.diff ?? parsedDiffs().get(filePath) ?? '';
+  };
+
+  const getDiffStateForFile = (filePath: string): SessionFileDiffState | undefined => {
+    return sessionFileDiffs()[filePath];
   };
 
   const pendingFeedbackItems = createMemo((): FeedbackResponseItem[] => {
@@ -1237,7 +1360,7 @@ export default function TaskDetailsPage() {
     return resp.sessions.map((s, idx): SessionInfo => {
       const base: SessionInfo = {
         id: s.id,
-        name: s.prompt?.split(/\r?\n/, 1)[0]?.slice(0, 60) || s.role || `Session ${idx + 1}`,
+        name: taskSessionDisplayTitle(s, idx, 60),
         parentIds: s.parentSessionIds ?? [],
         depth: 0,
         status: s.status,
@@ -1417,6 +1540,11 @@ export default function TaskDetailsPage() {
   );
 
   const handleFileClick = (filePath: string) => {
+    const file = (diffModifiedFiles() ?? []).find(candidate => candidate.path === filePath);
+    if (file) {
+      requestSessionFileDiff(file);
+    }
+
     const anchorId = filePath.replace(/[^a-zA-Z0-9]/g, '-').toLowerCase();
     const element = document.getElementById(anchorId);
 
@@ -1432,6 +1560,7 @@ export default function TaskDetailsPage() {
     if (targetIndex >= 0 && targetIndex < files.length) {
       const targetFile = files[targetIndex];
       if (targetFile) {
+        requestSessionFileDiff(targetFile);
         handleFileClick(targetFile.path);
       }
     }
@@ -1455,7 +1584,10 @@ export default function TaskDetailsPage() {
     <Show
       when={task()}
       fallback={
-        <Show when={!taskDetailsResolving()} fallback={<TaskDetailsLoadingState />}>
+        <Show
+          when={!taskDetailsResolving()}
+          fallback={<TaskDetailsLoadingState taskId={taskId()} />}
+        >
           <TaskDetailsNotFoundState />
         </Show>
       }
@@ -1466,7 +1598,7 @@ export default function TaskDetailsPage() {
             breadcrumb and controls are separate flexible groups so long VM
             session ids can shrink or wrap without painting over neighbors. */}
         <div
-          class="flex flex-wrap items-center gap-2 border-b border-bdr bg-surface-card px-4 py-2"
+          class="flex flex-wrap items-center gap-x-2 gap-y-1 border-b border-bdr bg-surface-card px-2 py-1.5 sm:px-4 sm:py-2"
           data-testid="task-details-header"
         >
           <TaskDetailsSidebarToggleButton
@@ -1541,7 +1673,7 @@ export default function TaskDetailsPage() {
           </div>
 
           <div
-            class="flex min-w-0 flex-[1_1_30rem] flex-wrap items-center justify-end gap-2"
+            class="flex min-w-0 w-full flex-wrap items-center justify-start gap-1.5 sm:w-auto sm:flex-[1_1_30rem] sm:justify-end sm:gap-2"
             data-testid="task-details-header-controls"
           >
             {/* Session-Analytics M4: session-health chips (halts prevented +
@@ -1549,7 +1681,7 @@ export default function TaskDetailsPage() {
                 (SA M5 seam); changes opens the Snapshot Browser. */}
             <Show when={focusedAgentLabel()}>
               <span
-                class="inline-flex flex-shrink-0 items-center gap-1 rounded border border-bdr-subtle bg-surface-hover px-2 py-1 text-xs font-medium text-secondary"
+                class="hidden flex-shrink-0 items-center gap-1 rounded border border-bdr-subtle bg-surface-hover px-2 py-1 text-xs font-medium text-secondary sm:inline-flex"
                 title={`Agent: ${focusedAgentLabel()}`}
                 data-testid="task-details-agent-badge"
               >
@@ -1579,7 +1711,7 @@ export default function TaskDetailsPage() {
 
             <Show when={sessionOptions().length > 1}>
               <select
-                class="w-56 max-w-full flex-none truncate rounded border border-bdr bg-surface-hover px-2 py-1 text-xs text-secondary focus:border-brand/50 focus:outline-none"
+                class="min-w-0 flex-1 truncate rounded border border-bdr bg-surface-hover px-2 py-1 text-xs text-secondary focus:border-brand/50 focus:outline-none sm:w-56 sm:flex-none"
                 value={focusedSessionId() ?? ''}
                 title={focusedSessionId() ?? ''}
                 onInput={event => handleSessionSelection(event.currentTarget.value)}
@@ -1621,14 +1753,16 @@ export default function TaskDetailsPage() {
               </span>
             </Show>
 
-            <OpenInIdeButton
-              taskId={taskId() ?? ''}
-              session={task() ?? null}
-              platformMode={capabilities().mode}
-            />
+            <div class="hidden sm:contents" data-testid="open-ide-desktop-actions">
+              <OpenInIdeButton
+                taskId={taskId() ?? ''}
+                session={task() ?? null}
+                platformMode={capabilities().mode}
+              />
+            </div>
 
             <div
-              class="flex flex-shrink-0 items-center gap-1"
+              class="hidden flex-shrink-0 items-center gap-1 sm:flex"
               data-testid="conversation-export-actions"
             >
               <ExportButton
@@ -1728,7 +1862,7 @@ export default function TaskDetailsPage() {
                   <div class="px-3 py-4 text-center text-xs text-muted">No sessions loaded</div>
                 </Show>
               </div>
-              <Show when={milestoneData.latest}>
+              <Show when={milestoneProgress().hasData}>
                 <div class="max-h-72 overflow-y-auto border-t border-bdr-subtle px-3 py-3">
                   <h3 class="mb-2 text-xs font-semibold uppercase tracking-wider text-secondary">
                     Milestone Progress
@@ -1774,7 +1908,7 @@ export default function TaskDetailsPage() {
               </Show>
               <Show when={scrubberTimeline()}>
                 {timeline => (
-                  <div class="border-b border-bdr px-3 py-3">
+                  <div class="hidden border-b border-bdr px-3 py-3 sm:block">
                     <SessionTimelineScrubber
                       timeline={timeline()}
                       onMomentClick={momentId => void handleScrubberMomentClick(momentId)}
@@ -1795,19 +1929,21 @@ export default function TaskDetailsPage() {
                   </div>
                 )}
               </Show>
-              <ActivityTimeline
-                sessionId={focusedSessionId() ?? ''}
-                initialEvents={initialActivityEvents()}
-                class="min-h-0 flex-1"
-                onHeroStop={handleStopFocusedSession}
-                onBranch={handleTimelineBranch}
-              />
+              <Show when={clientMounted() && focusedSessionId()}>
+                <ActivityTimeline
+                  sessionId={focusedSessionId()!}
+                  initialEvents={initialActivityEvents}
+                  class="min-h-0 flex-1"
+                  onHeroStop={handleStopFocusedSession}
+                  onBranch={handleTimelineBranch}
+                />
+              </Show>
               <Show when={sudoApprovals.hasPending()}>
                 <div class="border-t border-bdr px-3 py-2" data-testid="sudo-approval-host">
                   <SudoApprovalCard vm={sudoApprovals.vm} onResolved={() => sudoApprovals.sync()} />
                 </div>
               </Show>
-              <div class="border-t border-bdr">
+              <div class="hidden border-t border-bdr sm:block">
                 <InstructionsCard
                   onSubmit={text => void handleSubmitPrompt(text)}
                   onStop={() => void handleStopFocusedSession()}
@@ -1832,13 +1968,14 @@ export default function TaskDetailsPage() {
                 onFileSelect={file => handleFileClick(file.path)}
                 emptyMessage={modifiedFilesEmptyState().message}
                 emptyTone={modifiedFilesEmptyState().tone}
+                comparisonNote={sessionFilesComparisonNote()}
               />
               <ContextFilesPanel
                 grouped={contextFilesGrouped()}
                 totalCount={contextFilesTotalCount()}
               />
-              <Show when={diffData.latest}>
-                <TaskDiffSummary data={diffData.latest!} />
+              <Show when={displayedDiffSummary()}>
+                {summary => <TaskDiffSummary data={summary()} />}
               </Show>
               <div class="min-h-0 flex-1 overflow-y-auto">
                 <For each={filteredModifiedFiles()}>
@@ -1849,6 +1986,10 @@ export default function TaskDetailsPage() {
                       totalFiles={filteredModifiedFiles().length}
                       onNavigate={handleNavigateToFile}
                       diffContent={getDiffForFile(file.path)}
+                      diffState={getDiffStateForFile(file.path)}
+                      {...(sessionFileBrowsingAvailable()
+                        ? { onLoadDiff: requestSessionFileDiff }
+                        : {})}
                       {...(filePreviews()[file.path] !== undefined
                         ? { preview: filePreviews()[file.path] }
                         : {})}

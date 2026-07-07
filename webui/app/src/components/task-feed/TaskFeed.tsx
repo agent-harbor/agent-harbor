@@ -3,23 +3,25 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-import { createEffect, onCleanup, onMount } from 'solid-js';
+import { Show, createEffect, onCleanup, onMount } from 'solid-js';
 import { useNavigate } from '@solidjs/router';
 
 import { useFocus } from '../../contexts/FocusContext';
 import { useSession } from '../../contexts/SessionContext';
 import { useDrafts } from '../../contexts/DraftContext';
 import { type DraftTask } from '../../lib/api.js';
-import { type SessionsResponse } from '../../lib/server-data.js';
+import { type SessionsResponse, type TasksResponse } from '../../lib/server-data.js';
 import { TaskFeedHeader } from './TaskFeedHeader';
 import { TaskFeedDraftsSection } from './draft/TaskFeedDraftsSection';
 import { TaskFeedSessionsSection } from './session/TaskFeedSessionsSection';
+import { TaskFeedTasksSection } from './task/TaskFeedTasksSection';
 
 type TaskFeedProps = {
   draftTasks?: DraftTask[];
   onDraftTaskCreated?: (taskId: string) => void;
   onDraftTaskRemoved?: (draftId: string) => void;
   initialSessions?: SessionsResponse;
+  initialTasks?: TasksResponse;
   initialDrafts?: DraftTask[];
 };
 
@@ -184,7 +186,12 @@ export const TaskFeed = (props: TaskFeedProps) => {
         <div class="p-4">
           <TaskFeedDraftsSection />
 
-          <TaskFeedSessionsSection initialSessions={props.initialSessions} />
+          <Show
+            when={(props.initialTasks?.tasks.length ?? 0) > 0}
+            fallback={<TaskFeedSessionsSection initialSessions={props.initialSessions} />}
+          >
+            <TaskFeedTasksSection tasks={props.initialTasks!.tasks} />
+          </Show>
         </div>
       </section>
     </section>

@@ -1511,7 +1511,7 @@ fn named_header_value(name: &str, value: impl AsRef<str>) -> ServerResult<Header
         .map_err(|err| ServerError::Internal(format!("invalid {name} header value: {err}")))
 }
 
-async fn load_session_events(state: &AppState, session_id: &str) -> Vec<SessionEvent> {
+pub(crate) async fn load_session_events(state: &AppState, session_id: &str) -> Vec<SessionEvent> {
     load_session_events_with_ahr(state, session_id).await.events
 }
 
@@ -2231,6 +2231,22 @@ pub async fn create_session(
     let session_record = SessionRecord {
         id: session_id.clone(),
         task_id: request.task_id.clone(),
+        role: request
+            .role
+            .as_deref()
+            .map(str::trim)
+            .filter(|role| !role.is_empty())
+            .map(ToOwned::to_owned)
+            .or_else(|| {
+                request
+                    .labels
+                    .get("sdk.role")
+                    .or_else(|| request.labels.get("role"))
+                    .map(|role| role.trim())
+                    .filter(|role| !role.is_empty())
+                    .map(ToOwned::to_owned)
+            }),
+        project_id: None,
         repo_id: None,
         workspace_id: None,
         agent_id: None,
@@ -7024,7 +7040,10 @@ fn session_event_to_sse(event: SessionEvent) -> Result<Event, Infallible> {
     session_event_to_sse_inner(None, event)
 }
 
-fn session_event_to_sse_with_id(cursor: usize, event: SessionEvent) -> Result<Event, Infallible> {
+pub(crate) fn session_event_to_sse_with_id(
+    cursor: usize,
+    event: SessionEvent,
+) -> Result<Event, Infallible> {
     session_event_to_sse_inner(Some(cursor), event)
 }
 
@@ -7040,7 +7059,7 @@ fn session_event_to_sse_inner(
     })
 }
 
-fn public_session_event_json(event: &SessionEvent) -> serde_json::Value {
+pub(crate) fn public_session_event_json(event: &SessionEvent) -> serde_json::Value {
     let mut value = serde_json::to_value(event).unwrap_or_else(|_| json!({}));
     let Some(object) = value.as_object_mut() else {
         return value;

@@ -60,7 +60,7 @@ import type {
   Strategy,
   SpawnSubSessionRequest,
 } from '../types.js';
-import { parseAcpCmd, buildExecutionModeFields } from './utils.js';
+import { buildAgentSettingsFields, parseAcpCmd, buildExecutionModeFields } from './utils.js';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 
@@ -419,8 +419,8 @@ export class PlanningStrategy implements ExecutionStrategy {
       throw new Error('No session ID returned from planning task creation');
     }
 
-    context.setActiveSessionId(sessionId);
-    context.addSessionId(sessionId);
+    await context.setActiveSessionId(sessionId);
+    await context.addSessionId(sessionId);
 
     emit({
       type: 'session_start',
@@ -446,7 +446,7 @@ export class PlanningStrategy implements ExecutionStrategy {
     const lastStatusEvent = statusEvents[statusEvents.length - 1];
     const finalStatus = lastStatusEvent?.status ?? 'unknown';
 
-    context.setActiveSessionId(null);
+    await context.setActiveSessionId(null);
 
     emit({
       type: 'session_end',
@@ -1053,8 +1053,8 @@ export class PlanningStrategy implements ExecutionStrategy {
       return { success: false, sessionId: '', status: 'failed', error: 'No session ID returned' };
     }
 
-    context.setActiveSessionId(sessionId);
-    context.addSessionId(sessionId);
+    await context.setActiveSessionId(sessionId);
+    await context.addSessionId(sessionId);
 
     emit({
       type: 'session_start',
@@ -1082,7 +1082,7 @@ export class PlanningStrategy implements ExecutionStrategy {
     const lastStatusEvent = statusEvents[statusEvents.length - 1];
     const finalStatus = lastStatusEvent?.status ?? 'unknown';
 
-    context.setActiveSessionId(null);
+    await context.setActiveSessionId(null);
 
     emit({
       type: 'session_end',
@@ -1145,8 +1145,8 @@ export class PlanningStrategy implements ExecutionStrategy {
       return { success: false, sessionId: '', status: 'failed', error: 'No session ID returned' };
     }
 
-    context.setActiveSessionId(sessionId);
-    context.addSessionId(sessionId);
+    await context.setActiveSessionId(sessionId);
+    await context.addSessionId(sessionId);
 
     emit({
       type: 'session_start',
@@ -1170,7 +1170,7 @@ export class PlanningStrategy implements ExecutionStrategy {
     const lastStatusEvent = statusEvents[statusEvents.length - 1];
     const finalStatus = lastStatusEvent?.status ?? 'unknown';
 
-    context.setActiveSessionId(null);
+    await context.setActiveSessionId(null);
 
     emit({
       type: 'session_end',
@@ -1265,8 +1265,8 @@ export class PlanningStrategy implements ExecutionStrategy {
       return null;
     }
 
-    context.setActiveSessionId(sessionId);
-    context.addSessionId(sessionId);
+    await context.setActiveSessionId(sessionId);
+    await context.addSessionId(sessionId);
 
     emit({
       type: 'session_start',
@@ -1290,7 +1290,7 @@ export class PlanningStrategy implements ExecutionStrategy {
     const lastStatusEvent = statusEvents[statusEvents.length - 1];
     const finalStatus = lastStatusEvent?.status ?? 'unknown';
 
-    context.setActiveSessionId(null);
+    await context.setActiveSessionId(null);
 
     emit({
       type: 'session_end',
@@ -1369,8 +1369,8 @@ export class PlanningStrategy implements ExecutionStrategy {
       return { success: false, sessionId: '', status: 'failed', error: 'No session ID returned' };
     }
 
-    context.setActiveSessionId(sessionId);
-    context.addSessionId(sessionId);
+    await context.setActiveSessionId(sessionId);
+    await context.addSessionId(sessionId);
 
     emit({
       type: 'session_start',
@@ -1394,7 +1394,7 @@ export class PlanningStrategy implements ExecutionStrategy {
     const lastStatusEvent = statusEvents[statusEvents.length - 1];
     const finalStatus = lastStatusEvent?.status ?? 'unknown';
 
-    context.setActiveSessionId(null);
+    await context.setActiveSessionId(null);
 
     emit({
       type: 'session_end',
@@ -1550,9 +1550,7 @@ export class PlanningStrategy implements ExecutionStrategy {
         {
           type: config.agentType,
           version: 'latest',
-          settings: {
-            model: config.model,
-          },
+          ...buildAgentSettingsFields(config.model),
           ...(config.acpAgentCmd
             ? {
                 acpStdioLaunchCommand: parseAcpCmdForScenarioRole(config.acpAgentCmd, scenarioRole),
@@ -1653,8 +1651,8 @@ export class PlanningStrategy implements ExecutionStrategy {
       log('Synthesizer: no session ID returned, skipping');
       return;
     }
-    context.setActiveSessionId(sessionId);
-    context.addSessionId(sessionId);
+    await context.setActiveSessionId(sessionId);
+    await context.addSessionId(sessionId);
 
     emit({
       type: 'session_start',
@@ -1676,7 +1674,7 @@ export class PlanningStrategy implements ExecutionStrategy {
     const statusEvents = events.filter(e => e.type === 'status');
     const finalStatus = statusEvents[statusEvents.length - 1]?.status ?? 'unknown';
 
-    context.setActiveSessionId(null);
+    await context.setActiveSessionId(null);
     emit({
       type: 'session_end',
       loopId: context.state.loopId,

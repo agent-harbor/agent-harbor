@@ -867,8 +867,12 @@ impl TestFilesystemCapabilities {
             // Transport-specific overlay modes
             "overlay_fskit" | "overlay-fskit" => self.fskit_ready,
             "overlay_interpose" | "overlay-interpose" => self.interpose_ready,
-            // Generic overlay (any transport)
-            "cow_overlay" | "cow-overlay" | "overlay" => {
+            // Generic `overlay` maps to the AgentFS FUSE mount path in the REST
+            // harness. A daemon socket alone is not sufficient: the source path
+            // must live under a mount with `.agentfs/control` for preparation to
+            // work. ZFS/Btrfs coverage uses the explicit `cow-overlay` mode.
+            "overlay" => self.agentfs_mount.is_some(),
+            "cow_overlay" | "cow-overlay" => {
                 self.fskit_ready
                     || self.interpose_ready
                     || self.agentfs_mount.is_some()
@@ -1305,13 +1309,48 @@ mod tests {
             );
         }
 
-        // Generic overlay should work if any transport is available
-        if caps.fskit_ready || caps.interpose_ready {
+        // Generic overlay should work only for the AgentFS FUSE mount transport.
+        if caps.agentfs_mount.is_some() {
             assert!(
                 caps.is_mode_available("overlay"),
-                "generic overlay should be available when any transport is ready"
+                "generic overlay should be available when the AgentFS mount is ready"
             );
         }
+    }
+
+    #[test]
+    fn generic_overlay_requires_agentfs_mount_not_socket_or_native_snapshots() {
+        let caps = TestFilesystemCapabilities {
+            zfs_ready: true,
+            btrfs_ready: true,
+            git_ready: true,
+            agentfs_ready: true,
+            fskit_ready: false,
+            interpose_ready: false,
+            agentfs_mount: None,
+            sandbox_ready: true,
+            test_root: None,
+            opencode_available: false,
+            codex_available: false,
+            claude_code_available: false,
+            goose_available: false,
+            grok_available: false,
+            llm_proxy_available: false,
+            status_messages: Vec::new(),
+        };
+
+        assert!(
+            !caps.is_mode_available("overlay"),
+            "generic overlay needs an AgentFS mount, not just a daemon socket"
+        );
+        assert!(
+            caps.is_mode_available("cow-overlay"),
+            "native snapshot providers still make cow-overlay available"
+        );
+        assert_eq!(
+            caps.available_working_copy_modes(),
+            vec!["in_place", "git_worktree"]
+        );
     }
 
     /// Test summary generation.

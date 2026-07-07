@@ -20,11 +20,27 @@ use cargo_test_catalog::yaml::parse_timeout_duration;
 const PTY_GROUP: &str = "pty-terminal-sessions";
 const UNIFIED_E2E_ORCHESTRATOR_GROUP: &str = "unified-e2e-orchestrator";
 const DELEGATED_AGENT_LIFECYCLE_GROUP: &str = "delegated-agent-lifecycle";
+const AGENTFS_INTERPOSE_GROUP: &str = "agentfs-interpose-singleton";
+const BROWSER_PROFILE_COOKIE_GROUP: &str = "browser-profile-cookie-checks";
+const SCHEDULED_TASKS_TOOLS_GROUP: &str = "scheduled-tasks-tools";
 const COMMAND_TRACE_PASSTHROUGH_SELECTOR: &str =
     "package(ah-command-trace-e2e-tests) & binary(passthrough_recorder)";
 const DELEGATED_AGENT_LIFECYCLE_SELECTOR: &str =
     "package(ah-delegated-agent-session) & binary(lifecycle_integration)";
+const AGENTFS_INTERPOSE_CASE_SELECTOR: &str = "package(agentfs) & test(/case_1_interpose/)";
+const AGENTFS_CORE_FD_SELECTOR: &str = "package(agentfs-core) & test(/tests::unix::test_passthrough_fd_(caching_answers_stat|does_not_share_offset)$/)";
+const AGENTFS_SHARED_MOUNT_SELECTOR: &str = "package(agentfs) & test(/case_[2345]_/)";
+const BROWSER_PROFILE_COOKIE_SELECTOR: &str =
+    "package(agent-browser-profiles-utils) & test(/cookie_check::tests::/)";
+const SCHEDULED_TASKS_TOOLS_SELECTOR: &str =
+    "package(ah-scheduled-tasks-tools) & binary(/^(tools_integration|manager_shim_integration)$/)";
+const GROK_SANDBOX_PROFILE_MATRIX_SELECTOR: &str = "package(acp-client-runs-scenario) & binary(sandboxed_matrix_sandbox_properties) & test(test_grok_sandbox_profile_matrix_cell)";
+const BROAD_SANDBOXED_MATRIX_SELECTOR: &str =
+    "package(acp-client-runs-scenario) & binary(/sandboxed_matrix/)";
 const REPO_INIT_MOCK_PROVIDER_TEST: &str = "repo_init_runs_agent_session_with_mock_provider";
+const REPO_INIT_MOCK_PROVIDER_SELECTOR: &str =
+    "package(ah-cli) & test(repo_init_runs_agent_session_with_mock_provider)";
+const REPO_INIT_BINARY_SELECTOR: &str = "package(ah-cli) & binary(repo_init_integration)";
 const IDE_E2E_HARNESS_EDITOR_SELECTOR: &str = "package(ide-e2e-harness) & binary(/^(cli_provisioning|page_object_.*|emacs_cold_start_bench|neovim_cold_start_bench|scenarios_)/)";
 const IDE_E2E_SATURATION_MATRIX_SELECTOR: &str =
     "package(ide-e2e-harness) & binary(scenarios_saturation_matrix)";
@@ -80,7 +96,7 @@ const ACP_SPAWN_HEAVY_FILTER_FRAGMENTS: &[&str] = &[
     "package(launcher-commands-e2e)",
     "package(acp-client-runs-scenario)",
     "binary(/sandboxed_matrix/)",
-    "binary(/^(acp_harness_tests|codetracer_contract_m0|live_api_styles)$/)",
+    "binary(/^(acp_harness_tests|agent_resume_integration|codetracer_contract_m0|live_api_styles|live_translation|live_translation_matrix|opencode_integration|real_agent_integration|rest_harness_real_agent|rest_task_harness_tests|rest_task_tool_execution|session_completeness_e2e|session_resume_verification)$/)",
     "binary(/^(agent_session_capture_matrix|cross_client_resume|deployed_version_real_adapter_activation|event_capture|interrupted_subagent_resume|rest_api_sandbox_matrix|resume_from_ahr_matrix|session_file_ahr_agreement|session_recording_e2e|session_resume_from_ahr)$/)",
     "test(/^matrix_/)",
     "test(/via_local_harness/)",
@@ -91,7 +107,7 @@ const ACP_SPAWN_HEAVY_FILTER_FRAGMENTS: &[&str] = &[
     "test(/e2e_mock_agent_session_/)",
     "test(/e2e_expected_events_/)",
     "test(/e2e_proxy_chain_expected_events_/)",
-    "package(unified-e2e) & binary(/^(recording_replay_e2e|full_e2e|ultimate_e2e)$/)",
+    "package(unified-e2e) & binary(/^(recording_replay_e2e|full_e2e)$/)",
 ];
 
 const ACCESS_POINT_MASKING_FRAGMENTS: &[&str] = &[
@@ -621,6 +637,41 @@ fn repo_init_mock_provider_matrix_has_default_timeout_budget() {
 }
 
 #[test]
+fn repo_init_mock_provider_matrix_has_first_match_pty_budget() {
+    let root = workspace_root();
+    let config = read_nextest_config(&root);
+    let overrides = profile_overrides(&config, "default");
+
+    let mock_provider_index = overrides
+        .iter()
+        .position(|override_table| {
+            override_table.get("filter").and_then(toml::Value::as_str)
+                == Some(REPO_INIT_MOCK_PROVIDER_SELECTOR)
+        })
+        .expect("repo-init mock-provider matrix must have a dedicated override");
+    let broad_repo_init_index = overrides
+        .iter()
+        .position(|override_table| {
+            override_table.get("filter").and_then(toml::Value::as_str)
+                == Some(REPO_INIT_BINARY_SELECTOR)
+        })
+        .expect("broad repo_init_integration override must exist");
+
+    assert!(
+        mock_provider_index < broad_repo_init_index,
+        "repo-init mock-provider override must appear before the broad \
+         repo_init_integration override so nextest's first matching resource \
+         group keeps the PTY-heavy mock-provider matrix throttled"
+    );
+
+    assert_eq!(
+        overrides[mock_provider_index].get("test-group").and_then(toml::Value::as_str),
+        Some(PTY_GROUP),
+        "repo-init mock-provider matrix must use pty-terminal-sessions scheduling"
+    );
+}
+
+#[test]
 fn acp_spawn_heavy_group_caps_concurrency_and_has_required_selectors() {
     let root = workspace_root();
     let config = read_nextest_config(&root);
@@ -633,11 +684,11 @@ fn acp_spawn_heavy_group_caps_concurrency_and_has_required_selectors() {
         .and_then(|group| group.get("max-threads"))
         .and_then(toml::Value::as_integer)
         .expect("acp-spawn-heavy group must declare max-threads");
-    assert!(
-        max_threads >= 2,
-        "acp-spawn-heavy must allow at least two tests to run concurrently \
-         (got max-threads={max_threads}); the whole point of the group is to \
-         retire serialization for these tests"
+    assert_eq!(
+        max_threads, 1,
+        "acp-spawn-heavy must stay serialized under full-suite load; the real-agent \
+         ACP binaries spawn enough proxy/agent subprocesses that even max-threads=2 \
+         can starve ACP initialization"
     );
 
     for profile in ["default"] {
@@ -675,11 +726,245 @@ fn acp_spawn_heavy_group_caps_concurrency_and_has_required_selectors() {
                 .and_then(toml::Value::as_integer)
                 .expect("acp-spawn-heavy slow-timeout terminate-after missing");
             assert!(
-                period.as_secs().saturating_mul(terminate_after as u64) >= 240,
-                "profile.{profile} acp-spawn-heavy needs at least a 240s \
+                period.as_secs().saturating_mul(terminate_after as u64) >= 360,
+                "profile.{profile} acp-spawn-heavy needs at least a 360s \
                  slow-timeout budget under full-suite load"
             );
         }
+    }
+}
+
+#[test]
+fn grok_sandbox_profile_matrix_has_first_match_acp_budget() {
+    let root = workspace_root();
+    let config = read_nextest_config(&root);
+    let overrides = profile_overrides(&config, "default");
+
+    let grok_index = overrides
+        .iter()
+        .position(|override_table| {
+            override_table.get("filter").and_then(toml::Value::as_str)
+                == Some(GROK_SANDBOX_PROFILE_MATRIX_SELECTOR)
+        })
+        .expect("Grok sandbox-profile matrix cell must have a dedicated override");
+    let broad_matrix_index = overrides
+        .iter()
+        .position(|override_table| {
+            override_table.get("filter").and_then(toml::Value::as_str)
+                == Some(BROAD_SANDBOXED_MATRIX_SELECTOR)
+        })
+        .expect("broad sandboxed-matrix override must exist");
+
+    assert!(
+        grok_index < broad_matrix_index,
+        "Grok-specific sandbox-profile override must appear before the broad \
+         sandboxed-matrix override because nextest applies the first matching \
+         slow-timeout"
+    );
+
+    let override_table = overrides[grok_index];
+    assert_eq!(
+        override_table.get("test-group").and_then(toml::Value::as_str),
+        Some("acp-spawn-heavy"),
+        "Grok sandbox-profile matrix cell must use acp-spawn-heavy scheduling"
+    );
+    let slow_timeout = override_table
+        .get("slow-timeout")
+        .and_then(toml::Value::as_table)
+        .expect("Grok sandbox-profile override must set slow-timeout");
+    let period = slow_timeout
+        .get("period")
+        .and_then(toml::Value::as_str)
+        .and_then(|value| parse_timeout_duration(value).ok())
+        .expect("Grok sandbox-profile slow-timeout period must parse");
+    let terminate_after = slow_timeout
+        .get("terminate-after")
+        .and_then(toml::Value::as_integer)
+        .expect("Grok sandbox-profile slow-timeout terminate-after missing");
+    assert!(
+        period.as_secs().saturating_mul(terminate_after as u64) >= 480,
+        "Grok sandbox-profile matrix cell needs at least a 480s budget under \
+         full-suite real-agent contention"
+    );
+}
+
+#[test]
+fn browser_profile_cookie_checks_are_serialized_under_full_suite_load() {
+    let root = workspace_root();
+    let config = read_nextest_config(&root);
+
+    let max_threads = config
+        .get("test-groups")
+        .and_then(toml::Value::as_table)
+        .and_then(|groups| groups.get(BROWSER_PROFILE_COOKIE_GROUP))
+        .and_then(toml::Value::as_table)
+        .and_then(|group| group.get("max-threads"))
+        .and_then(toml::Value::as_integer)
+        .unwrap_or_else(|| panic!("{BROWSER_PROFILE_COOKIE_GROUP} group must declare max-threads"));
+    assert_eq!(
+        max_threads, 1,
+        "cookie verification tests must be serialized because they all open \
+         synthetic browser cookie stores during the full workspace I/O burst"
+    );
+
+    for profile in ["default", "single"] {
+        let override_table = overrides_for_group(&config, profile, BROWSER_PROFILE_COOKIE_GROUP)
+            .into_iter()
+            .find(|override_table| {
+                override_table.get("filter").and_then(toml::Value::as_str)
+                    == Some(BROWSER_PROFILE_COOKIE_SELECTOR)
+            })
+            .unwrap_or_else(|| {
+                panic!(
+                    "profile.{profile} must assign cookie_check tests to \
+                     {BROWSER_PROFILE_COOKIE_GROUP}"
+                )
+            });
+
+        let slow_timeout = override_table
+            .get("slow-timeout")
+            .and_then(toml::Value::as_table)
+            .unwrap_or_else(|| {
+                panic!("profile.{profile} cookie-check override must set slow-timeout")
+            });
+        let period = slow_timeout
+            .get("period")
+            .and_then(toml::Value::as_str)
+            .and_then(|value| parse_timeout_duration(value).ok())
+            .unwrap_or_else(|| panic!("profile.{profile} cookie-check timeout period must parse"));
+        let terminate_after = slow_timeout
+            .get("terminate-after")
+            .and_then(toml::Value::as_integer)
+            .unwrap_or_else(|| {
+                panic!("profile.{profile} cookie-check timeout terminate-after missing")
+            });
+        assert!(
+            period.as_secs().saturating_mul(terminate_after as u64) >= 240,
+            "profile.{profile} cookie-check tests need at least a 240s budget \
+             under full-suite browser-profile/SQLite contention"
+        );
+    }
+}
+
+#[test]
+fn scheduled_task_tool_file_serial_tests_are_queued_before_process_start() {
+    let root = workspace_root();
+    let config = read_nextest_config(&root);
+
+    let max_threads = config
+        .get("test-groups")
+        .and_then(toml::Value::as_table)
+        .and_then(|groups| groups.get(SCHEDULED_TASKS_TOOLS_GROUP))
+        .and_then(toml::Value::as_table)
+        .and_then(|group| group.get("max-threads"))
+        .and_then(toml::Value::as_integer)
+        .unwrap_or_else(|| panic!("{SCHEDULED_TASKS_TOOLS_GROUP} group must declare max-threads"));
+    assert_eq!(
+        max_threads, 1,
+        "scheduled task tool tests use a cross-process serial_test file lock; \
+         nextest must queue the binaries instead of letting lock waits consume \
+         the per-test timeout"
+    );
+
+    for profile in ["default", "single"] {
+        let override_table = overrides_for_group(&config, profile, SCHEDULED_TASKS_TOOLS_GROUP)
+            .into_iter()
+            .find(|override_table| {
+                override_table.get("filter").and_then(toml::Value::as_str)
+                    == Some(SCHEDULED_TASKS_TOOLS_SELECTOR)
+            })
+            .unwrap_or_else(|| {
+                panic!(
+                    "profile.{profile} must assign scheduled task tool tests to \
+                     {SCHEDULED_TASKS_TOOLS_GROUP}"
+                )
+            });
+
+        let slow_timeout = override_table
+            .get("slow-timeout")
+            .and_then(toml::Value::as_table)
+            .unwrap_or_else(|| {
+                panic!("profile.{profile} scheduled task tool override must set slow-timeout")
+            });
+        let period = slow_timeout
+            .get("period")
+            .and_then(toml::Value::as_str)
+            .and_then(|value| parse_timeout_duration(value).ok())
+            .unwrap_or_else(|| {
+                panic!("profile.{profile} scheduled task tool timeout period must parse")
+            });
+        let terminate_after = slow_timeout
+            .get("terminate-after")
+            .and_then(toml::Value::as_integer)
+            .unwrap_or_else(|| {
+                panic!("profile.{profile} scheduled task tool timeout terminate-after missing")
+            });
+        assert!(
+            period.as_secs().saturating_mul(terminate_after as u64) >= 300,
+            "profile.{profile} scheduled task tool tests need at least a 300s \
+             slow-timeout budget so a saturated SQLite startup can consume its \
+             240s migration acquire timeout and still leave room for assertions"
+        );
+    }
+}
+
+#[test]
+fn agentfs_interpose_and_passthrough_fd_tests_are_queued_before_process_start() {
+    let root = workspace_root();
+    let config = read_nextest_config(&root);
+
+    let max_threads = config
+        .get("test-groups")
+        .and_then(toml::Value::as_table)
+        .and_then(|groups| groups.get(AGENTFS_INTERPOSE_GROUP))
+        .and_then(toml::Value::as_table)
+        .and_then(|group| group.get("max-threads"))
+        .and_then(toml::Value::as_integer)
+        .unwrap_or_else(|| panic!("{AGENTFS_INTERPOSE_GROUP} group must declare max-threads"));
+    assert_eq!(
+        max_threads, 1,
+        "AgentFS interpose and passthrough-FD tests share singleton host resources"
+    );
+
+    for profile in ["default", "single"] {
+        let filter = filter_for_group(&config, profile, AGENTFS_INTERPOSE_GROUP);
+        for selector in [AGENTFS_INTERPOSE_CASE_SELECTOR, AGENTFS_CORE_FD_SELECTOR] {
+            assert!(
+                filter.contains(selector),
+                "profile.{profile} {AGENTFS_INTERPOSE_GROUP} filter is missing \
+                 {selector}; filter:\n{filter}"
+            );
+        }
+    }
+}
+
+#[test]
+fn agentfs_shared_mount_tests_are_queued_before_process_start() {
+    let root = workspace_root();
+    let config = read_nextest_config(&root);
+
+    let max_threads = config
+        .get("test-groups")
+        .and_then(toml::Value::as_table)
+        .and_then(|groups| groups.get("agentfs-shared-mount"))
+        .and_then(toml::Value::as_table)
+        .and_then(|group| group.get("max-threads"))
+        .and_then(toml::Value::as_integer)
+        .expect("agentfs-shared-mount group must declare max-threads");
+    assert_eq!(
+        max_threads, 1,
+        "FUSE/FSKit tests sharing pre-existing mounts must be serialized under \
+         full-suite I/O load; otherwise strict permission tests can surface EIO \
+         from the transport instead of the expected POSIX errno"
+    );
+
+    for profile in ["default", "single"] {
+        let filter = filter_for_group(&config, profile, "agentfs-shared-mount");
+        assert!(
+            filter.contains(AGENTFS_SHARED_MOUNT_SELECTOR),
+            "profile.{profile} agentfs-shared-mount filter is missing \
+             {AGENTFS_SHARED_MOUNT_SELECTOR}; filter:\n{filter}"
+        );
     }
 }
 
@@ -735,7 +1020,7 @@ fn delegated_agent_lifecycle_group_caps_default_burst_and_has_timeout_budget() {
 }
 
 #[test]
-fn complete_rest_m16_final_gate_has_orchestrator_budget() {
+fn complete_rest_orchestrators_have_serial_budget() {
     let root = workspace_root();
     let config = read_nextest_config(&root);
 
@@ -749,12 +1034,29 @@ fn complete_rest_m16_final_gate_has_orchestrator_budget() {
         .expect("unified-e2e-orchestrator group must declare max-threads");
     assert_eq!(
         max_threads, 1,
-        "Complete REST orchestrator tests share servers, browser processes, and \
+        "Complete REST and ultimate orchestrator tests share servers, browser processes, and \
          global test resources, so the group must remain serialized"
     );
 
-    let override_table = overrides_for_group(&config, "default", UNIFIED_E2E_ORCHESTRATOR_GROUP)
-        .into_iter()
+    let overrides = overrides_for_group(&config, "default", UNIFIED_E2E_ORCHESTRATOR_GROUP);
+    let joined_filters = overrides
+        .iter()
+        .filter_map(|override_table| override_table.get("filter").and_then(toml::Value::as_str))
+        .collect::<Vec<_>>()
+        .join("\n");
+    for fragment in [
+        "binary(complete_rest_m16_final_gate)",
+        "package(ah-cli) & binary(complete_rest_m18_cli)",
+        "test(test_ultimate_e2e)",
+    ] {
+        assert!(
+            joined_filters.contains(fragment),
+            "default profile must assign {fragment} to {UNIFIED_E2E_ORCHESTRATOR_GROUP}; filters:\n{joined_filters}"
+        );
+    }
+
+    let override_table = overrides
+        .iter()
         .find(|override_table| {
             override_table
                 .get("filter")
@@ -782,8 +1084,8 @@ fn complete_rest_m16_final_gate_has_orchestrator_budget() {
 
     assert!(
         period.as_secs().saturating_mul(terminate_after as u64) >= 240,
-        "complete_rest_m16_final_gate needs at least a 240s slow-timeout budget \
-         for WebUI dev-server readiness, Playwright coverage, and CLI spot checks"
+        "complete REST orchestrators need at least a 240s slow-timeout budget \
+         for server readiness, WebUI/Playwright coverage, and CLI spot checks"
     );
 }
 
@@ -1327,21 +1629,25 @@ fn overrides_for_group<'a>(
     profile: &str,
     group: &str,
 ) -> Vec<&'a toml::Table> {
-    let overrides = config
+    profile_overrides(config, profile)
+        .into_iter()
+        .filter(|override_table| {
+            override_table.get("test-group").and_then(toml::Value::as_str) == Some(group)
+        })
+        .collect()
+}
+
+fn profile_overrides<'a>(config: &'a toml::Value, profile: &str) -> Vec<&'a toml::Table> {
+    config
         .get("profile")
         .and_then(toml::Value::as_table)
         .and_then(|profiles| profiles.get(profile))
         .and_then(toml::Value::as_table)
         .and_then(|profile| profile.get("overrides"))
         .and_then(toml::Value::as_array)
-        .unwrap_or_else(|| panic!("profile.{profile}.overrides missing from nextest config"));
-
-    overrides
+        .unwrap_or_else(|| panic!("profile.{profile}.overrides missing from nextest config"))
         .iter()
         .filter_map(toml::Value::as_table)
-        .filter(|override_table| {
-            override_table.get("test-group").and_then(toml::Value::as_str) == Some(group)
-        })
         .collect()
 }
 

@@ -44,11 +44,13 @@ export const Navbar = (props: NavbarProps) => {
 
   const workspaces = () => props.workspaces ?? [defaultWorkspace];
   const current = () => props.currentWorkspace ?? defaultWorkspace;
+  const shouldShowWorkspaceSwitcher = () =>
+    workspaces().length > 1 || Boolean(props.onCreateWorkspace) || !current().isDefault;
 
   return (
-    <header class="border-b border-bdr-subtle bg-surface-page/80 px-6 py-4 backdrop-blur-md">
-      <div class="flex items-center">
-        <div class="flex items-center space-x-3">
+    <header class="border-b border-bdr-subtle bg-surface-page/80 px-3 py-3 backdrop-blur-md sm:px-6 sm:py-4">
+      <div class="flex flex-wrap items-center gap-2">
+        <div class="flex min-w-0 items-center gap-3">
           <img
             src={agentHarborLogo}
             alt="Agent Harbor Logo"
@@ -56,16 +58,23 @@ export const Navbar = (props: NavbarProps) => {
             width="32"
             height="32"
           />
-          <h1 class="font-mono text-lg font-bold tracking-tight text-heading">Agent Harbor</h1>
+          <h1 class="truncate font-mono text-base font-bold tracking-tight text-heading sm:text-lg">
+            Agent Harbor
+          </h1>
         </div>
-        <WorkspaceSwitcher
-          workspaces={workspaces()}
-          currentWorkspace={current()}
-          {...(props.onSwitchWorkspace ? { onSwitch: props.onSwitchWorkspace } : {})}
-          {...(props.onCreateWorkspace ? { onCreate: props.onCreateWorkspace } : {})}
-        />
+        <Show when={shouldShowWorkspaceSwitcher()}>
+          <WorkspaceSwitcher
+            workspaces={workspaces()}
+            currentWorkspace={current()}
+            {...(props.onSwitchWorkspace ? { onSwitch: props.onSwitchWorkspace } : {})}
+            {...(props.onCreateWorkspace ? { onCreate: props.onCreateWorkspace } : {})}
+          />
+        </Show>
         <Breadcrumbs />
-        <nav class="flex items-center space-x-1" aria-label="Primary">
+        <nav
+          class="ml-auto flex min-w-0 flex-wrap items-center justify-end gap-1"
+          aria-label="Primary"
+        >
           {/* Notification bell */}
           <button
             type="button"
@@ -97,7 +106,8 @@ export const Navbar = (props: NavbarProps) => {
           <A
             href="/remote-view"
             class={`
-              rounded-lg px-4 py-2 font-mono text-sm font-medium transition-all duration-200
+              inline-flex items-center gap-1 rounded-lg px-2 py-2 font-mono text-sm font-medium
+              transition-all duration-200 sm:px-4
               focus-visible:ring-2 focus-visible:ring-cyan-400
               focus-visible:ring-offset-2 focus-visible:ring-offset-surface-page
             `}
@@ -108,12 +118,14 @@ export const Navbar = (props: NavbarProps) => {
             }}
             aria-current={location.pathname === '/remote-view' ? 'page' : undefined}
           >
-            <span aria-hidden="true">🖥️</span> Remote View
+            <span aria-hidden="true">🖥️</span>
+            <span class="hidden md:inline">Remote View</span>
           </A>
           <A
             href="/analytics"
             class={`
-              rounded-lg px-4 py-2 font-mono text-sm font-medium transition-all duration-200
+              inline-flex items-center gap-1 rounded-lg px-2 py-2 font-mono text-sm font-medium
+              transition-all duration-200 sm:px-4
               focus-visible:ring-2 focus-visible:ring-cyan-400
               focus-visible:ring-offset-2 focus-visible:ring-offset-surface-page
             `}
@@ -125,12 +137,14 @@ export const Navbar = (props: NavbarProps) => {
             aria-current={location.pathname === '/analytics' ? 'page' : undefined}
             data-testid="nav-analytics"
           >
-            <span aria-hidden="true">📊</span> Analytics
+            <span aria-hidden="true">📊</span>
+            <span class="hidden md:inline">Analytics</span>
           </A>
           <A
             href="/settings"
             class={`
-              rounded-lg px-4 py-2 font-mono text-sm font-medium transition-all duration-200
+              inline-flex items-center gap-1 rounded-lg px-2 py-2 font-mono text-sm font-medium
+              transition-all duration-200 sm:px-4
               focus-visible:ring-2 focus-visible:ring-cyan-400
               focus-visible:ring-offset-2 focus-visible:ring-offset-surface-page
             `}
@@ -140,7 +154,8 @@ export const Navbar = (props: NavbarProps) => {
             }}
             aria-current={location.pathname === '/settings' ? 'page' : undefined}
           >
-            <span aria-hidden="true">⚙️</span> Settings
+            <span aria-hidden="true">⚙️</span>
+            <span class="hidden md:inline">Settings</span>
           </A>
         </nav>
       </div>

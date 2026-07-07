@@ -21,7 +21,12 @@ use ah_core::{
     AgentSessionWriter, AgentType, FileModificationType, ObservedEvent, ObservedEventKind,
     ObservedEventTimeline, SessionFileContent, SessionMetadata, ToolResult,
 };
-use ah_recorder::{AhrEvent, AhrReader, Record};
+use ah_recorder::format::{
+    EVENT_TAG_AGENT_MESSAGE, EVENT_TAG_FILE_MODIFICATION, EVENT_TAG_SESSION_INFO,
+    EVENT_TAG_SUB_AGENT_END, EVENT_TAG_SUB_AGENT_START, EVENT_TAG_TERMINAL_COMMAND,
+    EVENT_TAG_TOOL_EXECUTION, EVENT_TAG_USER_MESSAGE, RecAgentEvent,
+};
+use ah_recorder::{AhrEvent, AhrReader, AhrWriter, Record, WriterConfig};
 use ah_rest_api_contract::{SessionEvent, SessionLogLevel, SessionToolStatus, WorkspaceStatus};
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Utc};
@@ -150,6 +155,17 @@ pub struct NativeSessionConvertResult {
     pub to: SessionFileAgent,
     pub input_events: usize,
     pub output_bytes: usize,
+    pub output_mime_type: &'static str,
+    pub checksum: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct NativeSessionImportResult {
+    pub input: PathBuf,
+    pub output: PathBuf,
+    pub from: SessionFileAgent,
+    pub output_events: usize,
+    pub output_bytes: u64,
     pub output_mime_type: &'static str,
     pub checksum: String,
 }
@@ -489,6 +505,39 @@ pub async fn export_ahr_to_native_session_file(
     })
 }
 
+pub async fn import_native_session_file_to_ahr(
+    input: &Path,
+    source_agent: Option<SessionFileAgent>,
+    output: Option<&Path>,
+) -> Result<NativeSessionImportResult> {
+    let session = read_native_session(input, source_agent).await?;
+    let output = output
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| default_native_import_output_filename(input));
+    if output.exists() {
+        bail!(
+            "refusing to overwrite existing AHR output {}; choose a different --output path",
+            output.display()
+        );
+    }
+
+    let output_events = write_timeline_to_ahr(&session.timeline, &output)?;
+    let output_bytes = std::fs::metadata(&output)
+        .with_context(|| format!("failed to stat imported AHR {}", output.display()))?
+        .len();
+    let output_content = std::fs::read(&output)
+        .with_context(|| format!("failed to read imported AHR {}", output.display()))?;
+    Ok(NativeSessionImportResult {
+        input: session.path,
+        output,
+        from: session.source_agent,
+        output_events,
+        output_bytes,
+        output_mime_type: "application/vnd.agent-harbor.ahr",
+        checksum: SessionFileContent::compute_checksum(&output_content),
+    })
+}
+
 fn default_ahr_export_output_filename(input: &Path, target_agent: SessionFileAgent) -> PathBuf {
     let file_name = input
         .file_stem()
@@ -496,6 +545,86 @@ fn default_ahr_export_output_filename(input: &Path, target_agent: SessionFileAge
         .filter(|stem| !stem.is_empty())
         .unwrap_or("session");
     input.with_file_name(format!("{file_name}.{}", target_agent.default_extension()))
+}
+
+fn default_native_import_output_filename(input: &Path) -> PathBuf {
+    let file_name = input
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .filter(|stem| !stem.is_empty())
+        .unwrap_or("session");
+    input.with_file_name(format!("{file_name}.ahr"))
+}
+
+fn write_timeline_to_ahr(timeline: &ObservedEventTimeline, output: &Path) -> Result<usize> {
+    let mut writer = AhrWriter::create(output, WriterConfig::default())
+        .with_context(|| format!("failed to create imported AHR {}", output.display()))?;
+    let mut event_idx: u32 = 0;
+
+    if !timeline
+        .events
+        .iter()
+        .any(|event| matches!(event.kind, ObservedEventKind::SessionInfo { .. }))
+    {
+        let session_info = ObservedEventKind::SessionInfo {
+            session_id: timeline.session.session_id.clone(),
+            cwd: timeline.session.cwd.to_string_lossy().to_string(),
+            metadata: serde_json::json!({
+                "model": timeline.session.model,
+                "provider": timeline.session.provider,
+            }),
+        };
+        append_observed_kind_to_ahr(
+            &mut writer,
+            event_idx,
+            datetime_to_ns(Utc::now()),
+            &session_info,
+        )?;
+        event_idx += 1;
+    }
+
+    for event in &timeline.events {
+        append_observed_kind_to_ahr(
+            &mut writer,
+            event_idx,
+            datetime_to_ns(event.started_at),
+            &event.kind,
+        )?;
+        event_idx += 1;
+    }
+    drop(writer);
+    Ok(event_idx as usize)
+}
+
+fn append_observed_kind_to_ahr(
+    writer: &mut AhrWriter,
+    event_idx: u32,
+    timestamp_ns: u64,
+    kind: &ObservedEventKind,
+) -> Result<()> {
+    writer
+        .append_record_sync(Record::AgentEvent(RecAgentEvent::new(
+            timestamp_ns,
+            event_idx,
+            event_kind_tag(kind),
+            serde_json::to_vec(kind).context("serialize observed event for AHR import")?,
+        )))
+        .context("append observed event to imported AHR")
+}
+
+fn event_kind_tag(kind: &ObservedEventKind) -> u8 {
+    match kind {
+        ObservedEventKind::ToolExecution { .. } => EVENT_TAG_TOOL_EXECUTION,
+        ObservedEventKind::FileModification { .. } => EVENT_TAG_FILE_MODIFICATION,
+        ObservedEventKind::TerminalCommand { .. } => EVENT_TAG_TERMINAL_COMMAND,
+        ObservedEventKind::AgentMessage { .. } | ObservedEventKind::LlmRequest { .. } => {
+            EVENT_TAG_AGENT_MESSAGE
+        }
+        ObservedEventKind::UserMessage { .. } => EVENT_TAG_USER_MESSAGE,
+        ObservedEventKind::SessionInfo { .. } => EVENT_TAG_SESSION_INFO,
+        ObservedEventKind::SubAgentStart { .. } => EVENT_TAG_SUB_AGENT_START,
+        ObservedEventKind::SubAgentEnd { .. } => EVENT_TAG_SUB_AGENT_END,
+    }
 }
 
 fn default_ahr_session_id(path: &Path) -> String {
@@ -707,6 +836,10 @@ fn ns_to_datetime(ts_ns: u64) -> DateTime<Utc> {
     let secs = (ts_ns / 1_000_000_000).min(i64::MAX as u64) as i64;
     let nanos = (ts_ns % 1_000_000_000) as u32;
     DateTime::<Utc>::from_timestamp(secs, nanos).unwrap_or_else(Utc::now)
+}
+
+fn datetime_to_ns(timestamp: DateTime<Utc>) -> u64 {
+    timestamp.timestamp_nanos_opt().unwrap_or_default() as u64
 }
 
 async fn read_native_session(
@@ -1325,11 +1458,7 @@ impl SessionFileAgent {
 mod tests {
     use super::*;
     use ah_core::{ObservedEventKind, ToolResult};
-    use ah_recorder::format::{
-        EVENT_TAG_AGENT_MESSAGE, EVENT_TAG_TOOL_EXECUTION, EVENT_TAG_USER_MESSAGE, RecAgentEvent,
-        RecData, RecInput, RecMark, Record,
-    };
-    use ah_recorder::{AhrWriter, WriterConfig};
+    use ah_recorder::format::{RecData, RecInput, RecMark};
     use tempfile::TempDir;
 
     fn sample_timeline(agent_type: AgentType) -> ObservedEventTimeline {
@@ -1622,9 +1751,102 @@ mod tests {
         assert!(result.output_bytes > 0);
         let output_text = std::fs::read_to_string(output).expect("read exported session file");
         assert!(output_text.contains("session_meta"));
+        assert!(output_text.contains("Please inspect auth."));
         assert!(output_text.contains("Checking credential handling."));
         assert!(output_text.contains("rg token"));
         assert!(output_text.contains("token.rs"));
+    }
+
+    #[tokio::test]
+    async fn imports_native_codex_session_file_to_binary_ahr() {
+        let temp = TempDir::new().expect("temp dir");
+        let input = temp.path().join("source.rollout.jsonl");
+        let output = temp.path().join("imported/events.ahr");
+        let timeline = sample_timeline(AgentType::Codex);
+        let content = CodexSessionWriter::new("0.128.0".to_string())
+            .generate_session_file(&timeline, timeline.len(), &timeline.session)
+            .expect("generate codex fixture");
+        std::fs::write(&input, content.bytes).expect("write codex session");
+
+        let result =
+            import_native_session_file_to_ahr(&input, Some(SessionFileAgent::Codex), Some(&output))
+                .await
+                .expect("import native session to AHR");
+
+        assert_eq!(result.from, SessionFileAgent::Codex);
+        assert_eq!(result.output, output);
+        assert!(result.output_events >= timeline.len());
+        assert!(result.output_bytes > 0);
+        let events = read_ahr_events(&output).expect("read imported AHR events");
+        assert_eq!(events.len(), result.output_events);
+        let imported_timeline =
+            ahr_events_to_timeline(&output, AgentType::Codex, &events).expect("AHR to timeline");
+        assert_eq!(
+            imported_timeline.session.session_id,
+            "session-file-cli-test"
+        );
+        assert!(
+            imported_timeline.events.iter().any(|event| matches!(
+                &event.kind,
+                ObservedEventKind::UserMessage { content }
+                    if content.contains("Please inspect this repository")
+            )),
+            "imported AHR should preserve user prompts"
+        );
+        assert!(
+            imported_timeline.events.iter().any(|event| matches!(
+                &event.kind,
+                ObservedEventKind::AgentMessage { content, .. }
+                    if content.contains("I will inspect the repository.")
+            )),
+            "imported AHR should preserve agent messages"
+        );
+        assert!(
+            imported_timeline.events.iter().any(|event| matches!(
+                &event.kind,
+                ObservedEventKind::ToolExecution { args, .. }
+                    if args.to_string().contains("git status --short")
+            )),
+            "imported AHR should preserve tool executions"
+        );
+
+        let roundtrip_native = temp.path().join("roundtrip.rollout.jsonl");
+        let roundtrip =
+            export_ahr_to_native_session_file(&output, "codex", Some(&roundtrip_native))
+                .await
+                .expect("export imported AHR");
+        assert_eq!(roundtrip.input_events, result.output_events);
+        let roundtrip_text = std::fs::read_to_string(roundtrip_native).expect("read roundtrip");
+        assert!(roundtrip_text.contains("Please inspect this repository"));
+        assert!(roundtrip_text.contains("I will inspect the repository."));
+        assert!(roundtrip_text.contains("git status --short"));
+    }
+
+    #[tokio::test]
+    async fn import_native_session_refuses_to_overwrite_existing_ahr() {
+        let temp = TempDir::new().expect("temp dir");
+        let input = temp.path().join("source.rollout.jsonl");
+        let output = temp.path().join("existing.ahr");
+        let timeline = sample_timeline(AgentType::Codex);
+        let content = CodexSessionWriter::new("0.128.0".to_string())
+            .generate_session_file(&timeline, timeline.len(), &timeline.session)
+            .expect("generate codex fixture");
+        std::fs::write(&input, content.bytes).expect("write codex session");
+        std::fs::write(&output, b"keep me").expect("write existing output");
+
+        let err =
+            import_native_session_file_to_ahr(&input, Some(SessionFileAgent::Codex), Some(&output))
+                .await
+                .expect_err("existing output must be rejected");
+        let message = format!("{err:#}");
+        assert!(
+            message.contains("refusing to overwrite existing AHR output"),
+            "unexpected error: {message}"
+        );
+        assert_eq!(
+            std::fs::read(&output).expect("read existing output"),
+            b"keep me"
+        );
     }
 
     #[tokio::test]

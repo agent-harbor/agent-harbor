@@ -1554,8 +1554,34 @@ impl GenericLocalTaskManager {
         tui_user_shell: Option<String>,
         db_url: &str,
     ) -> anyhow::Result<Self> {
-        Self::new_with_snapshot_provider_and_db_path(config, tui_user_shell, None, Some(db_url))
-            .await
+        Self::new_with_snapshot_provider_and_db_path(
+            config,
+            tui_user_shell,
+            None,
+            Some(db_url),
+            None,
+        )
+        .await
+    }
+
+    /// Create a manager with a caller-supplied SQLite/Postgres pool config.
+    ///
+    /// Load-sensitive tests use this to keep an isolated database path while
+    /// giving SQLite migrations enough acquire budget under workspace-wide I/O.
+    pub async fn new_with_db_path_and_pool_config(
+        config: crate::AgentExecutionConfig,
+        tui_user_shell: Option<String>,
+        db_url: &str,
+        pool_config: &ah_local_db::PoolConfig,
+    ) -> anyhow::Result<Self> {
+        Self::new_with_snapshot_provider_and_db_path(
+            config,
+            tui_user_shell,
+            None,
+            Some(db_url),
+            Some(pool_config),
+        )
+        .await
     }
 
     /// Create a new local task manager with an optional snapshot provider for COW isolation.
@@ -1568,6 +1594,7 @@ impl GenericLocalTaskManager {
             config,
             tui_user_shell,
             snapshot_provider,
+            None,
             None,
         )
         .await
@@ -1582,10 +1609,16 @@ impl GenericLocalTaskManager {
         tui_user_shell: Option<String>,
         snapshot_provider: Option<Arc<dyn ah_fs_snapshots_traits::FsSnapshotProvider>>,
         db_url: Option<&str>,
+        db_pool_config: Option<&ah_local_db::PoolConfig>,
     ) -> anyhow::Result<Self> {
         let agent_executor = std::sync::Arc::new(crate::AgentExecutor::new(config));
         let db_manager = match db_url {
-            Some(url) => DatabaseManager::with_path(url).await?,
+            Some(url) => match db_pool_config {
+                Some(pool_config) => {
+                    DatabaseManager::with_path_and_pool_config(url, pool_config).await?
+                }
+                None => DatabaseManager::with_path(url).await?,
+            },
             None => DatabaseManager::new().await?,
         };
         let task_manager_socket_path = unique_task_manager_socket_path();

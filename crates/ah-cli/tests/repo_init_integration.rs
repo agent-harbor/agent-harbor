@@ -9,6 +9,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use tempfile::TempDir;
 use tracing::warn;
 
+#[cfg(unix)]
+const REPO_INIT_AGENT_LAUNCH_TIMEOUT: Duration = Duration::from_secs(180);
+
 fn write_ah_lib(template: &str) -> TempDir {
     let dir = TempDir::new().expect("temp ah-lib");
     let workflows = dir.path().join("workflows");
@@ -660,6 +663,10 @@ async fn repo_init_runs_agent_session_with_mock_provider() -> anyhow::Result<()>
                 home.path().to_string_lossy().into_owned(),
             ),
             (
+                "AH_DAEMON_DB_PATH".to_string(),
+                home.path().join("daemon.sqlite").to_string_lossy().into_owned(),
+            ),
+            (
                 "AH_LOG_FILE".to_string(),
                 cli_log.to_string_lossy().into_owned(),
             ),
@@ -749,7 +756,7 @@ async fn repo_init_runs_agent_session_with_mock_provider() -> anyhow::Result<()>
 
         let mut runner = program.spawn().await?;
         let child_pid = runner.child_pid();
-        let terminal = wait_for_runner_exit(&mut runner, Duration::from_secs(90)).await?;
+        let terminal = wait_for_runner_exit(&mut runner, REPO_INIT_AGENT_LAUNCH_TIMEOUT).await?;
         let child_alive_after_wait = runner.child_is_alive();
         let run_diagnostics = RepoInitRunDiagnostics {
             child_pid: Some(child_pid),

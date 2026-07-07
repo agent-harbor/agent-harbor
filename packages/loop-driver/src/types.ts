@@ -201,8 +201,13 @@ export const LoopConfigSchema = z.object({
   /** Agent type to use (e.g., 'opencode') */
   agentType: z.string().default('opencode'),
 
-  /** Model to use (e.g., 'opencode/grok-code') */
-  model: z.string().default('opencode/grok-code'),
+  /**
+   * Optional explicit model to request from the implementation agent.
+   *
+   * When absent, spawned sessions omit `settings.model` so each agent runtime
+   * can use its native configured default.
+   */
+  model: z.string().trim().min(1).optional(),
 
   /** Working copy mode: how workspace isolation is handled */
   workingCopyMode: z.enum(['in_place', 'git_worktree', 'overlay', 'snapshot']).default('in_place'),
@@ -860,10 +865,10 @@ export interface StrategyExecutionContext {
   setCurrentMilestone: (milestoneId: string | null) => void;
 
   /** Helper to add a session ID to the list */
-  addSessionId: (sessionId: string) => void;
+  addSessionId: (sessionId: string) => Promise<void>;
 
   /** Helper to set/clear the active session ID */
-  setActiveSessionId: (sessionId: string | null) => void;
+  setActiveSessionId: (sessionId: string | null) => Promise<void>;
 
   /** Helper to set error message */
   setError: (error: string | null) => void;

@@ -275,13 +275,29 @@ const SCENARIOS: &[ScenarioCase] = &[
     },
 ];
 
+#[test]
+fn scenario_all_editors_saturation_matrix() -> Result<()> {
+    assert_saturation_coverage(SCENARIOS)?;
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
-async fn scenario_all_editors_saturation_matrix() -> Result<()> {
+async fn scenario_original_m2_saturation_matrix() -> Result<()> {
+    run_saturation_cases(ScenarioLineage::OriginalM2).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn scenario_m46_additions_saturation_matrix() -> Result<()> {
+    run_saturation_cases(ScenarioLineage::M46Addition).await
+}
+
+async fn run_saturation_cases(lineage: ScenarioLineage) -> Result<()> {
     configure_short_socket_dir()?;
 
     let mut observed = Vec::new();
-    for case in SCENARIOS {
+    for case in SCENARIOS.iter().filter(|case| case.lineage == lineage) {
         let outcome = run_scenario_case(case).await.with_context(|| {
             format!(
                 "saturation case failed for {} ({:?})",
@@ -291,9 +307,49 @@ async fn scenario_all_editors_saturation_matrix() -> Result<()> {
         observed.push(outcome);
     }
 
+    assert_saturation_runtime_coverage(lineage, &observed)?;
+    Ok(())
+}
+
+fn assert_saturation_coverage(cases: &[ScenarioCase]) -> Result<()> {
     ensure!(
-        observed.len() == 11,
-        "M46 saturation matrix must cover exactly 11 scenarios, got {observed:?}"
+        cases.len() == 11,
+        "M46 saturation matrix must cover exactly 11 scenarios, got {}",
+        cases.len()
+    );
+    let observed_files =
+        cases.iter().map(|case| case.file).collect::<std::collections::HashSet<_>>();
+    ensure!(
+        observed_files.len() == cases.len(),
+        "M46 saturation matrix recorded duplicate scenario files"
+    );
+    ensure!(
+        cases.iter().filter(|case| case.lineage == ScenarioLineage::OriginalM2).count() == 8,
+        "M46 saturation matrix must cover the eight original M2 scenarios"
+    );
+    ensure!(
+        cases.iter().filter(|case| case.lineage == ScenarioLineage::M46Addition).count() == 3,
+        "M46 saturation matrix must cover the three M46 scenarios"
+    );
+    Ok(())
+}
+
+fn assert_saturation_runtime_coverage(
+    lineage: ScenarioLineage,
+    observed: &[ObservedCoverage],
+) -> Result<()> {
+    let expected = match lineage {
+        ScenarioLineage::OriginalM2 => 8,
+        ScenarioLineage::M46Addition => 3,
+    };
+
+    ensure!(
+        observed.len() == expected,
+        "M46 saturation runtime matrix for {lineage:?} must cover {expected} scenarios, got {observed:?}"
+    );
+    ensure!(
+        observed.iter().all(|outcome| outcome.lineage == lineage),
+        "M46 saturation runtime matrix for {lineage:?} recorded unexpected lineage: {observed:?}"
     );
     let observed_files = observed
         .iter()
@@ -301,23 +357,7 @@ async fn scenario_all_editors_saturation_matrix() -> Result<()> {
         .collect::<std::collections::HashSet<_>>();
     ensure!(
         observed_files.len() == observed.len(),
-        "M46 saturation matrix recorded duplicate scenario files: {observed:?}"
-    );
-    ensure!(
-        observed
-            .iter()
-            .filter(|outcome| outcome.lineage == ScenarioLineage::OriginalM2)
-            .count()
-            == 8,
-        "M46 saturation matrix must cover the eight original M2 scenarios: {observed:?}"
-    );
-    ensure!(
-        observed
-            .iter()
-            .filter(|outcome| outcome.lineage == ScenarioLineage::M46Addition)
-            .count()
-            == 3,
-        "M46 saturation matrix must cover the three M46 scenarios: {observed:?}"
+        "M46 saturation runtime matrix for {lineage:?} recorded duplicate scenario files: {observed:?}"
     );
     Ok(())
 }

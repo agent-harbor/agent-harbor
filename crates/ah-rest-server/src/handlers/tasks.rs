@@ -24,7 +24,10 @@ use crate::fleet_assignment::{
     AvailableHost, FleetAssignmentError, HostRegistry, MockHostRegistry, assign_fleet,
 };
 use crate::handlers::agentfs::require_agentfs_branch_access;
-use crate::handlers::sessions::{legacy_session_material_exists, require_tenant_session};
+use crate::handlers::sessions::{
+    legacy_session_material_exists, load_session_events, public_session_event_json,
+    require_tenant_session,
+};
 use crate::models::InternalSession;
 use crate::sandbox_defaults::resolve_sandbox_defaults_for_host;
 use crate::state::AppState;
@@ -48,10 +51,21 @@ use axum::{
     Extension, Json,
     extract::{Path, Query, State},
     http::{HeaderMap, HeaderValue, StatusCode},
+    response::sse::{Event, KeepAlive, Sse},
 };
+use futures::{Stream, StreamExt, stream};
+use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::convert::Infallible;
 use std::path::Path as FilePath;
 use std::path::PathBuf;
+use std::pin::Pin;
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+};
+use std::time::Duration;
+use tokio_stream::wrappers::BroadcastStream;
 
 // =============================================================================
 // Workspace Path Validation
@@ -77,6 +91,15 @@ fn loop_driver_task_title_from_labels(
         .filter_map(|key| labels.get(key))
         .map(|title| title.trim())
         .find(|title| !title.is_empty())
+        .map(ToOwned::to_owned)
+}
+
+fn session_role_from_labels(labels: &HashMap<String, String>) -> Option<String> {
+    labels
+        .get("sdk.role")
+        .or_else(|| labels.get("role"))
+        .map(|role| role.trim())
+        .filter(|role| !role.is_empty())
         .map(ToOwned::to_owned)
 }
 
@@ -1068,6 +1091,12 @@ pub async fn create_task(
         let session_record = ah_local_db::SessionRecord {
             id: session_id.clone(),
             task_id: Some(task_id.clone()),
+            role: if is_executor_startup_anchor {
+                Some("startup".to_string())
+            } else {
+                session_role_from_labels(&request.labels)
+            },
+            project_id: request.project_id.clone(),
             repo_id: None,
             workspace_id: None,
             agent_id: None,
@@ -1160,6 +1189,22 @@ pub async fn create_task(
             .map_err(|e| {
                 tracing::error!(error = %e, session_id = %session_id, "Failed to create task launch params");
                 ServerError::Internal(format!("Failed to create task launch params: {}", e))
+            })?;
+    }
+
+    if matches!(executor_engine, TaskExecutorEngineConfig::Native) && !session_ids.is_empty() {
+        task_store_db
+            .update(
+                &TaskId(task_id.clone()),
+                &UpdateTaskParams {
+                    status: Some("running".to_string()),
+                    workspace_path: None,
+                },
+            )
+            .await
+            .map_err(|e| {
+                tracing::error!(error = %e, task_id = %task_id, "Failed to mark native task running");
+                ServerError::Internal(format!("Failed to mark native task running: {e}"))
             })?;
     }
 
@@ -1424,6 +1469,203 @@ pub async fn get_task(
     ))
 }
 
+type TaskSseStream = Pin<Box<dyn Stream<Item = Result<Event, Infallible>> + Send>>;
+
+#[derive(Debug, Clone)]
+struct TaskScopedSessionEvent {
+    task_id: String,
+    session_id: String,
+    session_order: usize,
+    event: SessionEvent,
+}
+
+/// Stream merged task events via SSE.
+///
+/// GET /api/v1/tasks/{task_id}/events
+///
+/// Replays the current event history for every session belonging to the task,
+/// ordered by event timestamp, then follows live session broadcasters for the
+/// sessions known at connection time. Each payload includes `task_id` and
+/// `session_id` so task-level monitors can attribute identical lifecycle/log
+/// events to the session that produced them.
+pub async fn stream_task_events(
+    Extension(tenant_ctx): Extension<TenantContext>,
+    State(state): State<AppState>,
+    Path(task_id): Path<String>,
+    Query(query): Query<HashMap<String, String>>,
+) -> ServerResult<Sse<TaskSseStream>> {
+    tracing::info!(task_id = %task_id, "SSE: stream_task_events called");
+
+    let sessions = task_sessions_for_task_events(&state, &tenant_ctx, &task_id).await?;
+    let session_ids = sessions.iter().map(|session| session.id.clone()).collect::<Vec<_>>();
+
+    let mut live_receivers = Vec::with_capacity(session_ids.len());
+    for session_id in &session_ids {
+        live_receivers.push((
+            session_id.clone(),
+            state.session_store.subscribe_session_events(session_id).await,
+        ));
+    }
+
+    let mut history = Vec::new();
+    for (session_order, session_id) in session_ids.iter().enumerate() {
+        for event in load_session_events(&state, session_id).await {
+            history.push(TaskScopedSessionEvent {
+                task_id: task_id.clone(),
+                session_id: session_id.clone(),
+                session_order,
+                event,
+            });
+        }
+    }
+    history.sort_by_key(|event| (event.event.timestamp(), event.session_order));
+
+    let after = query.get("after").and_then(|value| value.parse::<usize>().ok()).unwrap_or(0);
+    let live_cursor = Arc::new(AtomicUsize::new(history.len()));
+    let mut replay_filters = task_history_replay_filters(&history);
+
+    let history_stream = stream::iter(history.into_iter().enumerate().filter_map(
+        move |(idx, event)| {
+            let cursor = idx + 1;
+            (cursor > after).then_some(task_session_event_to_sse(cursor, event))
+        },
+    ));
+
+    let mut live_streams = Vec::new();
+    for (session_id, receiver) in live_receivers {
+        let Some(receiver) = receiver else {
+            continue;
+        };
+        let mut replay_filter = replay_filters.remove(&session_id).unwrap_or_default();
+        let task_id = task_id.clone();
+        let cursor = Arc::clone(&live_cursor);
+        let live_stream = BroadcastStream::new(receiver).filter_map(move |result| {
+            let next = match result {
+                Ok(event) => {
+                    if consume_task_history_replay(&mut replay_filter, &event) {
+                        None
+                    } else {
+                        let event_cursor = cursor.fetch_add(1, Ordering::SeqCst) + 1;
+                        Some(task_session_event_to_sse(
+                            event_cursor,
+                            TaskScopedSessionEvent {
+                                task_id: task_id.clone(),
+                                session_id: session_id.clone(),
+                                session_order: usize::MAX,
+                                event,
+                            },
+                        ))
+                    }
+                }
+                Err(_) => None,
+            };
+            async move { next }
+        });
+        live_streams.push(Box::pin(live_stream) as TaskSseStream);
+    }
+
+    let stream: TaskSseStream = if live_streams.is_empty() {
+        Box::pin(history_stream)
+    } else {
+        Box::pin(history_stream.chain(stream::select_all(live_streams)))
+    };
+
+    Ok(Sse::new(stream)
+        .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)).text("keep-alive")))
+}
+
+async fn task_sessions_for_task_events(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    task_id: &str,
+) -> ServerResult<Vec<Session>> {
+    let task_store = TaskStore::new(state.db.pool(), tenant_ctx);
+    let task = task_store
+        .get(&ah_local_db::TaskId(task_id.to_string()))
+        .await
+        .map_err(|err| ServerError::Internal(format!("Failed to look up task: {err}")))?
+        .ok_or_else(|| ServerError::TaskNotFound(task_id.to_string()))?;
+
+    let filters = FilterQuery {
+        status: None,
+        agent: None,
+        project_id: None,
+        tenant_id: Some(tenant_ctx.tenant_id().as_ref().to_string()),
+        task_id: Some(task_id.to_string()),
+        ..FilterQuery::default()
+    };
+    let mut sessions = state
+        .session_store
+        .list_sessions_for_tenant(&filters, tenant_ctx.tenant_id().as_ref(), false)
+        .await
+        .map_err(|err| ServerError::Internal(format!("Failed to list task sessions: {err}")))?;
+    reconcile_task_sessions(state, tenant_ctx, &mut sessions).await?;
+    append_loop_state_sessions_to_task_sessions(
+        state,
+        tenant_ctx,
+        task_id,
+        task.workspace_path.as_deref(),
+        &mut sessions,
+    )
+    .await?;
+
+    Ok(sessions)
+}
+
+fn task_session_event_to_sse(
+    cursor: usize,
+    scoped: TaskScopedSessionEvent,
+) -> Result<Event, Infallible> {
+    let mut payload = public_session_event_json(&scoped.event);
+    if let Some(object) = payload.as_object_mut() {
+        object.insert("task_id".to_string(), json!(scoped.task_id));
+        object.insert("session_id".to_string(), json!(scoped.session_id));
+    } else {
+        payload = json!({
+            "task_id": scoped.task_id,
+            "session_id": scoped.session_id,
+            "event": payload,
+        });
+    }
+
+    Ok(Event::default()
+        .event("session")
+        .id(cursor.to_string())
+        .data(payload.to_string()))
+}
+
+fn task_history_replay_filters(
+    history: &[TaskScopedSessionEvent],
+) -> HashMap<String, HashMap<Vec<u8>, usize>> {
+    let mut filters: HashMap<String, HashMap<Vec<u8>, usize>> = HashMap::new();
+    for scoped in history {
+        let key = task_history_replay_key(&scoped.event);
+        *filters.entry(scoped.session_id.clone()).or_default().entry(key).or_insert(0) += 1;
+    }
+    filters
+}
+
+fn task_history_replay_key(event: &SessionEvent) -> Vec<u8> {
+    serde_json::to_vec(event).unwrap_or_default()
+}
+
+fn consume_task_history_replay(
+    replay_filter: &mut HashMap<Vec<u8>, usize>,
+    event: &SessionEvent,
+) -> bool {
+    let key = task_history_replay_key(event);
+    if let Some(count) = replay_filter.get_mut(&key) {
+        if *count > 0 {
+            *count -= 1;
+            if *count == 0 {
+                replay_filter.remove(&key);
+            }
+            return true;
+        }
+    }
+    false
+}
+
 async fn task_response_from_record(
     state: &AppState,
     tenant_ctx: &TenantContext,
@@ -1459,6 +1701,10 @@ async fn task_response_from_record(
         }
         if let Ok(internal) = require_tenant_session(state, tenant_ctx, &session_id).await {
             session_statuses_by_id.insert(session_id, internal.session.status);
+            response.updated_at = projected_task_updated_at_from_candidates(
+                &response.updated_at,
+                [internal.updated_at],
+            );
         }
     }
     let session_statuses = session_statuses_by_id.values().cloned().collect::<Vec<_>>();
@@ -1529,14 +1775,23 @@ fn projected_task_updated_at(
     task_updated_at: &str,
     loop_state_modified_at: Option<chrono::DateTime<chrono::Utc>>,
 ) -> String {
-    let Some(loop_state_modified_at) = loop_state_modified_at else {
-        return task_updated_at.to_string();
-    };
+    projected_task_updated_at_from_candidates(task_updated_at, loop_state_modified_at)
+}
+
+fn projected_task_updated_at_from_candidates<I>(task_updated_at: &str, candidates: I) -> String
+where
+    I: IntoIterator<Item = chrono::DateTime<chrono::Utc>>,
+{
     let Ok(task_updated_at_parsed) = chrono::DateTime::parse_from_rfc3339(task_updated_at) else {
         return task_updated_at.to_string();
     };
-    if loop_state_modified_at > task_updated_at_parsed.with_timezone(&chrono::Utc) {
-        loop_state_modified_at.to_rfc3339()
+    let task_updated_at_utc = task_updated_at_parsed.with_timezone(&chrono::Utc);
+    let projected = candidates
+        .into_iter()
+        .filter(|candidate| *candidate > task_updated_at_utc)
+        .max();
+    if let Some(projected) = projected {
+        projected.to_rfc3339()
     } else {
         task_updated_at.to_string()
     }
@@ -3838,6 +4093,28 @@ mod tests {
             projected > old,
             "GET /tasks/:id updated_at should advance when loop-state.json changed after the task row; got {}",
             response.updated_at
+        );
+    }
+
+    #[test]
+    fn projected_task_updated_at_uses_live_session_activity() {
+        let _log = TestLog::new("projected-task-updated-at-uses-live-session-activity");
+        let task_updated_at = "2026-07-05T19:14:03Z";
+        let older_session_activity = chrono::DateTime::parse_from_rfc3339("2026-07-05T19:14:02Z")
+            .expect("older activity timestamp")
+            .with_timezone(&chrono::Utc);
+        let newer_session_activity = chrono::DateTime::parse_from_rfc3339("2026-07-05T19:16:51Z")
+            .expect("newer activity timestamp")
+            .with_timezone(&chrono::Utc);
+
+        let projected = projected_task_updated_at_from_candidates(
+            task_updated_at,
+            [older_session_activity, newer_session_activity],
+        );
+
+        assert_eq!(
+            projected, "2026-07-05T19:16:51+00:00",
+            "GET /tasks/:id updated_at should reflect live session log/event activity, not only task-row or loop-state writes"
         );
     }
 

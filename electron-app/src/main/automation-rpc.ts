@@ -1467,9 +1467,16 @@ export class AutomationRpcServer {
       },
       screenshot: async (
         name: string,
-        opts?: { fullPage?: boolean; selector?: string; type?: string; quality?: number },
+        opts?: {
+          fullPage?: boolean;
+          selector?: string;
+          type?: string;
+          quality?: number;
+          preferPlaywright?: boolean;
+        },
       ) => {
-        if (!opts?.selector && webContents.isOffscreen()) {
+        const preferPlaywright = opts?.preferPlaywright === true;
+        if (!preferPlaywright && !opts?.selector && webContents.isOffscreen()) {
           const image = await this.captureBrowserWindowPng(
             instance,
             opts?.fullPage === true,

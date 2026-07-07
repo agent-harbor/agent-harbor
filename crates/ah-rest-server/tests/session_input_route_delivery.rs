@@ -133,7 +133,14 @@ async fn build_state() -> (AppState, Arc<RecordingController>) {
         database_path: ":memory:".to_string(),
         ..Default::default()
     };
-    let mut state = DefaultServerDependencies::new(config).await.expect("deps").into_state();
+    // This test exercises the `/sessions/{id}/input` handler and injects its
+    // own `TaskController`. Starting the real task executor would race these
+    // synthetic sessions under full-workspace load and can mark them failed
+    // before the input route is called.
+    let mut state = DefaultServerDependencies::new_read_only(config)
+        .await
+        .expect("deps")
+        .into_state();
     let controller = Arc::new(RecordingController::default());
     state.task_controller = Some(controller.clone());
     (state, controller)

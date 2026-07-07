@@ -3,20 +3,90 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-// Conditional route entry point that selects CSR or SSR implementation
-// This uses Vite's build-time environment variable replacement
+import { createAsync, type RouteDefinition, useSearchParams } from '@solidjs/router';
+import { Show } from 'solid-js';
+import { Title, Meta } from '@solidjs/meta';
+import { TaskFeed } from '../../components/task-feed/TaskFeed';
+import { DashboardLoading } from '../../components/dashboard/DashboardLoading';
+import { apiClient } from '~/lib/api.js';
 
-// Import both versions
-import * as csrRoute from './index.csr.js';
-import * as ssrRoute from './index.ssr.js';
+// Simple logger that respects quiet mode for testing
+const logger = {
+  log: (...args: unknown[]) => {
+    const isQuietMode = process.env['QUIET_MODE'] === 'true' || process.env['NODE_ENV'] === 'test';
+    if (!isQuietMode) {
+      console.log(...args);
+    }
+  },
+};
 
-// @ts-expect-error - VITE_STATIC_BUILD is injected by Vite at build time
-const IS_STATIC = import.meta.env.VITE_STATIC_BUILD === 'true';
+// CSR version: No route preloading needed - data is fetched client-side
+export const route = {
+  load: async () => {
+    logger.log('[Route CSR] No preload needed - client-side data fetching');
+  },
+} satisfies RouteDefinition;
 
-// Re-export based on build mode
-// Vite will eliminate the unused branch at build time via tree-shaking
-export const default_export = IS_STATIC ? csrRoute.default : ssrRoute.default;
-export const route = IS_STATIC ? csrRoute.route : ssrRoute.route;
+export default function Dashboard() {
+  const [searchParams] = useSearchParams();
+  const tenantId = () => {
+    const value = searchParams['tenant_id'];
+    return Array.isArray(value) ? value[0] : value;
+  };
+  const projectId = () => {
+    const value = searchParams['project_id'];
+    return Array.isArray(value) ? value[0] : value;
+  };
 
-// SolidStart expects default export
-export default default_export;
+  const tasksData = createAsync(async () => {
+    logger.log('[Dashboard CSR] Fetching tasks from API...');
+    const data = await apiClient.listTasks({ limit: 50 });
+    logger.log(`[Dashboard CSR] Fetched ${data.tasks.length} tasks`);
+    return {
+      tasks: data.tasks,
+      total: data.total,
+      ...(data.next_page ? { nextPage: data.next_page } : {}),
+    };
+  });
+
+  // CSR mode: Fetch data directly from API on the client
+  const sessionsData = createAsync(async () => {
+    logger.log('[Dashboard CSR] Fetching sessions from API...');
+    const params: Parameters<typeof apiClient.listSessions>[0] = { perPage: 50 };
+    const currentTenantId = tenantId();
+    const currentProjectId = projectId();
+    if (currentTenantId) params.tenantId = currentTenantId;
+    if (currentProjectId) params.projectId = currentProjectId;
+    const data = await apiClient.listSessions(params);
+    logger.log(`[Dashboard CSR] Fetched ${data.items.length} sessions`);
+    return data;
+  });
+
+  const draftsData = createAsync(async () => {
+    logger.log('[Dashboard CSR] Fetching drafts from API...');
+    const result = await apiClient.listDrafts();
+    logger.log(`[Dashboard CSR] Fetched ${result.items.length} drafts`);
+    return result.items;
+  });
+
+  return (
+    <>
+      <Title>Agent Harbor — Dashboard</Title>
+      <Meta
+        name="description"
+        content="Create and manage AI agent coding sessions with real-time monitoring"
+      />
+      <Show when={tasksData() && sessionsData() && draftsData()} fallback={<DashboardLoading />}>
+        <TaskFeed
+          initialTasks={tasksData()!}
+          initialSessions={sessionsData()!}
+          initialDrafts={draftsData()!}
+          onDraftTaskCreated={taskId => {
+            console.log(`Task created: ${taskId}`);
+            // Could add announcement here if needed
+          }}
+        />
+      </Show>
+    </>
+  );
+}

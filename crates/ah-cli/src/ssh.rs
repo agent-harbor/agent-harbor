@@ -190,7 +190,7 @@ impl SshArgs {
         fs_snapshots: crate::tui::FsSnapshotsType,
     ) -> Result<()> {
         let args = self.to_task_create_args(transport);
-        args.run(global_config, repo_override, fs_snapshots).await
+        args.run(global_config, repo_override, fs_snapshots, false).await
     }
 }
 

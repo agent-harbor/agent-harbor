@@ -66,7 +66,7 @@ describe('timelineMomentsToSessionEvents', () => {
     });
     expect(events[2]).toEqual({
       type: 'orchestration',
-      kind: 'session_metadata',
+      kind: 'session_log_info',
       targetSessionId: 'session-123',
       description: 'VM clean starting-point materialization started',
       timestamp: 1735689602,
@@ -112,10 +112,53 @@ describe('timelineMomentsToSessionEvents', () => {
       },
       {
         type: 'orchestration',
-        kind: 'session_metadata',
+        kind: 'session_log_info',
         targetSessionId: 'session-123',
         description: '[session-file:agent] Loaded loop context',
         timestamp: 1783058731959,
+      },
+    ]);
+  });
+
+  it('projects compact tool moments from dogfood recordings into activity cards', () => {
+    const timeline = createTimeline();
+    timeline.moments = [
+      {
+        id: 'event-0',
+        ts: 17.246,
+        label: 'Tool started: exec_command',
+        kind: 'event',
+        type: 'tool_use',
+        eventIndex: 0,
+        eventTimestamp: 1783338974924,
+      },
+      {
+        id: 'event-1',
+        ts: 17.619,
+        label: 'Tool finished: unknown',
+        kind: 'event',
+        type: 'tool_result',
+        eventIndex: 1,
+        eventTimestamp: 1783338975297,
+      },
+    ];
+
+    const events = timelineMomentsToSessionEvents(timeline);
+
+    expect(events).toEqual([
+      {
+        type: 'orchestration',
+        kind: 'tool_started',
+        targetSessionId: 'session-123',
+        description: 'Tool started: exec_command',
+        timestamp: 1783338974924,
+      },
+      {
+        type: 'orchestration',
+        kind: 'tool_finished',
+        targetSessionId: 'session-123',
+        description: 'Tool finished: unknown',
+        timestamp: 1783338975297,
       },
     ]);
   });

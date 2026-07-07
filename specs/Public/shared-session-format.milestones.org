@@ -309,11 +309,12 @@ session state. Native session files are generated on demand from AHR, not
 read as primary sources.
 
 *** Deliverables
-- [x] =ah session export --format claude-code|codex|opencode|goose <ahr-file>= CLI command registered (handler stub, pending AHR reader wiring)
-- [x] =ah session import <native-session-file>= CLI command registered (handler stub, pending AHR writer wiring)
+- [x] =ah session export --format claude-code|codex|opencode|goose <ahr-file>= CLI command registered and wired to generate native session files from AHR =AgentEvent= timelines
+- [x] =ah session import <native-session-file>= CLI command registered and wired for local native session file -> binary AHR conversion
 - [x] =ah session resume --agent <target-agent> <ahr-file>= CLI command registered (handler stub, pending agent launcher integration)
 - [ ] AHR viewer in the WebUI shows the complete event timeline with all LLM calls (WebUI feature — deferred)
 - [ ] Session graph in WebUI shows sub-agent trees with drill-down (WebUI feature — deferred)
+- [ ] Cross-server session transfer imports AHR material into the receiving server's session database/API surface (CLI + REST flow — deferred)
 
 *** Verification
 - [x] Full round-trip: ObservedEventTimeline → session writer → native file → session watcher → ObservedEvents (verified by session_format_roundtrip tests)

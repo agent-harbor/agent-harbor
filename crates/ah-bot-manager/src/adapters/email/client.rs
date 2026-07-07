@@ -404,13 +404,91 @@ impl MailpitHttpEmailApiClient {
     }
 }
 
+fn mailpit_message_id(message: &serde_json::Value) -> Option<&str> {
+    message.get("ID").and_then(|value| value.as_str()).filter(|id| !id.is_empty())
+}
+
+fn mailpit_message_is_unread(message: &serde_json::Value) -> bool {
+    !message.get("Read").and_then(|value| value.as_bool()).unwrap_or(false)
+}
+
+fn mailpit_address_email(value: &serde_json::Value) -> Option<&str> {
+    value
+        .get("Email")
+        .or_else(|| value.get("Address"))
+        .and_then(|email| email.as_str())
+        .filter(|email| !email.is_empty())
+}
+
+fn mailpit_recipient_matches_bot(message: &serde_json::Value, bot_email: &str) -> bool {
+    ["To", "Cc", "Bcc"].iter().any(|field| {
+        message
+            .get(field)
+            .and_then(|value| value.as_array())
+            .map(|addresses| {
+                addresses.iter().any(|address| {
+                    mailpit_address_email(address)
+                        .map(|email| email.eq_ignore_ascii_case(bot_email))
+                        .unwrap_or(false)
+                })
+            })
+            .unwrap_or(false)
+    })
+}
+
+fn mailpit_message_belongs_to_install(
+    message: &serde_json::Value,
+    install: &OrgInstall,
+) -> Result<bool, EmailError> {
+    let bot_email = RealEmailApiClient::read_str(install, "bot_email_address")?;
+    Ok(mailpit_recipient_matches_bot(message, &bot_email))
+}
+
+fn mailpit_synthetic_uid(message_id: &str) -> u32 {
+    const FNV_OFFSET: u32 = 0x811c9dc5;
+    const FNV_PRIME: u32 = 0x01000193;
+
+    let mut hash = FNV_OFFSET;
+    for byte in message_id.as_bytes() {
+        hash ^= u32::from(*byte);
+        hash = hash.wrapping_mul(FNV_PRIME);
+    }
+    0x8000_0000 | (hash & 0x7fff_ffff)
+}
+
+fn mailpit_unread_message_for_uid<'a>(
+    messages: &'a [serde_json::Value],
+    install: &OrgInstall,
+    uid: u32,
+) -> Result<Option<&'a serde_json::Value>, EmailError> {
+    let mut matching =
+        messages.iter().filter(|message| mailpit_message_is_unread(message)).filter_map(
+            |message| match mailpit_message_belongs_to_install(message, install) {
+                Ok(true) => Some(Ok(message)),
+                Ok(false) => None,
+                Err(err) => Some(Err(err)),
+            },
+        );
+
+    for message in &mut matching {
+        let message = message?;
+        if mailpit_message_id(message).map(mailpit_synthetic_uid) == Some(uid) {
+            return Ok(Some(message));
+        }
+    }
+
+    Ok(None)
+}
+
 #[async_trait]
 impl EmailApiClient for MailpitHttpEmailApiClient {
-    async fn poll_inbox(&self, _install: &OrgInstall) -> Result<EmailInboxStream, EmailError> {
-        // Mailpit's `GET /api/v1/messages` returns the inbox list.
-        // Each entry's numeric index serves as the "UID" for this
-        // session — the test dispatcher fetches by ID via the
-        // companion HTTP endpoint.
+    async fn poll_inbox(&self, install: &OrgInstall) -> Result<EmailInboxStream, EmailError> {
+        // Mailpit's `GET /api/v1/messages` returns the inbox list. Map each
+        // Mailpit string ID to a stable fixture UID so fetch and mark-read
+        // still address the same message if newer unread mail appears between
+        // poll iterations. Mailpit's list is global across SMTP traffic, so
+        // filter to the install's bot mailbox; otherwise unread outbound
+        // replies look like new inbound mail and can self-trigger loops.
         let url = format!("{}/api/v1/messages?limit=200", self.http_base);
         let resp = self.http.get(&url).send().await.map_err(|e| EmailError::Http(e.to_string()))?;
         let status = resp.status();
@@ -426,21 +504,16 @@ impl EmailApiClient for MailpitHttpEmailApiClient {
         let messages =
             value.get("messages").and_then(|v| v.as_array()).cloned().unwrap_or_default();
         let mut uids: Vec<Result<InboundMessageUid, EmailError>> = Vec::new();
-        for (idx, msg) in messages.iter().enumerate() {
-            // Skip messages already marked read so the test polling
-            // path doesn't dispatch the same message twice.
-            let read = msg.get("Read").and_then(|v| v.as_bool()).unwrap_or(false);
-            if read {
+        for msg in messages.iter().filter(|message| mailpit_message_is_unread(message)) {
+            if !mailpit_message_belongs_to_install(msg, install)? {
                 continue;
             }
-            // Mailpit assigns string ids; we hash them into a stable
-            // u32 by using the index in the list.  The fetch path uses
-            // the string id directly (looked up via the messages-list
-            // call again) so the trait's u32-UID surface stays
-            // unchanged.  Reserving the high bit lets the test path
-            // separate Mailpit's index from a real IMAP UID if both
-            // were ever in play.
-            uids.push(Ok(InboundMessageUid { uid: idx as u32 }));
+            let Some(id) = mailpit_message_id(msg) else {
+                continue;
+            };
+            uids.push(Ok(InboundMessageUid {
+                uid: mailpit_synthetic_uid(id),
+            }));
         }
         let stream = futures::stream::iter(uids);
         Ok(Box::pin(stream))
@@ -448,12 +521,12 @@ impl EmailApiClient for MailpitHttpEmailApiClient {
 
     async fn fetch_message_by_uid(
         &self,
-        _install: &OrgInstall,
+        install: &OrgInstall,
         uid: u32,
     ) -> Result<RawEmail, EmailError> {
-        // Re-list Mailpit's messages, pick the one at index `uid`,
-        // then fetch its raw source.  Tests only inject a small
-        // number of messages so the cost is irrelevant.
+        // Re-list Mailpit's messages and resolve the stable fixture UID back
+        // to the Mailpit message ID. Tests only inject a small number of
+        // messages, so the extra list call is fine.
         let url = format!("{}/api/v1/messages?limit=200", self.http_base);
         let resp = self.http.get(&url).send().await.map_err(|e| EmailError::Http(e.to_string()))?;
         let bytes = resp.bytes().await.map_err(|e| EmailError::Http(e.to_string()))?;
@@ -461,19 +534,9 @@ impl EmailApiClient for MailpitHttpEmailApiClient {
             .map_err(|e| EmailError::Http(format!("parse messages: {e}")))?;
         let messages =
             value.get("messages").and_then(|v| v.as_array()).cloned().unwrap_or_default();
-        // Mailpit returns newest-first; preserve that ordering when
-        // resolving the UID so `poll_inbox` and `fetch_message_by_uid`
-        // agree on which message a UID names.
-        let unread: Vec<&serde_json::Value> = messages
-            .iter()
-            .filter(|m| !m.get("Read").and_then(|v| v.as_bool()).unwrap_or(false))
-            .collect();
-        let msg = unread
-            .get(uid as usize)
+        let msg = mailpit_unread_message_for_uid(&messages, install, uid)?
             .ok_or_else(|| EmailError::Http(format!("UID {uid} not in Mailpit inbox")))?;
-        let id = msg
-            .get("ID")
-            .and_then(|v| v.as_str())
+        let id = mailpit_message_id(msg)
             .ok_or_else(|| EmailError::Http("Mailpit message missing ID".to_string()))?;
 
         let raw_url = format!("{}/api/v1/message/{}/raw", self.http_base, id);
@@ -509,10 +572,9 @@ impl EmailApiClient for MailpitHttpEmailApiClient {
         transport.send(&message).await
     }
 
-    async fn mark_as_seen(&self, _install: &OrgInstall, uid: u32) -> Result<(), EmailError> {
-        // Map the UID back to a Mailpit message id (via the same
-        // list-then-index path used by fetch_message_by_uid) and PUT
-        // the Read flag.
+    async fn mark_as_seen(&self, install: &OrgInstall, uid: u32) -> Result<(), EmailError> {
+        // Map the stable fixture UID back to a Mailpit message id and PUT the
+        // Read flag.
         let url = format!("{}/api/v1/messages?limit=200", self.http_base);
         let resp = self.http.get(&url).send().await.map_err(|e| EmailError::Http(e.to_string()))?;
         let bytes = resp.bytes().await.map_err(|e| EmailError::Http(e.to_string()))?;
@@ -520,22 +582,19 @@ impl EmailApiClient for MailpitHttpEmailApiClient {
             .map_err(|e| EmailError::Http(format!("parse messages: {e}")))?;
         let messages =
             value.get("messages").and_then(|v| v.as_array()).cloned().unwrap_or_default();
-        let unread: Vec<&serde_json::Value> = messages
-            .iter()
-            .filter(|m| !m.get("Read").and_then(|v| v.as_bool()).unwrap_or(false))
-            .collect();
-        if let Some(msg) = unread.get(uid as usize) {
-            if let Some(id) = msg.get("ID").and_then(|v| v.as_str()) {
-                let put_url = format!("{}/api/v1/messages", self.http_base);
-                let body = serde_json::json!({ "IDs": [id], "Read": true });
-                let _ = self
-                    .http
-                    .put(&put_url)
-                    .json(&body)
-                    .send()
-                    .await
-                    .map_err(|e| EmailError::Http(e.to_string()))?;
-            }
+        if let Some(msg) = mailpit_unread_message_for_uid(&messages, install, uid)? {
+            let Some(id) = mailpit_message_id(msg) else {
+                return Ok(());
+            };
+            let put_url = format!("{}/api/v1/messages", self.http_base);
+            let body = serde_json::json!({ "IDs": [id], "Read": true });
+            let _ = self
+                .http
+                .put(&put_url)
+                .json(&body)
+                .send()
+                .await
+                .map_err(|e| EmailError::Http(e.to_string()))?;
         }
         Ok(())
     }
@@ -678,5 +737,82 @@ impl ConversationalChannel for MailpitHttpEmailApiClient {
     }
     fn extract_delivery_id(&self, _headers: &HeaderMap) -> Option<String> {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    fn install_with_bot(bot_email: &str) -> OrgInstall {
+        OrgInstall {
+            id: "install-1".to_string(),
+            channel_type: EMAIL_CHANNEL_TYPE.to_string(),
+            bot_handle: bot_email.to_string(),
+            tenant_id: "tenant-1".to_string(),
+            extra: HashMap::from([(
+                "bot_email_address".to_string(),
+                serde_json::Value::String(bot_email.to_string()),
+            )]),
+        }
+    }
+
+    #[test]
+    fn mailpit_synthetic_uid_tracks_message_id_not_unread_position() {
+        let install = install_with_bot("bot@acme.com");
+        let old = serde_json::json!({
+            "ID": "old-message",
+            "Read": false,
+            "To": [{"Address": "bot@acme.com"}],
+        });
+        let new = serde_json::json!({
+            "ID": "new-message",
+            "Read": false,
+            "To": [{"Address": "bot@acme.com"}],
+        });
+        let reordered = vec![new, old];
+        let old_uid = mailpit_synthetic_uid("old-message");
+
+        let matched = mailpit_unread_message_for_uid(&reordered, &install, old_uid)
+            .expect("lookup should succeed")
+            .and_then(mailpit_message_id)
+            .expect("old message should still be addressable after reordering");
+
+        assert_eq!(matched, "old-message");
+    }
+
+    #[test]
+    fn mailpit_mailbox_filter_excludes_unread_outbound_replies() {
+        let install = install_with_bot("bot@acme.com");
+        let inbound = serde_json::json!({
+            "ID": "inbound",
+            "Read": false,
+            "From": {"Address": "alice@example.com"},
+            "To": [{"Address": "bot@acme.com"}],
+        });
+        let outbound = serde_json::json!({
+            "ID": "outbound-reply",
+            "Read": false,
+            "From": {"Email": "bot@acme.com"},
+            "To": [{"Email": "alice@example.com"}],
+        });
+        let messages = vec![outbound, inbound];
+
+        let inbound_uid = mailpit_synthetic_uid("inbound");
+        let outbound_uid = mailpit_synthetic_uid("outbound-reply");
+
+        let matched = mailpit_unread_message_for_uid(&messages, &install, inbound_uid)
+            .expect("lookup should succeed")
+            .and_then(mailpit_message_id)
+            .expect("inbound message addressed to bot should be visible");
+
+        assert_eq!(matched, "inbound");
+        assert!(
+            mailpit_unread_message_for_uid(&messages, &install, outbound_uid)
+                .expect("lookup should succeed")
+                .is_none(),
+            "unread outbound replies should not be polled as bot mailbox inbound"
+        );
     }
 }

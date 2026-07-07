@@ -13,7 +13,7 @@
  */
 
 import { describe, it, expect } from 'vitest';
-import { buildExecutionModeFields } from '../src/strategies/utils.js';
+import { buildAgentSettingsFields, buildExecutionModeFields } from '../src/strategies/utils.js';
 import { LoopConfigSchema } from '../src/types.js';
 
 describe('buildExecutionModeFields', () => {
@@ -41,6 +41,22 @@ describe('buildExecutionModeFields', () => {
   it('omits the sandbox field in the default (sandbox-not-specified) case too', () => {
     const fields = buildExecutionModeFields({ workingCopyMode: 'in_place', noSandbox: false });
     expect('sandbox' in fields).toBe(false);
+  });
+});
+
+describe('buildAgentSettingsFields', () => {
+  it('omits settings when no explicit model is configured', () => {
+    expect(buildAgentSettingsFields()).toEqual({});
+  });
+
+  it('omits settings for a blank model string', () => {
+    expect(buildAgentSettingsFields('   ')).toEqual({});
+  });
+
+  it('emits a trimmed explicit model', () => {
+    expect(buildAgentSettingsFields('  gpt-5.5  ')).toEqual({
+      settings: { model: 'gpt-5.5' },
+    });
   });
 });
 

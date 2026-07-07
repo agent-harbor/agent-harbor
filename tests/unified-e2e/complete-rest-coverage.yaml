@@ -24,6 +24,8 @@ endpoints:
     scenarios: [complete-rest-m1-task-details-prompt-and-stop]
   - endpoint: GET /api/v1/tasks/{id}/sessions
     scenarios: [complete-rest-m1-task-details-prompt-and-stop]
+  - endpoint: GET /api/v1/tasks/{id}/events
+    scenarios: [complete-rest-m1-task-details-prompt-and-stop]
   - endpoint: POST /api/v1/tasks/{id}/pause
     scenarios: [complete-rest-m2-pause-resume-task, complete-rest-m18-cli-blackbox-against-server]
   - endpoint: POST /api/v1/tasks/{id}/resume

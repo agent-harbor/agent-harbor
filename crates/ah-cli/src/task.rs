@@ -834,7 +834,7 @@ impl TaskCommands {
     ) -> Result<()> {
         match self {
             TaskCommands::Create(args) => {
-                (*args).run(global_config, repo_override, fs_snapshots).await
+                (*args).run(global_config, repo_override, fs_snapshots, json).await
             }
             TaskCommands::Get(args) => args.run(global_config, config, json).await,
             TaskCommands::Sessions(args) => args.run_sessions(config, json).await,
@@ -990,12 +990,52 @@ impl TaskCreateArgs {
             .with_context(|| format!("Failed to create loop-driver task via {base_url}"))
     }
 
+    fn format_loop_driver_create_output(
+        response: &CreateTaskResponse,
+        follow: bool,
+        json: bool,
+    ) -> Result<Option<String>> {
+        if json {
+            return Ok(Some(serde_json::to_string_pretty(response)?));
+        }
+
+        if follow {
+            return Ok(Some(
+                if let Some(session_id) = response.session_ids.first() {
+                    format!(
+                        "Task {} started via loop driver. Follow startup session: ah session show {}",
+                        response.task_id, session_id
+                    )
+                } else {
+                    format!(
+                        "Task {} started via loop driver. Follow it with: ah task get {}",
+                        response.task_id, response.task_id
+                    )
+                },
+            ));
+        }
+
+        Ok(None)
+    }
+
+    fn write_loop_driver_create_output(
+        response: &CreateTaskResponse,
+        follow: bool,
+        json: bool,
+    ) -> Result<()> {
+        if let Some(output) = Self::format_loop_driver_create_output(response, follow, json)? {
+            write_stdout_line(output)?;
+        }
+        Ok(())
+    }
+
     /// Execute the task creation
     pub async fn run(
         self,
         global_config: Option<&str>,
         repo_override: Option<String>,
         fs_snapshots: crate::tui::FsSnapshotsType,
+        json: bool,
     ) -> Result<()> {
         // Validate mutually exclusive options
         let prompt_sources = [
@@ -1381,19 +1421,7 @@ impl TaskCreateArgs {
                 )
                 .await?;
 
-                if self.follow {
-                    if let Some(session_id) = response.session_ids.first() {
-                        write_stdout_line(format!(
-                            "Task {} started via loop driver. Follow startup session: ah session show {}",
-                            response.task_id, session_id
-                        ))?;
-                    } else {
-                        write_stdout_line(format!(
-                            "Task {} started via loop driver. Follow it with: ah task get {}",
-                            response.task_id, response.task_id
-                        ))?;
-                    }
-                }
+                Self::write_loop_driver_create_output(&response, self.follow, json)?;
 
                 return Ok(());
             }
@@ -1484,6 +1512,13 @@ impl TaskCreateArgs {
             let session_record = SessionRecord {
                 id: effective_session_id.clone(),
                 task_id: Some(session_id.clone()),
+                role: labels
+                    .get("sdk.role")
+                    .or_else(|| labels.get("role"))
+                    .map(|role| role.trim())
+                    .filter(|role| !role.is_empty())
+                    .map(ToOwned::to_owned),
+                project_id: None,
                 repo_id: Some(repo_id),
                 workspace_id: None, // No remote workspaces yet
                 agent_id: Some(agent_id),
@@ -3555,6 +3590,7 @@ mod tests {
             None,
             Some(repo_dir.path().to_string_lossy().to_string()),
             crate::tui::FsSnapshotsType::Disable,
+            false,
         )
         .await
         .unwrap_or_else(|err| {
@@ -3627,6 +3663,7 @@ mod tests {
                 None,
                 Some(repo_dir.path().to_string_lossy().to_string()),
                 crate::tui::FsSnapshotsType::Disable,
+                false,
             )
             .await
             .expect_err("transcription failure must abort before launch routing");
@@ -3989,6 +4026,38 @@ kind = "fixture"
             request.labels.get("campaign").map(String::as_str),
             Some("issue-fixing")
         );
+    }
+
+    #[test]
+    fn loop_driver_task_create_json_outputs_created_task_response() {
+        let response = CreateTaskResponse {
+            task_id: "task-json".to_string(),
+            session_ids: vec!["startup-session".to_string()],
+            status: ah_rest_api_contract::SessionStatus::Running,
+            links: ah_rest_api_contract::TaskLinks {
+                self_link: "/api/v1/tasks/task-json".to_string(),
+                events: "/api/v1/tasks/task-json/events".to_string(),
+                logs: "/api/v1/tasks/task-json/logs".to_string(),
+            },
+            fleet: None,
+            phase: Some("startup".to_string()),
+            executive_summary: None,
+            elapsed_ms: Some(12),
+        };
+
+        let output = TaskCreateArgs::format_loop_driver_create_output(&response, true, true)
+            .expect("format JSON output")
+            .expect("json mode prints a response");
+        let parsed: serde_json::Value =
+            serde_json::from_str(&output).expect("loop-driver create output is JSON");
+
+        assert_eq!(parsed["task_id"], "task-json");
+        assert_eq!(
+            parsed["session_ids"],
+            serde_json::json!(["startup-session"])
+        );
+        assert_eq!(parsed["phase"], "startup");
+        assert!(!output.contains("Follow startup session"));
     }
 
     /// Tests parse_push_to_remote_flag handles truthy values (1, true, yes, y).

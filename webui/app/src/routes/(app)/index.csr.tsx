@@ -38,6 +38,17 @@ export default function Dashboard() {
     return Array.isArray(value) ? value[0] : value;
   };
 
+  const tasksData = createAsync(async () => {
+    logger.log('[Dashboard CSR] Fetching tasks from API...');
+    const data = await apiClient.listTasks({ limit: 50 });
+    logger.log(`[Dashboard CSR] Fetched ${data.tasks.length} tasks`);
+    return {
+      tasks: data.tasks,
+      total: data.total,
+      ...(data.next_page ? { nextPage: data.next_page } : {}),
+    };
+  });
+
   // CSR mode: Fetch data directly from API on the client
   const sessionsData = createAsync(async () => {
     logger.log('[Dashboard CSR] Fetching sessions from API...');
@@ -65,8 +76,9 @@ export default function Dashboard() {
         name="description"
         content="Create and manage AI agent coding sessions with real-time monitoring"
       />
-      <Show when={sessionsData() && draftsData()} fallback={<DashboardLoading />}>
+      <Show when={tasksData() && sessionsData() && draftsData()} fallback={<DashboardLoading />}>
         <TaskFeed
+          initialTasks={tasksData()!}
           initialSessions={sessionsData()!}
           initialDrafts={draftsData()!}
           onDraftTaskCreated={taskId => {

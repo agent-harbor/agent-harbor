@@ -821,22 +821,23 @@ export class LoopDriver {
         }
       },
 
-      addSessionId: (sessionId: string) => {
+      addSessionId: async (sessionId: string) => {
         if (state.sessionIds.includes(sessionId)) {
           return;
         }
 
         if (stateMachine) {
-          void stateMachine.addSessionId(sessionId);
+          await stateMachine.addSessionId(sessionId);
         } else {
           state.sessionIds.push(sessionId);
         }
       },
 
-      setActiveSessionId: (sessionId: string | null) => {
-        state.activeSessionId = sessionId;
+      setActiveSessionId: async (sessionId: string | null) => {
         if (stateMachine) {
-          void stateMachine.setActiveSessionId(sessionId);
+          await stateMachine.setActiveSessionId(sessionId);
+        } else {
+          state.activeSessionId = sessionId;
         }
         // Also update feedback manager
         if (feedbackManager) {

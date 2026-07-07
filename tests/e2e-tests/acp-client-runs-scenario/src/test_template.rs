@@ -105,9 +105,17 @@ pub struct AfterTurnContext {
 pub type AfterTurnHook =
     Arc<dyn Fn(AfterTurnContext) -> Pin<Box<dyn Future<Output = Result<()>> + Send>> + Send + Sync>;
 
-const INITIALIZE_TIMEOUT: Duration = Duration::from_secs(30);
+const DEFAULT_INITIALIZE_TIMEOUT: Duration = Duration::from_secs(30);
+const OPENCODE_INITIALIZE_TIMEOUT: Duration = Duration::from_secs(90);
 const SINGLE_TURN_SCENARIO_TIMEOUT: Duration = Duration::from_secs(150);
 const ADDITIONAL_TURN_TIMEOUT: Duration = Duration::from_secs(130);
+
+fn initialize_timeout(agent_type: AgentType) -> Duration {
+    match agent_type {
+        AgentType::OpenCode => OPENCODE_INITIALIZE_TIMEOUT,
+        _ => DEFAULT_INITIALIZE_TIMEOUT,
+    }
+}
 
 #[derive(Clone, Default)]
 pub struct AgentScenarioTestOptions {
@@ -259,8 +267,9 @@ pub async fn run_agent_scenario_test_with_options(
 
             // Initialize
             info!("Sending initialize request...");
+            let initialize_timeout = initialize_timeout(agent_type);
             let _init_response = tokio::time::timeout(
-                INITIALIZE_TIMEOUT,
+                initialize_timeout,
                 connection.initialize(acp::InitializeRequest {
                     protocol_version: acp::VERSION,
                     client_capabilities: acp::ClientCapabilities::default(),
@@ -268,7 +277,7 @@ pub async fn run_agent_scenario_test_with_options(
                 }),
             )
             .await
-            .with_context(|| format!("Initialize timed out after {INITIALIZE_TIMEOUT:?}"))?
+            .with_context(|| format!("Initialize timed out after {initialize_timeout:?}"))?
             .context("Initialize failed")?;
             info!("Initialize successful");
 
@@ -1682,6 +1691,19 @@ mod tests {
         assert!(
             !AgentType::OpenCode.capabilities().requires_auth,
             "OpenCode should not require authentication"
+        );
+    }
+
+    #[test]
+    fn opencode_initialize_timeout_allows_full_suite_startup_pressure() {
+        assert_eq!(
+            initialize_timeout(AgentType::OpenCode),
+            OPENCODE_INITIALIZE_TIMEOUT
+        );
+        assert_eq!(
+            initialize_timeout(AgentType::Codex),
+            DEFAULT_INITIALIZE_TIMEOUT,
+            "other real agents should keep the default initialize deadline"
         );
     }
 

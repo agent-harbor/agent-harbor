@@ -33,6 +33,7 @@ import { createSignal, createEffect, onCleanup, createMemo, type Accessor } from
 import type { SessionEventSubscriber } from '../lib/sse-manager.js';
 import {
   type SessionEvent,
+  type LogEvent,
   type ThinkingEvent,
   type ToolExecutionEvent,
   type FileEditEvent,
@@ -55,6 +56,7 @@ import {
   isDelegationEvent,
   isOrchestrationEvent,
   isAgentQuestionEvent,
+  isLogEvent,
 } from '../api.js';
 import { ActivityTimelineVM, type ActivityCard } from '../viewmodel/activity-timeline-vm.js';
 import { SubAgentCardVM } from '../viewmodel/sub-agent-card-vm.js';
@@ -194,6 +196,41 @@ function eventTimestamp(event: DelegationEvent | OrchestrationEvent): Date {
   return eventDate(event);
 }
 
+function isObjectRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null;
+}
+
+function normalizedString(value: unknown): string {
+  return typeof value === 'string' ? value.trim() : '';
+}
+
+function normalizedOrchestrationKind(value: unknown): string {
+  const kind = normalizedString(value) || 'session_event';
+  return kind.startsWith('session_log_') ? 'session_log' : kind;
+}
+
+/**
+ * Returns a stable key for activity records that can arrive through more than
+ * one route. Durable REST timeline hydration and live SSE replay use different
+ * event envelopes for the same log records, so card IDs alone are not enough.
+ */
+export function activityCardDedupKey(
+  card: ActivityCard,
+  fallbackSessionId?: string | undefined,
+): string {
+  if (card.type !== 'orchestration' || !isObjectRecord(card.content)) {
+    return `id:${card.id}`;
+  }
+
+  const content = card.content;
+  const kind = normalizedOrchestrationKind(content['kind']);
+  const targetSessionId = normalizedString(content['targetSessionId']) || fallbackSessionId || '';
+  const description = normalizedString(content['description']);
+  return ['orchestration', kind, card.timestamp.toISOString(), targetSessionId, description].join(
+    '\u0001',
+  );
+}
+
 /**
  * Converts a ThinkingEvent to ActivityCard content.
  */
@@ -222,7 +259,7 @@ function convertToolExecutionEvent(event: ToolExecutionEvent): ActivityCard {
     content: {
       command,
       output: event.tool_output ?? event.last_line ?? '',
-      exitCode: event.exit_code ?? 0,
+      ...(event.exit_code !== undefined ? { exitCode: event.exit_code } : {}),
       duration: 0, // Duration not provided in SSE events; could be calculated from timestamps
       // Extended properties from M0.3 event types
       pipelineStages: event.pipeline_stages,
@@ -387,6 +424,20 @@ function convertOrchestrationEvent(event: OrchestrationEvent): ActivityCard {
   };
 }
 
+function convertLogEvent(event: LogEvent): ActivityCard {
+  const level = event.level?.trim() || 'info';
+  return {
+    id: generateCardId(event),
+    type: 'orchestration',
+    timestamp: eventDate(event),
+    content: {
+      kind: `session_log_${level}`,
+      targetSessionId: event.sessionId,
+      description: event.message,
+    },
+  };
+}
+
 /**
  * Converts a SessionAgentQuestionEvent to ActivityCard content.
  *
@@ -417,6 +468,10 @@ function convertAgentQuestionEvent(event: SessionAgentQuestionEvent): ActivityCa
 export function convertSessionEventToCard(event: SessionEvent): ActivityCard | null {
   if (isAgentQuestionEvent(event)) {
     return convertAgentQuestionEvent(event);
+  }
+
+  if (isLogEvent(event)) {
+    return convertLogEvent(event);
   }
 
   if (isThinkingEvent(event)) {
@@ -455,8 +510,8 @@ export function convertSessionEventToCard(event: SessionEvent): ActivityCard | n
     return convertOrchestrationEvent(event);
   }
 
-  // Plan events, diff events, status events, log events, and progress events
-  // are not converted to activity cards directly
+  // Plan events, diff events, status events, and progress events are not
+  // converted to activity cards directly.
   return null;
 }
 
@@ -522,6 +577,7 @@ export function useActivityTimeline(
 
   let connectionCheckTimeout: ReturnType<typeof setTimeout> | null = null;
   const hydratedInitialEventKeys = new Set<string>();
+  const renderedCardKeys = new Set<string>();
 
   /**
    * Trigger a reactive update.
@@ -539,6 +595,14 @@ export function useActivityTimeline(
     return JSON.stringify(event);
   }
 
+  function addCardIfNew(card: ActivityCard): boolean {
+    const key = activityCardDedupKey(card, sessionId());
+    if (renderedCardKeys.has(key)) return false;
+    renderedCardKeys.add(key);
+    timelineVM.addCard(card);
+    return true;
+  }
+
   function hydrateInitialEvents(events: SessionEvent[]) {
     if (events.length === 0) return;
 
@@ -549,8 +613,7 @@ export function useActivityTimeline(
       hydratedInitialEventKeys.add(key);
 
       const card = convertSessionEventToCard(event);
-      if (card) {
-        timelineVM.addCard(card);
+      if (card && addCardIfNew(card)) {
         changed = true;
       }
     }
@@ -624,8 +687,7 @@ export function useActivityTimeline(
 
     // Convert event to activity card
     const card = convertSessionEventToCard(event);
-    if (card) {
-      timelineVM.addCard(card);
+    if (card && addCardIfNew(card)) {
       triggerUpdate();
     }
 

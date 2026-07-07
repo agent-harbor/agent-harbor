@@ -52,6 +52,25 @@ describe('TaskDetailsShell', () => {
     expect(screen.queryByTestId('task-details-files-panel')).toBeFalsy();
   });
 
+  it('keeps side panels from crushing the activity timeline on narrow screens', () => {
+    render(() => (
+      <TaskDetailsShell
+        layout={new TaskDetailsLayoutVM()}
+        taskList={<div>Task history</div>}
+        center={<div>Agent activity</div>}
+        files={<div>Changed files</div>}
+      />
+    ));
+
+    expect(screen.getByTestId('task-details-task-list-panel').className).toContain('hidden w-72');
+    expect(screen.getByTestId('task-details-task-list-panel').className).toContain('lg:flex');
+    expect(screen.getByTestId('task-details-files-panel').className).toContain('w-96 flex-none');
+    expect(screen.getByTestId('task-details-files-panel').className).toContain('xl:flex');
+    expect(screen.getByTestId('task-details-activity-panel').className).toContain(
+      'flex min-w-0 flex-1',
+    );
+  });
+
   it('exposes accessible sidebar toggles for the header controls', async () => {
     const onToggle = vi.fn();
     render(() => <TaskDetailsSidebarToggleButton side="right" active={false} onClick={onToggle} />);

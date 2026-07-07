@@ -403,6 +403,7 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
     let env_jwt_secret = nonempty_env("AH_JWT_SECRET");
     let env_api_key = nonempty_env("AH_API_KEY");
     let rest_auth_configured = env_jwt_secret.is_some() || env_api_key.is_some();
+    let mut recording_index_pool: Option<ah_local_db::AnyPool> = None;
 
     // Probe a free REST port (drop the probe listener, then let the REST
     // server re-bind it). The brief window between probe-drop and rebind
@@ -636,6 +637,7 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
                 .await
                 .context("constructing REST server dependencies")?;
         let mut state = deps.into_state();
+        recording_index_pool = Some(state.db.pool().clone());
         state.tray_metrics = Some(tray_metrics.clone());
 
         // SC2: when the caller provided a shared SVID issuer (e.g.
@@ -1510,11 +1512,13 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
             _ => None,
         };
         shutdown_uploader = uploader.clone();
-        let aggregator = ah_daemon::recorder::RecordingAggregator::with_uploader(
-            recordings_dir,
-            Some(tray_metrics.clone()),
-            uploader,
-        );
+        let aggregator =
+            ah_daemon::recorder::RecordingAggregator::with_uploader_and_recordings_index(
+                recordings_dir,
+                Some(tray_metrics.clone()),
+                uploader,
+                recording_index_pool.clone(),
+            );
         if reconcile_stale_sessions_on_startup {
             aggregator.spawn_startup_stale_recording_reconciliation();
         }

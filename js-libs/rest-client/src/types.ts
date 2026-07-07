@@ -484,6 +484,20 @@ export interface TaskResponse {
   elapsed_ms?: number;
 }
 
+/**
+ * Response from GET /api/v1/tasks.
+ *
+ * Contains task rows with loop-driver metadata when available.
+ */
+export interface TaskListResponse {
+  /** List of tasks matching the query */
+  tasks: TaskResponse[];
+  /** Total number of tasks matching the filter before pagination */
+  total: number;
+  /** Link to the next page of results, if available */
+  next_page?: string;
+}
+
 // =============================================================================
 // Session Types
 // =============================================================================
@@ -1066,6 +1080,12 @@ export interface OrchestrationEvent {
   type: 'orchestration';
   kind:
     | 'session_metadata'
+    | 'session_log_info'
+    | 'session_log_warn'
+    | 'session_log_error'
+    | 'session_log_debug'
+    | 'tool_started'
+    | 'tool_finished'
     | 'task_created'
     | 'session_created'
     | 'prompt_sent'

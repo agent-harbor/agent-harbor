@@ -24,7 +24,9 @@ use crate::rest_cli::{
     RawDocument, RestTarget, RestTargetArgs, encode_path_segment_path, print_json,
     print_json_value, write_stdout, write_stdout_line,
 };
-use crate::session_file_cmd::export_ahr_to_native_session_file;
+use crate::session_file_cmd::{
+    SessionFileAgent, export_ahr_to_native_session_file, import_native_session_file_to_ahr,
+};
 
 const DEFAULT_SESSION_LIST_PAGE: u32 = 1;
 const DEFAULT_SESSION_LIST_PER_PAGE: u32 = 50;
@@ -419,11 +421,11 @@ pub async fn handle_session_command(
         }
         SessionCommands::Show(args) | SessionCommands::Get(args) => {
             let target = args.rest.client_or_observe_local_daemon(config).await?;
-            let response = target.rest_client().get_session(&args.session_id).await?;
+            let response = target.rest_client().get_session_view(&args.session_id).await?;
             if json {
                 print_json(&response)
             } else {
-                write_stdout(format_session_detail(&response))
+                write_stdout(format_session_detail(&response.session))
             }
         }
         SessionCommands::Logs(args) | SessionCommands::Tail(args) => {
@@ -762,15 +764,31 @@ pub async fn handle_session_command(
         }
         SessionCommands::Import(args) => {
             tracing::info!("Importing {}", args.session_file.display());
-            if let Some(agent) = &args.agent {
+            let agent = if let Some(agent) = &args.agent {
                 tracing::info!("Agent type: {}", agent);
+                Some(SessionFileAgent::from_export_format(agent)?)
             } else {
                 tracing::info!("Agent type: auto-detect");
+                None
+            };
+            let result = import_native_session_file_to_ahr(
+                &args.session_file,
+                agent,
+                args.output.as_deref(),
+            )
+            .await?;
+            if json {
+                print_json(&result)
+            } else {
+                write_stdout_line(format!(
+                    "{} -> {} ({}, {} events, {} bytes)",
+                    result.input.display(),
+                    result.output.display(),
+                    result.from.as_str(),
+                    result.output_events,
+                    result.output_bytes
+                ))
             }
-            bail!(
-                "native-to-AHR session import is not implemented yet. Use `ah session-file inspect {}` to inspect this native session file, or `ah session-file convert` for native-to-native session file conversion.",
-                args.session_file.display()
-            );
         }
         SessionCommands::ResumeAhr(args) => {
             tracing::info!(

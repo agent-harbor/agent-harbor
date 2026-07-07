@@ -326,6 +326,8 @@ async fn rest_show_and_list_reconcile_stale_sql_session_with_running_recording()
         .insert(&SessionRecord {
             id: session_id.to_string(),
             task_id: None,
+            role: None,
+            project_id: None,
             repo_id: None,
             workspace_id: None,
             agent_id: None,
@@ -478,6 +480,8 @@ async fn rest_task_detail_and_sessions_reconcile_stale_sql_session_with_running_
         .insert(&SessionRecord {
             id: session_id.to_string(),
             task_id: Some(task_id.to_string()),
+            role: None,
+            project_id: None,
             repo_id: None,
             workspace_id: None,
             agent_id: None,

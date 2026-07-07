@@ -142,7 +142,7 @@ fn proxy_llm_api_call_notification_decodes_with_core_client_wire_shape() {
             latency_ms: 1_000,
             credential_wait_ms: 100,
             rate_limit_wait_ms: 200,
-            serving_credential_account: Vec::new(),
+            serving_credential_account: b"primary".to_vec(),
         },
     );
 
@@ -161,6 +161,7 @@ fn proxy_llm_api_call_notification_decodes_with_core_client_wire_shape() {
     assert_eq!(decoded.latency_ms, 1_000);
     assert_eq!(decoded.credential_wait_ms, 100);
     assert_eq!(decoded.rate_limit_wait_ms, 200);
+    assert_eq!(decoded.serving_credential_account.as_slice(), b"primary");
     assert_eq!(decoded.proxy_wait_ms(), 300);
     assert_eq!(decoded.model_wait_ms(), 700);
 }

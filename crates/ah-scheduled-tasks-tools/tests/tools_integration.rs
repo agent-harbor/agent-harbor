@@ -22,13 +22,18 @@ use tempfile::TempDir;
 
 const TENANT: &str = "00000000-0000-0000-0000-00000000000a";
 
+fn test_pool_config() -> PoolConfig {
+    PoolConfig {
+        connect_timeout: 240,
+        ..PoolConfig::default()
+    }
+}
+
 async fn fresh_db() -> (Database, TempDir) {
     let dir = tempfile::tempdir().expect("create tempdir");
     let path = dir.path().join("scheduled_tasks.sqlite");
     let url = format!("sqlite:{}", path.display());
-    let db = Database::open(&url, &PoolConfig::default())
-        .await
-        .expect("open sqlite database");
+    let db = Database::open(&url, &test_pool_config()).await.expect("open sqlite database");
     (db, dir)
 }
 

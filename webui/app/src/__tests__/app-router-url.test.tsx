@@ -4,7 +4,7 @@
  */
 
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { render, cleanup } from '@solidjs/testing-library';
+import { render, cleanup, screen } from '@solidjs/testing-library';
 import type { JSX } from 'solid-js';
 
 type RouterProps = {
@@ -18,7 +18,11 @@ const routerProps: RouterProps[] = [];
 vi.mock('@solidjs/router', () => ({
   Router: (props: RouterProps) => {
     routerProps.push(props);
-    const children = props.root ? props.root({ children: props.children }) : props.children;
+    const rootProps = {} as { children: JSX.Element };
+    Object.defineProperty(rootProps, 'children', {
+      get: () => props.children,
+    });
+    const children = props.root ? props.root(rootProps) : props.children;
     return <div data-testid="router">{children}</div>;
   },
 }));
@@ -46,5 +50,11 @@ describe('App router URL handling', () => {
 
     expect(routerProps).toHaveLength(1);
     expect(routerProps[0]).not.toHaveProperty('url');
+  });
+
+  it('passes file routes through the router root', () => {
+    render(() => <App />);
+
+    expect(screen.getByTestId('file-routes')).toBeTruthy();
   });
 });

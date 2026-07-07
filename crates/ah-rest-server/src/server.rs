@@ -580,6 +580,11 @@ impl Server {
                 "/tasks/:id/sessions",
                 get(handlers::tasks::get_task_sessions),
             )
+            // GET /tasks/{id}/events - merged SSE stream for all task sessions
+            .route(
+                "/tasks/:id/events",
+                get(handlers::tasks::stream_task_events),
+            )
             // Manager-facing TaskOrchestrationSDK task subset
             .route(
                 "/tasks/:id/sub-sessions",

@@ -237,6 +237,28 @@ describe('M0.6: UserCard Component Tests', () => {
       const spinner = screen.getByTestId('user-input-spinner');
       expect(spinner.getAttribute('aria-label')).toBe('Sending...');
     });
+
+    it('labels copy and expand controls for long campaign prompts', async () => {
+      const longPrompt = Array.from(
+        { length: 22 },
+        (_, index) => `Prompt line ${index + 1}: keep this campaign context inspectable.`,
+      ).join('\n');
+
+      render(() => <UserCard content={longPrompt} inputType="text" timestamp="10:30:00" />);
+
+      expect(screen.getByTestId('card-copy-button').getAttribute('aria-label')).toBe(
+        'Copy activity content',
+      );
+
+      const expandButton = screen.getByTestId('card-expand-button');
+      expect(expandButton.getAttribute('aria-label')).toBe('Expand activity content');
+      expect(expandButton.getAttribute('aria-expanded')).toBe('false');
+
+      await fireEvent.click(expandButton);
+
+      expect(expandButton.getAttribute('aria-label')).toBe('Collapse activity content');
+      expect(expandButton.getAttribute('aria-expanded')).toBe('true');
+    });
   });
 
   describe('Long Content', () => {
@@ -262,6 +284,28 @@ describe('M0.6: UserCard Component Tests', () => {
       expect(content.textContent).toContain('Paragraph 1');
       expect(content.textContent).toContain('Paragraph 2');
       expect(content.textContent).toContain('Paragraph 3');
+    });
+
+    it('collapses long campaign prompts until expanded', async () => {
+      const longPrompt = Array.from(
+        { length: 22 },
+        (_, index) => `Prompt line ${index + 1}: keep this campaign context inspectable.`,
+      ).join('\n');
+
+      render(() => <UserCard content={longPrompt} inputType="text" timestamp="10:30:00" />);
+
+      const body = screen.getByTestId('card-body');
+      expect(body.className).toContain('max-h-40');
+      expect(screen.getByTestId('user-content-long-summary').textContent).toContain('22 lines /');
+
+      const content = screen.getByTestId('user-content-text');
+      expect(content.textContent).toContain('Prompt line 1');
+      expect(content.textContent).not.toContain('Prompt line 22');
+
+      await fireEvent.click(screen.getByTestId('card-expand-button'));
+
+      expect(body.className).not.toContain('max-h-40');
+      expect(content.textContent).toContain('Prompt line 22');
     });
   });
 });

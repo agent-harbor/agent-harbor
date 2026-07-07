@@ -12,9 +12,15 @@ use anyhow::Result;
 use chrono::{Datelike, Utc};
 use std::path::Path;
 use std::path::PathBuf;
+use std::process::Stdio;
+use std::time::Duration;
+use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
 use tokio::task::JoinHandle;
-use tracing::{error, info};
+use tracing::{error, info, warn};
+
+const AGENT_PROCESS_OUTPUT_TAIL_BYTES: usize = 8192;
+const AGENT_PROCESS_OUTPUT_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Configuration for agent execution
 #[derive(Debug, Clone)]
@@ -25,6 +31,150 @@ pub struct AgentExecutionConfig {
     pub mcp_config_path: Option<String>,
     /// Whether recording is disabled (e.g., when fs-snapshots is set to disable)
     pub recording_disabled: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentProcessOutcome {
+    pub success: bool,
+    pub exit_code: Option<i32>,
+    pub error: Option<String>,
+    pub stdout_tail: Option<String>,
+    pub stderr_tail: Option<String>,
+}
+
+impl AgentProcessOutcome {
+    pub fn success(exit_code: Option<i32>) -> Self {
+        Self {
+            success: true,
+            exit_code,
+            error: None,
+            stdout_tail: None,
+            stderr_tail: None,
+        }
+    }
+
+    pub fn failure(exit_code: Option<i32>, error: impl Into<String>) -> Self {
+        Self {
+            success: false,
+            exit_code,
+            error: Some(error.into()),
+            stdout_tail: None,
+            stderr_tail: None,
+        }
+    }
+
+    pub fn with_output_tails(
+        mut self,
+        stdout_tail: Option<String>,
+        stderr_tail: Option<String>,
+    ) -> Self {
+        self.stdout_tail = stdout_tail;
+        self.stderr_tail = stderr_tail;
+        self
+    }
+
+    pub fn description(&self) -> String {
+        match (&self.error, self.exit_code) {
+            (Some(error), Some(code)) => format!("{error} (exit code {code})"),
+            (Some(error), None) => error.clone(),
+            (None, Some(code)) => format!("process exited with code {code}"),
+            (None, None) => "process exited without an exit code".to_string(),
+        }
+    }
+
+    pub fn output_tail_summary(&self) -> Option<String> {
+        let mut sections = Vec::new();
+        if let Some(stdout) = non_empty_output_tail(self.stdout_tail.as_deref()) {
+            sections.push(format!(
+                "stdout tail (last {AGENT_PROCESS_OUTPUT_TAIL_BYTES} bytes):\n{stdout}"
+            ));
+        }
+        if let Some(stderr) = non_empty_output_tail(self.stderr_tail.as_deref()) {
+            sections.push(format!(
+                "stderr tail (last {AGENT_PROCESS_OUTPUT_TAIL_BYTES} bytes):\n{stderr}"
+            ));
+        }
+        (!sections.is_empty()).then(|| sections.join("\n\n"))
+    }
+}
+
+fn non_empty_output_tail(tail: Option<&str>) -> Option<&str> {
+    tail.map(str::trim).filter(|tail| !tail.is_empty())
+}
+
+fn append_output_tail(tail: &mut Vec<u8>, chunk: &[u8], limit: usize) {
+    if limit == 0 || chunk.is_empty() {
+        return;
+    }
+
+    if chunk.len() >= limit {
+        tail.clear();
+        tail.extend_from_slice(&chunk[chunk.len() - limit..]);
+        return;
+    }
+
+    let overflow = tail.len().saturating_add(chunk.len()).saturating_sub(limit);
+    if overflow > 0 {
+        tail.drain(0..overflow);
+    }
+    tail.extend_from_slice(chunk);
+}
+
+async fn capture_output_tail<R>(mut reader: R) -> Vec<u8>
+where
+    R: AsyncRead + Unpin,
+{
+    let mut tail = Vec::new();
+    let mut buffer = [0_u8; 4096];
+
+    loop {
+        match reader.read(&mut buffer).await {
+            Ok(0) => break,
+            Ok(read) => {
+                append_output_tail(&mut tail, &buffer[..read], AGENT_PROCESS_OUTPUT_TAIL_BYTES)
+            }
+            Err(err) => {
+                warn!(error = %err, "Failed to read agent process output tail");
+                break;
+            }
+        }
+    }
+
+    tail
+}
+
+async fn collect_output_tail(
+    handle: Option<JoinHandle<Vec<u8>>>,
+    stream_name: &'static str,
+) -> Option<String> {
+    let mut handle = handle?;
+
+    tokio::select! {
+        result = &mut handle => match result {
+            Ok(bytes) => output_tail_to_string(bytes),
+            Err(err) => {
+                warn!(stream = stream_name, error = %err, "Agent process output tail task failed");
+                None
+            }
+        },
+        _ = tokio::time::sleep(AGENT_PROCESS_OUTPUT_DRAIN_TIMEOUT) => {
+            handle.abort();
+            warn!(
+                stream = stream_name,
+                timeout_ms = AGENT_PROCESS_OUTPUT_DRAIN_TIMEOUT.as_millis(),
+                "Timed out draining agent process output tail"
+            );
+            None
+        }
+    }
+}
+
+fn output_tail_to_string(bytes: Vec<u8>) -> Option<String> {
+    if bytes.is_empty() {
+        return None;
+    }
+    let output = String::from_utf8_lossy(&bytes).trim_end_matches(['\r', '\n']).to_string();
+    (!output.trim().is_empty()).then_some(output)
 }
 
 /// Agent executor for spawning and managing agent processes
@@ -864,7 +1014,7 @@ impl AgentExecutor {
         snapshot_id: Option<String>,
         task_manager_socket_path: Option<std::path::PathBuf>,
         session_socket_path: Option<std::path::PathBuf>,
-    ) -> Result<JoinHandle<()>> {
+    ) -> Result<JoinHandle<AgentProcessOutcome>> {
         // Delegate to the new method with empty environment variables, extra args, and headless=false
         self.spawn_agent_process_with_env(
             session_id,
@@ -912,7 +1062,7 @@ impl AgentExecutor {
         env_vars: Vec<(String, String)>,
         extra_cli_args: Vec<String>,
         headless: bool,
-    ) -> Result<JoinHandle<()>> {
+    ) -> Result<JoinHandle<AgentProcessOutcome>> {
         let session_id = session_id.to_string();
         let agent_type = agent_type.to_string();
         let model = model.to_string();
@@ -958,7 +1108,7 @@ impl AgentExecutor {
                     Ok(args) => args,
                     Err(e) => {
                         error!("Failed to get agent command: {}", e);
-                        return;
+                        return AgentProcessOutcome::failure(None, e);
                     }
                 }
             };
@@ -1000,11 +1150,13 @@ impl AgentExecutor {
 
             if command_args.is_empty() {
                 error!("Empty command arguments for session {}", session_id);
-                return;
+                return AgentProcessOutcome::failure(None, "empty command arguments");
             }
 
             let mut cmd = Command::new(&command_args[0]);
             cmd.args(&command_args[1..]);
+            cmd.stdout(Stdio::piped());
+            cmd.stderr(Stdio::piped());
             // `kill_on_drop(true)` reaps the direct child if the surrounding
             // future is cancelled. The top-level `ah agent record ...` process
             // can spawn a grandchild agent or shell, so the drop guard below
@@ -1024,15 +1176,20 @@ impl AgentExecutor {
             let mut child = match cmd.spawn() {
                 Ok(c) => c,
                 Err(e) => {
+                    let message = e.to_string();
                     error!(
                         "Failed to spawn agent process for session {}: {}",
-                        session_id, e
+                        session_id, message
                     );
-                    return;
+                    return AgentProcessOutcome::failure(None, message);
                 }
             };
 
             let pid = child.id();
+            let stdout_tail =
+                child.stdout.take().map(|stdout| tokio::spawn(capture_output_tail(stdout)));
+            let stderr_tail =
+                child.stderr.take().map(|stderr| tokio::spawn(capture_output_tail(stderr)));
 
             // RAII guard that tree-kills the spawned subtree if this task is
             // dropped, e.g. when `stop_task` or `cancel_task` aborts the
@@ -1078,28 +1235,41 @@ impl AgentExecutor {
 
             let mut guard = TreeKillGuard { pid, armed: true };
 
-            match child.wait().await {
+            let wait_result = child.wait().await;
+            guard.disarm();
+            let stdout_tail = collect_output_tail(stdout_tail, "stdout").await;
+            let stderr_tail = collect_output_tail(stderr_tail, "stderr").await;
+
+            match wait_result {
                 Ok(status) => {
-                    guard.disarm();
                     if status.success() {
                         info!(
                             "Agent process completed successfully for session {}",
                             session_id
                         );
+                        AgentProcessOutcome::success(status.code())
+                            .with_output_tails(stdout_tail, stderr_tail)
                     } else {
                         error!(
                             "Agent process failed with exit code {:?} for session {}",
                             status.code(),
                             session_id
                         );
+                        AgentProcessOutcome::failure(
+                            status.code(),
+                            format!("agent process exited unsuccessfully: {status}"),
+                        )
+                        .with_output_tails(stdout_tail, stderr_tail)
                     }
                 }
                 Err(e) => {
-                    guard.disarm();
+                    let message = e.to_string();
                     error!(
                         "Failed to wait for agent process for session {}: {}",
-                        session_id, e
+                        session_id, message
                     );
+                    AgentProcessOutcome::failure(None, message)
+                        .with_output_tails(stdout_tail, stderr_tail)
                 }
             }
         });
@@ -1207,6 +1377,70 @@ mod tests {
             std::fs::set_permissions(&ah_path, perms).expect("chmod fake ah");
         }
         ah_path
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn spawned_agent_failure_captures_stdout_and_stderr_tails() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let _env_guard = ENV_LOCK.lock().await;
+        let temp = tempfile::TempDir::new().expect("tempdir");
+        let ah_path = temp.path().join("ah");
+        std::fs::write(
+            &ah_path,
+            b"#!/bin/sh\n\
+              printf 'visible stdout diagnostic\\n'\n\
+              printf 'codex account model error\\n' >&2\n\
+              exit 7\n",
+        )
+        .expect("write fake ah");
+        let mut perms = std::fs::metadata(&ah_path).expect("metadata").permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&ah_path, perms).expect("chmod fake ah");
+        let _restore_ah_bin = RestoreEnv::set_path("AH_BIN", &ah_path);
+
+        let executor = AgentExecutor::new(AgentExecutionConfig {
+            config_file: None,
+            mcp_config_path: None,
+            recording_disabled: false,
+        });
+        let handle = executor
+            .spawn_agent_process_with_env(
+                "sess-output-tail",
+                "codex",
+                "gpt-5.5",
+                "prompt",
+                WorkingCopyMode::InPlace,
+                Some(temp.path()),
+                None,
+                None,
+                None,
+                Vec::new(),
+                Vec::new(),
+                true,
+            )
+            .await
+            .expect("spawn fake agent process");
+
+        let outcome = handle.await.expect("agent process task should finish");
+
+        assert!(!outcome.success);
+        assert_eq!(outcome.exit_code, Some(7));
+        assert!(
+            outcome
+                .stdout_tail
+                .as_deref()
+                .is_some_and(|tail| tail.contains("visible stdout diagnostic")),
+            "stdout tail should contain fake agent diagnostic: {outcome:?}"
+        );
+        assert!(
+            outcome
+                .stderr_tail
+                .as_deref()
+                .is_some_and(|tail| tail.contains("codex account model error")),
+            "stderr tail should contain fake agent diagnostic: {outcome:?}"
+        );
     }
 
     #[cfg(unix)]

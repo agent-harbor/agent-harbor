@@ -477,6 +477,7 @@ mod session_metadata_tests {
             notification_socket: None,
             initial_input: None,
             initial_input_delay_ms: 750,
+            initial_input_submit_delay_ms: 500,
             native_tui_auto_answer: false,
         }
     }
@@ -2217,6 +2218,20 @@ pub struct RecordArgs {
         env = "AH_RECORD_INITIAL_INPUT_DELAY_MS"
     )]
     pub initial_input_delay_ms: u64,
+
+    /// Delay between injected initial-input text and its trailing submit key.
+    ///
+    /// Some native TUIs render pasted text before they are ready to accept the
+    /// submit key. Keeping this separately configurable lets tests tune the
+    /// submit gap without delaying the whole process spawn path.
+    #[arg(
+        long = "initial-input-submit-delay-ms",
+        value_name = "MS",
+        default_value_t = 500,
+        hide = true,
+        env = "AH_RECORD_INITIAL_INPUT_SUBMIT_DELAY_MS"
+    )]
+    pub initial_input_submit_delay_ms: u64,
 
     /// Optional task prompt metadata for daemon-recorded foreground sessions.
     ///
@@ -4033,6 +4048,7 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
         .map(decode_initial_input)
         .filter(|bytes| !bytes.is_empty());
     let initial_input_delay_ms = args.initial_input_delay_ms;
+    let initial_input_submit_delay_ms = args.initial_input_submit_delay_ms;
 
     // Detect tmux environment early for terminal configuration decisions
     let in_multiplexer = ah_mux::detection::is_in_multiplexer();
@@ -4944,7 +4960,7 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                 let _ = inject_tx.send(text_bytes);
             }
             if let Some(submit_byte) = submit_byte {
-                tokio::time::sleep(Duration::from_millis(500)).await;
+                tokio::time::sleep(Duration::from_millis(initial_input_submit_delay_ms)).await;
                 let _ = inject_tx.send(vec![submit_byte]);
             }
         });
@@ -7170,10 +7186,10 @@ mod recorder_ipc_socket_tests {
     use super::setup_recorder_ipc_socket;
     use std::io::Write;
     use std::os::unix::ffi::OsStrExt;
+    use std::sync::Arc;
     use std::sync::atomic::AtomicU64;
-    use std::sync::{Arc, Mutex};
 
-    static ENV_LOCK: Mutex<()> = Mutex::new(());
+    static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
     struct EnvGuard {
         key: &'static str,
@@ -7229,7 +7245,7 @@ mod recorder_ipc_socket_tests {
 
     #[tokio::test]
     async fn recorder_ipc_socket_setup_relocates_long_socket_dir() {
-        let _env_lock = ENV_LOCK.lock().expect("env lock");
+        let _env_lock = ENV_LOCK.lock().await;
         let mut log = TestLog::new("recorder_ipc_socket_setup_relocates_long_socket_dir");
         let tmp = tempfile::tempdir().expect("tempdir");
         let long_component = "deep-recorder-ipc-root-".repeat(8);

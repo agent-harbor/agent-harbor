@@ -15,11 +15,37 @@
  * - test_activity_timeline_renders_from_vm: Verifies ActivityTimeline component renders ActivityTimelineVM state
  */
 
+import { createSignal } from 'solid-js';
 import { describe, it, expect, vi, afterEach } from 'vitest';
-import { render, screen, cleanup, fireEvent } from '@solidjs/testing-library';
+import { render, screen, cleanup, fireEvent, waitFor } from '@solidjs/testing-library';
 
 import { ActivityTimelineView, type ActivityTimelineViewProps } from '../ActivityTimeline';
 import { ActivityTimelineVM, type ActivityCard } from '~/viewmodel/activity-timeline-vm';
+
+const virtualScrollTestHooks = vi.hoisted(() => {
+  const updateVisibleRange = vi.fn();
+  const useVirtualScroll = () => ({
+    visibleRange: () => ({ start: 0, end: 10 }),
+    visibleIndices: () => [0, 1, 2, 3, 4, 5, 6, 7, 8, 9],
+    isItemVisible: () => true,
+    registerItem: vi.fn(),
+    getItemHeight: () => 100,
+    getItemOffset: (index: number) => index * 100,
+    totalHeight: () => 1000,
+    scrollToIndex: vi.fn(),
+    updateVisibleRange,
+  });
+  return { updateVisibleRange, useVirtualScroll };
+});
+
+const accessibilityTestHooks = vi.hoisted(() => {
+  const announce = vi.fn();
+  const generateNewActivityAnnouncement = vi.fn(
+    (type: string, summary: string) => `${type}: ${summary}`,
+  );
+
+  return { announce, generateNewActivityAnnouncement };
+});
 
 // Mock the hooks and child components to isolate the timeline tests
 vi.mock('~/hooks/useActivityTimeline', () => ({
@@ -52,7 +78,7 @@ vi.mock('~/hooks/useAccessibility', () => ({
     handleKeyDown: vi.fn(),
   }),
   useScreenReaderAnnouncements: () => ({
-    announce: vi.fn(),
+    announce: accessibilityTestHooks.announce,
     clear: vi.fn(),
     currentAnnouncement: () => '',
     currentPoliteness: () => 'polite',
@@ -64,22 +90,16 @@ vi.mock('~/hooks/useAccessibility', () => ({
     index: number,
     total: number,
   ) => `${type}: ${title}. ${timestamp}. Item ${index} of ${total}.`,
-  generateNewActivityAnnouncement: (type: string, summary: string) => `${type}: ${summary}`,
+  generateNewActivityAnnouncement: accessibilityTestHooks.generateNewActivityAnnouncement,
 }));
 
 // Mock virtual scroll hook
 vi.mock('~/hooks/useVirtualScroll', () => ({
-  useVirtualScroll: () => ({
-    visibleRange: () => ({ start: 0, end: 10 }),
-    visibleIndices: () => [0, 1, 2, 3, 4, 5, 6, 7, 8, 9],
-    isItemVisible: () => true,
-    registerItem: vi.fn(),
-    getItemHeight: () => 100,
-    getItemOffset: (index: number) => index * 100,
-    totalHeight: () => 1000,
-    scrollToIndex: vi.fn(),
-    updateVisibleRange: vi.fn(),
-  }),
+  useVirtualScroll: virtualScrollTestHooks.useVirtualScroll,
+}));
+
+vi.mock('@agent-harbor/webui-shared/hooks/useVirtualScroll', () => ({
+  useVirtualScroll: virtualScrollTestHooks.useVirtualScroll,
 }));
 
 // Mock child card components
@@ -133,6 +153,9 @@ describe('M0.6: ActivityTimeline Component Tests', () => {
   });
 
   afterEach(() => {
+    virtualScrollTestHooks.updateVisibleRange.mockClear();
+    accessibilityTestHooks.announce.mockClear();
+    accessibilityTestHooks.generateNewActivityAnnouncement.mockClear();
     cleanup();
   });
 
@@ -229,9 +252,10 @@ describe('M0.6: ActivityTimeline Component Tests', () => {
 
       render(() => <ActivityTimelineView {...props} />);
 
+      const activityCard = screen.getByTestId('activity-card');
       const card = screen.getByTestId('orchestration-card');
       expect(card).toBeTruthy();
-      expect(card.textContent).toContain('session_metadata');
+      expect(activityCard.textContent).toContain('session metadata');
       expect(card.textContent).toContain('Agent Harbor foreground session metadata');
       expect(card.textContent).toContain('session-123');
     });
@@ -639,6 +663,35 @@ describe('M0.6: ActivityTimeline Component Tests', () => {
       expect(announcer.getAttribute('aria-atomic')).toBe('true');
     });
 
+    it('announces durable orchestration logs with user-facing labels', async () => {
+      const timeline = new ActivityTimelineVM({});
+      const [updateTrigger, setUpdateTrigger] = createSignal(0);
+      const props = createViewProps({ timeline });
+
+      render(() => <ActivityTimelineView {...props} updateTrigger={updateTrigger()} />);
+
+      timeline.addCard(
+        createTestCard({
+          id: 'card-session-log',
+          type: 'orchestration',
+          content: {
+            kind: 'session_log_info',
+            description: '[codex:agent] checking the projection path',
+          },
+        }),
+      );
+      setUpdateTrigger(1);
+
+      await waitFor(() => {
+        expect(screen.getByTestId('activity-timeline-announcer').textContent).toBe(
+          'New activity: session log: [codex:agent] checking the projection path',
+        );
+      });
+      expect(screen.getByTestId('activity-timeline-announcer').textContent).not.toContain(
+        'session_log_info',
+      );
+    });
+
     it('test_error_display_has_alert_role', () => {
       // Verifies error messages use role="alert"
       const timeline = new ActivityTimelineVM({});
@@ -851,6 +904,41 @@ describe('M0.6: ActivityTimeline Component Tests', () => {
 
       expect(screen.queryByTestId('auto-follow-paused-indicator')).toBeFalsy();
       expect(screen.queryByTestId('jump-to-latest-button')).toBeFalsy();
+    });
+
+    it('refreshes the virtual range after auto-follow scrolls a hydrated long timeline', async () => {
+      const originalRequestAnimationFrame = globalThis.requestAnimationFrame;
+      const originalCancelAnimationFrame = globalThis.cancelAnimationFrame;
+      globalThis.requestAnimationFrame = (callback: FrameRequestCallback): number => {
+        callback(0);
+        return 1;
+      };
+      globalThis.cancelAnimationFrame = vi.fn();
+
+      try {
+        const cards = Array.from({ length: 60 }, (_, index) =>
+          createTestCard({
+            id: `card-${index}`,
+            type: 'thought',
+            content: { text: `Hydrated event ${index}` },
+          }),
+        );
+        const timeline = createTimelineWithCards(cards);
+        const props = createViewProps({
+          timeline,
+          isAutoFollowPaused: false,
+          virtualScrollThreshold: 10,
+        });
+
+        render(() => <ActivityTimelineView {...props} />);
+
+        await waitFor(() => {
+          expect(virtualScrollTestHooks.updateVisibleRange).toHaveBeenCalled();
+        });
+      } finally {
+        globalThis.requestAnimationFrame = originalRequestAnimationFrame;
+        globalThis.cancelAnimationFrame = originalCancelAnimationFrame;
+      }
     });
   });
 });

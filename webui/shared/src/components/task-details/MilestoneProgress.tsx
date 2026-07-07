@@ -1,7 +1,7 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-import { Component, For, Show, createResource } from 'solid-js';
+import { Component, For, Show, createEffect, createSignal } from 'solid-js';
 
 import type { MilestoneProgressResponse } from '../../api.js';
 import { MilestoneProgressVM } from '../../viewmodel/milestone-progress-vm.js';
@@ -36,19 +36,29 @@ export interface MilestoneDetailViewProps {
 
 /** Compact progress bar for task cards */
 export const MilestoneProgressBar: Component<MilestoneProgressBarProps> = props => {
-  const [fetched] = createResource(
-    () => (props.data === undefined ? props.taskId : undefined),
-    async (taskId: string) => {
-      if (!props.fetchMilestones) return null;
-      try {
-        return await props.fetchMilestones(taskId);
-      } catch {
-        return null;
-      }
-    },
-  );
+  const [fetched, setFetched] = createSignal<MilestoneProgressResponse | null>(null);
+  let fetchRequestSeq = 0;
 
-  const resolvedData = () => (props.data !== undefined ? props.data : (fetched() ?? null));
+  createEffect(() => {
+    const requestSeq = ++fetchRequestSeq;
+    setFetched(null);
+    if (props.data !== undefined || !props.taskId || !props.fetchMilestones) return;
+
+    void props
+      .fetchMilestones(props.taskId)
+      .then(data => {
+        if (requestSeq === fetchRequestSeq) {
+          setFetched(data);
+        }
+      })
+      .catch(() => {
+        if (requestSeq === fetchRequestSeq) {
+          setFetched(null);
+        }
+      });
+  });
+
+  const resolvedData = () => (props.data !== undefined ? props.data : fetched());
 
   const vm = () => new MilestoneProgressVM(resolvedData());
 
@@ -74,19 +84,29 @@ export const MilestoneProgressBar: Component<MilestoneProgressBarProps> = props 
 
 /** Expanded milestone detail view */
 export const MilestoneDetailView: Component<MilestoneDetailViewProps> = props => {
-  const [fetched] = createResource(
-    () => (props.data === undefined ? props.taskId : undefined),
-    async (taskId: string) => {
-      if (!props.fetchMilestones) return null;
-      try {
-        return await props.fetchMilestones(taskId);
-      } catch {
-        return null;
-      }
-    },
-  );
+  const [fetched, setFetched] = createSignal<MilestoneProgressResponse | null>(null);
+  let fetchRequestSeq = 0;
 
-  const resolvedData = () => (props.data !== undefined ? props.data : (fetched() ?? null));
+  createEffect(() => {
+    const requestSeq = ++fetchRequestSeq;
+    setFetched(null);
+    if (props.data !== undefined || !props.taskId || !props.fetchMilestones) return;
+
+    void props
+      .fetchMilestones(props.taskId)
+      .then(data => {
+        if (requestSeq === fetchRequestSeq) {
+          setFetched(data);
+        }
+      })
+      .catch(() => {
+        if (requestSeq === fetchRequestSeq) {
+          setFetched(null);
+        }
+      });
+  });
+
+  const resolvedData = () => (props.data !== undefined ? props.data : fetched());
 
   const vm = () => new MilestoneProgressVM(resolvedData());
 

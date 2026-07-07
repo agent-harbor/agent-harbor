@@ -659,7 +659,7 @@ async fn run_neovim_json(
 ) -> Result<Value> {
     let repo = repo_root()?;
     let plugin_dir = repo.join("ide-plugins").join("nvim");
-    let tmp_dir = repo.join(".tmp").join("codex-tmp");
+    let tmp_dir = harness.evidence_dir().join(format!("{script_name}.tmp"));
     std::fs::create_dir_all(&tmp_dir)?;
     let script = harness.evidence_dir().join(script_name);
     let log = harness.evidence_dir().join(script_name.replace(".lua", ".log"));

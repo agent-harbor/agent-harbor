@@ -48,6 +48,36 @@ export interface SessionTimelineScrubberProps {
 // Component
 // =============================================================================
 
+type EdgeAlignment = 'start' | 'center' | 'end';
+
+function edgeAlignment(position: number): EdgeAlignment {
+  if (position <= 4) return 'start';
+  if (position >= 96) return 'end';
+  return 'center';
+}
+
+function markerTranslateClass(alignment: EdgeAlignment): string {
+  switch (alignment) {
+    case 'start':
+      return 'translate-x-0';
+    case 'end':
+      return '-translate-x-full';
+    case 'center':
+      return '-translate-x-1/2';
+  }
+}
+
+function timestampLabelClass(alignment: EdgeAlignment): string {
+  switch (alignment) {
+    case 'start':
+      return 'left-0 translate-x-0 text-left';
+    case 'end':
+      return 'right-0 translate-x-0 text-right';
+    case 'center':
+      return 'left-1/2 -translate-x-1/2 text-center';
+  }
+}
+
 /**
  * Session Timeline Scrubber.
  *
@@ -100,7 +130,9 @@ export function SessionTimelineScrubber(props: SessionTimelineScrubberProps): JS
     <div class="relative w-full" data-testid="session-timeline-scrubber">
       {/* Header: duration display */}
       <div class="flex items-center justify-between mb-2 px-1">
-        <span class="text-xs font-medium text-secondary">Session Timeline</span>
+        <span class="text-xs font-medium text-secondary" role="heading" aria-level="2">
+          Session Timeline
+        </span>
         <span class="text-xs text-muted tabular-nums">
           {formatDuration(props.timeline.totalDuration)}
         </span>
@@ -121,6 +153,7 @@ export function SessionTimelineScrubber(props: SessionTimelineScrubberProps): JS
         <For each={props.timeline.moments}>
           {(moment, momentIdx) => {
             const position = () => getMomentPosition(moment, props.timeline);
+            const alignment = () => edgeAlignment(position());
             const isCurrent = () => moment.id === props.timeline.currentMomentId;
             const isHovered = () => hoveredMomentId() === moment.id;
             const icon = () => getMomentIcon(moment);
@@ -130,7 +163,7 @@ export function SessionTimelineScrubber(props: SessionTimelineScrubberProps): JS
 
             return (
               <div
-                class={`absolute top-1/2 -translate-y-1/2 -translate-x-1/2 ${
+                class={`absolute top-1/2 -translate-y-1/2 ${markerTranslateClass(alignment())} ${
                   contextMomentId() === moment.id ? 'z-30' : 'z-10'
                 }`}
                 style={{ left: `${position()}%` }}
@@ -169,8 +202,9 @@ export function SessionTimelineScrubber(props: SessionTimelineScrubberProps): JS
                 {/* Persistent timestamp label for first, current, and last moments */}
                 <Show when={showLabel()}>
                   <div
-                    class="absolute top-full mt-1 left-1/2 -translate-x-1/2 whitespace-nowrap text-[10px] text-muted tabular-nums pointer-events-none"
+                    class={`absolute top-full mt-1 max-w-[7rem] truncate whitespace-nowrap text-[10px] text-muted tabular-nums pointer-events-none ${timestampLabelClass(alignment())}`}
                     aria-hidden="true"
+                    data-testid={`moment-time-label-${moment.id}`}
                   >
                     {formatMomentTime(moment.timestamp, startTime())}
                   </div>

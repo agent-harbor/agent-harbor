@@ -487,6 +487,8 @@ mod integration_tests {
         let session = SessionRecord {
             id: "test-session-1".to_string(),
             task_id: Some("test-task-1".to_string()),
+            role: Some("implementation".to_string()),
+            project_id: Some("project-db-monitoring".to_string()),
             repo_id: None,
             workspace_id: None,
             agent_id: Some(agent_id),
@@ -526,6 +528,11 @@ mod integration_tests {
             .expect("Session should exist");
         assert_eq!(retrieved.id, "test-session-1");
         assert_eq!(retrieved.status, "running");
+        assert_eq!(retrieved.role.as_deref(), Some("implementation"));
+        assert_eq!(
+            retrieved.project_id.as_deref(),
+            Some("project-db-monitoring")
+        );
 
         // Update session status
         session_store
@@ -543,7 +550,29 @@ mod integration_tests {
             .unwrap()
             .expect("Session should exist");
         assert_eq!(updated.status, "completed");
+        assert_eq!(updated.role.as_deref(), Some("implementation"));
+        assert_eq!(updated.project_id.as_deref(), Some("project-db-monitoring"));
         assert!(updated.ended_at.is_some());
+
+        let mut replaced = updated.clone();
+        replaced.status = "running".to_string();
+        replaced.ended_at = None;
+        replaced.role = Some("reviewer".to_string());
+        replaced.project_id = Some("project-db-monitoring-updated".to_string());
+        session_store.update(&replaced).await.unwrap();
+
+        let replaced = session_store
+            .get("test-session-1")
+            .await
+            .unwrap()
+            .expect("Session should exist after full update");
+        assert_eq!(replaced.status, "running");
+        assert_eq!(replaced.role.as_deref(), Some("reviewer"));
+        assert_eq!(
+            replaced.project_id.as_deref(),
+            Some("project-db-monitoring-updated")
+        );
+        assert!(replaced.ended_at.is_none());
     }
 
     /// Test repository store operations.

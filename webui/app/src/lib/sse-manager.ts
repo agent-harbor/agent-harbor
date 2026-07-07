@@ -9,10 +9,7 @@ import { createSessionSubscriptionManager } from '@agent-harbor/webui-shared/lib
 
 import { apiClient } from './api.js';
 
-const manager = createSessionSubscriptionManager(
-  apiClient,
-  typeof console !== 'undefined' ? console : undefined,
-);
+const manager = createSessionSubscriptionManager(apiClient);
 
 export const subscribeToSession = manager.subscribeToSession;
 export const getConnectionStats = manager.getConnectionStats;

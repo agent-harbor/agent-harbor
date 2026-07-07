@@ -32,10 +32,13 @@ export interface TaskHealthChipsProps {
 
 export const TaskHealthChips = (props: TaskHealthChipsProps) => {
   const chipClass =
-    'inline-flex items-center gap-1 rounded-full border border-bdr-subtle bg-surface-hover px-2 py-0.5 text-xs text-secondary transition-colors hover:border-brand-primary/50 hover:text-heading focus:outline-none focus:ring-1 focus:ring-brand-primary';
+    'inline-flex min-w-0 items-center gap-1 rounded-full border border-bdr-subtle bg-surface-hover px-2 py-0.5 text-xs text-secondary transition-colors hover:border-brand-primary/50 hover:text-heading focus:outline-none focus:ring-1 focus:ring-brand-primary';
 
   return (
-    <div class="flex flex-shrink-0 items-center gap-2" data-testid="task-health-chips">
+    <div
+      class="flex min-w-0 flex-shrink-0 flex-wrap items-center gap-1 sm:gap-2"
+      data-testid="task-health-chips"
+    >
       <button
         type="button"
         class={chipClass}
@@ -43,10 +46,11 @@ export const TaskHealthChips = (props: TaskHealthChipsProps) => {
         data-nav-target={props.chips.haltsPrevented.nav.target}
         data-nav-route={props.chips.haltsPrevented.nav.route}
         title="View prevented halts in Session Analytics"
+        aria-label={props.chips.haltsPrevented.label}
         onClick={() => props.onActivate(props.chips.haltsPrevented.nav)}
       >
         <span aria-hidden="true">{CHIP_GLYPH['halts-prevented']}</span>
-        <span>{props.chips.haltsPrevented.label}</span>
+        <span class="hidden sm:inline">{props.chips.haltsPrevented.label}</span>
       </button>
       <button
         type="button"
@@ -55,10 +59,11 @@ export const TaskHealthChips = (props: TaskHealthChipsProps) => {
         data-nav-target={props.chips.changesRecorded.nav.target}
         data-nav-route={props.chips.changesRecorded.nav.route}
         title="Manage recorded changes and reclaim disk space"
+        aria-label={props.chips.changesRecorded.label}
         onClick={() => props.onActivate(props.chips.changesRecorded.nav)}
       >
         <span aria-hidden="true">{CHIP_GLYPH['changes-recorded']}</span>
-        <span>{props.chips.changesRecorded.label}</span>
+        <span class="hidden sm:inline">{props.chips.changesRecorded.label}</span>
       </button>
     </div>
   );

@@ -1083,6 +1083,45 @@ fn e2e_browser_eval_returns_serialised_value() {
 }
 
 #[test]
+fn e2e_browser_eval_new_profile_startup_is_bounded() {
+    use std::time::{Duration, Instant};
+
+    let env = TestEnv::new("e2e_browser_eval_new_profile_startup_is_bounded");
+    env.create_profile("fresh", &["https://example.test".to_string()]);
+    let page = data_url(r#"<!doctype html><title>Fresh Eval</title><body><h1>Ready</h1></body>"#);
+
+    let started = Instant::now();
+    let output = env.output(
+        "eval-new-profile",
+        &[
+            "browser",
+            "eval",
+            "--new",
+            "--profile",
+            "fresh",
+            "--url",
+            &page,
+            "--js",
+            r#"() => ({ title: document.title, heading: document.querySelector("h1").textContent })"#,
+            "--timeout",
+            "5",
+            "--json",
+        ],
+    );
+    let elapsed = started.elapsed();
+
+    env.assert_success("eval new profile", &output);
+    assert!(
+        elapsed < Duration::from_secs(15),
+        "fresh browser eval should be bounded by the command timeout; log={} elapsed={elapsed:?}",
+        env.log_path.display()
+    );
+    let envelope = env.parse_json_stdout(&output);
+    assert_eq!(envelope["result"]["value"]["title"], "Fresh Eval");
+    assert_eq!(envelope["result"]["value"]["heading"], "Ready");
+}
+
+#[test]
 fn e2e_browser_eval_expression_allows_nested_arrow_callbacks() {
     let env = TestEnv::new("e2e_browser_eval_expression_allows_nested_arrow_callbacks");
     env.create_profile("default", &["https://example.test".to_string()]);

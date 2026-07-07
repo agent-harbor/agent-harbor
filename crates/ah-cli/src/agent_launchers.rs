@@ -1280,6 +1280,12 @@ macro_rules! define_agent_launcher {
                         .ok()
                         .and_then(|value| value.parse::<u64>().ok())
                         .unwrap_or(750),
+                    initial_input_submit_delay_ms: std::env::var(
+                        "AH_RECORD_INITIAL_INPUT_SUBMIT_DELAY_MS",
+                    )
+                    .ok()
+                    .and_then(|value| value.parse::<u64>().ok())
+                    .unwrap_or(500),
                     task_prompt,
                     workspace_provider,
                     // Native-TUI question pipe (Agent-Question-Automation M12):

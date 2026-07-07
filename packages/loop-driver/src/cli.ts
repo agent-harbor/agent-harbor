@@ -54,7 +54,7 @@ program
     'auto',
   )
   .option('--agent <type>', 'Agent type to use', 'opencode')
-  .option('--model <model>', 'Model to use', 'opencode/grok-code')
+  .option('--model <model>', 'Model to use')
   .option('--max-iterations <n>', 'Maximum iterations', '10')
   .option('--timeout <ms>', 'Session timeout in milliseconds', '600000')
   .option(
@@ -400,7 +400,7 @@ async function runCommand(options: RunOptions): Promise<void> {
     console.log(`  Task Title: ${config.taskTitle}`);
   }
   console.log(`  Agent: ${config.agentType}`);
-  console.log(`  Model: ${config.model}`);
+  console.log(`  Model: ${config.model ?? '(agent default)'}`);
   console.log(`  Working Copy Mode: ${config.workingCopyMode}`);
   console.log(`  Sandbox: ${config.noSandbox ? 'disabled (--no-sandbox)' : 'default'}`);
   if (config.dumpDir) {

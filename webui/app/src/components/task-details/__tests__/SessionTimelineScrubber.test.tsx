@@ -57,4 +57,25 @@ describe('SessionTimelineScrubber', () => {
     await fireEvent.click(branchButton);
     expect(onCreateBranch).toHaveBeenCalledWith('midpoint');
   });
+
+  it('exposes the timeline label as a section heading for browser monitoring', () => {
+    render(() => <SessionTimelineScrubber timeline={timeline} />);
+
+    expect(screen.getByRole('heading', { name: 'Session Timeline' })).toBeTruthy();
+  });
+
+  it('edge-aligns persistent timestamp labels so the timeline does not overflow', () => {
+    render(() => <SessionTimelineScrubber timeline={timeline} />);
+
+    const startLabel = screen.getByTestId('moment-time-label-base');
+    const endLabel = screen.getByTestId('moment-time-label-head');
+
+    expect(startLabel.className).toContain('left-0');
+    expect(startLabel.className).toContain('text-left');
+    expect(startLabel.className).not.toContain('-translate-x-1/2');
+
+    expect(endLabel.className).toContain('right-0');
+    expect(endLabel.className).toContain('text-right');
+    expect(endLabel.className).not.toContain('-translate-x-1/2');
+  });
 });

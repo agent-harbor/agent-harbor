@@ -202,6 +202,10 @@ export default defineConfig({
       include: ['@stripe/stripe-js'],
     },
     resolve: {
+      // Shared WebUI source is aliased into this app during dev/build. Dedupe
+      // Solid so components imported from `webui/shared` register effects with
+      // the same runtime owner as the SolidStart route that renders them.
+      dedupe: ['solid-js'],
       alias: [
         // Platform feature-slot seam: when the private submodule is present,
         // the contract's viewmodel subpaths resolve to the commercial
