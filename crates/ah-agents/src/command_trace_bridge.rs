@@ -233,7 +233,9 @@ impl CommandTraceBridge {
                     Request::CommandStart(_)
                     | Request::CommandChunk(_)
                     | Request::CommandEnd(_)
-                    | Request::FileWrite(_) => None,
+                    | Request::FileWrite(_)
+                    | Request::AllowlistInsert(_)
+                    | Request::AllowlistMatchConsume(_) => None,
                 }
             }
         };
@@ -279,6 +281,9 @@ pub fn convert_request_to_session_event(request: &Request) -> Option<SessionEven
         Request::CommandChunk(chunk) => Some(convert_command_chunk(chunk)),
         Request::CommandEnd(end) => Some(convert_command_end(end)),
         Request::FileWrite(file_write) => Some(convert_file_write(file_write)),
+        // Allowlist ops are server-owned control messages (handled by the
+        // CommandTraceServer's allowlist authority), not activity events.
+        Request::AllowlistInsert(_) | Request::AllowlistMatchConsume(_) => None,
     }
 }
 

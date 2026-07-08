@@ -1384,6 +1384,7 @@ name = "ah-command-trace-server"
 version = "0.4.0"
 dependencies = [
  "ah-background-proc",
+ "ah-cmdtrace-allowlist",
  "ah-command-trace-proto",
  "ah-hang-diag",
  "ah-ipc",

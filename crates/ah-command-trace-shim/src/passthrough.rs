@@ -56,6 +56,20 @@ const ENV_REMOTE_COMMAND_EXEC_SOCKET: &str = "AH_REMOTE_COMMAND_EXEC_SOCKET";
 /// behavior (route every exec under remote routing). @spec
 /// specs/Public/SSH-Remote-Sessions.md §4.5
 const ENV_ALLOWLIST_FILE: &str = "AH_CMDTRACE_ALLOWLIST_FILE";
+/// SSH-Remote-Sessions per-command allowlist SERVICE socket (M20 step 2). When
+/// set to a unix-socket path, the shim runs in *allowlist mode* backed by the
+/// server-owned allowlist: at each exec decision it issues an atomic
+/// `AllowlistMatchConsume` RPC to this socket (`ah-command-trace-proto`). On a
+/// hit the server removes the entry (consume-on-match) and answers Route; the
+/// shim then rewrite-routes that one exec to the remote command-exec service.
+/// Every other exec (and any RPC failure/absence) runs LOCALLY — fail-safe,
+/// matching the historical missing-file semantics (never route-everything on
+/// error). This replaces the file transport ([`ENV_ALLOWLIST_FILE`]); the file
+/// remains only as a legacy fallback for paths where the socket is unavailable.
+/// The ACP client (writer) `AllowlistInsert`s each declared tool command into
+/// the same service BEFORE the agent self-execs it. @spec
+/// specs/Public/Proxy-Driven-Command-Routing.md
+const ENV_ALLOWLIST_SOCKET: &str = "AH_CMDTRACE_ALLOWLIST_SOCKET";
 const ENV_CONNECT_REDIRECT_DEBUG: &str = "AH_CMDTRACE_CONNECT_REDIRECT_DEBUG";
 const ENV_CONNECT_REDIRECT_LOG: &str = "AH_CMDTRACE_CONNECT_REDIRECT_LOG";
 
@@ -89,13 +103,21 @@ pub struct PassthroughConfig {
     /// preserving the historical local rewrite byte-for-byte.
     pub headless: bool,
 
-    /// Per-command allowlist (see [`ENV_ALLOWLIST_FILE`]). `None` = allowlist
-    /// mode is OFF (route every exec, historical behavior). `Some` (even if
-    /// empty) = allowlist mode is ON: only execs whose rendered command contains
-    /// one of the entries are rewrite-routed; all others run locally. The entry
-    /// model + matcher live in the shared [`ah_cmdtrace_allowlist`] crate (also
-    /// linked by the ACP client), so the write format and match logic cannot
-    /// drift.
+    /// Server-owned allowlist SERVICE socket (see [`ENV_ALLOWLIST_SOCKET`]). When
+    /// `Some`, allowlist mode is ON and routing decisions go through an atomic
+    /// `AllowlistMatchConsume` RPC to this socket (consume-on-match). Takes
+    /// precedence over the legacy file allowlist below.
+    pub allowlist_socket: Option<CString>,
+
+    /// Legacy per-command allowlist file snapshot (see [`ENV_ALLOWLIST_FILE`]).
+    /// `None` = no file allowlist. `Some` (even if empty) = allowlist mode is ON
+    /// via the in-memory file matcher: only execs whose rendered command contains
+    /// one of the entries are rewrite-routed; all others run locally. Retained as
+    /// a fallback for paths where the service socket is unavailable; the service
+    /// ([`allowlist_socket`](Self::allowlist_socket)) is the primary mechanism.
+    /// The entry model + matcher live in the shared [`ah_cmdtrace_allowlist`]
+    /// crate (also linked by the ACP client), so the write format and match logic
+    /// cannot drift.
     pub allowlist: Option<Allowlist>,
 }
 
@@ -151,11 +173,21 @@ impl PassthroughConfig {
         // it). In allowlist mode the marker MUST survive every exec: a self-exec
         // agent (claude) issues MANY execs from the same process tree — its Node
         // runtime, git, ripgrep, the persistent shell, and finally the declared
-        // tool command. Only the last matches the allowlist; if the one-shot
-        // marker were consumed on any earlier (non-allowlisted) exec, it would be
-        // gone by the time the tool command runs and the rewrite would never fire.
-        // So we DO NOT consume the marker when allowlist mode is active.
-        let allowlist_env = std::env::var_os(ENV_ALLOWLIST_FILE);
+        // tool command. Only the tool command matches the allowlist; if the
+        // one-shot marker were consumed on any earlier (non-allowlisted) exec, it
+        // would be gone by the time the tool command runs and the rewrite would
+        // never fire. So we DO NOT consume the marker when allowlist mode is
+        // active. NOTE: consume-on-match (M20 step 2) consumes the ALLOWLIST ENTRY
+        // server-side when the tool command routes — NOT this process-env marker.
+        // The marker still gates whether the shim even evaluates each exec, so it
+        // must persist across all of the agent's execs (and, for multiple tool
+        // calls, each gets its own inserted entry consumed exactly once).
+        //
+        // Allowlist mode is active when EITHER the service socket
+        // (`ENV_ALLOWLIST_SOCKET`, primary) or the legacy file
+        // (`ENV_ALLOWLIST_FILE`, fallback) is configured.
+        let allowlist_env = std::env::var_os(ENV_ALLOWLIST_SOCKET)
+            .or_else(|| std::env::var_os(ENV_ALLOWLIST_FILE));
         if is_truthy(std::env::var(ENV_SKIP).ok().as_deref()) {
             if allowlist_env.is_some() && current_executable_is_not_ah() {
                 std::env::remove_var(ENV_SKIP);
@@ -204,22 +236,34 @@ impl PassthroughConfig {
         let headless =
             std::env::var_os(ENV_REMOTE_COMMAND_EXEC_SOCKET).is_some_and(|v| !v.is_empty());
 
-        // Allowlist mode: read the current entries fresh on every call. The file
-        // is re-read (not cached) because the ACP client appends the agent's
+        // Allowlist mode, primary transport: the server-owned allowlist SERVICE.
+        // We capture the socket path (cheap) and defer the actual routing decision
+        // to a per-exec `AllowlistMatchConsume` RPC (see `command_is_allowed`),
+        // which the server answers atomically with consume-on-match. This replaces
+        // re-reading a whole file per exec (racy, no way to consume).
+        let allowlist_socket =
+            std::env::var(ENV_ALLOWLIST_SOCKET).ok().and_then(|p| CString::new(p).ok());
+
+        // Allowlist mode, legacy fallback: read the current file entries fresh on
+        // every call. Only used when the service socket is NOT configured. The
+        // file is re-read (not cached) because the ACP client appends the agent's
         // declared tool command to it at runtime, AFTER the agent process (and
-        // this shim) started — so a snapshot taken at process init would miss it.
-        // Reads are cheap (one small file) and only happen while an exec is being
-        // decided. A missing/unreadable file yields an empty allowlist (route
-        // nothing), which fails safe: internal helpers stay local.
-        let allowlist = allowlist_env.map(|path| {
-            let content = std::fs::read_to_string(&path).unwrap_or_default();
-            Allowlist::from_lines(&content)
-        });
+        // this shim) started. A missing/unreadable file yields an empty allowlist
+        // (route nothing), which fails safe: internal helpers stay local.
+        let allowlist = if allowlist_socket.is_some() {
+            None
+        } else {
+            std::env::var_os(ENV_ALLOWLIST_FILE).map(|path| {
+                let content = std::fs::read_to_string(&path).unwrap_or_default();
+                Allowlist::from_lines(&content)
+            })
+        };
         passthrough_debug_log(
             "config-ready",
             Some(&format!(
-                "\"headless\":{},\"allowlist_len\":{}",
+                "\"headless\":{},\"allowlist_socket\":{},\"allowlist_len\":{}",
                 headless,
+                allowlist_socket.is_some(),
                 allowlist.as_ref().map_or(usize::MAX, Allowlist::len)
             )),
         );
@@ -229,17 +273,38 @@ impl PassthroughConfig {
             session_socket,
             parent_socket,
             headless,
+            allowlist_socket,
             allowlist,
         })
     }
 
+    /// Whether allowlist mode is active (either transport). In allowlist mode the
+    /// shim rewrite-routes ONLY matching execs; every other exec runs local.
+    fn allowlist_mode(&self) -> bool {
+        self.allowlist_socket.is_some() || self.allowlist.is_some()
+    }
+
     /// Whether `cmd_string` (the rendered exec command) is permitted to
-    /// rewrite-route to the remote under allowlist mode. When allowlist mode is
-    /// OFF (`allowlist == None`) every command is allowed (historical behavior).
-    /// When ON, the shared [`Allowlist`] matcher decides: a command is allowed
-    /// IFF its quote/space-normalized form contains an entry's normalized form
-    /// as a substring (see [`Allowlist::command_is_allowed`]).
+    /// rewrite-route to the remote, and — in the service transport —
+    /// **consume** the matching allowlist entry as a side effect.
+    ///
+    /// Precedence:
+    /// * service socket present → issue an atomic `AllowlistMatchConsume` RPC to
+    ///   the server-owned allowlist; a hit routes AND removes the entry
+    ///   (consume-on-match). Any RPC failure/absence fails safe to `false`
+    ///   (Local), matching the historical missing-file semantics — never
+    ///   route-everything on error, and never hang the exec (bounded timeout).
+    /// * else legacy file allowlist present → the shared [`Allowlist`] matcher
+    ///   decides (non-consuming substring match).
+    /// * else allowlist mode is OFF → every command is allowed (historical
+    ///   route-everything behavior).
+    ///
+    /// Called exactly once per exec decision (from [`rewrite`](Self::rewrite)),
+    /// so the service consumes at most one entry per routed tool command.
     fn command_is_allowed(&self, cmd_string: &str) -> bool {
+        if let Some(sock) = &self.allowlist_socket {
+            return match_and_consume_rpc(sock, cmd_string);
+        }
         match &self.allowlist {
             None => true,
             Some(list) => list.command_is_allowed(cmd_string),
@@ -314,7 +379,7 @@ impl PassthroughConfig {
                 "\"allowed\":{},\"headless\":{},\"allowlist_mode\":{},\"cmd\":\"{}\"",
                 allowed,
                 self.headless,
-                self.allowlist.is_some(),
+                self.allowlist_mode(),
                 json_escape(&truncate_for_log(&cmd_string, 500))
             )),
         );
@@ -386,7 +451,9 @@ impl PassthroughConfig {
     /// whose entries remain valid for the duration of this call. A null `envp`
     /// reads the process `environ` pointer with the same requirement.
     pub unsafe fn env_without_rewrite_skip(&self, envp: *const *mut c_char) -> Option<EnvBuffers> {
-        self.allowlist.as_ref()?;
+        if !self.allowlist_mode() {
+            return None;
+        }
 
         let mut removed = false;
         let env_storage = collect_env(envp)
@@ -469,6 +536,83 @@ fn json_escape(value: &str) -> String {
         .replace('"', "\\\"")
         .replace('\n', "\\n")
         .replace('\r', "\\r")
+}
+
+/// Bounded timeout for the per-exec allowlist RPC. Kept small: this runs
+/// synchronously on the intercepted exec path, so a dead/slow service must never
+/// stall the agent. On timeout (or any other error) the caller fails safe to
+/// Local (route nothing).
+const ALLOWLIST_RPC_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// Issue an atomic `AllowlistMatchConsume` RPC to the server-owned allowlist at
+/// `socket` for the rendered `cmd_string`. Returns `true` iff the service
+/// matched an entry (and consumed it) → route to the remote. FAILS SAFE to
+/// `false` (run Local) on any error: socket absent/refused, timeout, short
+/// read/write, decode failure, or a non-matching response variant. This
+/// preserves the historical "missing allowlist ⇒ route nothing" semantics and
+/// guarantees the exec is never hung by a bounded timeout.
+///
+/// Lean by design: a plain blocking `UnixStream` with read/write timeouts and
+/// the existing SSZ proto — no async runtime, no extra dependency, one tiny
+/// local round-trip.
+#[cfg(unix)]
+fn match_and_consume_rpc(socket: &CStr, cmd_string: &str) -> bool {
+    use std::io::Read as _;
+    use std::os::unix::net::UnixStream;
+
+    let Ok(path) = socket.to_str() else {
+        return false;
+    };
+
+    let request = ah_command_trace_proto::Request::AllowlistMatchConsume(
+        ah_command_trace_proto::AllowlistMatchConsume {
+            command: cmd_string.as_bytes().to_vec(),
+        },
+    );
+    let payload = ah_command_trace_proto::encode_ssz(&request);
+    let Ok(len) = u32::try_from(payload.len()) else {
+        return false;
+    };
+
+    let attempt = || -> std::io::Result<bool> {
+        let mut stream = UnixStream::connect(path)?;
+        stream.set_read_timeout(Some(ALLOWLIST_RPC_TIMEOUT))?;
+        stream.set_write_timeout(Some(ALLOWLIST_RPC_TIMEOUT))?;
+
+        stream.write_all(&len.to_le_bytes())?;
+        stream.write_all(&payload)?;
+        stream.flush()?;
+
+        let mut resp_len_buf = [0u8; 4];
+        stream.read_exact(&mut resp_len_buf)?;
+        let resp_len = u32::from_le_bytes(resp_len_buf) as usize;
+        // Guard against an absurd length claim wedging the read.
+        if resp_len > 64 * 1024 {
+            return Ok(false);
+        }
+        let mut resp_buf = vec![0u8; resp_len];
+        stream.read_exact(&mut resp_buf)?;
+
+        match ah_command_trace_proto::decode_ssz::<ah_command_trace_proto::Response>(&resp_buf) {
+            Ok(ah_command_trace_proto::Response::AllowlistMatchConsume(r)) => Ok(r.route),
+            _ => Ok(false),
+        }
+    };
+
+    match attempt() {
+        Ok(route) => route,
+        Err(_) => {
+            passthrough_debug_log("allowlist-rpc-failed-local", None);
+            false
+        }
+    }
+}
+
+/// Non-unix stub: the allowlist service transport is a unix-socket mechanism.
+/// Fail safe to Local (route nothing), matching the missing-service semantics.
+#[cfg(not(unix))]
+fn match_and_consume_rpc(_socket: &CStr, _cmd_string: &str) -> bool {
+    false
 }
 
 /// The set of elevation-binary basenames the broker intercepts. An exec of any
@@ -739,6 +883,7 @@ mod tests {
             session_socket: CString::new("/tmp/s.sock").unwrap(),
             parent_socket: None,
             headless: true,
+            allowlist_socket: None,
             allowlist: allowlist
                 .map(|v| v.into_iter().map(AllowlistEntry::new).collect::<Allowlist>()),
         }
@@ -992,6 +1137,7 @@ mod tests {
             session_socket: CString::new("/tmp/session.sock").unwrap(),
             parent_socket: None,
             headless: false,
+            allowlist_socket: None,
             allowlist: None,
         };
         let buffers =
@@ -1009,6 +1155,7 @@ mod tests {
             session_socket: CString::new("/tmp/session.sock").unwrap(),
             parent_socket: None,
             headless: true,
+            allowlist_socket: None,
             allowlist: None,
         };
         let buffers =
@@ -1083,6 +1230,7 @@ mod tests {
             session_socket: CString::new("/tmp/session.sock").unwrap(),
             parent_socket: None,
             headless: false,
+            allowlist_socket: None,
             allowlist: None,
         };
 
@@ -1114,6 +1262,7 @@ mod tests {
             session_socket: CString::new("/tmp/session.sock").unwrap(),
             parent_socket: None,
             headless: true,
+            allowlist_socket: None,
             allowlist: None,
         };
 
@@ -1165,6 +1314,7 @@ mod tests {
             session_socket: CString::new("/tmp/session.sock").unwrap(),
             parent_socket: None,
             headless: false,
+            allowlist_socket: None,
             allowlist: None,
         };
 
@@ -1233,6 +1383,62 @@ mod tests {
         let env = unsafe { collect_env(buffers.env_ptr()) };
         let has_skip = env.iter().any(|e| e.starts_with(b"AH_SUDO_INTERCEPT_SKIP=1"));
         assert!(has_skip, "rewrite must set the intercept skip guard");
+    }
+
+    /// `match_and_consume_rpc` speaks the SSZ framed protocol to a server-owned
+    /// allowlist: it sends an `AllowlistMatchConsume` request and returns the
+    /// server's `route` flag. Here a one-shot stub server echoes `route = true`
+    /// for the expected command and the RPC returns `true`.
+    #[cfg(unix)]
+    #[test]
+    fn match_and_consume_rpc_routes_on_server_hit() {
+        use std::io::{Read as _, Write as _};
+        use std::os::unix::net::UnixListener;
+
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let sock = dir.path().join("allowlist.sock");
+        let listener = UnixListener::bind(&sock).expect("bind");
+
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut len_buf = [0u8; 4];
+            stream.read_exact(&mut len_buf).expect("read len");
+            let len = u32::from_le_bytes(len_buf) as usize;
+            let mut buf = vec![0u8; len];
+            stream.read_exact(&mut buf).expect("read body");
+            let req: ah_command_trace_proto::Request =
+                ah_command_trace_proto::decode_ssz(&buf).expect("decode req");
+            let route = matches!(
+                req,
+                ah_command_trace_proto::Request::AllowlistMatchConsume(ref r)
+                    if r.command == b"printf remote-only"
+            );
+            let resp = ah_command_trace_proto::Response::AllowlistMatchConsume(
+                ah_command_trace_proto::AllowlistMatchConsumeResponse { route },
+            );
+            let bytes = ah_command_trace_proto::encode_ssz(&resp);
+            stream.write_all(&(bytes.len() as u32).to_le_bytes()).expect("write len");
+            stream.write_all(&bytes).expect("write body");
+            stream.flush().expect("flush");
+        });
+
+        let sock_c = CString::new(sock.to_str().unwrap()).unwrap();
+        assert!(
+            match_and_consume_rpc(&sock_c, "printf remote-only"),
+            "server hit must route"
+        );
+        server.join().expect("server thread");
+    }
+
+    /// An absent/refused socket fails safe to Local (`false`) without hanging.
+    #[cfg(unix)]
+    #[test]
+    fn match_and_consume_rpc_fails_safe_local_when_socket_absent() {
+        let sock_c = CString::new("/nonexistent/ah-allowlist-does-not-exist.sock").unwrap();
+        assert!(
+            !match_and_consume_rpc(&sock_c, "printf remote-only"),
+            "absent socket must fail safe to Local (route nothing)"
+        );
     }
 
     /// A non-elevation exec is left unmodified by the sudo interposer.

@@ -13,6 +13,7 @@ pub mod messages;
 
 // Re-export key types
 pub use messages::{
+    AllowlistInsert, AllowlistInsertResponse, AllowlistMatchConsume, AllowlistMatchConsumeResponse,
     CommandChunk, CommandEnd, CommandEvent, CommandStart, CommandTraceMessage, FileWrite,
     HandshakeMessage, HandshakeResponse, Request, Response,
 };

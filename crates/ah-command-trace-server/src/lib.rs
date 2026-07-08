@@ -43,11 +43,16 @@
 //! }
 //! ```
 
-use ah_command_trace_proto::{Request, Response, decode_ssz, encode_ssz};
+use ah_cmdtrace_allowlist::{Allowlist, AllowlistEntry};
+use ah_command_trace_proto::{
+    AllowlistInsertResponse, AllowlistMatchConsumeResponse, Request, Response, decode_ssz,
+    encode_ssz,
+};
 use ah_ipc::{BoxedIpcStream, IpcListener as PlatformListener};
 use futures::future::Future;
 use std::path::Path;
 use std::pin::Pin;
+use std::sync::{Arc, Mutex};
 use thiserror::Error;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::oneshot;
@@ -81,9 +86,51 @@ pub type RequestHandler = Box<
         + 'static,
 >;
 
+/// The authoritative, server-owned per-command allowlist, shared between the
+/// server's connection handlers and any in-process writer (e.g. the ACP client
+/// that owns the server). See [`CommandTraceServer::with_allowlist`].
+pub type SharedAllowlist = Arc<Mutex<Allowlist>>;
+
+/// Handle the two server-owned allowlist ops against the shared allowlist,
+/// returning the response to send back. Returns `None` for any other request
+/// (the caller then delegates to the user handler).
+///
+/// This is the single authority for Proxy-Driven-Command-Routing's
+/// match-and-consume transport: `AllowlistInsert` is idempotent by signature
+/// and `AllowlistMatchConsume` atomically matches and, on a hit, removes the
+/// entry (consume-on-match). A poisoned lock fails safe — insert reports "not
+/// inserted" and match reports "route = false" (run local), never routing on an
+/// internal error. @spec specs/Public/Proxy-Driven-Command-Routing.md
+pub fn handle_allowlist_request(allowlist: &SharedAllowlist, request: &Request) -> Option<Response> {
+    match request {
+        Request::AllowlistInsert(req) => {
+            let command = String::from_utf8_lossy(&req.command).into_owned();
+            let mut entry = AllowlistEntry::new(command);
+            entry.cwd = req.cwd.as_ref().map(|c| String::from_utf8_lossy(c).into_owned().into());
+            entry.tool_use_id =
+                req.tool_use_id.as_ref().map(|t| String::from_utf8_lossy(t).into_owned());
+            let inserted = allowlist.lock().map(|mut list| list.insert(entry)).unwrap_or(false);
+            Some(Response::AllowlistInsert(AllowlistInsertResponse { inserted }))
+        }
+        Request::AllowlistMatchConsume(req) => {
+            let command = String::from_utf8_lossy(&req.command);
+            let route =
+                allowlist.lock().map(|mut list| list.take_match(&command)).unwrap_or(false);
+            Some(Response::AllowlistMatchConsume(AllowlistMatchConsumeResponse { route }))
+        }
+        _ => None,
+    }
+}
+
 /// Command Trace Server for handling shim connections over platform IPC
 pub struct CommandTraceServer {
     socket_path: std::path::PathBuf,
+    /// Optional server-owned allowlist. When present, the server answers
+    /// `AllowlistInsert` / `AllowlistMatchConsume` requests directly (the single
+    /// authority for consume-on-match routing) and delegates everything else to
+    /// the user handler. `None` on the recording/bridge path, which does not
+    /// speak the allowlist ops.
+    allowlist: Option<SharedAllowlist>,
 }
 
 impl CommandTraceServer {
@@ -91,7 +138,16 @@ impl CommandTraceServer {
     pub fn new<P: AsRef<Path>>(socket_path: P) -> Self {
         Self {
             socket_path: socket_path.as_ref().to_path_buf(),
+            allowlist: None,
         }
+    }
+
+    /// Attach a server-owned allowlist so this server answers the allowlist ops
+    /// (`AllowlistInsert` / `AllowlistMatchConsume`) authoritatively. Returns the
+    /// same shared handle for the caller to insert into in-process.
+    pub fn with_allowlist(mut self, allowlist: SharedAllowlist) -> Self {
+        self.allowlist = Some(allowlist);
+        self
     }
 
     /// Run the server with the given request handler
@@ -130,8 +186,9 @@ impl CommandTraceServer {
                 Ok(Ok(stream)) => {
                     debug!("Accepted connection");
                     let handler = handler.clone();
+                    let allowlist = self.allowlist.clone();
                     tokio::spawn(async move {
-                        if let Err(e) = Self::handle_connection(stream, handler).await {
+                        if let Err(e) = Self::handle_connection(stream, handler, allowlist).await {
                             error!(error = ?e, "Error handling connection");
                         }
                     });
@@ -163,6 +220,7 @@ impl CommandTraceServer {
     async fn handle_connection<F, Fut>(
         mut stream: BoxedIpcStream,
         handler: F,
+        allowlist: Option<SharedAllowlist>,
     ) -> Result<(), ServerError>
     where
         F: Fn(Request) -> Fut + Send + Sync + 'static,
@@ -188,6 +246,21 @@ impl CommandTraceServer {
 
             // Decode the request
             let request: Request = decode_ssz(&msg_buf).map_err(|_| ServerError::SszDecode)?;
+
+            // Server-owned allowlist ops (Proxy-Driven-Command-Routing): when an
+            // allowlist is attached, answer AllowlistInsert / AllowlistMatchConsume
+            // directly (the single authority for consume-on-match) and skip the
+            // user handler. Every other request falls through to the handler.
+            if let Some(allowlist) = allowlist.as_ref() {
+                if let Some(response) = handle_allowlist_request(allowlist, &request) {
+                    let response_bytes = encode_ssz(&response);
+                    let response_len = (response_bytes.len() as u32).to_le_bytes();
+                    stream.write_all(&response_len).await?;
+                    stream.write_all(&response_bytes).await?;
+                    stream.flush().await?;
+                    continue;
+                }
+            }
 
             // Call the handler
             if let Some(response) = handler(request).await {
@@ -267,7 +340,9 @@ pub mod test_utils {
                         Request::CommandStart(_)
                         | Request::CommandChunk(_)
                         | Request::CommandEnd(_)
-                        | Request::FileWrite(_) => None,
+                        | Request::FileWrite(_)
+                        | Request::AllowlistInsert(_)
+                        | Request::AllowlistMatchConsume(_) => None,
                     }
                 }
             };
@@ -289,5 +364,90 @@ pub mod test_utils {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod allowlist_op_tests {
+    use super::*;
+    use ah_command_trace_proto::{AllowlistInsert, AllowlistMatchConsume};
+
+    fn shared() -> SharedAllowlist {
+        Arc::new(Mutex::new(Allowlist::new()))
+    }
+
+    fn insert(list: &SharedAllowlist, command: &str) -> bool {
+        let req = Request::AllowlistInsert(AllowlistInsert {
+            command: command.as_bytes().to_vec(),
+            cwd: None,
+            tool_use_id: None,
+        });
+        match handle_allowlist_request(list, &req) {
+            Some(Response::AllowlistInsert(r)) => r.inserted,
+            other => panic!("expected AllowlistInsert response, got {other:?}"),
+        }
+    }
+
+    fn match_consume(list: &SharedAllowlist, command: &str) -> bool {
+        let req = Request::AllowlistMatchConsume(AllowlistMatchConsume {
+            command: command.as_bytes().to_vec(),
+        });
+        match handle_allowlist_request(list, &req) {
+            Some(Response::AllowlistMatchConsume(r)) => r.route,
+            other => panic!("expected AllowlistMatchConsume response, got {other:?}"),
+        }
+    }
+
+    /// Insert is idempotent by signature: the first insert reports `inserted =
+    /// true`, a second insert of the same command reports `false`.
+    #[test]
+    fn insert_is_idempotent() {
+        let list = shared();
+        assert!(insert(&list, "printf remote-only"));
+        assert!(!insert(&list, "printf remote-only"));
+        assert_eq!(list.lock().unwrap().len(), 1);
+    }
+
+    /// match_and_consume on an empty allowlist returns Local (route = false).
+    #[test]
+    fn match_consume_empty_returns_local() {
+        let list = shared();
+        assert!(!match_consume(&list, "git status"));
+    }
+
+    /// match_and_consume on a miss returns Local and does not consume.
+    #[test]
+    fn match_consume_miss_returns_local() {
+        let list = shared();
+        insert(&list, "printf remote-only");
+        assert!(!match_consume(&list, "/usr/bin/node index.js"));
+        assert_eq!(list.lock().unwrap().len(), 1);
+    }
+
+    /// match_and_consume removes the entry on a hit (Route), and a SECOND
+    /// match_and_consume of the same command afterwards returns Local — proving
+    /// consumption. This is the core consume-on-match behavior.
+    #[test]
+    fn match_consume_removes_on_hit_and_second_is_local() {
+        let list = shared();
+        insert(&list, "printf remote-only");
+        // First hit routes and consumes.
+        assert!(match_consume(&list, "printf remote-only < /dev/null"));
+        assert_eq!(list.lock().unwrap().len(), 0);
+        // Second attempt: consumed already → Local.
+        assert!(!match_consume(&list, "printf remote-only < /dev/null"));
+    }
+
+    /// A non-allowlist request (e.g. a Handshake) is not handled by the allowlist
+    /// authority; it returns `None` so the caller delegates to the user handler.
+    #[test]
+    fn non_allowlist_request_is_delegated() {
+        let list = shared();
+        let req = Request::Handshake(ah_command_trace_proto::HandshakeMessage {
+            version: b"1.0".to_vec(),
+            pid: 1,
+            platform: b"linux".to_vec(),
+        });
+        assert!(handle_allowlist_request(&list, &req).is_none());
     }
 }

@@ -167,8 +167,42 @@ impl Allowlist {
     /// distinctive body matches while an unrelated helper (`node`, `git`, the
     /// snapshot-writer bash) never contains the tool command and stays local.
     pub fn command_is_allowed(&self, cmd_string: &str) -> bool {
+        self.position_of_match(cmd_string).is_some()
+    }
+
+    /// Match `cmd_string` (the rendered exec command) against the entries and, on
+    /// the first hit, **remove that entry** and return `true` (consume-on-match).
+    /// On a miss (including an empty allowlist) the set is left untouched and
+    /// `false` is returned.
+    ///
+    /// This is the server-side atomic *match-and-consume*: the authoritative
+    /// allowlist lives in the local command-trace service, and the shim asks it,
+    /// per exec, whether the rendered command should rewrite-route to the remote.
+    /// Consuming on a hit means a declared tool command routes **exactly once** —
+    /// a later re-exec of the same signature (or a re-probe from a wrapper) no
+    /// longer matches and falls back to running local, which is the fail-safe
+    /// direction. Non-matching helper execs never consume anything, so a session
+    /// with many helpers plus N tool calls performs N inserts and N consumes.
+    ///
+    /// See `specs/Public/Proxy-Driven-Command-Routing.md` (§Transport:
+    /// server-owned allowlist with atomic match-and-consume).
+    pub fn take_match(&mut self, cmd_string: &str) -> bool {
+        match self.position_of_match(cmd_string) {
+            Some(idx) => {
+                self.entries.remove(idx);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Index of the first entry whose normalized signature is a substring of the
+    /// normalized `cmd_string`. Shared by [`command_is_allowed`](Self::command_is_allowed)
+    /// (non-consuming predicate) and [`take_match`](Self::take_match)
+    /// (consume-on-match), so both use exactly the same matching algorithm.
+    fn position_of_match(&self, cmd_string: &str) -> Option<usize> {
         let hay = normalize_for_match(cmd_string);
-        self.entries.iter().any(|e| {
+        self.entries.iter().position(|e| {
             let needle = normalize_for_match(&e.command);
             !needle.is_empty() && hay.contains(&needle)
         })
@@ -299,6 +333,46 @@ mod tests {
             "same command signature dedups regardless of tool_use_id"
         );
         assert_eq!(list.len(), 1);
+    }
+
+    /// `take_match` consumes on a hit: the matched entry is removed and a second
+    /// match of the same command returns `false` (proves consumption). A miss
+    /// leaves the set untouched, and an empty allowlist never matches.
+    #[test]
+    fn take_match_consumes_on_hit() {
+        let mut list = Allowlist::from_iter([
+            AllowlistEntry::new("printf remote-only"),
+            AllowlistEntry::new("git status"),
+        ]);
+
+        // Miss: nothing consumed.
+        assert!(!list.take_match("/usr/bin/node index.js"));
+        assert_eq!(list.len(), 2);
+
+        // Hit: the matching entry is removed.
+        assert!(list.take_match("printf remote-only < /dev/null"));
+        assert_eq!(list.len(), 1);
+        assert!(!list.contains_signature("printf remote-only"));
+        assert!(list.contains_signature("git status"));
+
+        // Second match of the same (now-consumed) command returns false.
+        assert!(!list.take_match("printf remote-only < /dev/null"));
+        assert_eq!(list.len(), 1);
+
+        // The other entry still matches and is consumed exactly once.
+        assert!(list.take_match("git status --porcelain"));
+        assert!(list.is_empty());
+        assert!(!list.take_match("git status --porcelain"));
+    }
+
+    /// `take_match` on an empty allowlist returns `false` (fail-safe: helpers
+    /// stay local) and does not panic.
+    #[test]
+    fn take_match_on_empty_returns_false() {
+        let mut list = Allowlist::new();
+        assert!(!list.take_match("anything at all"));
+        assert!(!list.take_match(""));
+        assert!(list.is_empty());
     }
 
     /// `from_lines` mirrors the historical file parse: trim, drop blank lines,

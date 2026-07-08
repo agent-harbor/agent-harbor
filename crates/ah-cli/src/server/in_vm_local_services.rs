@@ -5708,6 +5708,13 @@ fn spawn_cmdtrace_server_with_trigger(
                             },
                         ));
                     }
+                    // This recorder-side sink does not own an allowlist; the
+                    // allowlist ops are handled by the ACP client's allowlist
+                    // authority. Ignore them here.
+                    ah_command_trace_proto::Request::AllowlistInsert(_)
+                    | ah_command_trace_proto::Request::AllowlistMatchConsume(_) => {
+                        return None;
+                    }
                 };
                 if let Some(event) = convert_request_to_session_event(&request) {
                     if let Ok(payload) = serde_json::to_vec(&event) {

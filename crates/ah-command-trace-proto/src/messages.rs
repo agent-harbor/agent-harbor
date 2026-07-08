@@ -27,6 +27,14 @@ pub enum Request {
     CommandEnd(CommandEnd),
     /// File write detected by shim
     FileWrite(FileWrite),
+    /// Insert a per-command allowlist entry into the server-owned allowlist
+    /// (Proxy-Driven-Command-Routing M20 step 2). Idempotent by signature.
+    AllowlistInsert(AllowlistInsert),
+    /// Atomically match `command` against the server-owned allowlist and, on a
+    /// hit, consume (remove) the entry. The response's `route` flag tells the
+    /// shim whether to rewrite-route this exec to the remote (`true`) or run it
+    /// local (`false`). @spec specs/Public/Proxy-Driven-Command-Routing.md
+    AllowlistMatchConsume(AllowlistMatchConsume),
 }
 
 /// Response union - each variant contains operation-specific response data
@@ -35,6 +43,53 @@ pub enum Request {
 pub enum Response {
     /// Handshake response from recorder
     Handshake(HandshakeResponse),
+    /// Acknowledgement of an [`AllowlistInsert`] request.
+    AllowlistInsert(AllowlistInsertResponse),
+    /// Result of an [`AllowlistMatchConsume`] request.
+    AllowlistMatchConsume(AllowlistMatchConsumeResponse),
+}
+
+/// Insert a per-command allowlist entry (server-owned allowlist transport).
+///
+/// The `command` is the declared shell-command signature the matcher normalizes
+/// and looks for inside an intercepted exec. Insert is idempotent by signature;
+/// the optional disambiguators mirror the shared `AllowlistEntry` model and are
+/// reserved for the proxy-sourced population step (they do not affect matching).
+#[derive(Clone, Debug, PartialEq, Encode, Decode)]
+pub struct AllowlistInsert {
+    /// The declared shell command signature (normalized command string bytes).
+    pub command: Vec<u8>,
+    /// Optional working directory the command was declared for (unused by the
+    /// current matcher; reserved for later disambiguation).
+    pub cwd: Option<Vec<u8>>,
+    /// Optional proxy/ACP `tool_use` correlation id (unused by the current
+    /// matcher; reserved for proxy-sourced population).
+    pub tool_use_id: Option<Vec<u8>>,
+}
+
+/// Acknowledgement of an [`AllowlistInsert`].
+#[derive(Clone, Debug, PartialEq, Encode, Decode)]
+pub struct AllowlistInsertResponse {
+    /// `true` when the entry was newly added; `false` when a same-signature
+    /// entry was already present (idempotent no-op).
+    pub inserted: bool,
+}
+
+/// Atomically match a rendered exec command against the server-owned allowlist
+/// and consume the matching entry on a hit (consume-on-match).
+#[derive(Clone, Debug, PartialEq, Encode, Decode)]
+pub struct AllowlistMatchConsume {
+    /// The rendered command string (after the shim's real-exec-target
+    /// normalization) to match against allowlist entries.
+    pub command: Vec<u8>,
+}
+
+/// Result of an [`AllowlistMatchConsume`].
+#[derive(Clone, Debug, PartialEq, Encode, Decode)]
+pub struct AllowlistMatchConsumeResponse {
+    /// `true` = an entry matched and was consumed; the shim should rewrite-route
+    /// this exec to the remote. `false` = no match; the shim runs it local.
+    pub route: bool,
 }
 
 /// Top-level message union for command trace communication

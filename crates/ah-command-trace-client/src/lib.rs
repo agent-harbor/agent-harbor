@@ -253,6 +253,12 @@ impl<IO: SocketIO> CommandTraceClient<IO> {
                     return Err(anyhow!("Handshake failed"));
                 }
             }
+            other => {
+                return Err(anyhow!(
+                    "unexpected response to handshake: {:?}",
+                    std::mem::discriminant(&other)
+                ));
+            }
         }
 
         Ok(Self { fd, io })
