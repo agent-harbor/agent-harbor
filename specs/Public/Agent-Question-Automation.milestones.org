@@ -1096,19 +1096,42 @@
    + sandbox init) before its composer accepts input; with that the injected prompt
    lands and Gemini runs a full turn (Thinking → post-answer runCmd → notes.md gains
    "Implementing JWT authentication", so the round-trip mechanically COMPLETES).
-   OPEN BLOCKER (genuineness): real Gemini does NOT render the =ask_user= structured
-   picker interactively under the recorder — it AUTO-RESOLVES the =ask_user= tool
-   (no JWT/Sessions choice list appears in the =.ahr=). Under =--yolo= it
-   auto-answers everything (incl. =ask_user=); under =--approval-mode auto_edit= the
-   only interactive consent that renders is the post-answer =run_shell_command=
-   approval ("Allow execution of [echo]?"), which the recorder pipe DOES recognize +
-   auto-answer ("1. Allow once") so Gemini continues. So the pipe genuinely
-   round-trips a REAL Gemini consent prompt, but it is the shell approval, NOT the
-   =ask_user= StructuredChoice the milestone targets — this is NOT yet scored as an
-   RA-Gemini pass. NEXT: determine why Gemini auto-resolves =ask_user= under the
-   recorder PTY (interactive detection? the proxy's =ask_user= tool-input shape? a
-   Gemini flag to force the picker), or revise the M13 verdict if Gemini's genuine
-   native consent surface is actually the approval prompt, not =ask_user=.
+   ROOT CAUSE FOUND — SOURCE-BACKED (2026-07-08, gemini-cli v0.40.1 clone at
+   =third-party/gemini-cli=): the =ask_user= picker did NOT render because our
+   scripted tool-call args were MALFORMED against Gemini's real schema. Two
+   independent, source-grounded facts:
+   1. RENDER GATE (scheduler + policy). =AskUserInvocation.shouldConfirmExecute()=
+      (=packages/core/src/tools/ask-user.ts=) ALWAYS returns confirmation details
+      (never =false=), so the TOOL always wants to render. But the scheduler
+      (=packages/core/src/scheduler/scheduler.ts=) only calls =resolveConfirmation()=
+      (→ =shouldConfirmExecute= → the Ink dialog) when the PolicyEngine decision is
+      =ASK_USER=; otherwise =outcome= stays the default =ProceedOnce= and the tool
+      executes immediately with EMPTY =userAnswers= → returns "User submitted
+      without answering questions" (auto-resolve, no picker). The default decision
+      is =nonInteractive ? DENY : ASK_USER= (=policy-engine.ts=), and in
+      non-interactive mode =ask_user= is EXCLUDED from the toolset entirely
+      (=packages/cli/src/config/config.ts=: =if (!interactive || isAcpMode)
+      extraExcludes.push(ASK_USER_TOOL_NAME)=). Since our captured
+      =agent-requests/gemini-cli/0.40.1/tools.json= DOES contain =ask_user=, Gemini
+      was running INTERACTIVE under the recorder — so the render gate was NOT the
+      blocker (=--yolo= is also a red herring: =yolo.toml= has an explicit
+      "=ask_user= always requires user interaction, even in YOLO mode" rule).
+   2. THE ACTUAL BUG — schema mismatch. Gemini's captured =ask_user= schema marks
+      each question's REQUIRED fields as =[question, header, type]= where =type= is
+      the enum =choice|text|yesno= (=default: "choice"=), and every option REQUIRES
+      both =label= and =description=. Our =build_tool_input= (Gemini branch of
+      =crates/ah-scenario-format/src/agent_question/translation.rs=) emitted the
+      type under the key =kind= (not =type=) and omitted per-option =description=
+      when absent — so the scripted call was missing the REQUIRED =type= field and
+      Gemini's =AskUserTool= never produced a renderable question. FIXED: emit
+      =type= (choice|text|yesno), always emit =header= and per-option =description=
+      (default ""). Pinned by =test_gemini_ask_user_args_match_captured_schema=
+      against the captured fixture.
+   NEXT: re-run =e2e_native_tui_question_real_agent_gemini= with the corrected args
+   (and =--approval-mode default= to keep the =ask_user= decision at =ASK_USER=) and
+   assert the JWT/Sessions radio list RENDERS in the =.ahr= before scoring RA-Gemini
+   a genuine pass. This same fix unblocks RA-Qwen (Gemini-CLI fork, identical
+   =ask_user= schema).
    CAPTURE + VERSION CONFIRMED (2026-07-08): the cross-version request archive now
    captures Gemini. ROOT CAUSE of the missing fixture: the native Gemini path
    (=handle_gemini_generate_content= → =gemini_generate_content_to_openai_chat=)

@@ -372,3 +372,34 @@ fn test_supported_cell_shapes_genuine_tool_call() {
     );
     assert!(call.input["questions"][0]["options"][0].get("preview").is_none());
 }
+
+/// Gemini `ask_user` args must match the captured schema
+/// (agent-requests/gemini-cli/<version>/tools.json): each question REQUIRES
+/// `question`, `header`, and `type` (enum choice|text|yesno — NOT `kind`), and
+/// every option REQUIRES both `label` and `description`. Emitting `kind` instead
+/// of the required `type` left gemini-cli's AskUserTool unable to render its
+/// interactive picker (it auto-resolved with empty answers), so this pins the
+/// exact field names against regression.
+#[test]
+fn test_gemini_ask_user_args_match_captured_schema() {
+    let single = parse_event(SINGLE_CHOICE);
+    let call = build_tool_call(QuestionAgent::Gemini, &single);
+    assert_eq!(call.tool_name, "ask_user");
+
+    let q = &call.input["questions"][0];
+    // The required question-type field is `type`, not `kind`.
+    assert_eq!(q["type"], "choice", "gemini uses `type`, not `kind`");
+    assert!(
+        q.get("kind").is_none(),
+        "the stale `kind` field must not be emitted"
+    );
+    // `question` and `header` are required.
+    assert_eq!(q["question"], "Which auth method?");
+    assert_eq!(q["header"], "Auth method");
+    assert_eq!(q["multiSelect"], false);
+    // Each option carries both required fields.
+    assert_eq!(q["options"][0]["label"], "JWT (Recommended)");
+    assert_eq!(q["options"][0]["description"], "Stateless; good for APIs");
+    assert_eq!(q["options"][1]["label"], "Session cookies");
+    assert_eq!(q["options"][1]["description"], "Server-side session");
+}

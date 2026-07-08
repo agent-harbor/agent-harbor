@@ -214,12 +214,18 @@ fn build_tool_input(
                 .collect();
             json!({ "questions": qs })
         }
-        // Gemini `ask_user`.
+        // Gemini `ask_user`. Field names + required fields are pinned to the
+        // captured schema (agent-requests/gemini-cli/<version>/tools.json): each
+        // question REQUIRES `question`, `header`, and `type` (enum
+        // choice|text|yesno; NOT `kind`), and every option REQUIRES both `label`
+        // and `description`. Emitting `kind` (the earlier bug) left the
+        // required `type` field absent, so gemini-cli's AskUserTool never
+        // rendered its interactive picker.
         QuestionAgent::Gemini => {
             let qs: Vec<JsonValue> = questions
                 .iter()
                 .map(|q| {
-                    let kind = match q.kind {
+                    let question_type = match q.kind {
                         QuestionKind::FreeForm => "text",
                         QuestionKind::Confirmation => "yesno",
                         QuestionKind::SingleChoice | QuestionKind::MultiChoice => "choice",
@@ -230,18 +236,20 @@ fn build_tool_input(
                         .map(|o| {
                             let mut m = Map::new();
                             m.insert("label".into(), json!(o.label));
-                            if let Some(d) = &o.description {
-                                m.insert("description".into(), json!(d));
-                            }
+                            // `description` is required per option; default to
+                            // an empty string when the abstract option omits it.
+                            m.insert(
+                                "description".into(),
+                                json!(o.description.clone().unwrap_or_default()),
+                            );
                             JsonValue::Object(m)
                         })
                         .collect();
                     let mut m = Map::new();
                     m.insert("question".into(), json!(q.prompt));
-                    m.insert("kind".into(), json!(kind));
-                    if let Some(h) = &q.header {
-                        m.insert("header".into(), json!(h));
-                    }
+                    m.insert("type".into(), json!(question_type));
+                    // `header` is required; default to an empty string.
+                    m.insert("header".into(), json!(q.header.clone().unwrap_or_default()));
                     m.insert(
                         "multiSelect".into(),
                         json!(q.kind == QuestionKind::MultiChoice),
