@@ -17,6 +17,8 @@ Specify how AgentFS provisions, manages, and recycles backing storage resources 
 
 - [AgentFS-Core.md](AgentFS-Core.md) — Backstore Manager API and overlay model
 - [AgentFS-FsKit-Adapter.md](AgentFS-FsKit-Adapter.md) — FSKit adapter operations
+- [FsKit-Resource-Management.md](FsKit-Resource-Management.md) — FSKit resource lifecycle, leak prevention/detection, and the reboot-free `fskitd` reset
+- [../Task-Resource-Management.md](../Task-Resource-Management.md) — the abstract task/branch resource-lifecycle model
 - [AgentFS-Control-Messages.md](AgentFS-Control-Messages.md) — Control plane wire contract
 - [FsKit-FUSE-WinFSP-Kernel-Assisted-IO.md](../../Research/AgentFS/FsKit-FUSE-WinFSP-Kernel-Assisted-IO.md) — Kernel I/O acceleration research
 
@@ -310,6 +312,13 @@ The mount is created **lazily, on first use**. This avoids consuming system reso
    - The last branch on the mount is cleaned up, or
    - The Agent Harbor app is quit, or
    - Explicit `ah agent fs unmount` command.
+
+   Teardown MUST use a clean `umount <mountpoint>` (which removes the `livefsd`
+   registration) **before** `hdiutil detach`, and MUST NOT force-unmount
+   (`umount -f` / `diskutil unmountDisk force`) — a forced unmount leaves a
+   zombie registration that wedges future mounts and pins the backing device.
+   See [FsKit-Resource-Management.md](FsKit-Resource-Management.md) for the full
+   resource model, failure modes, and the reboot-free recovery.
 
 ### FUSE Mount Lifecycle (Linux)
 
