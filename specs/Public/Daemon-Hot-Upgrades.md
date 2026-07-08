@@ -709,6 +709,29 @@ committed | rolled_back`. Rules:
   record with a dead successor triggers normal rediscovery/restart of the
   committed generation. Owning the listeners and publishing `active` are gated on
   the **same** durable record, which closes the two-process window.
+- **Local-file CAS primitive (normative).** In the multi-replica server the CAS is
+  a conditional DB `UPDATE … WHERE owner_pid = $expected_pid AND owner_generation =
+$expected_gen` (already clear). In the **local-file** mode an atomic
+  write+rename is **not** a CAS — two concurrent activate hooks can each read the
+  same record, each rename their new record over it, and both believe they won. So
+  local mode implements the compare-and-swap explicitly:
+  1. Acquire an exclusive `flock(LOCK_EX)` on a sidecar lock file (created
+     `O_CREAT`) next to the record — or, for the initial create, win the record via
+     `open(O_CREAT|O_EXCL)`. This serializes concurrent activators; there is no
+     lock-free rename race.
+  2. **Under the lock**, read the current record and verify `(owner_pid,
+owner_generation)` equals the expected tuple. A mismatch means another process
+     already advanced ownership → **abort** (the loser re-reads and rolls back /
+     retries), never overwrite.
+  3. Write the new record to a temp file in the same directory, `fsync` the temp
+     file, `rename` it over the record (atomic replace), then `fsync` the parent
+     directory so the rename is durable before any observer can act on it.
+  4. Release the `flock`.
+
+  The fsync-before-rename-before-dir-fsync ordering guarantees a crash mid-write
+  never leaves a torn or half-durable record, and the `flock`/`O_EXCL` gate
+  guarantees the compare-and-swap is atomic against a peer activator — matching the
+  DB row-CAS semantics the multi-replica mode gets for free.
 
 ### Phase 0: Installer Stages the New Binary
 
@@ -955,7 +978,13 @@ it is scoped to one stream.
 
 Every mutating client→daemon request carries a **mandatory** `control_command_id`
 (stable across reconnect/retry) plus a `payload_hash` — not an optional field on
-a hand-picked subset. This covers at least:
+a hand-picked subset. `control_command_id` is the daemon-hop form of the one
+canonical mutation identity defined in
+[Durable-Execution-State-and-HA.md §4](Durable-Execution-State-and-HA.md#4-ha-team-sharded-ownership--executor-gateways):
+a mutating REST request supplies it as the `Idempotency-Key` header (below), and
+the daemon derives the downstream HA `command_id`/`operation_id` and executor
+`rpc_id` from it, so a retry across an upgrade drain maps to the same downstream
+identity rather than a fresh command. This covers at least:
 
 - `SaveDraft`
 - `PrepareSession`

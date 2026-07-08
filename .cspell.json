@@ -255,6 +255,7 @@
     "BYMONTHDAY",
     "BYOS",
     "BYSECOND",
+    "BYTEA",
     "byteorder",
     "bytestreams",
     "cacache",

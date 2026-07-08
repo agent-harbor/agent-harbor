@@ -221,6 +221,16 @@ A control loop — running on each replica **for the team shards it owns**
   resources, continue normally; only the "stale heartbeat ⇒ abandoned" reap is
   deferred until the grace window closes and executors have had a full backoff
   cycle to refresh their presence.
+  - **Admission/quota treat grace-window leases as live.** Suppressing the reap is
+    not enough on its own: if new-launch admission counted these stale-but-healthy
+    `running`/`creating` leases as dead, the server would admit fresh paid sessions
+    against capacity/budget those leases still occupy and overshoot both. So during
+    the reconnect-grace window **all non-terminal leases count as live** for
+    admission, quota, and budget accounting even though their heartbeat is stale —
+    the same leases the reaper is protecting are charged against capacity. A
+    deployment MAY additionally **shed or defer new launches** for affected tenants
+    until the window closes, trading launch latency for a hard guarantee against
+    transient over-commit; it MUST NOT count a protected lease as free.
 - **Periodic pass.** On an interval, and on adapter-protocol exit `47`
   ("state unknown — reconcile via `list`").
 
@@ -680,6 +690,35 @@ external-effect fencing on `operations`. There is no `team_id` fencing column
 anywhere: "team" is a scoping synonym for `org_id`, and the shard key is always
 the composite `(cell_id, shard_id)`.
 
+**Canonical mutation identity across surfaces (Finding from review).** A single
+client-originated **mutation id** is the one idempotency identity for a mutating
+request, and each hop's key is **derived from it deterministically** rather than
+being an independently-named token. This is the canonical definition the other
+surfaces reference; the id flows edge-to-executor as:
+
+```text
+REST `Idempotency-Key` (header)  →  daemon `control_command_id` (+ `payload_hash`)
+   →  HA `command_id` / `operation_id`  →  executor `rpc_id`
+```
+
+- The **root** is the client `Idempotency-Key` on a mutating REST request (the same
+  header the daemon consumes as `control_command_id`, see
+  [Daemon-Hot-Upgrades.md](Daemon-Hot-Upgrades.md#control-rpc)).
+- The HA layer records it as the `commands.command_id` (session-workflow→gateway)
+  and, for a substrate side effect, the `operations.operation_id`; both are
+  **derived from** the root key so a retry at any layer collapses to the same
+  downstream row rather than issuing a second command/operation.
+- The executor RPC carries it as `rpc_id` (with `task_id` as the session/task
+  scope), so [Executor-Enrollment.md §6.5](Executor-Enrollment.md) dedupe keys on
+  the same identity.
+- `payload_hash` binds the request body at every hop, so a reused key presented
+  with a different payload is rejected (never silently re-bound to a new action) —
+  the same rule the daemon and `request_idempotency` enforce.
+
+Because every hop's key is a deterministic function of the one root id, an
+end-to-end retry (browser → daemon → HA → executor) is idempotent at each layer
+without any layer having to reconcile differently-named identifiers.
+
 **Command-delivery contract (Finding from review).** The `commands` table is
 a real work queue, with explicit rules rather than a bare insert/consume:
 
@@ -852,10 +891,11 @@ the lease/`resource_generation` change** that produced the descriptor:
 
 ```rust
 trait SafetyDescriptorStore {
-    // Conditional put fenced on the descriptor generation. MUST be written in
-    // the same transaction / conditional operation as the lease's
-    // `resource_generation` change, so the store can never point at a
-    // generation the lease layer never had.
+    // Conditional put fenced on the descriptor generation. Driven from the
+    // `descriptor_pending` outbox intent that the lease's `resource_generation`
+    // change wrote in the same Postgres transaction (see "Atomic with the lease"
+    // below); the generation CAS makes it idempotent so the store can never point
+    // at a generation the lease layer never had.
     async fn put_if_generation(&self, executor_id: ExecutorId, expected: Generation,
         desc: SignedSafetyDescriptor) -> Result<Generation, SafetyStoreError>;
     async fn get(&self, executor_id: ExecutorId)
@@ -879,10 +919,21 @@ Contract:
   signing key; the verifier accepts a bounded key ring so a mid-rotation
   descriptor still validates, and rotation never invalidates a live resource's
   descriptor.
-- **Atomic with the lease.** The descriptor write is atomic with the
-  lease/`resource_generation` transition that created or replaced the resource —
-  they commit together or not at all — so the safety store and the durable lease
-  can never disagree about which generation is current.
+- **Atomic with the lease — via an outbox, not a cross-store 2PC.** The descriptor
+  store is a **separate** strongly-consistent store, so a single Postgres
+  transaction cannot literally span it; "commit together or not at all" is realized
+  as a durable outbox/state machine rather than an unbacked assertion. The
+  lease/`resource_generation` transition writes, **in the same Postgres
+  transaction**, a `descriptor_pending` intent row (carrying the target
+  `resource_generation` and the descriptor payload/hash), so the intent is durable
+  atomically with the lease. A relay then performs the `put_if_generation` into the
+  descriptor store and advances `descriptor_pending → committed`; the resource is
+  only allowed to transition to `running` / be targeted by a stop once its
+  descriptor is `committed`. Because the store write is a generation CAS it is
+  idempotent, so a relay crash between the two steps is resolved by
+  reconciliation re-driving the pending row — Postgres is the single transactional
+  authority for the intent, and the descriptor store can never end up pointing at a
+  generation the lease layer never had.
 - **Invalidation on teardown.** `invalidate` removes the descriptor at the
   terminal generation, closing the reused-executor-id window (the safety
   controller already rejects an action whose expected `resource_generation`

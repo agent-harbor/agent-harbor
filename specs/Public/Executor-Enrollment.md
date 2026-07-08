@@ -392,25 +392,42 @@ re-check rule for destructive actions in
 [Durable-Execution-State-and-HA.md §4](Durable-Execution-State-and-HA.md#4-ha-team-sharded-ownership--executor-gateways).
 
 **Decision log.** Each decision — **allow and deny** — for a privileged verb
-appends a `policy_decision_log` row pinning `policy_version`, `access_epoch`,
-principal, tenant, executor, verb, and outcome:
+appends a `policy_decision_log` row. This is the **same tamper-evident decision
+record** the hosted control plane owns (whose authoritative schema, append-only
+grants, and per-tenant hash chain are defined in the Enterprise Control Plane
+`policy_decision_log` §1.4); the executor plane is one writer of that contract and
+adds the executor-specific verb/executor columns. Every row therefore carries a
+**tenant-hashed actor** (never a raw principal id), a per-tenant monotonic `seq`
+anchoring the tamper chain, a `reason_code`, and a `trace_id`, and pins both
+`policy_version` and `access_epoch`:
 
 ```sql
 CREATE TABLE policy_decision_log (
-  decision_id    TEXT PRIMARY KEY,
-  request_id     TEXT NOT NULL,
-  principal      TEXT NOT NULL,        -- user/service SPIFFE or OIDC subject
   tenant_id      TEXT NOT NULL,
-  executor_id    TEXT,
+  seq            BIGINT NOT NULL,      -- per-tenant monotonic; anchors the tamper-evident chain
+  decision_id    TEXT NOT NULL,        -- ULID/UUIDv7
+  request_id     TEXT NOT NULL,
+  actor_id_hash  TEXT NOT NULL,        -- tenant-scoped hash of the principal (SPIFFE/OIDC subject), NEVER raw
+  executor_id    TEXT,                 -- the resource the verb targeted
   verb           TEXT NOT NULL,        -- executor.ssh|exec|launch_session|dispatch_process|read_logs|stop|admin
   decision       TEXT NOT NULL,        -- allow|deny
-  reason         TEXT,
+  reason_code    TEXT NOT NULL,
   policy_version TEXT NOT NULL,
   access_epoch   BIGINT NOT NULL,      -- tenant membership/permission revocation epoch
-  decided_at     TIMESTAMPTZ NOT NULL
+  trace_id       TEXT NOT NULL,        -- W3C Trace Context, propagated end-to-end
+  decided_at     TIMESTAMPTZ NOT NULL,
+  prev_hash      BYTEA NOT NULL,       -- per-tenant tamper-evident chain
+  event_hash     BYTEA NOT NULL,
+  PRIMARY KEY (tenant_id, seq)
 );
+CREATE UNIQUE INDEX policy_decision_log_decision_id_uq
+  ON policy_decision_log(decision_id);
 ```
 
+The table is **append-only** (INSERT-only grants plus a `BEFORE UPDATE OR DELETE`
+deny trigger) and **tamper-evident** (the per-tenant `prev_hash`/`event_hash`
+chain), matching the hosted control plane's decision-log contract so a recorded
+decision can never be silently rewritten and an actor id is never stored raw.
 `access_epoch` is the tenant's membership/permission generation, bumped when a
 user's roles change or they are removed from the org; it is the same epoch the
 emergency-stop degraded mint binds (see
@@ -829,7 +846,7 @@ Keep **control** traffic on its own stream (or a tiny control service) and invok
 
 ### 6.5 Idempotency, retries, and deadlines
 
-- **Idempotency keys:** include `rpc_id` and `task_id` so an executor can de‑duplicate repeats after network loss.
+- **Idempotency keys:** include `rpc_id` and `task_id` so an executor can de‑duplicate repeats after network loss. `rpc_id` is **not** an independent identifier: it is the executor-hop form of the one canonical mutation identity defined in [Durable-Execution-State-and-HA.md §4](Durable-Execution-State-and-HA.md#4-ha-team-sharded-ownership--executor-gateways) (`Idempotency-Key` → `control_command_id` → `command_id`/`operation_id` → `rpc_id`), derived deterministically from the client's root key so an end-to-end retry collapses to the same executor-side dedupe entry; `task_id` is the session/task scope.
 - **Retries:** server may retry non‑started operations; executors should implement at‑least‑once semantics guarded by idempotency.
 - **Deadlines:** include optional `deadline_ms` in request metadata; the callee should abort on expiry and close the stream.
 
