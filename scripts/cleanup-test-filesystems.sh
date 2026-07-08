@@ -235,6 +235,13 @@ if [[ "$(uname -s)" == "Darwin" ]]; then
   # already gone is only cleaned here).
   find "${TMPDIR:-/tmp}" -maxdepth 1 -name 'agentfs-fskit-*' -type d -exec rm -rf {} + 2>/dev/null || true
 
+  # Escalation: if the FSKit stack is wedged — phantom livefsd registrations
+  # left by unclean teardown (which fail future mounts with LiveFS error 516),
+  # or fskitd near its descriptor ceiling — reset it WITHOUT a reboot. The
+  # script self-gates: it acts only when it confirms exhaustion/phantoms AND no
+  # live AgentHarborFS mount is present, so it is safe to call unconditionally.
+  "$SCRIPT_DIR/reset-fskitd.sh" || true
+
   # Clean up capacity-mode BumpAllocator backing files. New development/test
   # builds place them under the worktree-local AGENTFS_BUMP_BACKING_DIR. Older
   # installed FSKit extensions created them in the app-extension container temp

@@ -93,13 +93,14 @@ if [[ ${#LEAKED[@]} -gt 0 ]]; then
     dev="${line%%$'\t'*}"
     path="${line#*$'\t'}"
 
-    # FSKit mounts are not hdiutil-managed, so a still-mounted volume makes
-    # `hdiutil detach` report "Resource busy". Force-unmount any mountpoint
-    # backed by this whole-disk device first.
+    # A still-mounted volume makes `hdiutil detach` report "Resource busy".
+    # Unmount it CLEANLY first — never `umount -f` / `diskutil unmount force`:
+    # a forced unmount does not tear down the FileProvider-backed FSKit mount,
+    # it leaves a zombie that stays registered in livefsd and keeps the device
+    # pinned. A clean `umount` removes the registration and releases the device.
     while IFS= read -r mp; do
       [[ -n "$mp" ]] || continue
-      umount -f "$mp" 2>/dev/null ||
-        diskutil unmount force "$mp" 2>/dev/null || true
+      umount "$mp" 2>/dev/null || true
     done < <(mount | awk -v dev="$dev" '$1 == dev { print $3 }')
 
     if hdiutil detach "$dev" >/dev/null 2>&1 ||

@@ -174,7 +174,12 @@ pub(crate) mod fskit_impl {
                 "FSKitState dropped without teardown; detaching leaked device {}",
                 self.device_path
             );
-            let _ = std::process::Command::new("umount").arg("-f").arg(&self.mount_point).output();
+            // Clean `umount` only — NOT `umount -f`. A forced unmount does not
+            // tear down the FileProvider-backed FSKit volume; it leaves a zombie
+            // that stays registered in livefsd (blocking future mounts at this
+            // path with error 516) and keeps the device pinned. A clean umount
+            // removes the registration; then the device detaches normally.
+            let _ = std::process::Command::new("umount").arg(&self.mount_point).output();
             let _ = std::process::Command::new("hdiutil")
                 .args(["detach", "-force"])
                 .arg(&self.device_path)
@@ -537,18 +542,10 @@ pub(crate) mod fskit_impl {
         )))
     }
 
-    async fn run_umount(target: &str, force: bool) -> Result<std::process::Output, std::io::Error> {
-        let mut command = Command::new("umount");
-        if force {
-            command.arg("-f");
-        }
-        command.arg(target).output().await
-    }
-
-    async fn run_diskutil_force_unmount(
-        target: &str,
-    ) -> Result<std::process::Output, std::io::Error> {
-        Command::new("diskutil").args(["unmount", "force", target]).output().await
+    /// Run a CLEAN `umount` (never `-f`). Forcing does not tear down a
+    /// FileProvider-backed FSKit volume; it leaves a zombie registration.
+    async fn run_umount(target: &str) -> Result<std::process::Output, std::io::Error> {
+        Command::new("umount").arg(target).output().await
     }
 
     async fn wait_until_unmounted(mount_candidates: &[String]) -> Result<bool, AgentFsError> {
@@ -581,95 +578,59 @@ pub(crate) mod fskit_impl {
 
         let mut errors = Vec::new();
 
-        for force in [false, true] {
-            for attempt in 1..=UNMOUNT_COMMAND_RETRIES {
-                for candidate in &mount_candidates {
-                    match run_umount(candidate, force).await {
-                        Ok(output) if output.status.success() => {
-                            debug!(
-                                target = %candidate,
-                                force,
-                                attempt,
-                                "umount command succeeded; verifying mount table"
-                            );
-                            if wait_until_unmounted(&mount_candidates).await? {
-                                return Ok(());
-                            }
-                            errors.push(format!(
-                                "umount{} {candidate} reported success but mount remained visible",
-                                if force { " -f" } else { "" }
-                            ));
+        // Only ever CLEAN `umount`. A forced unmount (`umount -f` /
+        // `diskutil unmount force`) does NOT tear down a FileProvider-backed
+        // FSKit volume — it leaves a "zombie": the volume stays registered in
+        // livefsd (so the next mount at this path fails with LiveFS error 516)
+        // and the backing device stays pinned by fskitd. If a clean umount
+        // cannot succeed, the mount is genuinely wedged; we return an error so
+        // the caller can escalate to a full fskitd reset (see the daemon's
+        // reset operation) rather than silently zombifying the mount point.
+        for attempt in 1..=UNMOUNT_COMMAND_RETRIES {
+            for candidate in &mount_candidates {
+                match run_umount(candidate).await {
+                    Ok(output) if output.status.success() => {
+                        debug!(
+                            target = %candidate,
+                            attempt,
+                            "umount command succeeded; verifying mount table"
+                        );
+                        if wait_until_unmounted(&mount_candidates).await? {
+                            return Ok(());
                         }
-                        Ok(output) => {
-                            let stderr = String::from_utf8_lossy(&output.stderr);
-                            let message = format!(
-                                "umount{} {candidate} failed with status {:?}: {}",
-                                if force { " -f" } else { "" },
-                                output.status.code(),
-                                stderr.trim()
-                            );
-                            if force {
-                                warn!("{message}");
-                            } else {
-                                debug!("{message}");
-                            }
-                            errors.push(message);
-                        }
-                        Err(e) => {
-                            let message = format!(
-                                "failed to run umount{} {candidate}: {e}",
-                                if force { " -f" } else { "" }
-                            );
-                            warn!("{message}");
-                            errors.push(message);
-                        }
+                        errors.push(format!(
+                            "umount {candidate} reported success but mount remained visible"
+                        ));
+                    }
+                    Ok(output) => {
+                        let stderr = String::from_utf8_lossy(&output.stderr);
+                        let message = format!(
+                            "umount {candidate} failed with status {:?}: {}",
+                            output.status.code(),
+                            stderr.trim()
+                        );
+                        debug!("{message}");
+                        errors.push(message);
+                    }
+                    Err(e) => {
+                        let message = format!("failed to run umount {candidate}: {e}");
+                        warn!("{message}");
+                        errors.push(message);
                     }
                 }
-
-                if !mount_table_contains_any(&mount_candidates).await? {
-                    return Ok(());
-                }
-
-                sleep(UNMOUNT_RETRY_DELAY).await;
             }
-        }
 
-        warn!(
-            candidates = ?mount_candidates,
-            "umount retries exhausted, trying diskutil force unmount"
-        );
-
-        for candidate in &mount_candidates {
-            match run_diskutil_force_unmount(candidate).await {
-                Ok(output) if output.status.success() => {
-                    debug!("diskutil force-unmounted {} successfully", candidate);
-                    if wait_until_unmounted(&mount_candidates).await? {
-                        return Ok(());
-                    }
-                    errors.push(format!(
-                        "diskutil unmount force {candidate} reported success but mount remained visible"
-                    ));
-                }
-                Ok(output) => {
-                    let stderr = String::from_utf8_lossy(&output.stderr);
-                    let message = format!(
-                        "diskutil unmount force {candidate} failed with status {:?}: {}",
-                        output.status.code(),
-                        stderr.trim()
-                    );
-                    warn!("{message}");
-                    errors.push(message);
-                }
-                Err(e) => {
-                    let message = format!("failed to run diskutil unmount force {candidate}: {e}");
-                    warn!("{message}");
-                    errors.push(message);
-                }
+            if !mount_table_contains_any(&mount_candidates).await? {
+                return Ok(());
             }
+
+            sleep(UNMOUNT_RETRY_DELAY).await;
         }
 
         Err(AgentFsError::MountFailed(format!(
-            "Failed to unmount FSKit mount at any of {:?}: {}",
+            "Failed to cleanly unmount FSKit mount at any of {:?} (refusing to \
+             force-unmount, which would leave a zombie livefsd registration; a \
+             full fskitd reset is required): {}",
             mount_candidates,
             errors.join("; ")
         )))
