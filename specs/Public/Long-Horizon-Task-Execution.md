@@ -171,22 +171,49 @@ For each discovered feature, the system launches targeted research:
 
 3. New features may be discovered during elaboration — they are added to the map.
 
-#### Phase 3: Coherence Refinement
+#### Phase 3: Coherence & Completeness Refinement
 
-Research agents work independently and produce potentially contradictory or overlapping outputs. The refinement phase resolves this:
+Feature discovery is the research analogue of spec refinement: it takes a
+brief description to a catalog that independent critics judge **complete and
+coherent**. It therefore follows the same methodology and the same convergence
+discipline as [Spec-Writing.md §Specification Refinement Methodology](Spec-Writing.md#specification-refinement-methodology)
+— completeness is the research analogue of soundness, and "the model stopped
+suggesting features" is **not** completeness any more than "the reviewer went
+quiet" is soundness. This phase is agentic (convergence is a judgment), calling
+rigid tools for each mechanical step:
 
-1. All feature files are bundled into a repomix package using `just repomix-specs` or a project-specific target.
+1. The feature catalog is packed via [`ah bundle`](CLI.md#ah-bundle) (a named
+   bundle, replacing the ad-hoc `just repomix-specs` target).
 
-2. The bundle is fed to `ah ask --deep-think` (or `--xthink` for very complex projects) with a prompt asking the model to:
+2. The bundle is reviewed by **≥2 independent angles in isolation** — the
+   discovery facets (MARKET / TECHNICAL / COMPETITIVE / USER_EXPECTATIONS) are a
+   built-in **multi-modal sweep**; each runs in a no-memory conversation
+   (`ah ask --incognito`), blind to the others, and is asked to:
+   - Name feature/coverage gaps a real user would expect (per its facet)
    - Identify contradictions between feature descriptions
-   - Find missing dependencies (feature A implicitly requires feature B but doesn't list it)
-   - Detect circular dependencies
+   - Find missing or circular dependencies
    - Flag unrealistic complexity estimates
    - Identify features that should be merged or split
 
-3. Corrections are applied and the process repeats until the feature catalog is coherent. For `/deepspec` projects, this may take 3-5 refinement iterations.
+3. A **completeness critic** then asks the orthogonal question: _what modality,
+   competitor, or user segment did we not explore?_ Its output seeds the next
+   sweep.
 
-4. The `Feature-Index.org` file is regenerated after each iteration, providing a snapshot of the full dependency graph.
+4. **Consolidation is a counterweight, not an afterthought**: dedup/merge/split,
+   resolve contradictions, and treat a newly-introduced catalog contradiction as
+   a **regression** — not net progress. Additive-only expansion drifts into
+   incoherence faster than it closes gaps.
+
+5. A **coverage ledger** records per round: angles run, genuinely-new features
+   added, contradictions introduced, and rounds since the last new feature. The
+   catalog is `converged` only under the gate below — never on iteration count.
+   `Feature-Index.org` is regenerated each round as the dependency-graph snapshot.
+
+**Completeness gate** (mirrors the refinement convergence gate): the catalog is
+complete only when ≥2 independent angles surface **no genuinely-new feature or
+coverage gap**, the last round introduced **zero new contradictions**, the
+completeness critic is **empty**, and the catalog has **survived ≥2 independent
+re-sweeps**. This replaces the former "repeat until coherent, 3-5 iterations."
 
 #### Phase 4: User Review & Prioritization
 

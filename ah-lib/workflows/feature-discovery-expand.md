@@ -79,4 +79,8 @@ authoritative set, mark it `:authoritative_proposal: true` (keeping
 - Use mermaid diagrams in Technical Descriptions
 - Each iteration should add meaningful content, not superficial padding
 - If you believe the catalog is genuinely complete, say so — don't add
-  features just to fill space
+  features just to fill space. Note that this is a per-angle judgment: the
+  catalog is declared complete only when independent angles agree and the
+  completeness gate is met (see
+  [Long-Horizon-Task-Execution.md](../../specs/Public/Long-Horizon-Task-Execution.md)
+  Phase 3), not because a single pass ran out of ideas.

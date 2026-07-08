@@ -525,7 +525,10 @@ Generation (`/quickspec`, `/deepspec`) produces a suite that is internally
 plausible. **Refinement** (`/refinespec`) hardens an existing suite by subjecting
 it to rounds of independent, adversarial, _open-ended_ external design review.
 This section is normative for `/refinespec` and for the deepspec error-correction
-phase.
+phase. It also governs `ah research` feature discovery, where **completeness** is
+the analogue of soundness and the same discipline applies — independent angles, a
+consolidation counterweight, and a coverage gate rather than an iteration count
+(see [Long-Horizon-Task-Execution.md Phase 3](Long-Horizon-Task-Execution.md#phase-3-coherence--completeness-refinement)).
 
 The **anti-goal** frames everything below: refinement must not optimize for _a
 reviewer running out of things to say_. A spec can silence one model simply by
