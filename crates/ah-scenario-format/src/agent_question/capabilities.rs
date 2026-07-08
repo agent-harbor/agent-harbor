@@ -437,6 +437,36 @@ pub const REGISTRY: &[AgentCapability] = &[
     // --- Grok: ask_user_question, present in grok/0.2.73. single/multi choice +
     // auto-"Other". grok has no tools.json (request.json only) — the
     // fixture-validation test handles that artifact nuance.
+    //
+    // The `0.2.82` scope (and its ACP-wrapper form `v0.2.82-acp`, the version
+    // string `remote_agent_matrix::AgentType::detect_agent_version` derives for
+    // the devshell grok binary) carries the SAME capability: the tool is present
+    // in the same request.json shape, and RA-Grok drives it over the ACP
+    // transport (`surfaced_over` includes Acp). No new fixture is captured for
+    // 0.2.82, so this scope is not surveyed by
+    // `test_capability_registry_matches_captured_fixtures` (which iterates the
+    // captured versions 0.2.73/unknown); it simply lets `classify()` recognize
+    // the live binary's version so the proxy scripts the genuine question.
+    AgentCapability {
+        agent: QuestionAgent::Grok,
+        versions: VersionScope::Exact(&["0.2.82", "v0.2.82-acp", "v0.2.73-acp"]),
+        question_tool: Some("ask_user_question"),
+        mechanism: Some(QuestionMechanism::QuestionTool {
+            tool_name: "ask_user_question",
+        }),
+        supported_kinds: &[
+            QuestionKind::SingleChoice,
+            QuestionKind::MultiChoice,
+            QuestionKind::FreeForm,
+        ],
+        plan_mode_only: false,
+        max_questions: 1,
+        option_descriptions: false,
+        header_char_limit: None,
+        transport: Some(AnswerTransport::ToolResult),
+        surfaced_over: &[QuestionTransport::Acp, QuestionTransport::Native],
+        request_permission_gate: false,
+    },
     AgentCapability {
         agent: QuestionAgent::Grok,
         versions: VersionScope::Exact(&["0.2.73"]),

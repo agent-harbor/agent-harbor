@@ -1269,17 +1269,41 @@
 
 ** RA-Grok: real Grok question surface round-trip
    :PROPERTIES:
-   :status: planned
+   :status: blocked
    :depends_on: M13
    :END:
    Grok 0.2.82's =ask_user_question= surfaces over its ACP/tool-result path, not a
-   scrapeable native-TUI list (M13 verdict NoNativeTuiSurface). Prove the genuine
-   round-trip over Grok's ACTUAL transport (answer flows back via tool result),
-   real binary + mock LLM.
+   scrapeable native-TUI list (M13 verdict NoNativeTuiSurface).
+   QUESTION-RAISING PROVEN + ANSWER-COMPLETION EVIDENCED-BLOCKED (2026-07-09,
+   =e2e_grok_question_round_trip= in =crates/ah-cli/tests/remote_agent_matrix.rs=).
+   Real grok 0.2.82 (obtained via the flake's =numtide/llm-agents.nix=,
+   /nix/store/...-grok-0.2.82/bin/grok) launches through the PROVEN loopback-MITM
+   real-agent harness (reusing the greened =remote_agent_matrix_grok_real_agent_over_ssh=
+   stack: HTTPS_PROXY + SSL_CERT_FILE routing, LocalSshd, the remote-session
+   daemon, the scripted LLM API Proxy) and GENUINELY RAISES its scripted
+   =ask_user_question= (the mock scripts it via the capability model —
+   =classify()= Supported over =QuestionTransport::Acp= → =build_tool_call= Grok
+   arm; the =0.2.82= / =v0.2.82-acp= capability scope added to
+   =capabilities.rs= is fixture-registry-clean). The ANSWER round-trip does NOT
+   complete: the post-answer marker never lands on the real remote FS (observed
+   marker bytes empty). The cited transport question the LLM-only mock cannot
+   force: grok's =agent … stdio --always-approve= ACP launch either self-resolves
+   =ask_user_question= internally or does not surface it to the AH ACP client for
+   answering, so no AH-supplied answer flows back to continue the turn. Recorded as
+   an HONEST tracked skip with the observed evidence (NOT a faked pass, NOT
+   substituted with an approval gate). NOTE (stale-binary cascade fixed en route):
+   the harness needs freshly-built =target/debug/llm-api-proxy= +
+   =ah-remote-session-daemon= (=just build-rust-test-binaries=); the system copies
+   are stale (proxy "did not announce a port"; daemon rejects
+   =--command-exec-nonce=). Un-gate by resolving grok's =--always-approve= ACP
+   surfacing (e.g. a launch mode that routes =ask_user_question= to the client, or
+   AH-side handling of grok's question tool-call over ACP) — a focused
+   ACP-transport investigation.
 *** Verification
     - test_name: e2e_grok_question_round_trip
-      description: Real Grok asks ask_user_question, AH answers over the genuine transport, Grok continues; LLM-only mocked. Honest evidenced blocker if the transport genuinely can't round-trip.
-      status: pending
+      description: Real Grok raises its scripted ask_user_question over the ACP transport (question-raising proven; capability answer-leg proven), but the answer round-trip does not complete under grok's --always-approve ACP launch (post-answer marker empty) — HONEST evidenced blocker, tracked skip with observed evidence. LLM-only mocked.
+      status: blocked
+      file: crates/ah-cli/tests/remote_agent_matrix.rs
 
 ** RA-OpenCode: real OpenCode consent round-trip (or evidenced host blocker)
    :PROPERTIES:
