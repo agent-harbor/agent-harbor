@@ -743,6 +743,21 @@ impl NativeTuiHarness {
             .arg("--agent-type")
             .arg(self.agent_type.proxy_agent_type());
 
+        // Enable the proxy's request-archive so a first-seen agent's tool-bearing
+        // request is captured into the cross-version corpus
+        // (agent-requests/<agent>/<version>/tools.json). Mirrors the orchestrator:
+        // default to a THROWAWAY temp dir so normal test runs never mutate the
+        // git-tracked fixtures, but RESPECT an existing LLM_API_PROXY_AGENT_REQUESTS_DIR
+        // so a developer can point it at the checked-in `agent-requests/` to refresh
+        // / grow the corpus. Without this the archive override is unset, so the
+        // proxy's observed-request capture never fires for the native-TUI matrix.
+        if std::env::var_os("LLM_API_PROXY_AGENT_REQUESTS_DIR").is_none() {
+            let scratch = self
+                .working_dir
+                .join(format!("llm-api-proxy-agent-requests-{}", uuid::Uuid::new_v4()));
+            std_cmd.env("LLM_API_PROXY_AGENT_REQUESTS_DIR", scratch);
+        }
+
         // Thread the REAL native-agent version to the proxy. Its question-capability
         // model is version-EXACT for some agents (e.g. Claude `AskUserQuestion` is
         // absent from `-acp` builds, so the registry only marks specific CLI

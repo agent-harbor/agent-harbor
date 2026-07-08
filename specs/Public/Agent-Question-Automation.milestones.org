@@ -1109,6 +1109,22 @@
    recorder PTY (interactive detection? the proxy's =ask_user= tool-input shape? a
    Gemini flag to force the picker), or revise the M13 verdict if Gemini's genuine
    native consent surface is actually the approval prompt, not =ask_user=.
+   CAPTURE + VERSION CONFIRMED (2026-07-08): the cross-version request archive now
+   captures Gemini. ROOT CAUSE of the missing fixture: the native Gemini path
+   (=handle_gemini_generate_content= → =gemini_generate_content_to_openai_chat=)
+   emitted only ={model, messages}= and DROPPED Gemini's native tool catalog
+   (=tools[].functionDeclarations[]=), so =handle_scenario_request= saw no =tools=
+   and the observed-capture never fired. Fixed: the converter now translates
+   =functionDeclarations= → OpenAI =tools[].function= (name/description/parameters),
+   locked by =gemini_request_conversion_translates_function_declarations_to_openai_tools=.
+   With the native-TUI harness now setting =LLM_API_PROXY_AGENT_REQUESTS_DIR= (a
+   scratch dir by default; respected if pointed at the repo), the e2e run WROTE
+   =agent-requests/gemini-cli/0.40.1/tools.json= (16 tools). The version key is
+   corpus-consistent (=proxy_agent_type= → =gemini-cli=, =from_str_flexible= alias
+   =geminicli=; version 0.40.1 threaded from the real =gemini --version=). The
+   captured fixture CONFIRMS =ask_user= is a genuine first-class Gemini tool (so the
+   M13 StructuredChoice verdict stands) alongside run_shell_command, read_file,
+   write_file, replace, glob, grep_search, enter_plan_mode, invoke_agent, etc.
    GROUNDWORK DONE (2026-07-08): the RA-Claude root cause generalizes — the mock
    proxy would SILENTLY DROP the scripted =ask_user= tool call because
    =map_gemini_tool_call= had no case for it (fell to =_ => None=) and =ask_user=

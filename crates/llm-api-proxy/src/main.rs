@@ -3292,10 +3292,51 @@ fn gemini_generate_content_to_openai_chat(
         }
     }
 
-    serde_json::json!({
+    // Translate Gemini's native tool declarations
+    // (`tools[].functionDeclarations[]`) into the OpenAI `tools[].function`
+    // shape. gemini-cli sends its full tool catalog on every turn; carrying it
+    // through means the scenario player sees a non-empty `tools` array, which is
+    // what drives the request-archive capture (and version-drift detection) in
+    // `handle_scenario_request`. Without this the payload is `{model, messages}`
+    // only and gemini's tools are never recorded into the cross-version corpus.
+    let openai_tools: Vec<serde_json::Value> = body
+        .get("tools")
+        .and_then(|tools| tools.as_array())
+        .map(|tools| {
+            tools
+                .iter()
+                .filter_map(|tool| tool.get("functionDeclarations").and_then(|d| d.as_array()))
+                .flatten()
+                .map(|decl| {
+                    let mut function = serde_json::Map::new();
+                    if let Some(name) = decl.get("name") {
+                        function.insert("name".to_string(), name.clone());
+                    }
+                    if let Some(description) = decl.get("description") {
+                        function.insert("description".to_string(), description.clone());
+                    }
+                    if let Some(parameters) =
+                        decl.get("parameters").or_else(|| decl.get("parametersJsonSchema"))
+                    {
+                        function.insert("parameters".to_string(), parameters.clone());
+                    }
+                    serde_json::json!({
+                        "type": "function",
+                        "function": serde_json::Value::Object(function),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let mut payload = serde_json::json!({
         "model": model,
         "messages": messages,
-    })
+    });
+    if !openai_tools.is_empty() {
+        payload["tools"] = serde_json::Value::Array(openai_tools);
+    }
+    payload
 }
 
 fn openai_chat_response_to_gemini_payload(payload: &serde_json::Value) -> serde_json::Value {
@@ -7207,6 +7248,41 @@ timeline:
         assert_eq!(String::from_utf8_lossy(&event.session_id), "codex-session");
         assert!(event.may_modify_fs);
         assert!(rx.try_recv().is_err(), "expected exactly one event");
+    }
+
+    #[test]
+    fn gemini_request_conversion_translates_function_declarations_to_openai_tools() {
+        // gemini-cli sends its tool catalog as `tools[].functionDeclarations[]`.
+        // The converter must surface these as OpenAI `tools[].function` so the
+        // scenario player's request-archive capture (which reads `tools`) fires
+        // and records gemini's cross-version tool set.
+        let body = serde_json::json!({
+            "contents": [{ "role": "user", "parts": [{ "text": "hi" }] }],
+            "tools": [{
+                "functionDeclarations": [
+                    {
+                        "name": "run_shell_command",
+                        "description": "Run a shell command",
+                        "parameters": { "type": "object", "properties": {} }
+                    },
+                    {
+                        "name": "ask_user",
+                        "description": "Ask the user a question",
+                        "parameters": { "type": "object", "properties": {} }
+                    }
+                ]
+            }]
+        });
+
+        let converted = gemini_generate_content_to_openai_chat(&body, "gemini-test");
+        let tools = converted["tools"].as_array().expect("tools array");
+        assert_eq!(tools.len(), 2);
+        let names: Vec<&str> =
+            tools.iter().filter_map(|t| t["function"]["name"].as_str()).collect();
+        assert!(names.contains(&"run_shell_command"));
+        assert!(names.contains(&"ask_user"));
+        assert_eq!(tools[0]["type"], "function");
+        assert!(tools[0]["function"]["parameters"].is_object());
     }
 
     #[test]

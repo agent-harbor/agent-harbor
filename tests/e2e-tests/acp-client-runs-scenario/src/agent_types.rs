@@ -442,7 +442,11 @@ impl AgentType {
             AgentType::ClaudeCode => "claude-code",
             AgentType::Goose => "goose",
             AgentType::Grok => "grok",
-            AgentType::Gemini => "gemini",
+            // Use the canonical `gemini-cli` key (matches the capability model's
+            // software_key + the question-tools registry + the cross-version
+            // request archive under agent-requests/gemini-cli/<version>/). Parses to
+            // AgentSoftware::Gemini via the `geminicli` alias in from_str_flexible.
+            AgentType::Gemini => "gemini-cli",
             AgentType::MockAgent => "mock-agent",
         }
     }

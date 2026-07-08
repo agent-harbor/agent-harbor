@@ -283,7 +283,7 @@ impl AgentSoftware {
             "codex" | "codexacp" => Some(AgentSoftware::Codex),
             "claude" | "claudecode" | "claudecodeacp" => Some(AgentSoftware::Claude),
             "copilot" | "githubcopilot" => Some(AgentSoftware::Copilot),
-            "gemini" | "googlegemini" => Some(AgentSoftware::Gemini),
+            "gemini" | "geminicli" | "googlegemini" => Some(AgentSoftware::Gemini),
             "opencode" | "opencodelocal" => Some(AgentSoftware::Opencode),
             "qwen" | "qwencode" => Some(AgentSoftware::Qwen),
             "cursor" | "cursorcli" => Some(AgentSoftware::CursorCli),
