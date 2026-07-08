@@ -316,7 +316,7 @@ fn e2e_grok_storage_path_pattern() {
     // doesn't appear literally in `pattern.to_string_lossy()`. Normalize
     // separators before asserting on the URL-encoded storage layout —
     // the layout is conceptually POSIX, we just want it structurally right.
-    let pattern_str = pattern.to_string_lossy().replace('\\', '/');
+    let pattern_str = pattern.to_string_lossy().replace('\\', "/");
     assert!(pattern_str.contains(".grok/sessions/"), "expected .grok/sessions/ in {pattern_str}");
     assert!(pattern_str.contains("chat_history.jsonl"), "expected chat_history.jsonl in {pattern_str}");
     assert!(pattern_str.contains("%2Fhome%2Fuser%2Fproject"), "expected encoded cwd in {pattern_str}");
