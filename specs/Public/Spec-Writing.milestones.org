@@ -1,0 +1,183 @@
+#+TITLE: ah spec — Command Redesign Milestones
+
+* Document
+  :PROPERTIES:
+  :next_steps: Implement M0 — the subsystem map + `ah spec bundle` repomix wrapper that the refinement loop depends on.
+  :last_updated: 2026-07-08
+  :current_milestone: M0
+  :executive_summary: Redesign `ah spec` from a rigid generate-only pipeline into a lifecycle command: rigid generation (`ah spec new`) plus a first-class agentic refinement campaign (`ah spec refine`) that runs external design review to a strict convergence bar, with a durable ledger, reusing the ah implement --loop runtime, repomix bundles, and ah ask --incognito.
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Make `ah spec` great by splitting generation (deterministic, rigid) from refinement (open-ended, agentic), giving refinement the campaign machinery it needs — subsystem bundling, independent isolated reviewers, un-primed triage, design-as-planned apply, a consolidation counterweight, a durable convergence ledger, and the checkpoint/watchdog scaffolding that long agentic loops require.
+  :related_specs: [[file:Spec-Writing.md][Spec-Writing.md]] ; [[file:Agentic-Loop-Design-Insights.md][Agentic-Loop-Design-Insights.md]] ; [[file:Long-Horizon-Task-Execution.md][Long-Horizon-Task-Execution.md]] ; [[file:CLI.md][CLI.md]]
+  :END:
+
+  This plan implements the command architecture in
+  [[file:Spec-Writing.md][Spec-Writing.md]] (§`ah spec` — command architecture,
+  §Specification Refinement Methodology). Generation stays a rigid pipeline;
+  refinement becomes an agentic campaign reusing the `ah implement --loop agentic`
+  runtime. Milestones build the mechanical spine first (bundle → review → triage
+  → apply), then the honesty layer (ledger + convergence gate), then the agentic
+  supervisor, then the consolidation counterweight.
+
+* Milestones
+
+** M0: Subsystem map + `ah spec bundle`
+   :PROPERTIES:
+   :status: planned
+   :complexity: medium
+   :depends_on:
+   :END:
+
+*** Deliverables
+    - [ ] A `spec-refinement.toml` subsystem map (subsystem → file globs + primer set: Glossary + Architecture-Map), or an adapter over the existing `repomix-*-review` targets as the precedent
+    - [ ] `ah spec bundle [<subsystem-glob>]` — emits a repomix review pack per subsystem, sized for a single review submission, into a known output dir
+    - [ ] Bundle self-check: each pack contains the primer + the subsystem's specs, and is under the single-submission size budget (warn + split otherwise)
+    - [ ] `<subsystem-glob>` selection shared by all `ah spec` subcommands
+
+*** Verification
+    - test_name: test_spec_bundle_emits_primer_plus_subsystem
+      description: ah spec bundle for a subsystem produces a pack containing the Glossary + Architecture-Map primer and exactly the mapped specs
+      status: pending
+    - test_name: test_spec_bundle_glob_selects_subset
+      description: a subsystem glob restricts bundling to matching subsystems only
+      status: pending
+
+** M1: `ah spec new` — generation restructured
+   :PROPERTIES:
+   :status: planned
+   :complexity: medium
+   :depends_on: M0
+   :END:
+
+*** Deliverables
+    - [ ] `ah spec new <description>` with `--quick` / `--deep`, subsuming the bare `ah spec <description>` form
+    - [ ] Retire the crude single, un-applied coherence pass in deep mode; `--deep` hands off to `ah spec refine` after generation
+    - [ ] Generation remains a rigid pipeline (resolve doc set → template-generate each via parallel providers → write), with the document taxonomy unchanged
+    - [ ] `/quickspec` and `/deepspec` workflow commands map onto `ah spec new`
+
+*** Verification
+    - test_name: test_spec_new_quick_generates_core_suite
+      description: ah spec new --quick generates the core document set from templates and writes them to the project dir
+      status: pending
+    - test_name: test_spec_new_deep_hands_off_to_refine
+      description: ah spec new --deep generates the suite then invokes the refinement entrypoint (rather than a single coherence artifact)
+      status: pending
+
+** M2: `ah spec refine` — the mechanical spine (single round, rigid)
+   :PROPERTIES:
+   :status: planned
+   :complexity: large
+   :depends_on: M0
+   :END:
+
+*** Deliverables
+    - [ ] `ah spec refine [<subsystem-glob>]` running one deterministic round per subsystem: bundle → one review (`ah ask`) → triage → apply-in-design-as-planned-voice → commit
+    - [ ] The External Design Review Prompt wired as the review prompt; the un-primed triage prompt wired for dedup
+    - [ ] Apply step enforces design-as-planned voice (reject changelog/history markers in the diff)
+    - [ ] `--loop rigid` selects this deterministic path; a git commit checkpoints each round
+
+*** Verification
+    - test_name: test_refine_single_round_bundles_reviews_applies_commits
+      description: one rigid refine round produces a bundle, a review, a triaged findings set, an applied diff, and a checkpoint commit
+      status: pending
+    - test_name: test_refine_apply_rejects_history_voice
+      description: an applied change containing changelog/history-marker phrasing is rejected by the apply gate
+      status: pending
+
+** M3: Reviewer diversity + isolation + on-topic verification
+   :PROPERTIES:
+   :status: planned
+   :complexity: large
+   :depends_on: M2
+   :END:
+
+*** Deliverables
+    - [ ] `--reviewers <spec>` accepting models (`chatgpt,gemini`) and/or personas (`chatgpt:security,chatgpt:sre,chatgpt:cost`); default ≥2 distinct perspectives
+    - [ ] All reviews run with `ah ask --incognito` (no-memory isolation); refuse a convergence claim from a single reviewer
+    - [ ] Per-review on-topic verification: reject + retry any review whose output references the wrong subsystem (topic-keyword / wrong-bundle check)
+    - [ ] `{{REVIEWER_PERSONA}}` slot populated per persona reviewer
+
+*** Verification
+    - test_name: test_refine_requires_two_distinct_reviewers
+      description: a refine round with a single reviewer is refused as a basis for a convergence claim
+      status: pending
+    - test_name: test_refine_rejects_off_topic_review
+      description: a review whose output references a different subsystem is rejected and retried in a fresh incognito conversation
+      status: pending
+    - test_name: test_reviews_run_incognito
+      description: every review query is issued with --incognito (temporary, no-memory)
+      status: pending
+
+** M4: Refinement ledger + `ah spec status` + convergence gate
+   :PROPERTIES:
+   :status: planned
+   :complexity: large
+   :depends_on: M3
+   :END:
+
+*** Deliverables
+    - [ ] `.spec-refinement/<subsystem>.status.org` durable ledger recording per round: reviewers, new-must-fix count, contradictions-introduced, rounds-since-new-must-fix, consolidation passes, convergence verdict
+    - [ ] Normative convergence gate: converged iff ≥2 independent reviewers find no new must-fix AND last round introduced zero contradictions AND frame-challenge lens empty AND ≥2 re-reviews survived
+    - [ ] `ah spec status` renders the ledger dashboard across subsystems
+    - [ ] `--until-converged` (default, runs to the gate) and `--rounds N` (cap)
+
+*** Verification
+    - test_name: test_convergence_requires_all_four_signals
+      description: a subsystem is not marked converged unless all four gate conditions hold; a fresh must-fix or introduced contradiction blocks convergence
+      status: pending
+    - test_name: test_status_renders_ledger_signals
+      description: ah spec status shows per-subsystem new-must-fix, contradictions-introduced, rounds-since-new-must-fix, and convergence state
+      status: pending
+    - test_name: test_refine_resumes_from_ledger
+      description: an interrupted refine campaign resumes from the ledger without repeating completed rounds
+      status: pending
+
+** M5: Agentic supervisor (`--loop agentic`)
+   :PROPERTIES:
+   :status: planned
+   :complexity: large
+   :depends_on: M4
+   :END:
+
+*** Deliverables
+    - [ ] `ah-lib/workflows/subagent-spec-refinement.md` driving the loop via `ah spec` sub-tools + triage sub-agents (analogous to subagent-milestone-execution.md)
+    - [ ] `ah spec refine --loop agentic` (default) reuses the `ah implement` agentic runtime (supervising agent + campaign REST server + sub-agents); `--loop rigid` remains the fallback; `--loop smart` reserved
+    - [ ] `--worktree` runs the campaign in a git worktree; the runtime supplies the external relaunch watchdog and per-round checkpoint discipline
+    - [ ] The supervisor decides open-ended choices (review lenses/framings, consolidation timing, convergence) while calling rigid tools for mechanical steps; sub-agents commit incrementally
+
+*** Verification
+    - test_name: e2e_agentic_refine_drives_rounds_to_convergence
+      description: the agentic supervisor runs bundle→review→triage→apply→consolidate rounds and stops a subsystem exactly at the convergence gate
+      status: pending
+    - test_name: test_agentic_refine_checkpoints_and_relaunches
+      description: an agentic refine campaign checkpoints each round and is relaunched by the watchdog after a supervisor exit without losing committed rounds
+      status: pending
+
+** M6: Consolidation pass + contradiction detection
+   :PROPERTIES:
+   :status: planned
+   :complexity: large
+   :depends_on: M4
+   :END:
+
+*** Deliverables
+    - [ ] `ah spec consolidate [<subsystem-glob>]` (`--loop smart`) running a removal/simplification/contradiction-resolution pass over a subsystem
+    - [ ] Contradiction detection that flags when a round introduced a new internal contradiction (single-source-of-truth checks across the subsystem) and records it as a regression in the ledger
+    - [ ] The refine loop invokes consolidation every N rounds and before declaring convergence
+    - [ ] A round that introduces a contradiction blocks convergence until resolved
+
+*** Verification
+    - test_name: test_consolidate_removes_redundancy_and_resolves_contradiction
+      description: consolidate collapses duplicated authority/redundant text into a single source of truth and resolves a seeded contradiction
+      status: pending
+    - test_name: test_introduced_contradiction_marked_regression
+      description: a round that introduces a new internal contradiction is recorded as a regression and blocks the convergence gate
+      status: pending
+
+* References
+  - [[file:Spec-Writing.md][Spec-Writing.md]] — the command architecture + refinement methodology this plan implements.
+  - [[file:Agentic-Loop-Design-Insights.md][Agentic-Loop-Design-Insights.md]] — why refinement is agentic and the scaffolding it needs.
+  - [[file:Milestones-Files.md][Milestones-Files.md]] — the milestone file format this plan conforms to.

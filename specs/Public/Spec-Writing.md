@@ -8,19 +8,145 @@ last_updated: 2025-12-16
 
 ## Overview
 
-This specification describes an automated, AI-assisted process for generating comprehensive software specifications. The system leverages Agent Harbor's workflow commands (`/quickspec` and `/deepspec`) to orchestrate iterative document generation with human feedback integration.
+`ah spec` is the command for the whole **specification lifecycle** — not just a
+one-shot generator. It has two jobs, run by two different kinds of loop:
 
-The goal is to transform a brief project description into a comprehensive set of specification documents suitable for guiding implementation by both human developers and AI agents.
+- **Generation** (`ah spec new`, modes `--quick` / `--deep`) turns a brief
+  description into a document suite. This is a mostly-**deterministic pipeline**
+  (a known set of documents produced from templates), so it runs as a rigid loop
+  with rigid tool calls.
+- **Refinement** (`ah spec refine`) hardens an _existing_ suite by subjecting it
+  to rounds of independent, adversarial, open-ended external design review, and
+  iterating to a strict convergence bar. Refinement is **judgment-heavy and
+  open-ended**, so it runs as an **agentic loop** (a supervising agent that calls
+  rigid tools for the mechanical sub-steps).
+
+The split matters: the earlier design tried to bolt "refine until quiet" onto the
+generator as a fixed pipeline, which produces false convergence (see
+[Specification Refinement Methodology](#specification-refinement-methodology) and
+the [Agentic-Loop Design Insights](Agentic-Loop-Design-Insights.md)). Generation
+and refinement are different problems and get different loop modes.
 
 ## Goals
 
-- Enable rapid creation of comprehensive specifications from minimal input
-- Produce machine-parseable documents compatible with Agent Harbor's existing spec infrastructure
-- Support iterative refinement with human feedback at each step
-- Generate documentation appropriate to project scope (new product, subsystem, or feature)
-- Ensure specifications are actionable for AI-assisted implementation
+- Turn a brief description into an actionable, machine-parseable document suite
+  (generation), and take an existing suite from "internally plausible" to
+  "independently reviewed and found sound" (refinement).
+- Make refinement a **first-class, resumable, checkpointed campaign** — like
+  `ah implement` — with an honest convergence ledger, not a one-shot pass.
+- **Agentic where judgment dominates, rigid where it doesn't**: an agentic
+  supervisor for refinement that calls deterministic, verifiable tools
+  (bundle / review / triage / apply / lint / commit) for every mechanical step.
+- Reuse existing machinery rather than reinvent it: `repomix` bundles, `ah ask`
+  (with `--incognito` isolation and `--browser` real-Chromium), the
+  `ah implement --loop` runtime + loop driver, git worktrees, and sub-agents.
+- Bake in the scaffolding that agentic loops need (checkpoint-per-round, external
+  relaunch watchdog, incremental commits, output verification) so refinement
+  survives multi-hour runs.
+
+## `ah spec` — command architecture
+
+### Subcommands
+
+| Command                                  | Loop mode             | What it does                                                                                                         |
+| ---------------------------------------- | --------------------- | -------------------------------------------------------------------------------------------------------------------- |
+| `ah spec new <description>`              | rigid                 | Generate a document suite (`--quick` \| `--deep`). Replaces the bare `ah spec <description>` form.                   |
+| `ah spec refine [<subsystem-glob>]`      | **agentic** (default) | Run the external-design-review refinement loop to convergence over one or more subsystems.                           |
+| `ah spec consolidate [<subsystem-glob>]` | smart                 | Run only a consolidation/simplification pass (remove redundancy, resolve contradictions).                            |
+| `ah spec status`                         | —                     | Render the refinement ledger: per-subsystem convergence signals.                                                     |
+| `ah spec bundle [<subsystem-glob>]`      | rigid                 | (Re)generate the `repomix` review packs for the subsystem map. A tool the refine loop calls; also runnable directly. |
+
+`ah spec <description>` (no subcommand) remains a shortcut for `ah spec new`.
+
+### Execution model
+
+- **Generation** is a rigid pipeline: resolve the document set → generate each
+  from a template (fan out across providers, take the best) → write. `--deep`
+  hands off to `ah spec refine` instead of the old single, un-applied coherence
+  pass.
+- **Refinement** defaults to `--loop agentic`, reusing the `ah implement`
+  agentic runtime (`run_agentic`: a supervising agent session + a per-campaign
+  REST server + sub-agents). The supervisor is driven by a new
+  `ah-lib/workflows/subagent-spec-refinement.md` (analogous to
+  `subagent-milestone-execution.md`); it runs the loop below and **calls rigid
+  tools** for every mechanical step. `--loop rigid` provides a deterministic,
+  weaker fallback (fixed rounds, no consolidation judgment); `--loop smart` is
+  reserved.
+- **Isolation & scale**: `--worktree` runs the refinement campaign in a git
+  worktree (as `ah implement` does), so a long run never blocks the primary tree.
+  The agentic runtime supplies the relaunch watchdog and checkpoint discipline
+  the [case study](Agentic-Loop-Case-Studies/2026-07-external-review-and-login-campaign.md)
+  showed are mandatory.
+
+### The refinement loop (per subsystem, per round)
+
+Driven by the agentic supervisor; every numbered step is a rigid tool call the
+supervisor makes and verifies:
+
+1. **Bundle** — `ah spec bundle <subsystem>` emits a `repomix` pack (Glossary +
+   Architecture-Map primer + the subsystem's specs), sized for one review
+   submission.
+2. **Review** — dispatch the pack to **≥2 independent reviewers** (distinct models
+   via `ah ask --include chatgpt,gemini`, and/or distinct personas via the
+   `{{REVIEWER_PERSONA}}` slot: security / SRE / cost), each in an **isolated
+   no-memory conversation** (`ah ask --incognito`), using the open-ended
+   [External Design Review Prompt](#external-design-review-prompt). **Verify each
+   output is on-topic** before accepting; reject and retry any review that bleeds
+   another subsystem's context.
+3. **Triage** — spawn **un-primed** triage sub-agents that dedup each finding
+   against the current spec, separating "already present" from genuinely-new
+   (never told what proportion to expect).
+4. **Apply** — fold genuinely-new findings into the spec in **design-as-planned
+   voice** (no changelog / history markers); **commit** the round.
+5. **Consolidate** (every _N_ rounds, and before declaring convergence) — remove
+   redundancy, resolve contradictions, question whether the subsystem can be
+   simplified/merged. A round that _introduces_ a contradiction is a **regression**.
+6. **Update the ledger and gate** — record the round's signals; mark the
+   subsystem `converged` only under the strict test below, else queue another
+   round.
+
+### Subsystem map and reviewer configuration
+
+- **Subsystem map.** A `spec-refinement.toml` (or the existing `repomix-*-review`
+  Justfile targets, which are the precedent) maps each subsystem to its file
+  globs and primer. `ah spec bundle` reads it; `<subsystem-glob>` on any command
+  selects a subset.
+- **Reviewers.** `--reviewers <spec>` — e.g. `chatgpt,gemini` (models) or
+  `chatgpt:security,chatgpt:sre,chatgpt:cost` (personas). Default is **≥2
+  distinct** perspectives; a single-reviewer run is refused for a convergence
+  claim (correlated blind spots — see the insights doc). Reviews always run
+  `--incognito`.
+
+### The refinement ledger (state, resumability, honesty)
+
+Refinement is a campaign with durable state, written per subsystem to a
+`.spec-refinement/<subsystem>.status.org` file (mirroring how `ah implement` uses
+`.milestones.org`). Per round it records: reviewers used, **new must-fix
+findings**, **contradictions introduced**, **rounds since the last new must-fix**,
+consolidation passes run, and the convergence verdict. This file is the resumable
+campaign state _and_ the honest dashboard `ah spec status` renders. These signals
+— not "the reviewer had less to say" — define progress.
+
+### Convergence gate (normative)
+
+A subsystem is marked `converged` only when **all** hold (see
+[Convergence, defined](#convergence-defined)):
+
+1. ≥2 independent reviewers surface **no new must-fix design gap**;
+2. the most recent round introduced **zero new internal contradictions**;
+3. a **frame-challenge lens is empty**; and
+4. the subsystem has **survived ≥2 independent re-reviews**.
+
+`ah spec refine` stops a subsystem when it converges and continues the others;
+`--until-converged` (default) runs to the gate, `--rounds N` caps the work.
 
 ## Workflow Commands
+
+The slash-commands below are the WebUI/TUI [workflow-command](Glossary.md) surface
+for the `ah spec` subcommands defined in
+[command architecture](#ah-spec--command-architecture): `/quickspec` →
+`ah spec new --quick`, `/deepspec` → `ah spec new --deep`, `/refinespec` →
+`ah spec refine`. They share one implementation; the CLI form is authoritative.
 
 ### `/quickspec <description>`
 
