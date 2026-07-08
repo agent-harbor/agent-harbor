@@ -4287,12 +4287,20 @@ async fn handle_openai_responses(
         }
         Err(e) => {
             tracing::error!("Proxy error: {}", e);
-            // Return error in OpenAI Responses API format
+            // Return error in OpenAI Responses API format.
+            //
+            // The `error` object schema on `response.failed` events
+            // (https://platform.openai.com/docs/api-reference/responses-streaming/response/failed)
+            // requires both `code` and `message`. Omitting `code` causes
+            // strict clients (Codex / Grok Build's `ResponseStreamEvent`
+            // deserializer) to fail parsing with `missing field \`code\``,
+            // masking the actual proxy error.
             let error_event = serde_json::json!({
                 "type": "response.failed",
                 "response": {
                     "status": "failed",
                     "error": {
+                        "code": "server_error",
                         "message": format!("Proxy error: {}", e),
                         "type": "internal_error"
                     }

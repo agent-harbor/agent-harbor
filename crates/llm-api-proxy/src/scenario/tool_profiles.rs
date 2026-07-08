@@ -903,8 +903,17 @@ impl ToolProfiles {
     /// Map scenario tool events to Grok Build CLI native tool names.
     ///
     /// Grok v0.2.x advertises lowercase Responses API tools
-    /// (`read_file`, `write`, `search_replace`, `run_terminal_command`)
-    /// with native argument keys (`target_file`, `filePath`, `command`, …).
+    /// (`read_file`, `write`, `search_replace`, `run_terminal_command`).
+    /// Native argument keys use `target_file` (read_file) and `file_path`
+    /// (write / search_replace) plus `command` (run_terminal_command).
+    ///
+    /// Note: Grok's `write` tool schema switched its path-argument key from
+    /// camelCase `filePath` (v0.2.73 and earlier) to snake_case `file_path`
+    /// (v0.2.82+). The current mapping targets the newer schema; emitting
+    /// `filePath` against a v0.2.82 binary causes tool-argument parsing to
+    /// fail with `missing field \`file_path\``, which in scenario mode
+    /// surfaces upstream as `serialization error: missing field \`code\``
+    /// (Grok cannot deserialize the resulting `response.failed` event).
     fn map_grok_tool_call(
         &self,
         scenario_event_type: &str,
@@ -931,9 +940,12 @@ impl ToolProfiles {
                 Some(super::ToolCall {
                     id,
                     name: "write".to_string(),
+                    // Grok 0.2.82+ renamed the write tool's path key from
+                    // `filePath` to `file_path`; emitting the old key produces
+                    // `missing field \`file_path\`` at parse time.
                     args: HashMap::from([
                         (
-                            "filePath".to_string(),
+                            "file_path".to_string(),
                             serde_yaml::Value::String(self.resolve_workspace_relative_path(path)),
                         ),
                         (
@@ -4076,7 +4088,14 @@ mod tests {
 
         assert_eq!(call.id, "grok-write-1");
         assert_eq!(call.name, "write");
-        assert_eq!(call.args.get("filePath"), Some(&string_arg("greeting.txt")));
+        // Grok 0.2.82 renamed the write tool's path arg from `filePath` to
+        // `file_path`; make sure the mapping tracks the current schema (the
+        // old key produces `missing field \`file_path\`` at parse time).
+        assert_eq!(call.args.get("file_path"), Some(&string_arg("greeting.txt")));
+        assert!(
+            !call.args.contains_key("filePath"),
+            "Grok write tool no longer accepts camelCase `filePath` (>=0.2.82)"
+        );
         assert_eq!(
             call.args.get("content"),
             Some(&string_arg("Hello from launcher test"))
