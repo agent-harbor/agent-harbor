@@ -2892,6 +2892,14 @@ fn unresolved_bare_electron_app_entry(binary_path: &Path) -> Result<Option<PathB
         if !entry.is_file() {
             return Ok(Some(entry));
         }
+        // A node_modules-based Electron install with a built `dist-electron/
+        // index.js` co-located next to it is a complete launcher configuration
+        // on its own. Do NOT fall through to probe the current-directory
+        // ancestors for a missing repo-checkout entry: the resolved binary is
+        // self-sufficient and the checkout is irrelevant when the caller is
+        // running from a directory whose ancestors happen to include an
+        // `electron-app/` that hasn't been built.
+        return Ok(None);
     }
 
     let cwd = std::env::current_dir().context("resolving current directory")?;
