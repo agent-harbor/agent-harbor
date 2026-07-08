@@ -752,9 +752,10 @@ impl NativeTuiHarness {
         // / grow the corpus. Without this the archive override is unset, so the
         // proxy's observed-request capture never fires for the native-TUI matrix.
         if std::env::var_os("LLM_API_PROXY_AGENT_REQUESTS_DIR").is_none() {
-            let scratch = self
-                .working_dir
-                .join(format!("llm-api-proxy-agent-requests-{}", uuid::Uuid::new_v4()));
+            let scratch = self.working_dir.join(format!(
+                "llm-api-proxy-agent-requests-{}",
+                uuid::Uuid::new_v4()
+            ));
             std_cmd.env("LLM_API_PROXY_AGENT_REQUESTS_DIR", scratch);
         }
 

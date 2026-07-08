@@ -9,8 +9,8 @@
 //!
 //! 1. Each supported agent's question-tool schema is *captured as a fixture* —
 //!    the tool is found in that agent's committed `tools.json` — for every agent
-//!    whose question tool is present in the corpus, and absence (Gemini/Cline,
-//!    not yet recorded) is surfaced explicitly rather than silently passing.
+//!    whose question tool is present in the corpus, and absence (Cline, not yet
+//!    recorded) is surfaced explicitly rather than silently passing.
 //! 2. A *schema change* to a tracked question tool surfaces as a fixture diff
 //!    (via the ARF-M0 canonicalization + capture path), while a *volatile*
 //!    non-schema change (system prompt, sampling params, key/tool ordering,
@@ -24,7 +24,8 @@
 use std::path::{Path, PathBuf};
 
 use llm_api_proxy::scenario::question_tools::{
-    TRACKED_QUESTION_TOOLS, extract_question_tool, present_question_tools, question_tool_for_agent,
+    TRACKED_QUESTION_TOOLS, extract_question_tool, extract_question_tool_schema,
+    present_question_tools, question_tool_for_agent,
 };
 use llm_api_proxy::scenario::{
     AGENT_REQUEST_FIXTURE_FILE, canonical_tool_definitions, capture_agent_request,
@@ -90,10 +91,10 @@ fn test_question_tool_schema_tracked_per_agent() {
 
     // Agents whose question tool IS captured in the corpus today. For each, the
     // tool must be found in a real committed fixture and its schema extractable.
-    let expected_present = ["claude-code", "codex"];
+    let expected_present = ["claude-code", "codex", "gemini-cli"];
     // Agents that are tracked in the mapping but not yet recorded in the corpus.
     // Their absence must be surfaced (not silently treated as "no tool").
-    let expected_absent = ["gemini-cli", "cline"];
+    let expected_absent = ["cline"];
 
     for record in &presence {
         let agent = record.tool.agent;
@@ -115,7 +116,7 @@ fn test_question_tool_schema_tracked_per_agent() {
             // The captured tool must carry a real schema, not just a name — that
             // schema is what the change-detection watches.
             assert!(
-                tool.get("input_schema").is_some() || tool.get("parameters").is_some(),
+                extract_question_tool_schema(tool).is_some(),
                 "{} question tool `{}` must carry a schema in {}",
                 record.tool.label,
                 record.tool.tool_name,
@@ -242,10 +243,10 @@ fn test_question_tool_schema_tracked_per_agent() {
 
 /// Inject a material schema change into the named question tool's definition.
 ///
-/// Adds a new property to the tool's schema (`input_schema` for the
-/// Anthropic/Responses shape, else `parameters`). Returns whether a mutation was
-/// applied. The marker string `m2_injected_schema_change` lets the test assert
-/// the change round-tripped into the fixture.
+/// Adds a new property to the tool's schema (`input_schema`, top-level
+/// `parameters`, or nested `function.parameters`). Returns whether a mutation
+/// was applied. The marker string `m2_injected_schema_change` lets the test
+/// assert the change round-tripped into the fixture.
 fn mutate_question_tool_schema(tools: &mut JsonValue, tool_name: &str) -> bool {
     let Some(arr) = tools.as_array_mut() else {
         return false;
