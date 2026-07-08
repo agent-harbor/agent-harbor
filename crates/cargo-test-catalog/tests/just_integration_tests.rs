@@ -238,17 +238,24 @@ fn rust_test_binary_env_respects_cargo_target_dir() -> anyhow::Result<()> {
         let expected_debug = expected_target_root.join("debug");
         // rust-test-binary-env.sh appends `.exe` on Windows so
         // `CARGO_BIN_EXE_*` resolves to a real executable path that
-        // `assert_cmd`'s `is_executable_file` check accepts.
+        // `assert_cmd`'s `is_executable_file` check accepts. It also
+        // routes the whole prefix through `cygpath -w`, so mixed
+        // `PathBuf::join` output (which preserves the input separator
+        // style) must be normalized to backslashes before comparison.
         let exe_suffix = if cfg!(windows) { ".exe" } else { "" };
+        let normalize = |p: std::path::PathBuf| -> String {
+            let s = p.display().to_string();
+            if cfg!(windows) { s.replace('/', "\\") } else { s }
+        };
         let expected_ah =
-            format!("{}{exe_suffix}", expected_debug.join("ah").display());
+            format!("{}{exe_suffix}", normalize(expected_debug.join("ah")));
         let expected_mock_agent = format!(
             "{}{exe_suffix}",
-            expected_debug.join("mock-agent").display()
+            normalize(expected_debug.join("mock-agent"))
         );
         let expected_llm_api_proxy = format!(
             "{}{exe_suffix}",
-            expected_debug.join("llm-api-proxy").display()
+            normalize(expected_debug.join("llm-api-proxy"))
         );
 
         for (key, expected) in [
@@ -269,11 +276,11 @@ fn rust_test_binary_env_respects_cargo_target_dir() -> anyhow::Result<()> {
             };
 
             if actual != expected {
-                append_to_log(
-                    &log,
-                    &format!("ERROR: {key} expected {expected}, got {actual}"),
-                )?;
-                panic_with_log("rust-test-binary-env.sh used wrong target root", &log);
+                let msg = format!(
+                    "ERROR: {key} expected {expected:?}, got {actual:?}"
+                );
+                append_to_log(&log, &msg)?;
+                panic!("rust-test-binary-env.sh used wrong target root; {msg}; log={} ({} bytes)", log.display(), fs::metadata(&log).map(|m| m.len()).unwrap_or(0));
             }
         }
     }

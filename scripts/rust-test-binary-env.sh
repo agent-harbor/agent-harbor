@@ -19,8 +19,13 @@ fi
 
 repo_root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 if [[ -n "${CARGO_TARGET_DIR:-}" ]]; then
+  # Absolute-path detection has to cover Unix (`/...`) and Windows
+  # (`X:\...` or `X:/...`), plus MSYS-mangled Unix-style Windows paths
+  # (`/c/...`). Otherwise a Windows absolute CARGO_TARGET_DIR looks
+  # relative and gets doubled onto the repo root
+  # (`D:\ah\...\C:\Users\...`).
   case "$CARGO_TARGET_DIR" in
-  /*) target_root="$CARGO_TARGET_DIR" ;;
+  /* | [A-Za-z]:[/\\]*) target_root="$CARGO_TARGET_DIR" ;;
   *) target_root="$repo_root/$CARGO_TARGET_DIR" ;;
   esac
 else
@@ -34,19 +39,37 @@ target_debug="$target_root/debug"
 # `is_executable_file(...)` and every acp-client-runs-scenario test that
 # needs `ah`/`llm-api-proxy`/etc. fails with "resolve workspace ah binary".
 exe_suffix=""
+is_windows=0
 case "${OS:-}${MSYSTEM:-}${OSTYPE:-}" in
-*[Ww]indows* | MINGW* | MSYS* | msys* | cygwin* | win32*) exe_suffix=".exe" ;;
+*[Ww]indows* | MINGW* | MSYS* | msys* | cygwin* | win32*)
+  exe_suffix=".exe"
+  is_windows=1
+  ;;
 esac
 
+# Under MSYS / Git Bash `pwd` yields POSIX-style paths (`/d/ah/...`) that
+# Rust processes (and Cargo test helpers) cannot resolve back to a real
+# file — they expect Windows-native paths (`D:\ah\...`). Convert once here
+# so every `CARGO_BIN_EXE_*` line below carries a natively resolvable
+# path. `cygpath -w` ships with both MSYS and Cygwin. We ensure the
+# suffix is composed after conversion so the trailing `.exe` component
+# uses the same `\` separator as the rest of the Windows-native path.
+if [[ "$is_windows" -eq 1 ]] && command -v cygpath >/dev/null 2>&1; then
+  target_debug=$(cygpath -w "$target_debug")
+  sep='\'
+else
+  sep='/'
+fi
+
 exec env \
-  "AH_CLI_BINARY=$target_debug/ah$exe_suffix" \
-  "CARGO_BIN_EXE_ah=$target_debug/ah$exe_suffix" \
-  "CARGO_BIN_EXE_mock-agent=$target_debug/mock-agent$exe_suffix" \
-  "LLM_API_PROXY_BIN=$target_debug/llm-api-proxy$exe_suffix" \
-  "CARGO_BIN_EXE_llm-api-proxy=$target_debug/llm-api-proxy$exe_suffix" \
-  "CARGO_BIN_EXE_ah-access-pointd=$target_debug/ah-access-pointd$exe_suffix" \
-  "CARGO_BIN_EXE_ah-fleetctl=$target_debug/ah-fleetctl$exe_suffix" \
-  "CARGO_BIN_EXE_ah-followerd=$target_debug/ah-followerd$exe_suffix" \
-  "CARGO_BIN_EXE_ah-fs-snapshots-daemon=$target_debug/ah-fs-snapshots-daemon$exe_suffix" \
-  "CARGO_BIN_EXE_ah-fs-snapshots-daemonctl=$target_debug/ah-fs-snapshots-daemonctl$exe_suffix" \
+  "AH_CLI_BINARY=${target_debug}${sep}ah${exe_suffix}" \
+  "CARGO_BIN_EXE_ah=${target_debug}${sep}ah${exe_suffix}" \
+  "CARGO_BIN_EXE_mock-agent=${target_debug}${sep}mock-agent${exe_suffix}" \
+  "LLM_API_PROXY_BIN=${target_debug}${sep}llm-api-proxy${exe_suffix}" \
+  "CARGO_BIN_EXE_llm-api-proxy=${target_debug}${sep}llm-api-proxy${exe_suffix}" \
+  "CARGO_BIN_EXE_ah-access-pointd=${target_debug}${sep}ah-access-pointd${exe_suffix}" \
+  "CARGO_BIN_EXE_ah-fleetctl=${target_debug}${sep}ah-fleetctl${exe_suffix}" \
+  "CARGO_BIN_EXE_ah-followerd=${target_debug}${sep}ah-followerd${exe_suffix}" \
+  "CARGO_BIN_EXE_ah-fs-snapshots-daemon=${target_debug}${sep}ah-fs-snapshots-daemon${exe_suffix}" \
+  "CARGO_BIN_EXE_ah-fs-snapshots-daemonctl=${target_debug}${sep}ah-fs-snapshots-daemonctl${exe_suffix}" \
   "$@"
