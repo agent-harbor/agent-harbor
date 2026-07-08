@@ -525,6 +525,12 @@ async fn all_task_history(harness: &ScenarioHarness, task_id: &str) -> Result<Ta
     // a few consecutive polls before treating the history as settled — mirrors
     // the emacs `scenario_single_task` harness rationale.
     const STABLE_POLLS: usize = 3;
+    const REQUIRED_SNIPPETS: &[&str] = &[
+        "implementation-review pipeline",
+        "Review approved",
+        "Supervisor marked ide-task-single-001",
+    ];
+    let task_url = format!("{}/api/v1/tasks/{task_id}", harness.daemon_base_url());
     let mut last_counts: Option<std::collections::HashMap<String, usize>> = None;
     let mut stable_polls = 0usize;
     loop {
@@ -584,7 +590,24 @@ async fn all_task_history(harness: &ScenarioHarness, task_id: &str) -> Result<Ta
                 }
             }
         }
-        if terminal && last_counts.as_ref() == Some(&session_event_counts) {
+
+        let task: Value = client
+            .get(&task_url)
+            .send()
+            .await
+            .context("requesting task status")?
+            .error_for_status()
+            .context("task status")?
+            .json()
+            .await
+            .context("parsing task status")?;
+        let task_status = task.get("status").and_then(Value::as_str).unwrap_or("");
+        let task_terminal = matches!(
+            task_status,
+            "completed" | "failed" | "cancelled" | "stopped"
+        );
+
+        if terminal && task_terminal && last_counts.as_ref() == Some(&session_event_counts) {
             stable_polls += 1;
         } else {
             stable_polls = 0;
@@ -598,11 +621,21 @@ async fn all_task_history(harness: &ScenarioHarness, task_id: &str) -> Result<Ta
             statuses,
             decoded_text: decoded_text_parts.join("\n"),
         };
-        if output.total_events > 0 && terminal && stable_polls >= STABLE_POLLS {
+        let has_required_snippets =
+            REQUIRED_SNIPPETS.iter().all(|snippet| output.decoded_text.contains(snippet));
+        if output.total_events > 0
+            && terminal
+            && task_terminal
+            && stable_polls >= STABLE_POLLS
+            && has_required_snippets
+        {
             return Ok(output);
         }
         if Instant::now() >= deadline {
-            bail!("timed out waiting for daemon task history; last={output:?}");
+            bail!(
+                "timed out waiting for daemon task history; task_status={task_status:?}, \
+                 required_snippets={REQUIRED_SNIPPETS:?}, last={output:?}"
+            );
         }
         tokio::time::sleep(Duration::from_millis(200)).await;
     }

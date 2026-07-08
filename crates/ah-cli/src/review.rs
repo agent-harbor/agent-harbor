@@ -7009,10 +7009,10 @@ mod tests {
             OsString::from("AH_SOCKET_DIR"),
             expected_socket_dir.into_os_string()
         )));
-        assert!(opts.spawn_env.contains(&(
-            OsString::from("AH_HOME"),
-            expected_home.into_os_string()
-        )));
+        assert!(
+            opts.spawn_env
+                .contains(&(OsString::from("AH_HOME"), expected_home.into_os_string()))
+        );
         assert!(opts.spawn_env.contains(&(
             OsString::from("AH_DAEMON_DB_PATH"),
             expected_db.into_os_string()
