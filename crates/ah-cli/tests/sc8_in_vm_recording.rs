@@ -147,6 +147,7 @@ async fn sc8_in_vm_local_services_uploads_recording_to_host() {
         prompt: Some("sc8-hello"),
         cwd: None,
         model: None,
+        acp_agent_cmd: None,
         non_interactive: true,
         fs_snapshots: None,
         credential_files: &[],

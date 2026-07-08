@@ -859,6 +859,7 @@ fn fenced_execute_agent(operation_id: &str, shard: &str, epoch: i64) -> FencedPu
             prompt: Some("do the irreversible thing".to_string()),
             cwd: None,
             model: None,
+            acp_agent_cmd: None,
             non_interactive: true,
             fs_snapshots: None,
             credential_files: Vec::new(),

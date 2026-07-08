@@ -75,7 +75,7 @@ use ah_fs_snapshots_traits::{
 };
 
 use ah_daemon::uploader::{AhrUploader, EncodedFrame};
-use ah_domain_types::AgentSoftware;
+use ah_domain_types::{AcpLaunchCommand, AgentSoftware};
 use ah_executor_control_proto::{
     AgentCredentialEnv, AgentCredentialFile, AgentExitPayload, AgentOutputFile, BranchDiffPayload,
     BranchFilePayload, BranchFileWrittenPayload, BranchStatusPayload, BranchSummary,
@@ -513,6 +513,65 @@ fn apply_agent_launch_env_overrides(
     if is_agent_binary(binary, "gemini") && non_interactive {
         upsert_launch_env(env_vars, "GEMINI_CLI_TRUST_WORKSPACE", "true".to_string());
     }
+}
+
+fn acp_agent_cmd_for_request(
+    request: &ExecuteAgentRequest<'_>,
+) -> Result<Option<String>, PullRpcError> {
+    let Some(cmd) = request.acp_agent_cmd.map(str::trim).filter(|cmd| !cmd.is_empty()) else {
+        return Ok(None);
+    };
+
+    if !request.agent.eq_ignore_ascii_case("acp") {
+        return Err(PullRpcError::bad_request(format!(
+            "acp_agent_cmd is only valid for agent='acp', got agent='{}'",
+            request.agent
+        )));
+    }
+    AcpLaunchCommand::from_command_string(cmd).map_err(|err| {
+        PullRpcError::bad_request(format!("invalid acp_agent_cmd for in-VM ACP launch: {err}"))
+    })?;
+    Ok(Some(cmd.to_string()))
+}
+
+fn build_acp_client_arg_plan(
+    acp_agent_cmd: &str,
+    prompt: Option<&str>,
+    model: Option<&str>,
+    non_interactive: bool,
+    fs_snapshots: Option<&str>,
+    session_home: &Path,
+) -> Result<Vec<String>, PullRpcError> {
+    AcpLaunchCommand::from_command_string(acp_agent_cmd).map_err(|err| {
+        PullRpcError::bad_request(format!("invalid acp_agent_cmd for in-VM ACP launch: {err}"))
+    })?;
+
+    let mut args = vec![
+        "tui".to_string(),
+        "acp-client".to_string(),
+        "--acp-agent-cmd".to_string(),
+        acp_agent_cmd.to_string(),
+        "--session-home".to_string(),
+        session_home.display().to_string(),
+    ];
+    if let Some(prompt) = prompt {
+        args.push("--prompt".to_string());
+        args.push(prompt.to_string());
+    }
+    if let Some(model) = model {
+        args.push("--model".to_string());
+        args.push(model.to_string());
+    }
+    if non_interactive {
+        args.push("--non-interactive".to_string());
+        args.push("--output-format".to_string());
+        args.push("basic-text".to_string());
+    }
+    if let Some(fs_snapshots) = fs_snapshots {
+        args.push("--fs-snapshots".to_string());
+        args.push(fs_snapshots.to_string());
+    }
+    Ok(args)
 }
 
 /// Build the argv (excluding the binary itself) for a given agent.
@@ -4023,7 +4082,12 @@ impl LocalServices for InVmLocalServices {
         &self,
         request: ExecuteAgentRequest<'_>,
     ) -> Result<AgentExitPayload, PullRpcError> {
-        let binary = resolve_agent_binary(request.agent);
+        let acp_agent_cmd = acp_agent_cmd_for_request(&request)?;
+        let binary = if acp_agent_cmd.is_some() {
+            locate_ah_binary().display().to_string()
+        } else {
+            resolve_agent_binary(request.agent)
+        };
         let vm_id = self.vm_id.clone().unwrap_or_else(|| "unknown-vm".to_string());
         let session_id = request
             .session_id
@@ -4402,24 +4466,38 @@ impl LocalServices for InVmLocalServices {
         // cannot call setuid(2), so image/package sudoers grant it a
         // narrow non-interactive path to run this exact internal helper
         // as root before the helper immediately drops to `agent`.
-        let agent_plan = build_agent_arg_plan(
-            &binary,
-            request.model,
-            request.prompt,
-            request.non_interactive,
-        );
-        let (agent_program, agent_argv) = if let Some(prompt) = agent_plan.stdin_prompt.as_deref() {
-            let prompt_dir = agent_plan.prompt_dir.ok_or_else(|| {
-                PullRpcError::internal(format!(
-                    "stdin prompt requested for '{binary}' without a prompt directory"
-                ))
-            })?;
-            let prompt_file =
-                write_agent_prompt_file(&agent_home, prompt_dir, prompt, drop_target.as_ref())
-                    .await?;
-            wrap_agent_command_with_prompt_stdin(binary.clone(), agent_plan.args, &prompt_file)
+        let (agent_program, agent_argv) = if let Some(acp_agent_cmd) = acp_agent_cmd.as_deref() {
+            (
+                binary.clone(),
+                build_acp_client_arg_plan(
+                    acp_agent_cmd,
+                    request.prompt,
+                    request.model,
+                    request.non_interactive,
+                    request.fs_snapshots,
+                    &agent_home,
+                )?,
+            )
         } else {
-            (binary.clone(), agent_plan.args)
+            let agent_plan = build_agent_arg_plan(
+                &binary,
+                request.model,
+                request.prompt,
+                request.non_interactive,
+            );
+            if let Some(prompt) = agent_plan.stdin_prompt.as_deref() {
+                let prompt_dir = agent_plan.prompt_dir.ok_or_else(|| {
+                    PullRpcError::internal(format!(
+                        "stdin prompt requested for '{binary}' without a prompt directory"
+                    ))
+                })?;
+                let prompt_file =
+                    write_agent_prompt_file(&agent_home, prompt_dir, prompt, drop_target.as_ref())
+                        .await?;
+                wrap_agent_command_with_prompt_stdin(binary.clone(), agent_plan.args, &prompt_file)
+            } else {
+                (binary.clone(), agent_plan.args)
+            }
         };
         let had_flake_workspace =
             cwd_override.as_deref().is_some_and(|cwd| cwd.join("flake.nix").is_file());
@@ -7547,6 +7625,83 @@ mod tests {
     }
 
     #[test]
+    fn build_acp_client_arg_plan_runs_acp_command_through_bridge() {
+        let log_path = create_test_log("build-acp-client-arg-plan");
+        let session_home = PathBuf::from("/home/agent");
+
+        let args = build_acp_client_arg_plan(
+            "mock-agent --scenario '/workspace/fixtures/security review.yaml'",
+            Some("review the diff"),
+            Some("mock-acp"),
+            true,
+            Some("agentfs"),
+            &session_home,
+        )
+        .unwrap_or_else(|err| {
+            panic!(
+                "ACP bridge argv should build; err={err:?}; diagnostic log: {}",
+                log_path.display()
+            )
+        });
+
+        assert_eq!(
+            args,
+            vec![
+                "tui",
+                "acp-client",
+                "--acp-agent-cmd",
+                "mock-agent --scenario '/workspace/fixtures/security review.yaml'",
+                "--session-home",
+                "/home/agent",
+                "--prompt",
+                "review the diff",
+                "--model",
+                "mock-acp",
+                "--non-interactive",
+                "--output-format",
+                "basic-text",
+                "--fs-snapshots",
+                "agentfs",
+            ],
+            "in-VM ACP sessions must invoke the ACP client bridge, not the ACP server directly; diagnostic log: {}",
+            log_path.display()
+        );
+    }
+
+    #[test]
+    fn acp_agent_cmd_is_rejected_for_non_acp_agent_requests() {
+        let log_path = create_test_log("acp-agent-cmd-non-acp-rejected");
+        let request = ExecuteAgentRequest {
+            session_id: Some("session-acp-guard"),
+            agent: "claude",
+            prompt: None,
+            cwd: None,
+            model: None,
+            acp_agent_cmd: Some("mock-agent --scenario /tmp/test.yaml"),
+            non_interactive: true,
+            fs_snapshots: None,
+            credential_files: &[],
+            credential_env: &[],
+            output_files: &[],
+        };
+
+        let err = acp_agent_cmd_for_request(&request)
+            .expect_err("non-ACP launches must reject acp_agent_cmd");
+        assert_eq!(
+            err.code,
+            "bad_request",
+            "diagnostic log: {}",
+            log_path.display()
+        );
+        assert!(
+            err.message.contains("only valid for agent='acp'"),
+            "unexpected error message: {}; diagnostic log: {}",
+            err.message,
+            log_path.display()
+        );
+    }
+
+    #[test]
     fn gemini_non_interactive_launch_env_trusts_workspace() {
         let mut env = vec![
             (
@@ -8060,6 +8215,7 @@ mod tests {
             prompt: Some(&script_arg),
             cwd: None,
             model: None,
+            acp_agent_cmd: None,
             non_interactive: true,
             fs_snapshots: None,
             credential_files: &[],

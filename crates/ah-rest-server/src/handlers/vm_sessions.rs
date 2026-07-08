@@ -143,6 +143,11 @@ pub struct VmSessionLaunchRequest {
     /// Optional model override.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    /// Optional ACP stdio command for `agent = "acp"` launches. The executor
+    /// uses this to bridge arbitrary ACP-compatible agents through
+    /// `ah tui acp-client` inside the VM/container.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acp_agent_cmd: Option<String>,
     /// Snapshot provider requested for the executor-side workspace. `auto`
     /// lets the executor choose its best in-guest provider, which currently
     /// means trying AgentFS and falling back when the daemon is unavailable.
@@ -1459,6 +1464,7 @@ fn execute_agent_request_for_launch(
         prompt: req.prompt.clone(),
         cwd: req.cwd.clone(),
         model: req.model.clone(),
+        acp_agent_cmd: req.acp_agent_cmd.clone(),
         non_interactive: true,
         fs_snapshots: req.fs_snapshots.clone(),
         credential_files: req.credential_files.clone(),
@@ -1580,6 +1586,7 @@ mod tests {
             parent_session_id: None,
             cwd: Some("/home/agent/agent-harbor".to_string()),
             model: Some("default".to_string()),
+            acp_agent_cmd: None,
             fs_snapshots: Some("auto".to_string()),
             server_url: "http://127.0.0.1:3001".to_string(),
             owner_rest_base_url: None,
@@ -2093,6 +2100,30 @@ mod tests {
             prompt.as_deref(),
             Some("full review prompt with generated context"),
             "the remote agent must still receive the full execution prompt"
+        );
+    }
+
+    #[test]
+    fn execute_agent_request_preserves_acp_stdio_command() {
+        let mut request = sample_request(Some("review focus"));
+        request.agent = "acp".to_string();
+        request.acp_agent_cmd =
+            Some("mock-agent --scenario '/workspace/security review.yaml'".to_string());
+
+        let PullRpcRequest::ExecuteAgent {
+            agent,
+            acp_agent_cmd,
+            ..
+        } = execute_agent_request_for_launch(&request, "vm-session-acp")
+        else {
+            panic!("expected ExecuteAgent request");
+        };
+
+        assert_eq!(agent, "acp");
+        assert_eq!(
+            acp_agent_cmd.as_deref(),
+            Some("mock-agent --scenario '/workspace/security review.yaml'"),
+            "VM/devcontainer ACP launches must carry the requested stdio command to the executor"
         );
     }
 

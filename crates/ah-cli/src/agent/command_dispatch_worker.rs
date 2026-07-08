@@ -307,6 +307,7 @@ fn build_request(cmd: &ClaimedCommand) -> Option<PullRpcRequest> {
                 prompt: s("prompt"),
                 cwd: s("cwd"),
                 model: s("model"),
+                acp_agent_cmd: s("acp_agent_cmd"),
                 non_interactive: payload
                     .get("non_interactive")
                     .and_then(|v| v.as_bool())
@@ -424,6 +425,7 @@ mod tests {
                         "value": "sk-test"
                     }
                 ],
+                "acp_agent_cmd": "mock-agent --scenario /tmp/review.yaml",
                 "output_files": ["target/ah-review/report.json"]
             }),
         );
@@ -433,6 +435,7 @@ mod tests {
             credential_files,
             credential_env,
             output_files,
+            acp_agent_cmd,
             ..
         } = request
         else {
@@ -446,6 +449,10 @@ mod tests {
         assert_eq!(credential_env[0].name, "OPENAI_API_KEY");
         assert_eq!(credential_env[0].value, "sk-test");
         assert_eq!(output_files, vec!["target/ah-review/report.json"]);
+        assert_eq!(
+            acp_agent_cmd.as_deref(),
+            Some("mock-agent --scenario /tmp/review.yaml")
+        );
     }
 
     #[test]

@@ -224,6 +224,13 @@ pub enum PullRpcRequest {
         /// Optional model override. Forwarded as `--model`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         model: Option<String>,
+        /// Optional ACP stdio command to run through `ah tui acp-client`.
+        ///
+        /// Only meaningful when `agent == "acp"`. This is kept as the
+        /// original command string so callers can preserve shell quoting for
+        /// ACP agent args.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        acp_agent_cmd: Option<String>,
         /// When true, the in-VM agent runs without a TTY (matches the
         /// `ah agent start --non-interactive` semantics).
         #[serde(default)]

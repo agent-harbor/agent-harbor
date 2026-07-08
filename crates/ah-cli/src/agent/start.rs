@@ -6701,6 +6701,9 @@ impl AgentStartArgs {
                 &credential_env,
             )?;
             let remote_model = Self::remote_model_for_config(agent_software, config).await?;
+            let acp_agent_cmd_fallback =
+                config.acp_stdio_command.as_ref().map(|command| command.to_command_string());
+            let acp_agent_cmd = args.acp_agent_cmd.as_deref().or(acp_agent_cmd_fallback.as_deref());
             let output_files = args.collect_output_files_as_wire_paths()?;
             tracing::info!(
                 vm_id = %vm_id,
@@ -6765,6 +6768,7 @@ impl AgentStartArgs {
                 task_label: task_label.as_deref(),
                 cwd: cwd_owned.as_deref(),
                 model: remote_model.as_deref(),
+                acp_agent_cmd,
                 fs_snapshots: Some(args.fs_snapshots.as_config_str()),
                 owner_rest_base_url: Some(&base_url),
                 server_url: &guest_server_url,
