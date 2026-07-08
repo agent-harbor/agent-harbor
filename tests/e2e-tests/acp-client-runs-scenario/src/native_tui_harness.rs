@@ -311,15 +311,28 @@ fn write_claude_onboarding_skip(
 fn write_gemini_onboarding_skip(home_dir: &Path) -> std::io::Result<()> {
     let gemini_dir = home_dir.join(".gemini");
     fs::create_dir_all(&gemini_dir)?;
+    // Gemini 0.40.x settings.json uses NESTED sections, and the auth method is
+    // `security.auth.selectedType` — NOT a flat `selectedAuthType`. Pinning it to
+    // `gemini-api-key` skips the interactive "How would you like to authenticate?"
+    // picker (which otherwise blocks before the composer and even false-matches as
+    // a question). Mirrors ah-agents::gemini::setup_onboarding_skip.
     let settings = serde_json::json!({
-        // Pin the auth method so the interactive auth-type picker never shows.
-        "selectedAuthType": "gemini-api-key",
-        // Pin a theme so the first-run theme picker never shows.
-        "theme": "Default",
-        // Suppress the various first-run nudges/dialogs.
-        "hasSeenIdeIntegrationNudge": true,
-        "ideMode": false,
-        "usageStatisticsEnabled": false,
+        "general": {
+            "disableAutoUpdate": true,
+            "disableUpdateNag": true,
+        },
+        "ide": {
+            "enabled": false,
+            "hasSeenNudge": true,
+        },
+        "ui": {
+            "hideTips": true,
+        },
+        "security": {
+            "auth": {
+                "selectedType": "gemini-api-key",
+            },
+        },
     });
     fs::write(
         gemini_dir.join("settings.json"),
@@ -939,10 +952,13 @@ impl NativeTuiHarness {
         // accepts input — under the recorder it needs the same generous settle, or
         // the prompt is dropped and no session `.jsonl` is ever created ("Failed to
         // find session file").
-        let startup_wait = if matches!(self.agent_type, AgentType::Codex | AgentType::ClaudeCode) {
-            Duration::from_millis(5000)
-        } else {
-            Duration::from_millis(2000)
+        let startup_wait = match self.agent_type {
+            // Gemini's Ink TUI does auth + MCP init + sandbox setup before its
+            // composer accepts input; it needs a longer settle than Codex/Claude or
+            // the injected prompt is dropped and the composer stays empty.
+            AgentType::Gemini => Duration::from_millis(12000),
+            AgentType::Codex | AgentType::ClaudeCode => Duration::from_millis(5000),
+            _ => Duration::from_millis(2000),
         };
         tokio::time::sleep(startup_wait).await;
 
@@ -1355,11 +1371,14 @@ impl NativeTuiHarness {
             }
             AgentType::Gemini => {
                 // Gemini native TUI: mock-proxy base URL, isolated config under the
-                // per-test HOME, onboarding + workspace-trust skipped. `--yolo`
-                // auto-approves tool calls so the post-answer runCmd is not gated
-                // behind an approval prompt (analogous to Claude's
-                // --dangerously-skip-permissions), leaving the genuine `ask_user`
-                // question the only interactive surface under test.
+                // per-test HOME, onboarding + workspace-trust skipped. We do NOT use
+                // `--yolo` here: yolo auto-answers the `ask_user` tool WITHOUT
+                // rendering the interactive picker, bypassing the recorder pipe (the
+                // thing under test). Instead `--approval-mode auto_edit` +
+                // `GEMINI_CLI_TRUST_WORKSPACE=true` keep the post-answer
+                // run_shell_command from blocking while leaving the genuine `ask_user`
+                // question to render so the pipe answers it; if a post-answer approval
+                // still shows, the pipe recognizes and auto-answers that too.
                 let base_url = format!("http://localhost:{}", self.proxy_port);
                 if let Err(e) = write_gemini_onboarding_skip(&self.working_dir) {
                     warn!("Failed to pre-write gemini onboarding-skip settings: {}", e);
@@ -1367,7 +1386,8 @@ impl NativeTuiHarness {
                 let home_str = self.working_dir.to_string_lossy().to_string();
                 Ok(format!(
                     "HOME={} USERPROFILE={} GEMINI_API_KEY=test-session \
-                     GOOGLE_GEMINI_BASE_URL={} GEMINI_CLI_TRUST_WORKSPACE=true gemini --yolo",
+                     GOOGLE_GEMINI_BASE_URL={} GEMINI_CLI_TRUST_WORKSPACE=true \
+                     gemini --approval-mode auto_edit",
                     shell_escape::escape(home_str.clone().into()),
                     shell_escape::escape(home_str.into()),
                     shell_escape::escape(base_url.into()),
@@ -1475,10 +1495,23 @@ impl NativeTuiHarness {
             session_file.display()
         );
 
-        // Create the watcher
-        let (mut watcher, agent_type) = create_watcher_for_path(&session_file)
-            .await
-            .context("Failed to create session watcher")?;
+        // Create the watcher. The native-TUI auto-answer (Manager) path asserts on
+        // the recorder `.ahr` + the scenario's file effect, NOT on session-watcher
+        // events, and some agents (e.g. Gemini) have no registered session-file
+        // watcher. In that mode a watcher-creation failure is non-fatal: log it and
+        // proceed without an event stream rather than aborting the whole round-trip.
+        let (mut watcher, agent_type) = match create_watcher_for_path(&session_file).await {
+            Ok(pair) => pair,
+            Err(e) if self.native_tui_auto_answer => {
+                warn!(
+                    "No session-file watcher for {} ({e}); proceeding without an event \
+                     stream (native-TUI auto-answer asserts on the .ahr, not events)",
+                    session_file.display()
+                );
+                return Ok(());
+            }
+            Err(e) => return Err(e).context("Failed to create session watcher"),
+        };
 
         debug!("Created watcher for agent type: {:?}", agent_type);
 
@@ -2293,7 +2326,15 @@ impl NativeTuiHarness {
     /// Collect events from the session watcher.
     async fn collect_events(&self) -> Result<Vec<TestEvent>> {
         let mut rx_guard = self.event_rx.lock().await;
-        let rx = rx_guard.as_mut().context("Event receiver not available")?;
+        // No event stream: the native-TUI auto-answer path may run without a
+        // session-file watcher (agents with no registered watcher, e.g. Gemini) —
+        // it asserts on the recorder `.ahr`, not events, so an empty stream is fine.
+        let Some(rx) = rx_guard.as_mut() else {
+            if self.native_tui_auto_answer {
+                return Ok(Vec::new());
+            }
+            anyhow::bail!("Event receiver not available");
+        };
 
         let mut events = Vec::new();
         let start = Instant::now();

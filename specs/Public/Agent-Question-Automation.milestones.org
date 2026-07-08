@@ -1081,6 +1081,34 @@
    :depends_on: RA-Codex
    :END:
    Real gemini-cli 0.40.1 renders =ask_user= (Ink radio/checkbox).
+   PROGRESS (2026-07-08): the =AgentType::Gemini= harness variant is fully wired
+   (compiles), the mock proxy serves =ask_user= (below), and real Gemini now
+   launches under the recorder and reaches its READY COMPOSER — the first-run auth
+   picker ("How would you like to authenticate?") is skipped via a correctly-shaped
+   seeded =~/.gemini/settings.json= (=security.auth.selectedType=gemini-api-key= +
+   the nested =general/ide/ui= sections; the earlier flat =selectedAuthType= was
+   wrong and false-matched as a question), Gemini is pointed at the mock proxy via
+   =GOOGLE_GEMINI_BASE_URL=, isolated under the per-test HOME. Session-file discovery
+   works (=~/.gemini/tmp/<dir>/= logs.json / chats/*.jsonl), and the native-TUI
+   auto-answer path now tolerates agents with NO registered session-file watcher
+   (Gemini) by asserting on the =.ahr= instead of watcher events.
+   PROMPT INJECTION FIXED: Gemini's Ink TUI needs a ~12s startup settle (auth + MCP
+   + sandbox init) before its composer accepts input; with that the injected prompt
+   lands and Gemini runs a full turn (Thinking → post-answer runCmd → notes.md gains
+   "Implementing JWT authentication", so the round-trip mechanically COMPLETES).
+   OPEN BLOCKER (genuineness): real Gemini does NOT render the =ask_user= structured
+   picker interactively under the recorder — it AUTO-RESOLVES the =ask_user= tool
+   (no JWT/Sessions choice list appears in the =.ahr=). Under =--yolo= it
+   auto-answers everything (incl. =ask_user=); under =--approval-mode auto_edit= the
+   only interactive consent that renders is the post-answer =run_shell_command=
+   approval ("Allow execution of [echo]?"), which the recorder pipe DOES recognize +
+   auto-answer ("1. Allow once") so Gemini continues. So the pipe genuinely
+   round-trips a REAL Gemini consent prompt, but it is the shell approval, NOT the
+   =ask_user= StructuredChoice the milestone targets — this is NOT yet scored as an
+   RA-Gemini pass. NEXT: determine why Gemini auto-resolves =ask_user= under the
+   recorder PTY (interactive detection? the proxy's =ask_user= tool-input shape? a
+   Gemini flag to force the picker), or revise the M13 verdict if Gemini's genuine
+   native consent surface is actually the approval prompt, not =ask_user=.
    GROUNDWORK DONE (2026-07-08): the RA-Claude root cause generalizes — the mock
    proxy would SILENTLY DROP the scripted =ask_user= tool call because
    =map_gemini_tool_call= had no case for it (fell to =_ => None=) and =ask_user=
