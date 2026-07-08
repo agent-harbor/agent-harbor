@@ -999,6 +999,8 @@ impl TestFilesystemCapabilities {
             AgentType::ClaudeCode => self.llm_proxy_available && self.claude_code_available,
             AgentType::Goose => self.llm_proxy_available && self.goose_available,
             AgentType::Grok => self.llm_proxy_available && self.grok_available,
+            // No cached probe field for Gemini; check the binary directly.
+            AgentType::Gemini => self.llm_proxy_available && which::which("gemini").is_ok(),
         }
     }
 

@@ -132,6 +132,14 @@ pub enum AgentType {
     /// Requires usable pre-seeded credentials or a Grok API-key env var for non-interactive use.
     Grok,
 
+    /// Gemini CLI agent (Google)
+    ///
+    /// Google's Gemini CLI. Renders a genuine structured `ask_user` question in
+    /// its native Ink TUI (radio/checkbox). Used by the native-TUI question
+    /// automation matrix (RA-Gemini). Prefers an OpenAI-compatible API surface via
+    /// the mock proxy.
+    Gemini,
+
     /// Mock agent for spec-compliant reference testing
     ///
     /// This is a hypothetical spec-compliant agent for testing the test infrastructure
@@ -152,6 +160,7 @@ impl From<AgentSoftware> for AgentType {
             AgentSoftware::Claude => AgentType::ClaudeCode,
             AgentSoftware::Goose => AgentType::Goose,
             AgentSoftware::Grok => AgentType::Grok,
+            AgentSoftware::Gemini => AgentType::Gemini,
             // Cloud agents map to their local equivalents for testing purposes
             AgentSoftware::CloudCodex => AgentType::Codex,
             AgentSoftware::CloudCopilot => AgentType::OpenCode,
@@ -159,7 +168,6 @@ impl From<AgentSoftware> for AgentType {
             AgentSoftware::CloudJules => AgentType::OpenCode,
             // Agents without specific test implementations fallback to OpenCode
             AgentSoftware::Copilot
-            | AgentSoftware::Gemini
             | AgentSoftware::Qwen
             | AgentSoftware::CursorCli
             | AgentSoftware::Acp
@@ -182,6 +190,7 @@ impl TryFrom<AgentType> for AgentSoftware {
             AgentType::ClaudeCode => Ok(AgentSoftware::Claude),
             AgentType::Goose => Ok(AgentSoftware::Goose),
             AgentType::Grok => Ok(AgentSoftware::Grok),
+            AgentType::Gemini => Ok(AgentSoftware::Gemini),
             AgentType::MockAgent => {
                 Err("MockAgent is test-only and has no AgentSoftware equivalent")
             }
@@ -214,6 +223,9 @@ impl AgentType {
             AgentType::OpenCode => Some((QuestionAgent::OpenCode, "1.14.35")),
             AgentType::Goose => Some((QuestionAgent::Goose, "unknown")),
             AgentType::Grok => Some((QuestionAgent::Grok, "unknown")),
+            // Gemini's `ask_user` capability is version-independent (VersionScope::Any);
+            // the concrete native version is threaded to the proxy separately.
+            AgentType::Gemini => Some((QuestionAgent::Gemini, "0.40.1")),
             AgentType::MockAgent => None,
         }
     }
@@ -275,6 +287,7 @@ impl AgentType {
             // Use goose-local wrapper which uses vendor v1.19.0 (fixes ACP stdio bug)
             AgentType::Goose => &["goose-local", "goose"],
             AgentType::Grok => &["grok"],
+            AgentType::Gemini => &["gemini"],
             AgentType::MockAgent => &["mock-agent"],
         }
     }
@@ -295,6 +308,7 @@ impl AgentType {
             AgentType::Goose => Some("goose"),
             AgentType::Grok => Some("grok"),
             AgentType::OpenCode => Some("opencode"),
+            AgentType::Gemini => Some("gemini"),
             AgentType::MockAgent => None,
         }
     }
@@ -315,6 +329,9 @@ impl AgentType {
             AgentType::ClaudeCode => vec![], // claude-agent-acp binary launches directly in ACP mode
             AgentType::Goose => vec!["acp"],
             AgentType::Grok => vec!["agent", "stdio"],
+            // Gemini is driven only through its NATIVE TUI here (RA-Gemini); no ACP
+            // subcommand is used.
+            AgentType::Gemini => vec![],
             AgentType::MockAgent => vec![], // mock-agent runs in ACP mode by default, needs --scenario
         }
     }
@@ -425,6 +442,7 @@ impl AgentType {
             AgentType::ClaudeCode => "claude-code",
             AgentType::Goose => "goose",
             AgentType::Grok => "grok",
+            AgentType::Gemini => "gemini",
             AgentType::MockAgent => "mock-agent",
         }
     }
@@ -440,6 +458,7 @@ impl AgentType {
             AgentType::ClaudeCode => crate::config_gen::ApiStyle::Anthropic,
             AgentType::Goose => crate::config_gen::ApiStyle::OpenAi,
             AgentType::Grok => crate::config_gen::ApiStyle::OpenAi,
+            AgentType::Gemini => crate::config_gen::ApiStyle::OpenAi,
             AgentType::MockAgent => crate::config_gen::ApiStyle::OpenAi,
         }
     }
@@ -495,6 +514,7 @@ impl AgentType {
             AgentType::ClaudeCode => true,
             AgentType::Goose => true,
             AgentType::Grok => true,
+            AgentType::Gemini => true,
             AgentType::MockAgent => false, // MockAgent only works via ACP
         }
     }
@@ -521,6 +541,8 @@ impl AgentType {
             AgentType::ClaudeCode => ah_core::observed_events::AgentType::ClaudeCode,
             AgentType::Goose => ah_core::observed_events::AgentType::Goose,
             AgentType::Grok => ah_core::observed_events::AgentType::Grok,
+            // ah_core has no dedicated Gemini variant yet; carry the name through.
+            AgentType::Gemini => ah_core::observed_events::AgentType::Unknown("Gemini".to_string()),
             AgentType::MockAgent => ah_core::observed_events::AgentType::MockAgent,
         }
     }
@@ -574,6 +596,12 @@ impl AgentType {
                 requires_auth: true,
                 preferred_api_style: crate::config_gen::ApiStyle::OpenAi,
                 supports_multimodal: false,
+            },
+            AgentType::Gemini => AgentCapabilities {
+                supports_thinking: false,
+                requires_auth: false,
+                preferred_api_style: crate::config_gen::ApiStyle::OpenAi,
+                supports_multimodal: true,
             },
             AgentType::MockAgent => AgentCapabilities {
                 supports_thinking: true,
@@ -871,6 +899,9 @@ pub fn get_agent_behavior(agent_type: AgentType) -> Box<dyn AgentBehavior> {
         AgentType::ClaudeCode => Box::new(ClaudeCodeBehavior),
         AgentType::Goose => Box::new(GooseBehavior),
         AgentType::Grok => Box::new(GrokBehavior),
+        // Gemini is exercised only through its native TUI here (RA-Gemini); the
+        // generic behavior is sufficient for that path.
+        AgentType::Gemini => Box::new(OpenCodeBehavior),
         AgentType::MockAgent => Box::new(MockAgentBehavior),
     }
 }

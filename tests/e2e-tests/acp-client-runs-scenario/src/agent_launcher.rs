@@ -196,6 +196,10 @@ impl AgentLauncher {
             AgentType::ClaudeCode => self.spawn_claude_code_agent(proxy_port, session_id).await,
             AgentType::Goose => self.spawn_goose_agent(proxy_port, session_id).await,
             AgentType::Grok => self.spawn_grok_agent(proxy_port, session_id).await,
+            AgentType::Gemini => anyhow::bail!(
+                "Gemini is only driven through its native TUI in this harness (RA-Gemini), \
+                 not the ACP launcher"
+            ),
             AgentType::MockAgent => {
                 anyhow::bail!(
                     "MockAgent requires scenario path. Use spawn_mock_agent() instead of spawn_agent()"
@@ -619,6 +623,9 @@ impl AgentLauncher {
             }
             AgentType::Grok => {
                 self.spawn_grok_agent_resume(proxy_port, session_id, session_file_path).await
+            }
+            AgentType::Gemini => {
+                anyhow::bail!("Gemini is native-TUI only in this harness; no ACP resume")
             }
             AgentType::MockAgent => {
                 anyhow::bail!("MockAgent does not support resume mode")

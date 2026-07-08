@@ -302,6 +302,32 @@ fn write_claude_onboarding_skip(
     Ok(())
 }
 
+/// Seed `<home>/.gemini/settings.json` so real Gemini CLI skips its first-run
+/// onboarding (theme picker + auth-method selection) and starts straight at the
+/// composer. Mirrors the production `ah-agents::gemini` config: Gemini reads
+/// `~/.gemini/settings.json` (relative to `HOME`), so the per-test HOME isolates
+/// it. Workspace trust is handled by the `GEMINI_CLI_TRUST_WORKSPACE=true` env on
+/// the launch command.
+fn write_gemini_onboarding_skip(home_dir: &Path) -> std::io::Result<()> {
+    let gemini_dir = home_dir.join(".gemini");
+    fs::create_dir_all(&gemini_dir)?;
+    let settings = serde_json::json!({
+        // Pin the auth method so the interactive auth-type picker never shows.
+        "selectedAuthType": "gemini-api-key",
+        // Pin a theme so the first-run theme picker never shows.
+        "theme": "Default",
+        // Suppress the various first-run nudges/dialogs.
+        "hasSeenIdeIntegrationNudge": true,
+        "ideMode": false,
+        "usageStatisticsEnabled": false,
+    });
+    fs::write(
+        gemini_dir.join("settings.json"),
+        serde_json::to_string_pretty(&settings)?,
+    )?;
+    Ok(())
+}
+
 fn collect_session_search_dirs(root: &Path, dirs: &mut Vec<PathBuf>) {
     let Ok(entries) = std::fs::read_dir(root) else {
         return;
@@ -1079,6 +1105,20 @@ impl NativeTuiHarness {
                 cmd.arg("--always-approve");
                 cmd.arg("--no-subagents");
             }
+            AgentType::Gemini => {
+                // Gemini native TUI: point at the mock proxy, isolate config under
+                // the per-test HOME, and skip onboarding + workspace trust.
+                let base_url = format!("http://localhost:{}", self.proxy_port);
+                if let Err(e) = write_gemini_onboarding_skip(&self.working_dir) {
+                    warn!("Failed to pre-write gemini onboarding-skip settings: {}", e);
+                }
+                cmd = CommandBuilder::new("gemini");
+                cmd.env("HOME", &self.working_dir);
+                cmd.env("USERPROFILE", &self.working_dir);
+                cmd.env("GEMINI_API_KEY", "test-session");
+                cmd.env("GOOGLE_GEMINI_BASE_URL", &base_url);
+                cmd.env("GEMINI_CLI_TRUST_WORKSPACE", "true");
+            }
             AgentType::MockAgent => {
                 // MockAgent doesn't have a native TUI mode
                 anyhow::bail!("MockAgent does not support native TUI mode");
@@ -1311,6 +1351,26 @@ impl NativeTuiHarness {
                     env_prefix,
                     self.agent_type.binary_name(),
                     shell_escape::escape(home_str.into()),
+                ))
+            }
+            AgentType::Gemini => {
+                // Gemini native TUI: mock-proxy base URL, isolated config under the
+                // per-test HOME, onboarding + workspace-trust skipped. `--yolo`
+                // auto-approves tool calls so the post-answer runCmd is not gated
+                // behind an approval prompt (analogous to Claude's
+                // --dangerously-skip-permissions), leaving the genuine `ask_user`
+                // question the only interactive surface under test.
+                let base_url = format!("http://localhost:{}", self.proxy_port);
+                if let Err(e) = write_gemini_onboarding_skip(&self.working_dir) {
+                    warn!("Failed to pre-write gemini onboarding-skip settings: {}", e);
+                }
+                let home_str = self.working_dir.to_string_lossy().to_string();
+                Ok(format!(
+                    "HOME={} USERPROFILE={} GEMINI_API_KEY=test-session \
+                     GOOGLE_GEMINI_BASE_URL={} GEMINI_CLI_TRUST_WORKSPACE=true gemini --yolo",
+                    shell_escape::escape(home_str.clone().into()),
+                    shell_escape::escape(home_str.into()),
+                    shell_escape::escape(base_url.into()),
                 ))
             }
             AgentType::MockAgent => {
@@ -1549,6 +1609,13 @@ impl NativeTuiHarness {
                 collect_session_search_dirs(session_dir, &mut dirs);
                 dirs
             }
+            AgentType::Gemini => {
+                // Gemini nests chat logs under ~/.gemini/tmp/<project-hash>/; search
+                // the tmp root and its child dirs.
+                let mut dirs = vec![session_dir.to_path_buf()];
+                collect_session_search_dirs(session_dir, &mut dirs);
+                dirs
+            }
             _ => vec![session_dir.to_path_buf()],
         };
         let mut search_dirs = search_dirs;
@@ -1659,6 +1726,12 @@ impl NativeTuiHarness {
                 // Grok: chat_history.jsonl under ~/.grok/sessions/<encoded-cwd>/<uuid>/
                 file_name == "chat_history.jsonl"
             }
+            AgentType::Gemini => {
+                // Gemini CLI writes chat logs/checkpoints under ~/.gemini/tmp/<hash>/.
+                // Best-effort pattern; the session-file-timeout diagnostic dumps the
+                // actual layout on the first live run so this can be tightened.
+                file_name.ends_with(".json") || file_name.ends_with(".jsonl")
+            }
             AgentType::MockAgent => false,
         }
     }
@@ -1735,6 +1808,13 @@ impl NativeTuiHarness {
                 // Grok: ~/.grok/sessions/<url-encoded-cwd>/<session-uuid>/
                 let encoded_cwd = url_encode_absolute_path(&self.working_dir);
                 self.working_dir.join(".grok/sessions").join(encoded_cwd)
+            }
+            AgentType::Gemini => {
+                // Gemini CLI stores per-project chat logs/checkpoints under
+                // ~/.gemini/tmp/<project-hash>/ (HOME = per-test working_dir). The
+                // exact <hash> is discovered from the first live run's diagnostic;
+                // find_newest_session_file searches child dirs under this root.
+                self.working_dir.join(".gemini/tmp")
             }
             AgentType::MockAgent => {
                 anyhow::bail!("MockAgent does not have a session directory");

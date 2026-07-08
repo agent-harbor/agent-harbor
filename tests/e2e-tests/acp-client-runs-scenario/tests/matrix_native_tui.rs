@@ -72,13 +72,14 @@ fn is_agent_available(agent_type: AgentType) -> bool {
     which::which(agent_type.binary_name()).is_ok()
 }
 
-fn native_tui_agents() -> [AgentType; 5] {
+fn native_tui_agents() -> [AgentType; 6] {
     [
         AgentType::OpenCode,
         AgentType::Codex,
         AgentType::ClaudeCode,
         AgentType::Goose,
         AgentType::Grok,
+        AgentType::Gemini,
     ]
 }
 
@@ -976,6 +977,8 @@ fn native_tui_question_verdict(
         // Grok asks over a tool result; Goose via a schema-form elicitation.
         AgentType::Grok => Some((NoNativeTuiSurface, QuestionAgent::Grok)),
         AgentType::Goose => Some((NoNativeTuiSurface, QuestionAgent::Goose)),
+        // Gemini CLI renders a genuine structured `ask_user` choice list (Ink).
+        AgentType::Gemini => Some((StructuredChoice, QuestionAgent::Gemini)),
         AgentType::MockAgent => None,
     }
 }
@@ -991,6 +994,11 @@ fn native_tui_question_scenario(agent: AgentType) -> Option<PathBuf> {
             Some(scenarios_dir().join("e2e").join("native_tui_request_user_input.yaml"))
         }
         AgentType::ClaudeCode => {
+            Some(scenarios_dir().join("e2e").join("native_tui_ask_user_question.yaml"))
+        }
+        // Gemini reuses the agent-agnostic AskUserQuestion scenario; the proxy
+        // shapes the `agentQuestion` into Gemini's genuine `ask_user` tool call.
+        AgentType::Gemini => {
             Some(scenarios_dir().join("e2e").join("native_tui_ask_user_question.yaml"))
         }
         _ => None,
