@@ -97,12 +97,16 @@ supervisor makes and verifies:
    `primer` — Glossary + Architecture-Map — plus the subsystem's specs), sized
    for one review submission.
 2. **Review** — dispatch the pack to **≥2 independent reviewers** (distinct models
-   via `ah ask --include chatgpt,gemini`, and/or distinct personas via the
-   `{{REVIEWER_PERSONA}}` slot: security / SRE / cost), each in an **isolated
-   no-memory conversation** (`ah ask --incognito`), using the open-ended
-   [External Design Review Prompt](#external-design-review-prompt). **Verify each
-   output is on-topic** before accepting; reject and retry any review that bleeds
-   another subsystem's context.
+   via `ah ask --include chatgpt,gemini`, distinct personas via the
+   `{{REVIEWER_PERSONA}}` slot: security / SRE / cost, and/or **local agents**
+   fed the same prompt and told to use web research via `ah ask --with-agents` /
+   `--only-agents`), each in an **isolated fresh session** (browser `--incognito`
+   temporary chat, or a fresh local-agent session), using the open-ended
+   [External Design Review Prompt](#external-design-review-prompt). The
+   **query modality is a knob** (see below): each review can run as a
+   deep-research session, an extended-thinking (`--deep-think`) session, or a
+   regular `ah ask`. **Verify each output is on-topic** before accepting; reject
+   and retry any review that bleeds another subsystem's context.
 3. **Triage** — spawn **un-primed** triage sub-agents that dedup each finding
    against the current spec, separating "already present" from genuinely-new
    (never told what proportion to expect).
@@ -123,11 +127,17 @@ supervisor makes and verifies:
   (Glossary + Architecture-Map). This replaces the ad-hoc `repomix-*` Justfile
   targets — those become bundle declarations. `<subsystem-glob>` on any `ah spec`
   command selects bundles by name.
-- **Reviewers.** `--reviewers <spec>` — e.g. `chatgpt,gemini` (models) or
-  `chatgpt:security,chatgpt:sre,chatgpt:cost` (personas). Default is **≥2
-  distinct** perspectives; a single-reviewer run is refused for a convergence
-  claim (correlated blind spots — see the insights doc). Reviews always run
-  `--incognito`.
+- **Reviewers.** `--reviewers <spec>` — e.g. `chatgpt,gemini` (models),
+  `chatgpt:security,chatgpt:sre,chatgpt:cost` (personas), or `--with-agents` /
+  `--only-agents` to add/route to **local agents** (fed the same review prompt
+  and told to use web research). Default is **≥2 distinct** perspectives; a
+  single-reviewer run is refused for a convergence claim (correlated blind spots
+  — see the insights doc). Reviews always run in an isolated session
+  (browser `--incognito` temporary chat, or a fresh agent session).
+- **Query modality.** Reviews are `ah ask` invocations and inherit its modality
+  flags — `--deep-research` (default for the deepest passes), `--deep-think`
+  (extended thinking), or a plain session — chosen per campaign or per round.
+  This is orthogonal to reviewer identity: any reviewer can run in any modality.
 
 ### The refinement ledger (state, resumability, honesty)
 

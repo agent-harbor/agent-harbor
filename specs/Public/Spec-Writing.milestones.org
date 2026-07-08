@@ -107,8 +107,9 @@
    :END:
 
 *** Deliverables
-    - [ ] `--reviewers <spec>` accepting models (`chatgpt,gemini`) and/or personas (`chatgpt:security,chatgpt:sre,chatgpt:cost`); default ≥2 distinct perspectives
-    - [ ] All reviews run with `ah ask --incognito` (no-memory isolation); refuse a convergence claim from a single reviewer
+    - [ ] `--reviewers <spec>` accepting models (`chatgpt,gemini`) and/or personas (`chatgpt:security,chatgpt:sre,chatgpt:cost`); `--with-agents`/`--only-agents` add/route to local agents (fed the same prompt, told to use web research); default ≥2 distinct perspectives
+    - [ ] Query modality knob (`--deep-research` | `--deep-think` | `--instant`, default deep-research), orthogonal to reviewer identity
+    - [ ] All reviews run in an isolated session (browser `--incognito` temporary chat, or a fresh local-agent session); refuse a convergence claim from a single reviewer
     - [ ] Per-review on-topic verification: reject + retry any review whose output references the wrong subsystem (topic-keyword / wrong-bundle check)
     - [ ] `{{REVIEWER_PERSONA}}` slot populated per persona reviewer
 
@@ -201,9 +202,9 @@
    [[file:Long-Horizon-Task-Execution.md][Long-Horizon-Task-Execution.md]] Phase 3.
 
 *** Deliverables
-    - [ ] `ah research discover|refine|consolidate|status` subcommands mirroring `ah spec`; bare `ah research <desc>` == `discover`
+    - [ ] `ah research discover|refine|consolidate|status` subcommands mirroring `ah spec`; bare `ah research <desc>` == `discover`; discover defaults to deep-research modality
     - [ ] `ah research refine` reuses the agentic supervisor + workspace isolation from M5 via a `subagent-feature-discovery.md` workflow
-    - [ ] `--facets` is the reviewer-diversity analogue (market/technical/competitive/user + personas); a single-facet completeness claim is refused; facet angles run `--incognito`
+    - [ ] `--facets` is the reviewer-diversity analogue (market/technical/competitive/user + personas); `--with-agents`/`--only-agents` route to local agents (fed the same prompt, told to use web research); a single-facet completeness claim is refused; each angle runs isolated (`--incognito` or a fresh agent session) in a chosen modality (`--deep-research`/`--deep-think`/`--instant`)
     - [ ] A completeness gate (≥2 independent facet angles surface no new feature/coverage gap; zero new contradictions; completeness critic empty; survived ≥2 re-sweeps) and a `.feature-discovery/<project>.milestones.org` coverage ledger (milestone-file format)
     - [ ] Consolidation (dedup/merge/split, contradiction-as-regression) reusing the M6 machinery
 

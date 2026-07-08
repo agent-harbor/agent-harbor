@@ -3043,11 +3043,13 @@ DESCRIPTION
   discover     Broad feature discovery (rigid): fan research queries across
                facets and services into a feature catalog of small org-mode
                files (ah-lib/specs/Feature-Catalog.md format) + Feature-Index.org.
-               (Old deep-research behavior moved to `ah ask --deep-research`.)
+               Defaults to deep-research modality. (Old deep-research behavior
+               moved to `ah ask --deep-research`.)
   refine       Drive the catalog to the completeness gate (agentic by default):
                bundle -> >=2 independent isolated facet angles -> completeness
                critic -> apply -> consolidate -> gate. Resumable via a durable
-               coverage ledger.
+               coverage ledger. Each angle runs in a chosen modality
+               (deep-research | deep-think | plain ask).
   consolidate  Dedup/merge/split features and resolve contradictions only.
   status       Render coverage signals from the ledger.
 
@@ -3061,11 +3063,16 @@ OPTIONS (discover)
   --all                 Fan out to all online services (default)
   --include <SERVICES>  Restrict to named services (comma-separated)
   --exclude <SERVICES>  Skip named services (comma-separated)
+  --deep-research       Deep-research modality (default for discover)
 
 OPTIONS (refine / consolidate)
   --facets <SPEC>       Independent angles (market,technical,competitive,user
                         and/or personas). Default >=2 distinct; a single-facet
                         completeness claim is refused (correlated blind spots).
+  --with-agents / --only-agents  Add / route to local agents (fed the same
+                        prompt, told to use web research) as angles
+  --deep-research | --deep-think | --instant  Query modality per angle
+                        (default: deep-research). Orthogonal to angle identity.
   --attach-bundle <NAMES>   Attach named context bundles as query context
   --loop <MODE>         agentic (default) | rigid (weaker deterministic fallback)
   --until-complete      Run to the completeness gate (default)
@@ -3149,6 +3156,10 @@ OPTIONS (refine / consolidate)
   --reviewers <SPEC>         Reviewer set: models (chatgpt,gemini) and/or personas
                              (chatgpt:security,chatgpt:sre). Default >=2 distinct;
                              a single-reviewer convergence claim is refused.
+  --with-agents / --only-agents  Add / route to local agents (fed the same
+                             review prompt, told to use web research) as reviewers
+  --deep-research | --deep-think | --instant  Query modality per review
+                             (default: deep-research). Orthogonal to reviewer identity.
   --loop <MODE>              agentic (default) | rigid (weaker deterministic fallback)
   --until-converged          Run to the convergence gate (default)
   --rounds <N>               Cap the number of rounds instead

@@ -149,7 +149,7 @@ The phases below map onto the [`ah research`](CLI.md#ah-research-feature-discove
 
 The research phase begins with broad discovery. The Manager Agent:
 
-1. Launches multiple `ah research` commands in parallel, targeting different facets of the requested project type:
+1. Launches multiple `ah research` commands in parallel, targeting different facets of the requested project type. Discovery defaults to **deep-research** modality, and each facet may run against a browser chat service or a **local agent** fed the same prompt and told to use web research:
    - Market research: "What are the standard features of [project type]?"
    - Technical research: "What are the technical components needed for [project type]?"
    - Competitive analysis: "What features do the top 5 [project type] products offer?"
@@ -189,8 +189,10 @@ rigid tools for each mechanical step:
 
 2. The bundle is reviewed by **≥2 independent angles in isolation** — the
    discovery facets (MARKET / TECHNICAL / COMPETITIVE / USER_EXPECTATIONS) are a
-   built-in **multi-modal sweep**; each runs in a no-memory conversation
-   (`ah ask --incognito`), blind to the others, and is asked to:
+   built-in **multi-modal sweep**; each runs in an isolated session (a browser
+   no-memory conversation, `ah ask --incognito`, or a fresh local-agent session)
+   in a chosen modality (deep-research | deep-think | plain ask), blind to the
+   others, and is asked to:
    - Name feature/coverage gaps a real user would expect (per its facet)
    - Identify contradictions between feature descriptions
    - Find missing or circular dependencies
