@@ -10,6 +10,7 @@
 //! the original exec proceed unmodified. A `AH_CMDTRACE_SKIP_REWRITE=1` guard
 //! prevents recursive rewriting once the wrapper is active.
 
+use ah_cmdtrace_allowlist::Allowlist;
 use std::{
     ffi::{CStr, CString},
     io::Write as _,
@@ -88,11 +89,14 @@ pub struct PassthroughConfig {
     /// preserving the historical local rewrite byte-for-byte.
     pub headless: bool,
 
-    /// Per-command allowlist entries (see [`ENV_ALLOWLIST_FILE`]). `None` =
-    /// allowlist mode is OFF (route every exec, historical behavior). `Some`
-    /// (even if empty) = allowlist mode is ON: only execs whose rendered command
-    /// contains one of these entries are rewrite-routed; all others run locally.
-    pub allowlist: Option<Vec<String>>,
+    /// Per-command allowlist (see [`ENV_ALLOWLIST_FILE`]). `None` = allowlist
+    /// mode is OFF (route every exec, historical behavior). `Some` (even if
+    /// empty) = allowlist mode is ON: only execs whose rendered command contains
+    /// one of the entries are rewrite-routed; all others run locally. The entry
+    /// model + matcher live in the shared [`ah_cmdtrace_allowlist`] crate (also
+    /// linked by the ACP client), so the write format and match logic cannot
+    /// drift.
+    pub allowlist: Option<Allowlist>,
 }
 
 impl PassthroughConfig {
@@ -208,22 +212,15 @@ impl PassthroughConfig {
         // decided. A missing/unreadable file yields an empty allowlist (route
         // nothing), which fails safe: internal helpers stay local.
         let allowlist = allowlist_env.map(|path| {
-            std::fs::read_to_string(&path)
-                .map(|s| {
-                    s.lines()
-                        .map(|l| l.trim())
-                        .filter(|l| !l.is_empty())
-                        .map(|l| l.to_string())
-                        .collect::<Vec<_>>()
-                })
-                .unwrap_or_default()
+            let content = std::fs::read_to_string(&path).unwrap_or_default();
+            Allowlist::from_lines(&content)
         });
         passthrough_debug_log(
             "config-ready",
             Some(&format!(
                 "\"headless\":{},\"allowlist_len\":{}",
                 headless,
-                allowlist.as_ref().map_or(usize::MAX, Vec::len)
+                allowlist.as_ref().map_or(usize::MAX, Allowlist::len)
             )),
         );
 
@@ -239,31 +236,14 @@ impl PassthroughConfig {
     /// Whether `cmd_string` (the rendered exec command) is permitted to
     /// rewrite-route to the remote under allowlist mode. When allowlist mode is
     /// OFF (`allowlist == None`) every command is allowed (historical behavior).
-    /// When ON, a command is allowed IFF its quote/space-normalized form contains
-    /// an allowlisted entry's normalized form as a substring.
-    ///
-    /// Normalization strips shell quoting (`'`, `"`, backslash) and all ASCII
-    /// whitespace. This is load-bearing: a self-exec agent does NOT run its
-    /// declared tool command verbatim — claude Code wraps it as
-    /// `bash -c 'source <snapshot>; … && eval '<cmd-with-'"'"'-escaped-quotes>''`,
-    /// so the raw entry (with plain single quotes) is NOT a literal substring of
-    /// the exec'd argv (whose quotes are rewritten to `'"'"'`). Both sides lose
-    /// their quote/space noise under normalization, so the declared command's
-    /// distinctive body (`printf…edit+command…m12_marker.txt…`) matches while an
-    /// unrelated helper (`node`, `git`, the snapshot-writer bash) never contains
-    /// the tool command and stays local.
+    /// When ON, the shared [`Allowlist`] matcher decides: a command is allowed
+    /// IFF its quote/space-normalized form contains an entry's normalized form
+    /// as a substring (see [`Allowlist::command_is_allowed`]).
     fn command_is_allowed(&self, cmd_string: &str) -> bool {
-        let result = match &self.allowlist {
+        match &self.allowlist {
             None => true,
-            Some(entries) => {
-                let hay = normalize_for_match(cmd_string);
-                entries.iter().any(|e| {
-                    let needle = normalize_for_match(e);
-                    !needle.is_empty() && hay.contains(&needle)
-                })
-            }
-        };
-        result
+            Some(list) => list.command_is_allowed(cmd_string),
+        }
     }
 
     /// Build argv/envp buffers for the rewritten exec. The original argv/envp
@@ -642,19 +622,6 @@ fn is_truthy(value: Option<&str>) -> bool {
     )
 }
 
-/// Normalize a command string for allowlist matching by dropping shell quoting
-/// (`'`, `"`, backslash) and all ASCII whitespace. See
-/// [`PassthroughConfig::command_is_allowed`] for why this is required: the agent
-/// re-quotes its declared tool command before exec'ing it (e.g. claude's
-/// `eval '<cmd-with-'"'"'-escaped-quotes>'`), so a verbatim substring match would
-/// fail. After normalization the declared command's distinctive body is a stable
-/// substring of the wrapped exec on both sides.
-fn normalize_for_match(s: &str) -> String {
-    s.chars()
-        .filter(|c| !c.is_ascii_whitespace() && *c != '\'' && *c != '"' && *c != '\\')
-        .collect()
-}
-
 fn is_already_wrapped(args: &[Vec<u8>]) -> bool {
     if args.is_empty() {
         return false;
@@ -760,6 +727,7 @@ fn current_executable_for_log() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ah_cmdtrace_allowlist::AllowlistEntry;
     use std::sync::{LazyLock, Mutex};
 
     static ENV_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
@@ -771,19 +739,9 @@ mod tests {
             session_socket: CString::new("/tmp/s.sock").unwrap(),
             parent_socket: None,
             headless: true,
-            allowlist: allowlist.map(|v| v.into_iter().map(|s| s.to_string()).collect()),
+            allowlist: allowlist
+                .map(|v| v.into_iter().map(AllowlistEntry::new).collect::<Allowlist>()),
         }
-    }
-
-    /// `normalize_for_match` drops shell quoting and whitespace so a re-quoted
-    /// command matches its declared form.
-    #[test]
-    fn normalize_strips_quotes_and_whitespace() {
-        assert_eq!(normalize_for_match("printf 'a b' \"c\""), "printfabc");
-        // The `'"'"'`-escaped single quote collapses to nothing, same as a plain
-        // single quote — so an eval-re-quoted command normalizes identically.
-        assert_eq!(normalize_for_match("x'\"'\"'y"), "xy");
-        assert_eq!(normalize_for_match("a\\nb\tc"), "anbc");
     }
 
     /// Allowlist OFF (`None`) allows every command (historical behavior).
@@ -909,7 +867,15 @@ mod tests {
 
         let cfg = PassthroughConfig::from_env_keep_marker()
             .expect("non-ah allowlist process should clear stale skip guard");
-        assert_eq!(cfg.allowlist, Some(vec!["printf remote-only".to_string()]));
+        let signatures: Vec<&str> = cfg
+            .allowlist
+            .as_ref()
+            .expect("allowlist mode on")
+            .entries()
+            .iter()
+            .map(|e| e.signature())
+            .collect();
+        assert_eq!(signatures, vec!["printf remote-only"]);
         assert!(
             std::env::var(ENV_SKIP).is_err(),
             "stale skip guard should be removed from the current process"

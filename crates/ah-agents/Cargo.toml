@@ -80,6 +80,9 @@ optional = true
 [dependencies.ah-acp-bridge]
 path = "../ah-acp-bridge"
 
+[dependencies.ah-cmdtrace-allowlist]
+path = "../ah-cmdtrace-allowlist"
+
 [dependencies.ah-command-trace-proto]
 path = "../ah-command-trace-proto"
 

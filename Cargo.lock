@@ -783,6 +783,7 @@ version = "0.4.0"
 dependencies = [
  "agent-client-protocol",
  "ah-acp-bridge",
+ "ah-cmdtrace-allowlist",
  "ah-command-trace-proto",
  "ah-command-trace-server",
  "ah-config-types",
@@ -1318,6 +1319,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "ah-cmdtrace-allowlist"
+version = "0.4.0"
+
+[[package]]
 name = "ah-command-trace-client"
 version = "0.4.0"
 dependencies = [
@@ -1402,6 +1407,7 @@ dependencies = [
 name = "ah-command-trace-shim"
 version = "0.4.0"
 dependencies = [
+ "ah-cmdtrace-allowlist",
  "ah-command-trace-client",
  "ah-command-trace-proto",
  "cc",

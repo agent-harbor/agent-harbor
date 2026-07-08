@@ -1,0 +1,313 @@
+// Copyright 2025 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+//! Shared per-command allowlist for proxy-driven command routing.
+//!
+//! This crate owns the single source of truth for the SSH-Remote-Sessions
+//! per-command allowlist that decides which of an agent's many `exec` calls are
+//! rewrite-routed to the remote command-exec service. It is linked by BOTH:
+//!
+//! * the command-trace shim (`ah-command-trace-shim`), which is the READER /
+//!   MATCHER: at each exec decision it renders the intercepted command and asks
+//!   whether it matches an allowlist entry; and
+//! * the ACP client (`ah-agents`), which is a WRITER: it learns each declared
+//!   tool command from the agent's `session/update` / `request_permission`
+//!   frames and inserts it before responding.
+//!
+//! Because both sides link the same module, the write format and the match
+//! logic can never drift. See
+//! `specs/Public/Proxy-Driven-Command-Routing.md` (§Design → "Shared module:
+//! cmdtrace-allowlist").
+//!
+//! The crate is intentionally dependency-free (plain `std`): the shim is an
+//! `LD_PRELOAD`'d `cdylib` with strict dependency constraints, so nothing heavy
+//! (tokio, serde_json, …) may leak into it through here.
+//!
+//! # Step scope (M20 step 1)
+//!
+//! This is a pure extraction of TODAY's behavior. The matching algorithm is
+//! moved verbatim from `ah-command-trace-shim/src/passthrough.rs` and the entry
+//! model + idempotent insert replace the ad-hoc file append/dedup in
+//! `ah-agents/src/acp_session.rs`. The file-based transport
+//! (`AH_CMDTRACE_ALLOWLIST_FILE`) and route-everything-when-unset semantics are
+//! unchanged. Consume-on-match, a server transport, and GC of `expires_at` are
+//! later steps and are NOT implemented here.
+
+use std::path::PathBuf;
+use std::time::Instant;
+
+/// A single allowlist entry: the canonical command signature plus optional
+/// disambiguators.
+///
+/// For step 1 only [`command`](AllowlistEntry::command) is load-bearing — it is
+/// the signature matched against an intercepted exec and the key for insert
+/// idempotency. The optional fields are present (populated by later steps: the
+/// proxy carries a `tool_use_id`, GC uses `expires_at`) but unused by the
+/// current matcher / insert.
+#[derive(Debug, Clone)]
+pub struct AllowlistEntry {
+    /// The declared shell command (as learned from the agent's tool call). This
+    /// is the signature: the matcher normalizes it and looks for it inside the
+    /// rendered exec, and inserts dedup on exact equality of this string.
+    pub command: String,
+    /// The working directory the command was declared for (unused by the step-1
+    /// matcher; reserved for later disambiguation / GC).
+    pub cwd: Option<PathBuf>,
+    /// The proxy/ACP `tool_use` correlation id (unused by the step-1 matcher;
+    /// reserved for the proxy-sourced population step).
+    pub tool_use_id: Option<String>,
+    /// A bounded lifetime for GC of unmatched entries (unused in step 1; the
+    /// current file transport has no consume/GC).
+    pub expires_at: Option<Instant>,
+}
+
+impl AllowlistEntry {
+    /// Build an entry from a declared command signature, leaving the optional
+    /// disambiguators empty (the common case for both the file transport and
+    /// the ACP frame source in step 1).
+    pub fn new(command: impl Into<String>) -> Self {
+        Self {
+            command: command.into(),
+            cwd: None,
+            tool_use_id: None,
+            expires_at: None,
+        }
+    }
+
+    /// The canonical signature used for matching and insert idempotency.
+    pub fn signature(&self) -> &str {
+        &self.command
+    }
+}
+
+/// An in-memory set of allowlist entries with idempotent insert and the shared
+/// matcher.
+///
+/// The set is the parsed form of today's newline-separated allowlist file: the
+/// shim builds one per exec via [`Allowlist::from_lines`] (reader) and the ACP
+/// client builds one from the current file to dedup before appending (writer).
+#[derive(Debug, Clone, Default)]
+pub struct Allowlist {
+    entries: Vec<AllowlistEntry>,
+}
+
+impl Allowlist {
+    /// An empty allowlist.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Parse an allowlist from newline-separated command signatures (the
+    /// on-disk file format used by `AH_CMDTRACE_ALLOWLIST_FILE`). Blank / all-
+    /// whitespace lines are dropped and each line is trimmed, matching the
+    /// shim's historical file parse exactly. Duplicate lines collapse via the
+    /// idempotent [`insert`](Allowlist::insert).
+    pub fn from_lines(content: &str) -> Self {
+        let mut list = Self::new();
+        for line in content.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            list.insert(AllowlistEntry::new(trimmed));
+        }
+        list
+    }
+
+    /// Insert `entry`, idempotent by signature (the exact `command` string).
+    /// Returns `true` when the entry was newly added, `false` when an entry with
+    /// the same signature was already present. Mirrors the ACP client's
+    /// historical "skip if this exact command line is already present" dedup.
+    pub fn insert(&mut self, entry: AllowlistEntry) -> bool {
+        if self.entries.iter().any(|e| e.command == entry.command) {
+            return false;
+        }
+        self.entries.push(entry);
+        true
+    }
+
+    /// Whether an entry with the given exact signature is present.
+    pub fn contains_signature(&self, signature: &str) -> bool {
+        self.entries.iter().any(|e| e.command == signature)
+    }
+
+    /// The current entries.
+    pub fn entries(&self) -> &[AllowlistEntry] {
+        &self.entries
+    }
+
+    /// Number of entries.
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Whether the allowlist is empty.
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Whether `cmd_string` (the command rendered from an intercepted exec,
+    /// after the shim's real-exec-target normalization) matches any entry and is
+    /// therefore permitted to rewrite-route to the remote.
+    ///
+    /// This is the matching algorithm moved verbatim from the command-trace
+    /// shim's `PassthroughConfig::command_is_allowed`: a command matches IFF its
+    /// quote/space-normalized form contains an entry's normalized form as a
+    /// substring. An empty allowlist matches nothing (fail-safe: internal
+    /// helpers stay local). The caller owns the "allowlist mode OFF ⇒ route
+    /// everything" decision (when the `AH_CMDTRACE_ALLOWLIST_FILE` env is unset);
+    /// this method only speaks for the entries it holds.
+    ///
+    /// Normalization strips shell quoting (`'`, `"`, backslash) and all ASCII
+    /// whitespace. This is load-bearing: a self-exec agent does NOT run its
+    /// declared tool command verbatim — claude Code wraps it as
+    /// `bash -c 'source <snapshot>; … && eval '<cmd-with-'"'"'-escaped-quotes>''`,
+    /// so the raw entry (with plain single quotes) is NOT a literal substring of
+    /// the exec'd argv (whose quotes are rewritten to `'"'"'`). Both sides lose
+    /// their quote/space noise under normalization, so the declared command's
+    /// distinctive body matches while an unrelated helper (`node`, `git`, the
+    /// snapshot-writer bash) never contains the tool command and stays local.
+    pub fn command_is_allowed(&self, cmd_string: &str) -> bool {
+        let hay = normalize_for_match(cmd_string);
+        self.entries.iter().any(|e| {
+            let needle = normalize_for_match(&e.command);
+            !needle.is_empty() && hay.contains(&needle)
+        })
+    }
+}
+
+impl FromIterator<AllowlistEntry> for Allowlist {
+    fn from_iter<I: IntoIterator<Item = AllowlistEntry>>(iter: I) -> Self {
+        let mut list = Self::new();
+        for entry in iter {
+            list.insert(entry);
+        }
+        list
+    }
+}
+
+/// Normalize a command string for allowlist matching by dropping shell quoting
+/// (`'`, `"`, backslash) and all ASCII whitespace. See
+/// [`Allowlist::command_is_allowed`] for why this is required: the agent
+/// re-quotes its declared tool command before exec'ing it (e.g. claude's
+/// `eval '<cmd-with-'"'"'-escaped-quotes>'`), so a verbatim substring match
+/// would fail. After normalization the declared command's distinctive body is a
+/// stable substring of the wrapped exec on both sides.
+///
+/// Moved verbatim from the command-trace shim.
+fn normalize_for_match(s: &str) -> String {
+    s.chars()
+        .filter(|c| !c.is_ascii_whitespace() && *c != '\'' && *c != '"' && *c != '\\')
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `normalize_for_match` drops shell quoting and whitespace so a re-quoted
+    /// command matches its declared form.
+    #[test]
+    fn normalize_strips_quotes_and_whitespace() {
+        assert_eq!(normalize_for_match("printf 'a b' \"c\""), "printfabc");
+        // The `'"'"'`-escaped single quote collapses to nothing, same as a plain
+        // single quote — so an eval-re-quoted command normalizes identically.
+        assert_eq!(normalize_for_match("x'\"'\"'y"), "xy");
+        assert_eq!(normalize_for_match("a\\nb\tc"), "anbc");
+    }
+
+    /// An empty allowlist routes nothing (fail-safe: helpers stay local).
+    #[test]
+    fn empty_allowlist_routes_nothing() {
+        let list = Allowlist::new();
+        assert!(!list.command_is_allowed("/usr/bin/node index.js"));
+        assert!(!list.command_is_allowed("git config --get remote.origin.url"));
+        assert!(!list.command_is_allowed(""));
+    }
+
+    /// The declared tool command matches even when the agent re-wraps it in a
+    /// snapshot-sourcing `bash -c '… && eval '<'"'"'-escaped cmd>''` — the exact
+    /// shape claude-agent-acp 0.52 exec's. An unrelated helper does NOT match.
+    #[test]
+    fn matches_claude_eval_wrapped_command() {
+        let declared = "printf 'edit+command marker %s\\n' \"$AH_REMOTE_EXEC_NONCE\" > \
+                        'm12_marker.txt'; printf 'READBACK '; cat 'm12_marker.txt'; printf 'DONE\\n'";
+        let list = Allowlist::from_lines(declared);
+
+        // Reproduce claude's wrapping: each `'` in the declared command becomes
+        // `'"'"'` inside the outer `eval '…'`.
+        let escaped = declared.replace('\'', "'\"'\"'");
+        let wrapped = format!(
+            "/bin/bash -c source /home/u/.claude/shell-snapshots/snap.sh 2>/dev/null || true \
+             && shopt -u extglob 2>/dev/null || true && eval '{escaped}' < /dev/null \
+             && pwd -P >| /tmp/claude-x-cwd"
+        );
+        assert!(
+            list.command_is_allowed(&wrapped),
+            "declared tool command must match its eval-wrapped exec form"
+        );
+
+        // Internal helpers the agent also runs must NOT match.
+        assert!(!list.command_is_allowed("/usr/bin/node /path/to/index.js"));
+        assert!(!list.command_is_allowed("git config --get remote.origin.url"));
+        assert!(!list.command_is_allowed("/bin/sh -c npm root -g"));
+        // The snapshot-writer bash (a different bash -c) must NOT match.
+        assert!(!list.command_is_allowed(
+            "/bin/bash -c -l SNAPSHOT_FILE=/x/snap.sh; echo '# Snapshot file' >| \"$SNAPSHOT_FILE\""
+        ));
+    }
+
+    /// An entry whose signature normalizes to empty never matches (guards the
+    /// `!needle.is_empty()` clause: an all-quote/whitespace entry must not turn
+    /// into a universal match).
+    #[test]
+    fn empty_signature_entry_never_matches() {
+        let list = Allowlist::from_iter([AllowlistEntry::new("  '' \" \"  ")]);
+        assert!(!list.command_is_allowed("anything at all"));
+    }
+
+    /// `insert` is idempotent by signature: a second insert of the same command
+    /// is a no-op and reports `false`; a distinct command is added.
+    #[test]
+    fn insert_is_idempotent_by_signature() {
+        let mut list = Allowlist::new();
+        assert!(list.insert(AllowlistEntry::new("printf remote-only")));
+        assert!(
+            !list.insert(AllowlistEntry::new("printf remote-only")),
+            "re-inserting the same signature must be a no-op"
+        );
+        assert_eq!(list.len(), 1);
+
+        assert!(list.insert(AllowlistEntry::new("git status")));
+        assert_eq!(list.len(), 2);
+        assert!(list.contains_signature("printf remote-only"));
+        assert!(list.contains_signature("git status"));
+    }
+
+    /// Insert idempotency ignores the optional disambiguators — the signature is
+    /// the `command` string alone (matching the file transport's line-equality
+    /// dedup).
+    #[test]
+    fn insert_idempotency_keys_on_command_only() {
+        let mut list = Allowlist::new();
+        let mut a = AllowlistEntry::new("npm test");
+        a.tool_use_id = Some("call_1".into());
+        let mut b = AllowlistEntry::new("npm test");
+        b.tool_use_id = Some("call_2".into());
+        assert!(list.insert(a));
+        assert!(
+            !list.insert(b),
+            "same command signature dedups regardless of tool_use_id"
+        );
+        assert_eq!(list.len(), 1);
+    }
+
+    /// `from_lines` mirrors the historical file parse: trim, drop blank lines,
+    /// dedup.
+    #[test]
+    fn from_lines_trims_drops_blanks_and_dedups() {
+        let list = Allowlist::from_lines("  printf hi  \n\n\t\nprintf hi\ngit status\n");
+        assert_eq!(list.len(), 2);
+        assert!(list.contains_signature("printf hi"));
+        assert!(list.contains_signature("git status"));
+    }
+}

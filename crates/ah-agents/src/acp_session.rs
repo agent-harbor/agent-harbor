@@ -1794,11 +1794,16 @@ impl AcpAgentSession {
         if cmd == "Terminal" {
             return;
         }
-        // Idempotency: skip if this exact command is already allowlisted.
-        if let Ok(existing) = std::fs::read_to_string(path) {
-            if existing.lines().any(|l| l == cmd) {
-                return;
-            }
+        // Idempotency: build the shared allowlist model from the current file
+        // and insert this command (dedup by signature). Only append to the file
+        // when the entry is newly inserted — the shared crate owns the entry
+        // model + idempotency so the write format and the shim's match logic
+        // cannot drift. The file transport itself (read/append of newline-
+        // separated command signatures) stays here on the ACP side.
+        let existing = std::fs::read_to_string(path).unwrap_or_default();
+        let mut allowlist = ah_cmdtrace_allowlist::Allowlist::from_lines(&existing);
+        if !allowlist.insert(ah_cmdtrace_allowlist::AllowlistEntry::new(cmd)) {
+            return;
         }
         use std::io::Write as _;
         if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
