@@ -237,15 +237,33 @@ Providers today: **Cloud VM adapters** (per
   reconciler (§7). Removing a branch is the only thing that frees its data.
 - **Abandonment reminders.** A branch with no session activity past a threshold
   is _abandoned_, not _broken_. AH surfaces it — `ah branch list` shows
-  age/last-activity and flags abandoned branches; periodic reminders (and the
-  GUI) prompt the user — and offers `ah branch rm` (which reaps the branch's
-  resource closure via the providers). Reminders never auto-delete a branch that
-  still holds user data without explicit consent or an opt-in retention policy.
-- **Explicit GC surfaces.** Operators/users reclaim leaked or abandoned
-  resources through provider GC commands that inventory AH-owned resources,
-  **preview by default**, destroy children before parents, and apply a
+  age/last-activity and flags abandoned branches — and offers `ah branch rm`
+  (which reaps the branch's resource closure via the providers). Reminders never
+  auto-delete a branch that still holds user data without explicit consent or an
+  opt-in retention policy.
+- **Cleanup candidates as level-triggered inbox notifications.** The reaper
+  (§4) continuously produces the current set of **cleanup candidates** — abandoned
+  branches, quarantined orphans past their age guard, reclaimable leaked
+  resources — and surfaces them to the user through the **inbox** as a
+  **level-triggered** notification (`ResourceCleanupSuggested`; see
+  [Notification-Routing.md](Notification-Routing.md) §"Level-triggered
+  notifications"). The item **mirrors the current condition**: it is keyed by a
+  stable `correlation_id` so each reconcile pass updates it in place (no
+  per-pass spam), and it is **auto-retracted** when the set empties or a candidate
+  is cleaned up by any means — so the inbox never shows a stale "clean up X" after
+  X is gone. The notification is **actionable and multi-select**: it lists the
+  candidates (provider, kind, owning branch, age, size/cost, reason) with per-item
+  and select-all checkboxes and a "Clean up selected" action; responding runs the
+  cleanup on the chosen subset via the providers, and the notification persists as
+  the live mirror of the remaining candidates. Urgency scales with the candidate
+  class (an abandoned branch is low; a wedged control plane the reaper cannot
+  auto-recover is high).
+- **Explicit GC surfaces.** Operators/users can also reclaim leaked or abandoned
+  resources directly through provider GC commands that inventory AH-owned
+  resources, **preview by default**, destroy children before parents, and apply a
   creation-time age guard — e.g. `ah gc zfs-snapshots` (ZFS) and the FSKit
-  cleanup/reset flow (`just reset-fskitd`, `scripts/reset-fskitd.sh`).
+  cleanup/reset flow (`just reset-fskitd`, `scripts/reset-fskitd.sh`). These share
+  the same provider `destroy`/`recover` paths the inbox action invokes.
 
 ## 7. Local vs. cloud realization
 
@@ -402,5 +420,8 @@ ledger + substrate inventory alone, which R1–R3 guarantee is sufficient.
   snapshot that §8.4 resumes an agent from.
 - [Executor-Enrollment.md](Executor-Enrollment.md) — the canonical
   executor-liveness policy (`reattach_window`) §8.1 and §9 share.
+- [Notification-Routing.md](Notification-Routing.md) — the inbox + the
+  level-triggered, actionable notification (`ResourceCleanupSuggested`) §6
+  surfaces cleanup candidates through.
 - Plan: [Task-Resource-Management.milestones.org](Task-Resource-Management.milestones.org)
   — the milestone campaign implementing this model for local providers.
