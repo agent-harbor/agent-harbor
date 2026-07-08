@@ -341,6 +341,47 @@ fn write_gemini_onboarding_skip(home_dir: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Seed `<home>/.qwen/settings.json` so real qwen-code skips its first-run
+/// onboarding (theme picker + auth-method selection) and starts straight at the
+/// composer. qwen-code is a fork of Gemini CLI, so it reads the same nested
+/// `settings.json` shape — just under `~/.qwen/` instead of `~/.gemini/` (relative
+/// to `HOME`, which the per-test HOME isolates). Mirrors `write_gemini_onboarding_skip`
+/// but adapts auth: qwen authenticates via the OpenAI-compatible surface
+/// (`OPENAI_BASE_URL`/`OPENAI_API_KEY`), so `security.auth.selectedType` is pinned
+/// to `openai` to skip the interactive "How would you like to authenticate?" picker.
+fn write_qwen_onboarding_skip(home_dir: &Path) -> std::io::Result<()> {
+    let qwen_dir = home_dir.join(".qwen");
+    fs::create_dir_all(&qwen_dir)?;
+    // qwen-code inherits Gemini 0.40.x's NESTED settings.json sections; the auth
+    // method is `security.auth.selectedType` — NOT a flat `selectedAuthType`.
+    // Pinning it to `openai` (qwen's OpenAI-compatible auth) skips the interactive
+    // "How would you like to authenticate?" picker (which otherwise blocks before
+    // the composer and even false-matches as a question).
+    let settings = serde_json::json!({
+        "general": {
+            "disableAutoUpdate": true,
+            "disableUpdateNag": true,
+        },
+        "ide": {
+            "enabled": false,
+            "hasSeenNudge": true,
+        },
+        "ui": {
+            "hideTips": true,
+        },
+        "security": {
+            "auth": {
+                "selectedType": "openai",
+            },
+        },
+    });
+    fs::write(
+        qwen_dir.join("settings.json"),
+        serde_json::to_string_pretty(&settings)?,
+    )?;
+    Ok(())
+}
+
 fn collect_session_search_dirs(root: &Path, dirs: &mut Vec<PathBuf>) {
     let Ok(entries) = std::fs::read_dir(root) else {
         return;
@@ -971,8 +1012,10 @@ impl NativeTuiHarness {
         let startup_wait = match self.agent_type {
             // Gemini's Ink TUI does auth + MCP init + sandbox setup before its
             // composer accepts input; it needs a longer settle than Codex/Claude or
-            // the injected prompt is dropped and the composer stays empty.
-            AgentType::Gemini => Duration::from_millis(12000),
+            // the injected prompt is dropped and the composer stays empty. Qwen
+            // (Gemini-CLI fork) has the same Ink startup cost, so it gets the same
+            // generous settle.
+            AgentType::Gemini | AgentType::Qwen => Duration::from_millis(12000),
             AgentType::Codex | AgentType::ClaudeCode => Duration::from_millis(5000),
             _ => Duration::from_millis(2000),
         };
@@ -1149,6 +1192,26 @@ impl NativeTuiHarness {
                 cmd.env("USERPROFILE", &self.working_dir);
                 cmd.env("GEMINI_API_KEY", "test-session");
                 cmd.env("GOOGLE_GEMINI_BASE_URL", &base_url);
+                cmd.env("GEMINI_CLI_TRUST_WORKSPACE", "true");
+            }
+            AgentType::Qwen => {
+                // Qwen native TUI (Gemini-CLI fork): point at the mock proxy, isolate
+                // config under the per-test HOME, and skip onboarding + workspace
+                // trust. Unlike Gemini's native `generateContent`, qwen-code speaks
+                // an OpenAI-compatible API and reads OPENAI_BASE_URL/OPENAI_API_KEY.
+                // The base URL MUST include the `/v1` suffix (OpenAI clients append
+                // `/chat/completions`): the mock proxy serves `/v1/chat/completions`
+                // (and aliases qwen/DashScope's `/compatible-mode/v1/...`), so a bare
+                // host yields 404s (mirrors Codex's `.../v1`).
+                let base_url = format!("http://localhost:{}/v1", self.proxy_port);
+                if let Err(e) = write_qwen_onboarding_skip(&self.working_dir) {
+                    warn!("Failed to pre-write qwen onboarding-skip settings: {}", e);
+                }
+                cmd = CommandBuilder::new("qwen");
+                cmd.env("HOME", &self.working_dir);
+                cmd.env("USERPROFILE", &self.working_dir);
+                cmd.env("OPENAI_API_KEY", "test-session");
+                cmd.env("OPENAI_BASE_URL", &base_url);
                 cmd.env("GEMINI_CLI_TRUST_WORKSPACE", "true");
             }
             AgentType::MockAgent => {
@@ -1418,6 +1481,38 @@ impl NativeTuiHarness {
                     shell_escape::escape(base_url.into()),
                 ))
             }
+            AgentType::Qwen => {
+                // Qwen native TUI (Gemini-CLI fork): mock-proxy base URL over the
+                // OpenAI-compatible surface (OPENAI_BASE_URL/OPENAI_API_KEY, NOT
+                // Gemini's GOOGLE_GEMINI_BASE_URL), isolated config under the
+                // per-test HOME, onboarding + workspace-trust skipped.
+                //
+                // Approval mode `--yolo` (inherited from gemini-cli): yolo does NOT
+                // blanket-auto-answer `ask_user`. The Gemini-lineage policy keeps
+                // `ask_user` interactive even in YOLO ("Ask-user tool always requires
+                // user interaction"), so the genuine `ask_user` picker still RENDERS
+                // for the recorder pipe to answer — while every OTHER tool falls to
+                // the `*` → allow rule, so the post-answer `run_shell_command` (the
+                // echo → notes.md) is AUTO-APPROVED with no second consent surface.
+                // `--yolo` thus removes the second shell-approval surface so the
+                // round-trip's continuation (notes.md write) is deterministic.
+                // Base URL MUST include `/v1` (OpenAI clients append
+                // `/chat/completions`); the proxy serves `/v1/chat/completions`,
+                // so a bare host 404s. Mirrors Codex's `.../v1`.
+                let base_url = format!("http://localhost:{}/v1", self.proxy_port);
+                if let Err(e) = write_qwen_onboarding_skip(&self.working_dir) {
+                    warn!("Failed to pre-write qwen onboarding-skip settings: {}", e);
+                }
+                let home_str = self.working_dir.to_string_lossy().to_string();
+                Ok(format!(
+                    "HOME={} USERPROFILE={} OPENAI_API_KEY=test-session \
+                     OPENAI_BASE_URL={} GEMINI_CLI_TRUST_WORKSPACE=true \
+                     qwen --yolo",
+                    shell_escape::escape(home_str.clone().into()),
+                    shell_escape::escape(home_str.into()),
+                    shell_escape::escape(base_url.into()),
+                ))
+            }
             AgentType::MockAgent => {
                 anyhow::bail!("MockAgent does not support native TUI mode")
             }
@@ -1674,6 +1769,14 @@ impl NativeTuiHarness {
                 collect_session_search_dirs(session_dir, &mut dirs);
                 dirs
             }
+            AgentType::Qwen => {
+                // Qwen (Gemini-CLI fork) nests chat logs under
+                // ~/.qwen/tmp/<project-hash>/ mirroring Gemini; search the tmp root
+                // and its child dirs.
+                let mut dirs = vec![session_dir.to_path_buf()];
+                collect_session_search_dirs(session_dir, &mut dirs);
+                dirs
+            }
             _ => vec![session_dir.to_path_buf()],
         };
         let mut search_dirs = search_dirs;
@@ -1790,6 +1893,13 @@ impl NativeTuiHarness {
                 // actual layout on the first live run so this can be tightened.
                 file_name.ends_with(".json") || file_name.ends_with(".jsonl")
             }
+            AgentType::Qwen => {
+                // Qwen (Gemini-CLI fork) writes chat logs/checkpoints under
+                // ~/.qwen/tmp/<hash>/ mirroring Gemini. Best-effort pattern; the
+                // session-file-timeout diagnostic dumps the actual layout on the
+                // first live run so this can be tightened.
+                file_name.ends_with(".json") || file_name.ends_with(".jsonl")
+            }
             AgentType::MockAgent => false,
         }
     }
@@ -1873,6 +1983,14 @@ impl NativeTuiHarness {
                 // exact <hash> is discovered from the first live run's diagnostic;
                 // find_newest_session_file searches child dirs under this root.
                 self.working_dir.join(".gemini/tmp")
+            }
+            AgentType::Qwen => {
+                // Qwen (Gemini-CLI fork) stores per-project chat logs/checkpoints
+                // under ~/.qwen/tmp/<project-hash>/ (HOME = per-test working_dir),
+                // mirroring Gemini. The exact <hash> is discovered from the first
+                // live run's diagnostic; find_newest_session_file searches child dirs
+                // under this root.
+                self.working_dir.join(".qwen/tmp")
             }
             AgentType::MockAgent => {
                 anyhow::bail!("MockAgent does not have a session directory");

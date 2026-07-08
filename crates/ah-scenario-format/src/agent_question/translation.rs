@@ -184,8 +184,12 @@ fn build_tool_input(
     questions: &[ShapedQuestion],
 ) -> JsonValue {
     match agent {
-        // Claude `AskUserQuestion`.
-        QuestionAgent::Claude => {
+        // Claude `AskUserQuestion` and Qwen `ask_user_question` share the SAME
+        // shape: `{ questions: [{ question, header, multiSelect, options:[{label,
+        // description[, preview]}] }] }`. Qwen (captured from qwen-code 0.14.5) has
+        // no per-option `preview`, but `preview` is only emitted for Claude
+        // (`keep_preview`), so the shaped options already omit it for Qwen.
+        QuestionAgent::Claude | QuestionAgent::Qwen => {
             let qs: Vec<JsonValue> = questions
                 .iter()
                 .map(|q| {

@@ -140,6 +140,16 @@ pub enum AgentType {
     /// the mock proxy.
     Gemini,
 
+    /// Qwen Code CLI agent (Alibaba)
+    ///
+    /// qwen-code is a fork of Gemini CLI. It renders the SAME genuine structured
+    /// `ask_user` question in its native Ink TUI (radio/checkbox), so it shares
+    /// Gemini's recognizer. Used by the native-TUI question automation matrix
+    /// (RA-Qwen). Unlike Gemini's native `generateContent`, qwen-code speaks an
+    /// OpenAI-compatible API surface (reads `OPENAI_BASE_URL`/`OPENAI_API_KEY`),
+    /// which is pointed at the mock proxy.
+    Qwen,
+
     /// Mock agent for spec-compliant reference testing
     ///
     /// This is a hypothetical spec-compliant agent for testing the test infrastructure
@@ -151,7 +161,7 @@ impl From<AgentSoftware> for AgentType {
     /// Convert from the canonical AgentSoftware type to the test-specific AgentType.
     ///
     /// Note: AgentSoftware variants that don't have test implementations (like Copilot,
-    /// Gemini, Qwen, CursorCli, Acp, and cloud agents) will map to OpenCode as a
+    /// CursorCli, Acp, and cloud agents) will map to OpenCode as a
     /// fallback since we don't have specific test implementations for them yet.
     fn from(software: AgentSoftware) -> Self {
         match software {
@@ -161,6 +171,7 @@ impl From<AgentSoftware> for AgentType {
             AgentSoftware::Goose => AgentType::Goose,
             AgentSoftware::Grok => AgentType::Grok,
             AgentSoftware::Gemini => AgentType::Gemini,
+            AgentSoftware::Qwen => AgentType::Qwen,
             // Cloud agents map to their local equivalents for testing purposes
             AgentSoftware::CloudCodex => AgentType::Codex,
             AgentSoftware::CloudCopilot => AgentType::OpenCode,
@@ -168,7 +179,6 @@ impl From<AgentSoftware> for AgentType {
             AgentSoftware::CloudJules => AgentType::OpenCode,
             // Agents without specific test implementations fallback to OpenCode
             AgentSoftware::Copilot
-            | AgentSoftware::Qwen
             | AgentSoftware::CursorCli
             | AgentSoftware::Acp
             | AgentSoftware::Amp => AgentType::OpenCode,
@@ -191,6 +201,7 @@ impl TryFrom<AgentType> for AgentSoftware {
             AgentType::Goose => Ok(AgentSoftware::Goose),
             AgentType::Grok => Ok(AgentSoftware::Grok),
             AgentType::Gemini => Ok(AgentSoftware::Gemini),
+            AgentType::Qwen => Ok(AgentSoftware::Qwen),
             AgentType::MockAgent => {
                 Err("MockAgent is test-only and has no AgentSoftware equivalent")
             }
@@ -226,6 +237,10 @@ impl AgentType {
             // Gemini's `ask_user` capability is version-independent (VersionScope::Any);
             // the concrete native version is threaded to the proxy separately.
             AgentType::Gemini => Some((QuestionAgent::Gemini, "0.40.1")),
+            // Qwen Code (Gemini-CLI fork) shares Gemini's version-independent
+            // `ask_user` capability; the native version is threaded to the proxy
+            // separately.
+            AgentType::Qwen => Some((QuestionAgent::Qwen, "0.14.5")),
             AgentType::MockAgent => None,
         }
     }
@@ -288,6 +303,7 @@ impl AgentType {
             AgentType::Goose => &["goose-local", "goose"],
             AgentType::Grok => &["grok"],
             AgentType::Gemini => &["gemini"],
+            AgentType::Qwen => &["qwen"],
             AgentType::MockAgent => &["mock-agent"],
         }
     }
@@ -309,6 +325,7 @@ impl AgentType {
             AgentType::Grok => Some("grok"),
             AgentType::OpenCode => Some("opencode"),
             AgentType::Gemini => Some("gemini"),
+            AgentType::Qwen => Some("qwen"),
             AgentType::MockAgent => None,
         }
     }
@@ -332,6 +349,9 @@ impl AgentType {
             // Gemini is driven only through its NATIVE TUI here (RA-Gemini); no ACP
             // subcommand is used.
             AgentType::Gemini => vec![],
+            // Qwen (Gemini-CLI fork) is likewise driven only through its NATIVE TUI
+            // here (RA-Qwen); no ACP subcommand is used.
+            AgentType::Qwen => vec![],
             AgentType::MockAgent => vec![], // mock-agent runs in ACP mode by default, needs --scenario
         }
     }
@@ -447,6 +467,9 @@ impl AgentType {
             // request archive under agent-requests/gemini-cli/<version>/). Parses to
             // AgentSoftware::Gemini via the `geminicli` alias in from_str_flexible.
             AgentType::Gemini => "gemini-cli",
+            // Canonical `qwen` key: matches QuestionAgent::Qwen's software_key and
+            // AgentSoftware::Qwen's string; from_str_flexible accepts "qwen"/"qwencode".
+            AgentType::Qwen => "qwen",
             AgentType::MockAgent => "mock-agent",
         }
     }
@@ -463,6 +486,7 @@ impl AgentType {
             AgentType::Goose => crate::config_gen::ApiStyle::OpenAi,
             AgentType::Grok => crate::config_gen::ApiStyle::OpenAi,
             AgentType::Gemini => crate::config_gen::ApiStyle::OpenAi,
+            AgentType::Qwen => crate::config_gen::ApiStyle::OpenAi,
             AgentType::MockAgent => crate::config_gen::ApiStyle::OpenAi,
         }
     }
@@ -519,6 +543,7 @@ impl AgentType {
             AgentType::Goose => true,
             AgentType::Grok => true,
             AgentType::Gemini => true,
+            AgentType::Qwen => true,
             AgentType::MockAgent => false, // MockAgent only works via ACP
         }
     }
@@ -547,6 +572,8 @@ impl AgentType {
             AgentType::Grok => ah_core::observed_events::AgentType::Grok,
             // ah_core has no dedicated Gemini variant yet; carry the name through.
             AgentType::Gemini => ah_core::observed_events::AgentType::Unknown("Gemini".to_string()),
+            // ah_core has no dedicated Qwen variant yet; carry the name through.
+            AgentType::Qwen => ah_core::observed_events::AgentType::Unknown("Qwen".to_string()),
             AgentType::MockAgent => ah_core::observed_events::AgentType::MockAgent,
         }
     }
@@ -602,6 +629,12 @@ impl AgentType {
                 supports_multimodal: false,
             },
             AgentType::Gemini => AgentCapabilities {
+                supports_thinking: false,
+                requires_auth: false,
+                preferred_api_style: crate::config_gen::ApiStyle::OpenAi,
+                supports_multimodal: true,
+            },
+            AgentType::Qwen => AgentCapabilities {
                 supports_thinking: false,
                 requires_auth: false,
                 preferred_api_style: crate::config_gen::ApiStyle::OpenAi,
@@ -906,6 +939,9 @@ pub fn get_agent_behavior(agent_type: AgentType) -> Box<dyn AgentBehavior> {
         // Gemini is exercised only through its native TUI here (RA-Gemini); the
         // generic behavior is sufficient for that path.
         AgentType::Gemini => Box::new(OpenCodeBehavior),
+        // Qwen (Gemini-CLI fork) is likewise exercised only through its native TUI
+        // here (RA-Qwen); the generic behavior is sufficient for that path.
+        AgentType::Qwen => Box::new(OpenCodeBehavior),
         AgentType::MockAgent => Box::new(MockAgentBehavior),
     }
 }

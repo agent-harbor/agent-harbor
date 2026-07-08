@@ -262,13 +262,26 @@ fn test_unsupported_question_is_invalid_not_substituted() {
         }
     }
 
-    // ---- Qwen: Gemini-lineage `ask_user` → choice/free/confirm all Supported ----
-    for kind_event in [&single, &multi, &free, &confirm] {
+    // ---- Qwen: `ask_user_question` (Claude-shaped, captured from qwen-code
+    // 0.14.5) → single/multi/free Supported; confirmation is NOT (no yes/no type,
+    // unlike Gemini's `ask_user`). ----
+    for kind_event in [&single, &multi, &free] {
         assert!(
             classify(kind_event, QuestionAgent::Qwen, None, AgentMode::Default).is_supported(),
-            "Qwen inherits Gemini's ask_user surface; {kind_event:?} should be supported"
+            "Qwen ask_user_question supports {kind_event:?}"
         );
     }
+    let v = classify(&confirm, QuestionAgent::Qwen, None, AgentMode::Default);
+    assert!(
+        matches!(
+            v.invalid_reason(),
+            Some(InvalidReason::UnsupportedKind {
+                kind: QuestionKind::Confirmation,
+                ..
+            })
+        ),
+        "Qwen ask_user_question has no yes/no confirmation type; confirmation is invalid, got {v:?}"
+    );
 
     // ---- request_permission is NEVER a Supported question mechanism ----
     // For every agent/version, a Supported cell drives a genuine QuestionTool /

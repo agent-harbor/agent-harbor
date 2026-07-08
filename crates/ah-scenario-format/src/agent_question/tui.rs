@@ -141,10 +141,14 @@ pub fn recognize(agent: QuestionAgent, screen: &Screen) -> Option<RecognizedQues
         QuestionAgent::Codex => recognize_codex(&lines),
         QuestionAgent::Claude => recognize_claude(&lines),
         QuestionAgent::Gemini => recognize_gemini(&lines),
-        // Qwen Code is a fork of Gemini CLI; its native-TUI question UI is the same
-        // Ink radio/checkbox layout, so it shares the Gemini recognizer (real Qwen
-        // golden capture tracked/pending — see M13 recognizer verdict table).
-        QuestionAgent::Qwen => recognize_gemini(&lines),
+        // Qwen Code is a fork of Gemini CLI, but its genuine question tool is
+        // `ask_user_question`, which renders a BOXED, NUMBERED variant of Claude's
+        // `AskUserQuestion` picker (verified from a real qwen-code 0.14.5 capture:
+        // a `╭─╮` box wrapping `❯ N. Label` rows with per-option description
+        // sub-lines and an auto-added "Type something…" Other, titled
+        // "AskUserQuestion") — NOT Gemini's `●`/`○` radio. Its box border + number
+        // prefixes defeat the plain Claude recognizer, so it has its own.
+        QuestionAgent::Qwen => recognize_qwen(&lines),
         // Copilot/Cursor/Amp have NO structured multi-option question tool; their
         // genuine native consent surface is an on-screen approval / free-form
         // prompt (a tool-approval gate). We recognize that with a GENERIC prompt
@@ -499,6 +503,49 @@ fn recognize_gemini(lines: &[String]) -> Option<RecognizedQuestion> {
     }
     Some(RecognizedQuestion {
         agent: QuestionAgent::Gemini,
+        prompt: prompt.unwrap_or_default(),
+        kind: RecognizedKind::Choice {
+            options,
+            multi_select,
+        },
+    })
+}
+
+/// Qwen Code `ask_user_question`: the Claude `AskUserQuestion` picker rendered
+/// inside a `╭─╮` box, with NUMBERED options (`❯ 1. Label`) and per-option
+/// description sub-lines (verified against real qwen-code 0.14.5). We strip the
+/// box border from each row, parse `❯`-cursor numbered options, and take the
+/// last `?`-terminated line as the prompt. Description sub-lines (indented text
+/// with no `N.` prefix) and the box chrome are ignored. Requires ≥2 options (the
+/// scripted choices plus the auto-added "Type something…" Other) so the composer
+/// and other single-line surfaces never false-match.
+fn recognize_qwen(lines: &[String]) -> Option<RecognizedQuestion> {
+    // Strip the surrounding box border (`│ … │`) so the inner content is exposed.
+    let unboxed: Vec<String> =
+        lines.iter().map(|l| l.trim().trim_matches('│').trim().to_string()).collect();
+
+    let multi_select =
+        unboxed.iter().any(|l| l.contains("Space to select") || l.contains("multiple"));
+
+    let mut options = Vec::new();
+    let mut prompt = None;
+    for (row, line) in unboxed.iter().enumerate() {
+        if let Some((focused, label)) = parse_numbered_option(line, '\u{276f}') {
+            options.push(RecognizedOption {
+                row,
+                label,
+                focused,
+                selected: focused,
+            });
+        } else if line.ends_with('?') && !is_chrome(line) {
+            prompt = Some(line.clone());
+        }
+    }
+    if options.len() < 2 {
+        return None;
+    }
+    Some(RecognizedQuestion {
+        agent: QuestionAgent::Qwen,
         prompt: prompt.unwrap_or_default(),
         kind: RecognizedKind::Choice {
             options,

@@ -499,24 +499,27 @@ pub const REGISTRY: &[AgentCapability] = &[
         surfaced_over: &[QuestionTransport::Acp, QuestionTransport::Native],
         request_permission_gate: false,
     },
-    // --- Qwen Code: a fork of Gemini CLI. Its agent-initiated question surface is
-    // Gemini-derived (`ask_user`, same Ink TUI radio/checkbox rendering), but NO
-    // Qwen fixtures are captured yet — recorded honestly as tracked-but-uncaptured
-    // (the descriptor claims the Gemini-lineage tool; the fixture-validation test
-    // treats "no fixture" as consistent, and DRIFT against a future capture forces
-    // a deliberate registry update).
+    // --- Qwen Code: a fork of Gemini CLI, but its agent-initiated question tool is
+    // NAMED and SHAPED differently from Gemini's. Captured from real qwen-code
+    // 0.14.5 (agent-requests/qwen/0.14.5/tools.json): the tool is
+    // `ask_user_question` (NOT Gemini's `ask_user`), and its schema matches
+    // Claude's `AskUserQuestion` — each question is `{question, header, multiSelect,
+    // options:[{label, description}]}` (all required), with NO Gemini-style `type`
+    // enum and NO Claude-style per-option `preview`. Options are 2-4 with an
+    // auto-added "Other", so free-form is reachable via that "Other" (like Claude /
+    // Codex). Renders as the same Ink radio/checkbox picker, so it shares the
+    // Gemini/Qwen TUI recognizer.
     AgentCapability {
         agent: QuestionAgent::Qwen,
         versions: VersionScope::Any,
-        question_tool: Some("ask_user"),
+        question_tool: Some("ask_user_question"),
         mechanism: Some(QuestionMechanism::QuestionTool {
-            tool_name: "ask_user",
+            tool_name: "ask_user_question",
         }),
         supported_kinds: &[
             QuestionKind::SingleChoice,
             QuestionKind::MultiChoice,
             QuestionKind::FreeForm,
-            QuestionKind::Confirmation,
         ],
         plan_mode_only: false,
         max_questions: 4,

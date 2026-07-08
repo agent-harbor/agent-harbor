@@ -210,12 +210,15 @@ fn claude_multi_choice() {
     );
 }
 
-/// Qwen Code is a fork of Gemini CLI, so it shares the Gemini radio recognizer.
-/// Radio list, focus on `JWT`; expected answer selects `Session cookies`
-/// (option 2) → one Down + Enter. (Real Qwen golden capture tracked/pending;
-/// this exercises the shared Gemini-lineage recognizer on the Qwen axis.)
+/// Qwen Code's `ask_user_question` renders a BOXED, NUMBERED variant of Claude's
+/// `AskUserQuestion` picker (`❯ N. Label` inside a `│…│` box), NOT Gemini's
+/// `●`/`○` radio — so it has its own recognizer. Focus on `JWT`; expected answer
+/// selects `Session cookies` (option 2) → one Down + Enter. Includes the box
+/// border to exercise border-stripping. (Layout verified from real qwen-code
+/// 0.14.5.)
 fn qwen_single_choice() {
-    let frame = "Which auth method?\n\u{25cf} JWT\n\u{25cb} Session cookies\n";
+    let frame = "│ Which auth method?                │\n│                                   │\n\
+                 │ \u{276f} 1. JWT                       │\n│   2. Session cookies              │\n";
     let parser = render_sized(frame, 80, 24);
     let recognized =
         recognize(QuestionAgent::Qwen, parser.screen()).expect("qwen question detected");
@@ -465,11 +468,11 @@ fn gemini_adapts_across_sizes() {
     }
 }
 
-/// Qwen Code (Gemini-CLI fork): `●`/`○` radio list, shared Gemini recognizer.
-/// The same question reflowed at every geometry recognizes identically —
-/// proving the Gemini-lineage recognizer is size-adaptive on the Qwen axis too.
+/// Qwen Code's `ask_user_question` renders the boxed, numbered `❯ N.` picker; the
+/// same question reflowed at every geometry recognizes identically — proving the
+/// Qwen recognizer is size-adaptive.
 fn qwen_adapts_across_sizes() {
-    let frame = "Which auth method?\n\u{25cf} JWT\n\u{25cb} Session cookies\n";
+    let frame = "Which auth method?\n\n\u{276f} 1. JWT\n  2. Session cookies\n";
     let question = parse_question(
         r#"  - agentQuestion:
       questions:
@@ -530,6 +533,8 @@ fn test_native_tui_recognizer_per_supported_agent() {
     // Faithfully-rendered frames per recognizer family.
     let codex_frame = "Which auth method?\n\n  1. JWT (Recommended)\n\u{203a} 2. Session cookies\n";
     let claude_frame = "Which auth method?\n\n\u{276f} JWT (Recommended)\n  Session cookies\n";
+    // Qwen's ask_user_question: boxed, NUMBERED `❯ N.` picker.
+    let qwen_frame = "│ Which auth method?          │\n│ \u{276f} 1. JWT (Recommended)   │\n│   2. Session cookies        │\n";
     let radio_frame = "Which auth method?\n\u{25cf} JWT\n\u{25cb} Session cookies\n";
     let confirm_frame = "Apply the changes? (Y)es/(N)o [Yes]:\n";
 
@@ -539,7 +544,8 @@ fn test_native_tui_recognizer_per_supported_agent() {
         (QuestionAgent::Codex, StructuredChoice, codex_frame),
         (QuestionAgent::Claude, StructuredChoice, claude_frame),
         (QuestionAgent::Gemini, StructuredChoice, radio_frame),
-        (QuestionAgent::Qwen, StructuredChoice, radio_frame),
+        // Qwen's ask_user_question renders the boxed, numbered `❯ N.` picker.
+        (QuestionAgent::Qwen, StructuredChoice, qwen_frame),
         (QuestionAgent::Copilot, ApprovalPromptOnly, codex_frame),
         (QuestionAgent::Cursor, ApprovalPromptOnly, codex_frame),
         (QuestionAgent::Amp, ApprovalPromptOnly, codex_frame),

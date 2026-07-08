@@ -748,10 +748,12 @@ impl ToolProfiles {
                 })
             }
             // Genuine agent-initiated question tool: Qwen Code (a Gemini CLI fork)
-            // shares Gemini's `ask_user`; pass it through so it is not dropped.
-            "ask_user" => Some(super::ToolCall {
+            // uses `ask_user_question` (Claude-shaped schema; NOT Gemini's
+            // `ask_user`), captured from qwen-code 0.14.5. Pass it through so it is
+            // not dropped.
+            "ask_user_question" => Some(super::ToolCall {
                 id,
-                name: "ask_user".to_string(),
+                name: "ask_user_question".to_string(),
                 args: scenario_args.clone(),
             }),
             _ => None,
@@ -2371,6 +2373,8 @@ if not path.exists():
     /// Qwen Code 0.10.x uses OpenAI API format with snake_case tool names:
     /// `write_file`, `read_file`, `run_shell_command`, and `edit`.
     fn initialize_qwen_tools(&mut self) {
+        // Valid tool set from the captured qwen-code 0.14.5 request
+        // (agent-requests/qwen/0.14.5/tools.json).
         let mut qwen_tools = std::collections::HashSet::new();
         qwen_tools.insert("write_file".to_string());
         qwen_tools.insert("read_file".to_string());
@@ -2379,8 +2383,15 @@ if not path.exists():
         qwen_tools.insert("glob".to_string());
         qwen_tools.insert("grep_search".to_string());
         qwen_tools.insert("list_directory".to_string());
-        // Genuine structured-question tool (shared with Gemini; pass-through).
-        qwen_tools.insert("ask_user".to_string());
+        qwen_tools.insert("agent".to_string());
+        qwen_tools.insert("skill".to_string());
+        qwen_tools.insert("save_memory".to_string());
+        qwen_tools.insert("todo_write".to_string());
+        qwen_tools.insert("web_fetch".to_string());
+        qwen_tools.insert("exit_plan_mode".to_string());
+        // Genuine structured-question tool: qwen-code uses `ask_user_question`
+        // (Claude-shaped; NOT Gemini's `ask_user`). Pass-through.
+        qwen_tools.insert("ask_user_question".to_string());
 
         self.valid_tools.insert(AgentSoftware::Qwen, qwen_tools);
 
@@ -2978,26 +2989,27 @@ mod tests {
         serde_yaml::Value::String(value.to_string())
     }
 
-    /// RA-Gemini / RA-Qwen guard: the genuine `ask_user` question tool must map
-    /// as a pass-through (not fall to `_ => None`, which `process_response_parts`
-    /// would silently drop — the bug that blocked RA-Claude's `AskUserQuestion`).
-    /// Also confirms `ask_user` is in each agent's valid-tools profile.
+    /// RA-Gemini / RA-Qwen guard: each agent's genuine question tool must map as a
+    /// pass-through (not fall to `_ => None`, which `process_response_parts` would
+    /// silently drop — the bug that blocked RA-Claude's `AskUserQuestion`). Gemini
+    /// uses `ask_user`; qwen-code uses `ask_user_question` (Claude-shaped; captured
+    /// from qwen-code 0.14.5). Also confirms the tool is in each valid-tools profile.
     #[test]
     fn gemini_and_qwen_ask_user_maps_as_passthrough_and_is_valid() {
         let profiles = ToolProfiles::new();
         let mut args = HashMap::new();
         args.insert("questions".to_string(), serde_yaml::Value::Sequence(vec![]));
-        for agent in [AgentSoftware::Gemini, AgentSoftware::Qwen] {
+        for (agent, tool) in [
+            (AgentSoftware::Gemini, "ask_user"),
+            (AgentSoftware::Qwen, "ask_user_question"),
+        ] {
             let call = profiles
-                .map_tool_call_with_id(agent, "ask_user", &args, Some("q1"))
-                .unwrap_or_else(|| panic!("{agent:?} must map ask_user as a pass-through"));
-            assert_eq!(
-                call.name, "ask_user",
-                "{agent:?} keeps the genuine tool name"
-            );
+                .map_tool_call_with_id(agent, tool, &args, Some("q1"))
+                .unwrap_or_else(|| panic!("{agent:?} must map {tool} as a pass-through"));
+            assert_eq!(call.name, tool, "{agent:?} keeps the genuine tool name");
             assert!(
-                profiles.valid_tools_for_agent_type(agent).contains("ask_user"),
-                "{agent:?} valid-tools profile must include ask_user"
+                profiles.valid_tools_for_agent_type(agent).contains(tool),
+                "{agent:?} valid-tools profile must include {tool}"
             );
         }
     }

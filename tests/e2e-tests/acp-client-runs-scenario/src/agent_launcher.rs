@@ -200,6 +200,10 @@ impl AgentLauncher {
                 "Gemini is only driven through its native TUI in this harness (RA-Gemini), \
                  not the ACP launcher"
             ),
+            AgentType::Qwen => anyhow::bail!(
+                "Qwen is only driven through its native TUI in this harness (RA-Qwen), \
+                 not the ACP launcher"
+            ),
             AgentType::MockAgent => {
                 anyhow::bail!(
                     "MockAgent requires scenario path. Use spawn_mock_agent() instead of spawn_agent()"
@@ -626,6 +630,9 @@ impl AgentLauncher {
             }
             AgentType::Gemini => {
                 anyhow::bail!("Gemini is native-TUI only in this harness; no ACP resume")
+            }
+            AgentType::Qwen => {
+                anyhow::bail!("Qwen is native-TUI only in this harness; no ACP resume")
             }
             AgentType::MockAgent => {
                 anyhow::bail!("MockAgent does not support resume mode")

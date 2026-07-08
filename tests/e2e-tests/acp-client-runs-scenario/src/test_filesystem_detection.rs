@@ -1001,6 +1001,8 @@ impl TestFilesystemCapabilities {
             AgentType::Grok => self.llm_proxy_available && self.grok_available,
             // No cached probe field for Gemini; check the binary directly.
             AgentType::Gemini => self.llm_proxy_available && which::which("gemini").is_ok(),
+            // No cached probe field for Qwen; check the binary directly.
+            AgentType::Qwen => self.llm_proxy_available && which::which("qwen").is_ok(),
         }
     }
 

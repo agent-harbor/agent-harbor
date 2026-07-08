@@ -1230,16 +1230,42 @@
 
 ** RA-Qwen: real Qwen native-TUI ask_user round-trip continues
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: RA-Gemini
    :END:
-   Real qwen-code 0.14.5 (Gemini-CLI fork) renders the Gemini-lineage question
-   TUI. Validate the shared recognizer against Qwen's real TUI (capture a real
-   golden; drop the "shared/pending" caveat if it holds).
+   GENUINE PASS (2026-07-08): =e2e_native_tui_question_real_agent_qwen= passes
+   against real qwen-code 0.14.5 with ONLY the LLM mocked — =rendered=true
+   continued=true=, recognized prompt = "Which authentication method should I
+   implement?" (the genuine question), and =notes.md= genuinely gains "Implementing
+   JWT authentication". Reused the RA-Gemini =--yolo= recipe, but qwen turned out to
+   DIVERGE from Gemini on three axes that each surfaced (and were pinned) via the
+   new final-screen diagnostic:
+   1. TRANSPORT/URL: qwen-code speaks the OpenAI-compatible API
+      (=OPENAI_BASE_URL=/=OPENAI_API_KEY=), NOT Gemini's native =generateContent=.
+      The base URL MUST include =/v1= (OpenAI clients append =/chat/completions=;
+      the proxy serves =/v1/chat/completions=), else every turn 404s.
+   2. TOOL NAME + SCHEMA: qwen's genuine question tool is =ask_user_question= (NOT
+      Gemini's =ask_user=), and its schema is CLAUDE-shaped —
+      =questions[{question, header, multiSelect, options:[{label, description}]}]=,
+      no Gemini =type= enum, no Claude =preview=. Captured to
+      =agent-requests/qwen/0.14.5/tools.json=. The capability descriptor
+      (previously the wrong "inherits Gemini =ask_user=" assumption), the proxy
+      =map_qwen_tool_call= + valid-tools, and =build_tool_input= (Qwen now shares
+      Claude's branch) were all corrected; qwen supports single/multi/free (NO
+      confirmation — no yes/no type). Fixture-registry validation passes.
+   3. RENDERING: qwen renders =ask_user_question= as a BOXED, NUMBERED variant of
+      Claude's =AskUserQuestion= picker (=│ ❯ 1. JWT (Recommended) │= inside a
+      =╭─╮= box, per-option description sub-lines, auto "Type something…" Other,
+      titled "AskUserQuestion") — NOT Gemini's =●=/=○= radio. Neither the Gemini
+      nor the plain Claude recognizer matched (box border defeats the cursor
+      check), so a dedicated =recognize_qwen= (strip =│= border, parse =❯ N.=
+      numbered options) was added + the golden-screen TUI tests updated. Continues
+      via =--yolo= (shell auto-approved) exactly like Gemini.
 *** Verification
     - test_name: e2e_native_tui_question_real_agent_qwen
-      description: Real Qwen renders its question, detected + answered, same Qwen continues; LLM-only mocked.
-      status: pending
+      description: Real Qwen renders ask_user_question (boxed numbered AskUserQuestion picker), detected + answered, same Qwen continues (notes.md gains the marker); LLM-only mocked. Recognized surface asserted to be the auth question.
+      status: passing
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/matrix_native_tui.rs
 
 ** RA-Grok: real Grok question surface round-trip
    :PROPERTIES:
