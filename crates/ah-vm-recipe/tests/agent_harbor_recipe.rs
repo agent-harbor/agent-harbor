@@ -412,6 +412,11 @@ fn agent_harbor_linux_vm_recipe_parses_and_uses_shared_project_bootstrap() {
         "scripts/dev-vm/stages/agent-harbor-linux-vm-bootstrap.sh"
     );
     assert_eq!(stage.user.as_deref(), Some("agent"));
+    assert_eq!(
+        stage.timeout_secs, 0,
+        "Linux VM recipe bootstrap warms the CI devshell and dependency graph; \
+         it must opt out of the static stage execution timeout"
+    );
     assert!(
         stage
             .shares
@@ -656,6 +661,10 @@ fn agent_harbor_devcontainer_recipes_use_isolated_project_checkout() {
         assert_eq!(
             stage.script,
             "scripts/dev-vm/stages/agent-harbor-devcontainer-bootstrap.sh"
+        );
+        assert_eq!(
+            stage.timeout_secs, 0,
+            "{recipe_name} bootstrap warms project dependencies and must opt out of the static stage execution timeout"
         );
         assert!(
             stage

@@ -319,7 +319,8 @@ only_if = "platform == \"macos\""
 
 # Optional. Per-stage timeout. Default: 1800 (30 min). Stages that
 # legitimately take longer (e.g. cold nixpkgs binary cache build)
-# raise this explicitly.
+# raise this explicitly. Use `timeout_secs = 0` only when the stage
+# has no static execution budget and must run until completion/failure.
 timeout_secs = 7200
 
 # Optional. Globs whose content hash feeds the per-stage cache-key
@@ -898,8 +899,9 @@ resource is created.
     named `<output_image_pattern>-build-failed-<timestamp>` and the
     driver prints the exact `ssh admin@<ip>` invocation to re-enter
     it.
-- A stage that exceeds its `timeout_secs` is treated as failure; the
-  same retain-on-failure rules apply.
+- A stage that exceeds its nonzero `timeout_secs` is treated as failure;
+  the same retain-on-failure rules apply. `timeout_secs = 0` disables
+  the stage execution timeout.
 - Driver-internal failures (e.g. backend `clone` itself errored)
   abort before any stage runs and never leave a half-built VM
   behind.

@@ -671,7 +671,7 @@ impl<O: VmOrchestrator + ?Sized> RecipeDriver<O> {
                 cwd: Some(cwd.as_str()),
                 env: env_borrowed,
                 user: Some(user.as_str()),
-                timeout: Some(Duration::from_secs(stage.timeout_secs)),
+                timeout: stage_exec_timeout(stage.timeout_secs),
             };
 
             // SC22 C1e: per-stage cache invalidation marker. The
@@ -1248,6 +1248,13 @@ fn platform_default_user(platform: &str) -> &'static str {
     match platform {
         "macos" => "admin",
         _ => "agent",
+    }
+}
+
+fn stage_exec_timeout(timeout_secs: u64) -> Option<Duration> {
+    match timeout_secs {
+        0 => None,
+        secs => Some(Duration::from_secs(secs)),
     }
 }
 
@@ -2439,9 +2446,8 @@ graceful_timeout_secs = 137
         );
     }
 
-    #[test]
-    fn driver_passes_stage_timeout_to_stage_exec() {
-        let log_path = test_log_path("recipe-stage-timeout");
+    fn assert_stage_exec_timeout(timeout_secs: Option<u64>, expected: Option<u64>, log_name: &str) {
+        let log_path = test_log_path(log_name);
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
         write(&root.join("first.sh"), "#!/bin/sh\necho first\n");
@@ -2454,11 +2460,14 @@ graceful_timeout_secs = 137
         .with_cache(
             ImageCache::open_at(tempfile::tempdir().unwrap().path().to_path_buf()).unwrap(),
         );
-        let recipe_toml = r#"
+        let timeout_toml =
+            timeout_secs.map_or_else(String::new, |secs| format!("timeout_secs = {secs}\n"));
+        let recipe_toml = format!(
+            r#"
 [recipe]
 name = "demo"
 description = "demo"
-output_image_pattern = "ah-{family}-{project}"
+output_image_pattern = "ah-{{family}}-{{project}}"
 
 [base]
 image = "ah-linux-nixos-base"
@@ -2468,15 +2477,16 @@ family = "linux-nixos-24.11"
 name = "first"
 script = "first.sh"
 user = "agent"
-timeout_secs = 23
+{timeout_toml}
 
 [output]
 tags = ["latest"]
-"#;
+"#
+        );
 
         driver
             .build(
-                &Recipe::from_str(recipe_toml).unwrap(),
+                &Recipe::from_str(&recipe_toml).unwrap(),
                 recipe_toml.as_bytes(),
                 root.to_path_buf(),
                 BuildOptions::default(),
@@ -2491,10 +2501,25 @@ tags = ["latest"]
         );
         assert_eq!(
             observed,
-            vec![Some(23)],
+            vec![expected],
             "recipe [[stage]].timeout_secs must reach the VM backend for lifecycle cleanup enforcement; diagnostic log: {}",
             log_path.display()
         );
+    }
+
+    #[test]
+    fn driver_passes_default_stage_timeout_to_stage_exec() {
+        assert_stage_exec_timeout(None, Some(1800), "recipe-stage-timeout-default");
+    }
+
+    #[test]
+    fn driver_passes_nonzero_stage_timeout_to_stage_exec() {
+        assert_stage_exec_timeout(Some(23), Some(23), "recipe-stage-timeout-nonzero");
+    }
+
+    #[test]
+    fn driver_maps_zero_stage_timeout_to_unbounded_stage_exec() {
+        assert_stage_exec_timeout(Some(0), None, "recipe-stage-timeout-zero");
     }
 
     #[test]

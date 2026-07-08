@@ -30,7 +30,10 @@ min_ah_version = "1.6.0"
 name = "agent-harbor-devcontainer-bootstrap"
 script = "scripts/dev-vm/stages/agent-harbor-devcontainer-bootstrap.sh"
 user = "agent"
-timeout_secs = 3600
+# Project dependency warmup can exceed a fixed one-hour budget on cold
+# starting-point materialization. `0` intentionally disables the
+# per-stage execution timeout.
+timeout_secs = 0
 
 cache_key_inputs = [
   "flake.lock",

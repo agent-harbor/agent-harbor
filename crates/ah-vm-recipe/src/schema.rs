@@ -260,7 +260,8 @@ pub struct Stage {
     #[serde(default)]
     pub only_if: Option<String>,
 
-    /// Per-stage timeout in seconds.
+    /// Per-stage timeout in seconds. The default is 1800 seconds; `0`
+    /// explicitly disables the execution timeout for this stage.
     #[serde(default = "default_timeout_secs")]
     pub timeout_secs: u64,
 
