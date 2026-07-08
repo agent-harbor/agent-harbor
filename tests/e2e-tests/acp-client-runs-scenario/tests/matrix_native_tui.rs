@@ -38,7 +38,7 @@ use ci_skip_tracker::{skip, skip_if_binary_unavailable, skip_if_env_set, skip_if
 use std::path::PathBuf;
 use std::time::Duration;
 use tempfile::TempDir;
-use tracing::info;
+use tracing::{info, warn};
 
 /// Initialize logging for tests
 fn init_logging() {
@@ -277,6 +277,36 @@ fn ahr_terminal_bytes(ahr_path: &std::path::Path) -> Vec<u8> {
         }
     }
     bytes
+}
+
+/// Render the FINAL vt100 screen the recording ended on, as plain text — the
+/// diagnostic view of WHERE the real agent was stuck when the test finished.
+///
+/// This emulates the terminal exactly as the recorder's live pipe does, at the
+/// recording's ACTUAL geometry (tracked from `Resize` records — using the wrong
+/// size produces a garbled dump). Returned as a multi-line string suitable for
+/// logging so a failing native-TUI question test always shows the last screen
+/// (e.g. a still-open question dialog, a shell-approval prompt, or the composer)
+/// instead of leaving the failure mode to inference.
+fn ahr_final_screen(ahr_path: &std::path::Path) -> Option<String> {
+    use ah_agents::native_tui_question::{ScreenSize, screen_from_bytes};
+    let mut reader = ah_recorder::AhrReader::new(ahr_path).ok()?;
+    let events = reader.read_all_events().ok()?;
+    let mut acc: Vec<u8> = Vec::new();
+    let mut size = ScreenSize::default();
+    for event in events {
+        match event {
+            ah_recorder::AhrEvent::Resize { cols, rows, .. } => {
+                size = ScreenSize::new(cols, rows);
+            }
+            ah_recorder::AhrEvent::Data { data, .. } => acc.extend_from_slice(&data),
+            _ => {}
+        }
+    }
+    if acc.is_empty() {
+        return None;
+    }
+    Some(screen_from_bytes(&acc, size).screen().contents())
 }
 
 /// Scan the recording for the FIRST recognizable native-TUI question the real
@@ -521,7 +551,7 @@ async fn e2e_native_tui_question_real_agent_claude() -> Result<()> {
     // recognizes AskUserQuestion, injects the recommended (JWT) selection, and
     // the same Claude continues. A proxy/PTY spawn timeout under host CPU-load
     // contention surfaces as an Err — re-run isolated (`--test-threads 1`).
-    let (rendered, continued) = match drive_native_tui_question_roundtrip(
+    let (recognized_prompt, continued) = match drive_native_tui_question_roundtrip(
         AgentType::ClaudeCode,
         scenario_path,
         ah_scenario_format::agent_question::QuestionAgent::Claude,
@@ -538,10 +568,13 @@ async fn e2e_native_tui_question_real_agent_claude() -> Result<()> {
              blocker."
         )),
     };
+    let rendered = recognized_prompt.is_some();
 
     info!(
         rendered,
-        continued, "real Claude native-TUI recorder pipe outcome"
+        continued,
+        prompt = ?recognized_prompt,
+        "real Claude native-TUI recorder pipe outcome"
     );
 
     match (rendered, continued) {
@@ -602,7 +635,7 @@ async fn e2e_native_tui_question_real_agent_gemini() -> Result<()> {
         "Gemini native-TUI question scenario not found"
     );
 
-    let (rendered, continued) = match drive_native_tui_question_roundtrip(
+    let (recognized_prompt, continued) = match drive_native_tui_question_roundtrip(
         AgentType::Gemini,
         scenario_path,
         ah_scenario_format::agent_question::QuestionAgent::Gemini,
@@ -618,36 +651,52 @@ async fn e2e_native_tui_question_real_agent_gemini() -> Result<()> {
              in isolation with --test-threads 1."
         )),
     };
+    let rendered = recognized_prompt.is_some();
 
     info!(
         rendered,
-        continued, "real Gemini native-TUI recorder pipe outcome"
+        continued,
+        prompt = ?recognized_prompt,
+        "real Gemini native-TUI recorder pipe outcome"
     );
 
+    // The recognizer scans the recording for the FIRST native-TUI question; the
+    // genuine `ask_user` auth picker renders BEFORE any post-answer
+    // run_shell_command approval, so a recognized prompt naming the auth question
+    // confirms Gemini rendered the intended StructuredChoice (not merely that some
+    // consent surface appeared). Match on the scenario's question text/header.
+    let recognized_ask_user = recognized_prompt
+        .as_deref()
+        .map(|p| {
+            let p = p.to_lowercase();
+            p.contains("authentication method") || p.contains("which auth")
+        })
+        .unwrap_or(false);
+
     match (rendered, continued) {
-        (true, true) => {
-            // HONESTY GUARD (RA-Gemini in progress): real Gemini currently
-            // AUTO-RESOLVES the `ask_user` structured question under the recorder
-            // rather than rendering the interactive JWT/Sessions picker, so the
-            // consent surface the pipe actually recognizes+answers here is the
-            // post-answer run_shell_command approval ("Allow execution of [echo]?"),
-            // NOT the `ask_user` StructuredChoice this milestone targets. That is a
-            // genuine Gemini consent round-trip but not the intended one, so we do
-            // NOT report it as a pass. Once Gemini renders `ask_user` interactively,
-            // tighten this to assert the recognized prompt is the auth question and
-            // return Ok. See the RA-Gemini milestone OPEN BLOCKER.
-            skip!(
-                "Gemini round-trip mechanically completed (rendered=true continued=true), but the \
-                 recognized consent surface is the run_shell_command approval, not the genuine \
-                 ask_user picker (Gemini auto-resolves ask_user under the recorder). Not scored \
-                 as an RA-Gemini pass — see milestone."
+        (true, true) if recognized_ask_user => {
+            // GENUINE PASS: real Gemini rendered the `ask_user` StructuredChoice
+            // (auth question recognized), the recorder pipe injected the JWT
+            // selection, Gemini received it and continued through the post-answer
+            // run_shell_command approval, and the echo ran — `notes.md` genuinely
+            // gained the marker (authoritative filesystem effect).
+            info!(
+                "RA-Gemini real-agent native-TUI round-trip PASSED (ask_user → JWT → continued)"
             );
+            Ok(())
         }
-        (true, false) => skip!(
-            "Real Gemini rendered a recognizable native-TUI ask_user question and the recorder \
-             pipe injected the answer, but the same Gemini did not reach the post-answer scenario \
-             step (notes.md unchanged). Agent-continuation blocker, not a pipe-wiring gap."
-        ),
+        (true, true) => skip!(&format!(
+            "Gemini round-trip completed (notes.md written) but the FIRST recognized native-TUI \
+             surface was {recognized_prompt:?}, not the genuine ask_user auth question — likely \
+             the post-answer run_shell_command approval (ask_user may have auto-resolved). Not \
+             scored as an RA-Gemini pass."
+        )),
+        (true, false) => skip!(&format!(
+            "Real Gemini rendered a recognizable native-TUI question ({recognized_prompt:?}) and \
+             the recorder pipe injected the answer, but the same Gemini did not reach the \
+             post-answer scenario step (notes.md unchanged). See the logged FINAL AGENT SCREEN \
+             for where it is stuck."
+        )),
         (false, _) => skip!(
             "Real Gemini native TUI did not render a recognizable ask_user question under the \
              production `ah agent record` pipe. The recorder pipe IS wired; it had no recognizable \
@@ -1113,7 +1162,7 @@ async fn drive_native_tui_question_roundtrip(
     question_agent: ah_scenario_format::agent_question::QuestionAgent,
     auto_answer: bool,
     human_answer: Option<String>,
-) -> Result<(bool, bool)> {
+) -> Result<(Option<String>, bool)> {
     let temp_dir = TempDir::new()?;
     let ahr_path = temp_dir.path().join("native_tui_question.ahr");
     let notes_path = temp_dir.path().join("notes.md");
@@ -1142,7 +1191,27 @@ async fn drive_native_tui_question_roundtrip(
             harness.send_prompt(prompt).await?;
         }
     }
-    tokio::time::sleep(Duration::from_secs(2)).await;
+    // The post-answer step can require MORE than one native-TUI surface: after the
+    // agent answers the genuine question, its scripted `runCmd` follow-up may raise
+    // a SECOND consent (e.g. Gemini's `run_shell_command` "Allow execution of
+    // [echo]?" approval under `--approval-mode auto_edit`) that the pipe must also
+    // recognize + auto-answer before the echo runs and `notes.md` is written. Poll
+    // the authoritative filesystem effect so the recorder stays alive long enough
+    // for the pipe to drive the whole sequence, instead of racing a fixed sleep.
+    let continuation_marker = "Implementing JWT authentication";
+    let poll_deadline = tokio::time::Instant::now() + Duration::from_secs(25);
+    loop {
+        if std::fs::read_to_string(&notes_path)
+            .unwrap_or_default()
+            .contains(continuation_marker)
+        {
+            break;
+        }
+        if tokio::time::Instant::now() >= poll_deadline {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
     harness.cleanup().await.ok();
 
     // Opt-in debug hook: persist the .ahr for byte-for-byte inspection of the
@@ -1153,27 +1222,44 @@ async fn drive_native_tui_question_roundtrip(
         info!(agent = ?agent, "copied .ahr to {dest}");
     }
 
-    let terminal_bytes = ahr_terminal_bytes(&ahr_path);
     let recognized = ahr_recognized_question(&ahr_path, question_agent);
-    let terminal_text = String::from_utf8_lossy(&terminal_bytes);
+    // Continuation proof is the AUTHORITATIVE filesystem effect: `notes.md` gains
+    // the marker ONLY if the post-answer `runCmd` genuinely executed. Do NOT fall
+    // back to the terminal text — the `run_shell_command` approval dialog RENDERS
+    // the pending command (incl. the marker string) before it runs, so a
+    // terminal-text match is a false positive for continuation (observed for
+    // Gemini: the .ahr ends parked at "Allow execution of [echo]?" with `notes.md`
+    // still unwritten).
     let notes = std::fs::read_to_string(&notes_path).unwrap_or_default();
-    let continued = notes.contains("Implementing JWT authentication")
-        || terminal_text.contains("Implementing JWT authentication");
+    let continued = notes.contains(continuation_marker);
 
-    // Opt-in driver diagnosis (set AH_DEBUG_AHR): render the FINAL screen via the
-    // production vt100 emulation and print the recognized question, so the real
-    // agent's question TUI + the driver's confirmation surface are inspectable.
-    if std::env::var("AH_DEBUG_AHR").is_ok() {
-        use ah_agents::native_tui_question::{ScreenSize, screen_from_bytes};
-        let parser = screen_from_bytes(&terminal_bytes, ScreenSize::default());
-        let screen_text = parser.screen().contents();
-        info!(
+    // Diagnostic: whenever the round-trip is not a full pass (question not
+    // recognized, or the agent did not continue), dump the FINAL rendered screen
+    // — the real agent's terminal exactly where it got stuck (a still-open
+    // question dialog, a shell-approval prompt, the composer, an error). Rendered
+    // at the recording's true geometry so it is readable. This makes a failing
+    // native-TUI question test self-diagnosing instead of leaving the stuck point
+    // to inference. Always emitted on AH_DEBUG_AHR for a passing run too.
+    let full_pass = recognized.is_some() && continued;
+    if !full_pass || std::env::var("AH_DEBUG_AHR").is_ok() {
+        let screen = ahr_final_screen(&ahr_path)
+            .unwrap_or_else(|| "<no .ahr terminal output captured>".to_string());
+        warn!(
+            agent = ?agent,
+            rendered = recognized.is_some(),
+            continued,
             recognized = ?recognized.as_ref().map(|q| (q.prompt.clone(), format!("{:?}", q.kind))),
-            "AH_DEBUG_AHR: recognized question"
+            "native-TUI question round-trip incomplete — final agent screen (where it is stuck) follows:\n\
+             ================ FINAL AGENT SCREEN ================\n\
+             {screen}\n\
+             ===================================================="
         );
-        info!("AH_DEBUG_AHR: final screen:\n{screen_text}");
     }
-    Ok((recognized.is_some(), continued))
+    // Return the recognized question's PROMPT (not just a bool) so callers can
+    // assert WHICH surface was recognized — e.g. RA-Gemini must confirm the
+    // genuine `ask_user` auth question rendered, not merely that some consent
+    // surface (the post-answer shell approval) was recognized.
+    Ok((recognized.map(|q| q.prompt), continued))
 }
 
 /// The committed native-TUI Manager-decision golden for an agent.
@@ -1457,23 +1543,24 @@ async fn run_native_tui_question_matrix(human: bool, mode_label: &str) -> usize 
                     }
                 };
                 match result {
-                    Ok((true, true)) => {
+                    Ok((Some(prompt), true)) => {
                         info!(
                             ?agent,
+                            ?prompt,
                             "M14 {mode_label} GENUINE PASS: real agent rendered the native-TUI \
                              question, the recorder pipe answered it, and the same agent continued."
                         );
                     }
-                    Ok((true, false)) => ci_skip_tracker::record_skipped_test(
+                    Ok((Some(prompt), false)) => ci_skip_tracker::record_skipped_test(
                         &test_name,
                         &format!(
-                            "real {agent:?} rendered a recognizable native-TUI question and the \
-                             recorder pipe injected the answer, but the same agent did not reach \
-                             the post-answer step (agent-continuation blocker, not a pipe gap). \
-                             Re-run isolated at low load."
+                            "real {agent:?} rendered a recognizable native-TUI question \
+                             ({prompt:?}) and the recorder pipe injected the answer, but the same \
+                             agent did not reach the post-answer step (agent-continuation blocker, \
+                             not a pipe gap). Re-run isolated at low load."
                         ),
                     ),
-                    Ok((false, _)) => ci_skip_tracker::record_skipped_test(
+                    Ok((None, _)) => ci_skip_tracker::record_skipped_test(
                         &test_name,
                         &format!(
                             "real {agent:?} did not render a recognizable native-TUI question \
