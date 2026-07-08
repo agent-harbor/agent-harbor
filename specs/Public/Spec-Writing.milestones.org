@@ -22,6 +22,34 @@
   → apply), then the honesty layer (ledger + convergence gate), then the agentic
   supervisor, then the consolidation counterweight.
 
+* Testing Approach
+
+  All milestones follow the repo testing policy in
+  [[file:../../docs/contributors/Designing-Automated-Tests.md][Designing-Automated-Tests.md]]:
+
+  - **Mock only the LLM provider; everything else runs for real.** Reviews,
+    triage sub-agents, discovery/facet angles, and document generation are the
+    only LLM-backed steps. Tests script their responses via the **LLM API Proxy
+    in front of a real third-party agent** (e.g. codex) or via `mock-agent`
+    driven by a YAML scenario. Bundling, ledger read/write, git commits,
+    apply/consolidate, the convergence/completeness gate, and `ah … status` all
+    run for real — no AH internals are mocked. Assertions are on the real
+    artifacts (packed bundle, applied diff, checkpoint commit, ledger contents,
+    exit status), not on the model's words.
+  - **Lowest layer first, higher layer non-negotiable.** Pure logic (bundle
+    packing, gate arithmetic, ledger IO, triage dedup, design-as-planned voice
+    linting, `<glob>` selection) gets unit tests in the owning crate
+    (`crates/ah-cli/src/`); each user-facing command additionally gets a
+    higher-layer run under the mock-only-LLM harness.
+  - **Location.** Higher-layer runs live in
+    `tests/e2e-tests/acp-client-runs-scenario/` (new `spec_refine_*.rs` /
+    `research_refine_*.rs` groups), matrixed over agent × modality where it
+    matters; the full-pipeline test belongs in `tests/unified-e2e/`.
+  - **Determinism.** A scripted reviewer that raises a *named* finding for N
+    rounds then goes clean is the fixture; the gate/ledger decide convergence,
+    proving the loop stops on the real signals rather than on the model running
+    out of things to say.
+
 * Milestones
 
 ** M0: Named bundles + `ah bundle` (general facility)
@@ -45,16 +73,16 @@
 
 *** Verification
     - test_name: test_bundle_emits_primer_then_includes
-      description: ah bundle for a named bundle produces an artifact containing the primer first and exactly the mapped include set
+      description: "Unit + CLI, no LLM (pure packing). Given a [bundles.demo] config with a primer + include globs over a temp repo, `ah bundle demo` writes an artifact whose leading section is the primer files in declared order and whose body is exactly the mapped include set; assert ordering and that a non-matching file is excluded."
       status: pending
     - test_name: test_bundle_list_shows_configured_bundles
-      description: ah bundle --list enumerates configured bundles with their include globs and size
+      description: "CLI, no LLM. `ah bundle --list` enumerates every [bundles.*] from the layered config with include globs and computed size; seed a repo-scope bundle plus a user-scope override of the same name and assert precedence is applied (override wins) and both distinct names appear."
       status: pending
     - test_name: test_ask_attach_bundle_adds_context
-      description: ah ask --attach-bundle attaches the packed bundle as question context
+      description: "Higher-layer, mock LLM only (LLM API Proxy / mock-agent). Drive `ah ask --attach-bundle demo`; capture the prompt actually sent to the provider at the proxy and assert it contains the real packed bundle content. The bundle producer runs for real; only the provider response is scripted."
       status: pending
     - test_name: test_bundle_glob_selects_subset
-      description: a bundle-name glob restricts selection to matching bundles only
+      description: "Unit, no LLM. Table-driven: a bundle-name glob passed to the shared selector resolves to only the matching [bundles.*] names across several glob/name-set cases."
       status: pending
 
 ** M1: `ah spec new` — generation restructured
@@ -72,10 +100,10 @@
 
 *** Verification
     - test_name: test_spec_new_quick_generates_core_suite
-      description: ah spec new --quick generates the core document set from templates and writes them to the project dir
+      description: "Higher-layer, mock LLM only. Script per-document generation responses via the proxy/mock-agent; `ah spec new --quick` writes the core Tier-1/2 doc set to the project dir. Assert the files exist with the expected template sections; the generation pipeline, file writes, and index all run for real, only the model text is scripted."
       status: pending
     - test_name: test_spec_new_deep_hands_off_to_refine
-      description: ah spec new --deep generates the suite then invokes the refinement entrypoint (rather than a single coherence artifact)
+      description: "Higher-layer, mock LLM only. `ah spec new --deep` generates the suite then invokes refinement. Assert (a) the generated suite exists and (b) a refinement campaign started — the real .spec-refinement/<project>.milestones.org ledger is created / `ah spec refine` is entered — rather than a single un-applied Coherence-Review artifact being written."
       status: pending
 
 ** M2: `ah spec refine` — the mechanical spine (single round, rigid)
@@ -93,10 +121,10 @@
 
 *** Verification
     - test_name: test_refine_single_round_bundles_reviews_applies_commits
-      description: one rigid refine round produces a bundle, a review, a triaged findings set, an applied diff, and a checkpoint commit
+      description: "Higher-layer, mock LLM only. Scenario scripts one reviewer response raising a concrete, genuinely-new design gap. One `--loop rigid` round over a temp spec repo runs the real bundle→review→triage→apply→commit chain. Assert: a bundle artifact was produced, the review was captured, the triaged set contains the scripted finding, the applied diff adds that point to the spec, and a checkpoint git commit exists for the round. Only the reviewer's words are fake."
       status: pending
     - test_name: test_refine_apply_rejects_history_voice
-      description: an applied change containing changelog/history-marker phrasing is rejected by the apply gate
+      description: "Unit (voice linter) + higher-layer. Script an apply that produces changelog/history-marker phrasing ('previously… now…'); assert the voice check returns Err at the unit layer and the round's apply step refuses the diff (non-zero / retry) at the CLI layer."
       status: pending
 
 ** M3: Reviewer diversity + isolation + on-topic verification
@@ -115,13 +143,16 @@
 
 *** Verification
     - test_name: test_refine_requires_two_distinct_reviewers
-      description: a refine round with a single reviewer is refused as a basis for a convergence claim
+      description: "Higher-layer, mock LLM only. Configure a single reviewer that returns 'no findings'; assert the command refuses to record a convergence-eligible round (single-reviewer-refused status) despite the clean review."
       status: pending
     - test_name: test_refine_rejects_off_topic_review
-      description: a review whose output references a different subsystem is rejected and retried in a fresh incognito conversation
+      description: "Higher-layer, mock LLM only. Script a reviewer whose response references a different subsystem/bundle than the one under review; assert the on-topic verifier rejects it and re-dispatches in a fresh isolated session (a second proxy/mock-agent conversation), and the round is not credited until an on-topic review returns."
       status: pending
     - test_name: test_reviews_run_isolated
-      description: every review runs in an isolated session — browser --incognito (temporary, no-memory) or a fresh local-agent session
+      description: "Higher-layer, matrixed over executor, mock LLM only. Capture the dispatched query at the proxy and assert isolation: browser reviewers carry the temporary/no-memory flag; local-agent reviewers (`--only-agents`) start a fresh agent session per review."
+      status: pending
+    - test_name: test_refine_modality_passthrough
+      description: "Unit + higher-layer, mock LLM only. Table-driven over `--deep-research`/`--deep-think`/`--instant`: assert the selected modality is applied to every dispatched review (captured at the proxy) independent of reviewer identity."
       status: pending
 
 ** M4: Refinement ledger + `ah spec status` + convergence gate
@@ -139,13 +170,13 @@
 
 *** Verification
     - test_name: test_convergence_requires_all_four_signals
-      description: a subsystem is not marked converged unless all four gate conditions hold; a fresh must-fix or introduced contradiction blocks convergence
+      description: "Unit (gate function), no LLM. Table-driven over ledger states: converged only when ≥2 independent reviewers found no new must-fix AND zero contradictions introduced AND frame-challenge empty AND ≥2 re-reviews survived; each single violated condition returns not-converged."
       status: pending
     - test_name: test_status_renders_ledger_signals
-      description: ah spec status shows per-subsystem new-must-fix, contradictions-introduced, rounds-since-new-must-fix, and convergence state
+      description: "Unit + CLI, no LLM. Given a seeded .spec-refinement/<project>.milestones.org, `ah spec status` renders the standard milestone index/status table showing per-subsystem new-must-fix, contradictions-introduced, rounds-since-new-must-fix, and convergence state; assert on the rendered rows."
       status: pending
     - test_name: test_refine_resumes_from_ledger
-      description: an interrupted refine campaign resumes from the ledger without repeating completed rounds
+      description: "Higher-layer, mock LLM only. Seed a ledger with subsystem A converged and B mid-flight; run refine and assert A is skipped (no review dispatched for A at the proxy) and only B's remaining rounds run — proving resumability off the durable ledger."
       status: pending
 
 ** M5: Agentic supervisor (`--loop agentic`)
@@ -163,10 +194,10 @@
 
 *** Verification
     - test_name: e2e_agentic_refine_drives_rounds_to_convergence
-      description: the agentic supervisor runs bundle→review→triage→apply→consolidate rounds and stops a subsystem exactly at the convergence gate
+      description: "Full higher-layer via the shared ah implement --loop agentic runtime; mock LLM only. Script one reviewer that raises findings for 2 rounds then goes clean, plus a second independent reviewer; the supervisor (subagent-spec-refinement.md) runs real bundle→review→triage→apply→consolidate rounds. Assert the stop coincides with all four gate signals in the ledger — not with the reviewer merely returning fewer items."
       status: pending
     - test_name: test_agentic_refine_checkpoints_and_relaunches
-      description: an agentic refine campaign checkpoints each round and is relaunched by the watchdog after a supervisor exit without losing committed rounds
+      description: "Higher-layer, mock LLM only. Kill the supervising session mid-campaign after N committed rounds; assert the external relaunch watchdog restarts it and it resumes from the ledger with all N rounds' commits intact (no lost or duplicated rounds), reusing the ah implement runtime's checkpoint/watchdog."
       status: pending
 
 ** M6: Consolidation pass + contradiction detection
@@ -184,10 +215,10 @@
 
 *** Verification
     - test_name: test_consolidate_removes_redundancy_and_resolves_contradiction
-      description: consolidate collapses duplicated authority/redundant text into a single source of truth and resolves a seeded contradiction
+      description: "Higher-layer, mock LLM only. Seed a spec with a duplicated authority and a contradiction (a value specified two mutually-exclusive ways); script the consolidation model to identify them; assert the real apply collapses the duplication to a single source of truth, resolves the contradiction, and the ledger records the consolidation pass."
       status: pending
     - test_name: test_introduced_contradiction_marked_regression
-      description: a round that introduces a new internal contradiction is recorded as a regression and blocks the convergence gate
+      description: "Higher-layer + unit. Drive a round whose applied change introduces a new internal contradiction; assert the single-source-of-truth checker flags it, the ledger records contradictions-introduced≥1 for that round, and the gate refuses convergence until it is resolved."
       status: pending
 
 ** M7: Generalize the refinement runtime to `ah research`
@@ -210,13 +241,16 @@
 
 *** Verification
     - test_name: test_research_refine_reaches_completeness_gate
-      description: ah research refine runs facet-angle sweeps and stops exactly at the completeness gate, not on an iteration count
+      description: "Full higher-layer via the shared runtime; mock LLM only. Script ≥2 facet angles that surface new features for 2 sweeps then go clean; assert `ah research refine` runs real bundle→angle-review→completeness-critic→apply→consolidate sweeps and stops at the completeness gate (all four signals in the coverage ledger), not on a sweep count."
       status: pending
     - test_name: test_research_refine_refuses_single_facet_completeness
-      description: a completeness claim from a single facet angle is refused
+      description: "Higher-layer, mock LLM only. Configure a single facet angle; assert a completeness claim is refused, mirroring single-reviewer refusal in spec refine."
+      status: pending
+    - test_name: test_research_discover_defaults_deep_research
+      description: "Higher-layer, mock LLM only. Assert `ah research discover` dispatches its facet queries in deep-research modality by default (captured at the proxy)."
       status: pending
     - test_name: test_research_status_renders_coverage_ledger
-      description: ah research status shows features-added, contradictions-introduced, rounds-since-new-feature, and completeness state
+      description: "Unit + CLI, no LLM. Seed a .feature-discovery/<project>.milestones.org; assert `ah research status` renders features-added, contradictions-introduced, rounds-since-new-feature, and completeness state."
       status: pending
 
 ** M8: End-to-end "from scratch" workflow integration
@@ -239,10 +273,10 @@
 
 *** Verification
     - test_name: test_plan_gated_on_convergence_and_completeness
-      description: ah plan refuses/warns until the catalog ledger shows complete and the spec ledger shows converged
+      description: "Higher-layer, ledger-checked (no LLM for the gate itself). Seed catalog ledger = not-complete and spec ledger = not-converged; assert `ah plan` refuses/warns (per the chosen policy). Flip both ledgers to passed; assert `ah plan` proceeds."
       status: pending
     - test_name: e2e_from_scratch_chains_discover_refine_new_refine_plan
-      description: a from-scratch run chains research discover→refine and spec new→refine, entering planning only after both gates pass
+      description: "Full pipeline in tests/unified-e2e/, mock LLM only. Script the whole chain's model responses; assert the run performs research discover→refine (stops at the completeness gate) then spec new→refine (stops at the convergence gate) then enters planning only after both ledgers show passed. Everything but the model text is real."
       status: pending
 
 * References
