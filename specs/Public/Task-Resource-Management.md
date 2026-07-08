@@ -303,3 +303,5 @@ Providers today: **Cloud VM adapters** (per
   — branch/snapshot semantics.
 - [Cloud-VM-Adapters.md](Cloud-VM-Adapters.md) — the tagged `list` +
   idempotency-token adapter contract cloud providers implement.
+- Plan: [Task-Resource-Management.milestones.org](Task-Resource-Management.milestones.org)
+  — the milestone campaign implementing this model for local providers.
