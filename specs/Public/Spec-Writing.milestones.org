@@ -131,7 +131,7 @@
    :END:
 
 *** Deliverables
-    - [ ] `.spec-refinement/<subsystem>.status.org` durable ledger recording per round: reviewers, new-must-fix count, contradictions-introduced, rounds-since-new-must-fix, consolidation passes, convergence verdict
+    - [ ] `.spec-refinement/<project>.milestones.org` durable ledger in the standard milestone-file format (each subsystem a tracked unit; `completed` == converged), recording per round: reviewers, new-must-fix count, contradictions-introduced, rounds-since-new-must-fix, consolidation passes, convergence verdict
     - [ ] Normative convergence gate: converged iff ≥2 independent reviewers find no new must-fix AND last round introduced zero contradictions AND frame-challenge lens empty AND ≥2 re-reviews survived
     - [ ] `ah spec status` renders the ledger dashboard across subsystems
     - [ ] `--until-converged` (default, runs to the gate) and `--rounds N` (cap)
@@ -204,7 +204,7 @@
     - [ ] `ah research discover|refine|consolidate|status` subcommands mirroring `ah spec`; bare `ah research <desc>` == `discover`
     - [ ] `ah research refine` reuses the agentic supervisor + workspace isolation from M5 via a `subagent-feature-discovery.md` workflow
     - [ ] `--facets` is the reviewer-diversity analogue (market/technical/competitive/user + personas); a single-facet completeness claim is refused; facet angles run `--incognito`
-    - [ ] A completeness gate (≥2 independent facet angles surface no new feature/coverage gap; zero new contradictions; completeness critic empty; survived ≥2 re-sweeps) and a `.feature-discovery/coverage.status.org` coverage ledger
+    - [ ] A completeness gate (≥2 independent facet angles surface no new feature/coverage gap; zero new contradictions; completeness critic empty; survived ≥2 re-sweeps) and a `.feature-discovery/<project>.milestones.org` coverage ledger (milestone-file format)
     - [ ] Consolidation (dedup/merge/split, contradiction-as-regression) reusing the M6 machinery
 
 *** Verification

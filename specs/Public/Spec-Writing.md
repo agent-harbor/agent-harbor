@@ -131,13 +131,17 @@ supervisor makes and verifies:
 
 ### The refinement ledger (state, resumability, honesty)
 
-Refinement is a campaign with durable state, written per subsystem to a
-`.spec-refinement/<subsystem>.status.org` file (mirroring how `ah implement` uses
-`.milestones.org`). Per round it records: reviewers used, **new must-fix
-findings**, **contradictions introduced**, **rounds since the last new must-fix**,
-consolidation passes run, and the convergence verdict. This file is the resumable
-campaign state _and_ the honest dashboard `ah spec status` renders. These signals
-— not "the reviewer had less to say" — define progress.
+Refinement is a campaign with durable state, recorded in a
+`.spec-refinement/<project>.milestones.org` file using the standard
+[milestone-file format](Milestones-Files.md) — the single progress-tracking
+format (there is no separate `.status.org`). Each **subsystem is a tracked
+unit** whose `:status:` advances `planned → in_progress → completed` where
+`completed` means _converged_. Per round the unit records: reviewers used, **new
+must-fix findings**, **contradictions introduced**, **rounds since the last new
+must-fix**, consolidation passes run, and the convergence verdict. This file is
+the resumable campaign state _and_ the honest dashboard `ah spec status` renders
+(the standard milestone index/status table). These signals — not "the reviewer
+had less to say" — define progress.
 
 ### Convergence gate (normative)
 

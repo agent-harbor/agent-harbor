@@ -3080,7 +3080,7 @@ SHARED
 OUTPUT FILES
   specs/Public/<Project>/features/*.org       Individual feature files
   specs/Public/<Project>/Feature-Index.org    Dependency graph summary
-  .feature-discovery/coverage.status.org      Durable coverage ledger (refine)
+  .feature-discovery/<project>.milestones.org Durable coverage ledger, milestone-file format (refine)
 
 CONFIGURATION
   [research]
@@ -3158,7 +3158,7 @@ OPTIONS (refine / consolidate)
 OUTPUT FILES
   specs/Public/<Project>/*.md                 Generated / refined spec suite
   specs/Public/<Project>/Spec-Index.md        Index of all produced spec files
-  .spec-refinement/<subsystem>.status.org     Durable refinement ledger (refine)
+  .spec-refinement/<project>.milestones.org   Durable refinement ledger, milestone-file format (refine)
 
 CONFIGURATION
   [spec]
