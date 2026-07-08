@@ -975,6 +975,9 @@ pub(crate) enum ChatStreamEventJson {
 // Electron RPC Client
 // =============================================================================
 
+pub(crate) const ELECTRON_READY_TIMEOUT_MESSAGE: &str =
+    "Timeout waiting for Electron RPC server to be ready";
+
 /// Client for communicating with Electron automation RPC server over stdio.
 pub(crate) struct ElectronRpcClient {
     child: Child,
@@ -1207,7 +1210,7 @@ impl ElectronRpcClient {
             let Some(line) = recv_electron_stdout_line(
                 &self.stdout_rx,
                 deadline,
-                "Timeout waiting for Electron RPC server to be ready",
+                ELECTRON_READY_TIMEOUT_MESSAGE,
             )?
             else {
                 anyhow::bail!("Electron process exited before becoming ready");

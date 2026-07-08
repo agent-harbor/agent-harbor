@@ -1442,6 +1442,18 @@ impl BrowserScriptExecution {
     }
 }
 
+fn electron_ready_timeout_execution(
+    error: &anyhow::Error,
+    timeout: Duration,
+) -> Option<BrowserScriptExecution> {
+    error
+        .chain()
+        .any(|cause| {
+            cause.to_string().contains(crate::cloud_coding::ELECTRON_READY_TIMEOUT_MESSAGE)
+        })
+        .then(|| BrowserScriptExecution::timeout(timeout))
+}
+
 fn format_duration(duration: Duration) -> String {
     let millis = duration.as_millis();
     if millis.is_multiple_of(1000) {
@@ -1673,6 +1685,9 @@ fn execute_browser_script_electron_blocking(
     if let Err(err) = client.wait_for_ready(request.timeout.min(Duration::from_secs(30))) {
         terminate_electron_process_group(electron_pid);
         let _ = client.shutdown();
+        if let Some(execution) = electron_ready_timeout_execution(&err, request.timeout) {
+            return Ok(execution);
+        }
         return Err(err);
     }
     let result = client.call_session_eval_script(
@@ -3526,6 +3541,31 @@ mod tests {
             !script.contains("browser.waitForText"),
             "plain screenshots should not add wait logic; {} script={script}",
             log.failure_context()
+        );
+    }
+
+    #[test]
+    fn electron_ready_timeout_maps_to_timeout_execution() {
+        let mut log = TestLog::new("electron_ready_timeout_maps_to_timeout_execution");
+        let error = anyhow::anyhow!(crate::cloud_coding::ELECTRON_READY_TIMEOUT_MESSAGE)
+            .context("waiting for Electron readiness");
+
+        let execution = electron_ready_timeout_execution(&error, Duration::from_secs(5))
+            .expect("readiness deadline should become a typed browser timeout");
+        log.record(format!("execution={execution:?}"));
+
+        let error = execution.error.expect("timeout execution should have an error");
+        assert_eq!(
+            error.code,
+            "TIMEOUT",
+            "unexpected error code; {}",
+            log.failure_context()
+        );
+        assert!(
+            error.message.contains("5s timeout"),
+            "timeout message should include the command budget; {} message={}",
+            log.failure_context(),
+            error.message
         );
     }
 

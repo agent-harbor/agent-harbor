@@ -6,7 +6,6 @@
 // runs on Windows in practice, so gate the whole test target on unix
 // to keep the Windows workspace build green.
 #![cfg(unix)]
-
 #![allow(clippy::disallowed_methods)] // tests write compact diagnostics and logs
 
 use std::fs::{self, OpenOptions};
