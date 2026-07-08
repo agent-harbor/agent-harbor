@@ -5587,13 +5587,21 @@ mod tests {
             // - No filesystem snapshot providers available
             // - Insufficient permissions for sandboxing
             // - Missing kernel features
+            // - Windows: the naked `echo` is a cmd.exe built-in, not an
+            //   executable, so `CreateProcessW` fails with os error 267
+            //   (`The directory name is invalid.`) once the sandbox reaches
+            //   the launch phase. That surface still proves the CLI parsed
+            //   the args and reached execution, which is what this test
+            //   asserts.
             assert!(
                 stderr.contains("Failed to prepare sandbox workspace")
                     || stderr.contains("No filesystem snapshot provider")
                     || stderr.contains("permission denied")
                     || stderr.contains("Operation not permitted")
                     || stderr
-                        .contains("Sandbox functionality is only available on Linux and macOS"),
+                        .contains("Sandbox functionality is only available on Linux and macOS")
+                    || stderr.contains("CreateProcessW failed")
+                    || stderr.contains("os error 267"),
                 "Unexpected failure: stdout={}, stderr={}",
                 stdout,
                 stderr

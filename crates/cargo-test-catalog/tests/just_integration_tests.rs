@@ -204,7 +204,18 @@ fn rust_test_binary_env_respects_cargo_target_dir() -> anyhow::Result<()> {
             &format!("case={case_name} CARGO_TARGET_DIR={target_dir}"),
         )?;
 
-        let output = Command::new(&script)
+        // Windows cannot execute a shell script directly (no shebang
+        // dispatch, os error 193 "not a valid Win32 application"). Route
+        // the `.sh` fixture through `bash`, which the Nix / MSYS dev
+        // environment always provides on the PATH.
+        let mut cmd = if cfg!(windows) {
+            let mut c = Command::new("bash");
+            c.arg(&script);
+            c
+        } else {
+            Command::new(&script)
+        };
+        let output = cmd
             .arg("env")
             .env("CARGO_TARGET_DIR", &target_dir)
             .current_dir(tmp.path())
@@ -225,9 +236,20 @@ fn rust_test_binary_env_respects_cargo_target_dir() -> anyhow::Result<()> {
 
         let stdout = String::from_utf8(output.stdout)?;
         let expected_debug = expected_target_root.join("debug");
-        let expected_ah = expected_debug.join("ah").display().to_string();
-        let expected_mock_agent = expected_debug.join("mock-agent").display().to_string();
-        let expected_llm_api_proxy = expected_debug.join("llm-api-proxy").display().to_string();
+        // rust-test-binary-env.sh appends `.exe` on Windows so
+        // `CARGO_BIN_EXE_*` resolves to a real executable path that
+        // `assert_cmd`'s `is_executable_file` check accepts.
+        let exe_suffix = if cfg!(windows) { ".exe" } else { "" };
+        let expected_ah =
+            format!("{}{exe_suffix}", expected_debug.join("ah").display());
+        let expected_mock_agent = format!(
+            "{}{exe_suffix}",
+            expected_debug.join("mock-agent").display()
+        );
+        let expected_llm_api_proxy = format!(
+            "{}{exe_suffix}",
+            expected_debug.join("llm-api-proxy").display()
+        );
 
         for (key, expected) in [
             ("AH_CLI_BINARY", expected_ah.as_str()),

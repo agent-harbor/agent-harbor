@@ -701,7 +701,16 @@ mod tests {
         let log = crate::test_utils::setup_test_logging("test_usage_record_schema_round_trip");
         let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
         let repo_root = manifest_dir.parent().and_then(std::path::Path::parent).expect("repo root");
-        let tsx = repo_root.join("node_modules/.bin/tsx");
+        // Yarn/npm publish two `tsx` launchers on Windows:
+        // - `tsx` is a POSIX shell script that Windows cannot execute
+        //   directly (os error 193, "not a valid Win32 application"),
+        // - `tsx.cmd` is the real Windows launcher.
+        // Pick the appropriate one at runtime.
+        let tsx = if cfg!(windows) {
+            repo_root.join("node_modules/.bin/tsx.cmd")
+        } else {
+            repo_root.join("node_modules/.bin/tsx")
+        };
         let types_url = format!(
             "file://{}",
             repo_root

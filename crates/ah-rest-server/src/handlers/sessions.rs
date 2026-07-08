@@ -7504,9 +7504,27 @@ mod tests {
             .and_then(|path| path.file_name())
             .and_then(|name| name.to_str())
             .expect("encoded cwd");
+        // `url_encode_absolute_path` encodes the workspace path byte-by-byte.
+        // The path separator that shows up as the leading encoded byte is
+        // OS-specific: `%2F` (`/`) on POSIX, and `<letter>%3A%5C` on Windows
+        // (drive letter + colon + backslash) — encoding both is intentional
+        // because Grok's Windows layout uses the native path as the
+        // identifier. Assert the invariant that actually matters (the
+        // workspace directory name is escaped in the encoded segment), and
+        // pin the platform-specific shape of the leading bytes.
         assert!(
-            encoded_cwd.starts_with("%2F") && encoded_cwd.contains("branch%20workspace"),
+            encoded_cwd.contains("branch%20workspace"),
             "unexpected encoded cwd segment: {encoded_cwd}"
+        );
+        #[cfg(unix)]
+        assert!(
+            encoded_cwd.starts_with("%2F"),
+            "unix encoded cwd must start with %2F (encoded '/'): {encoded_cwd}"
+        );
+        #[cfg(windows)]
+        assert!(
+            encoded_cwd.chars().nth(1) == Some('%') && encoded_cwd.contains("%3A%5C"),
+            "windows encoded cwd must start with `<drive>%3A%5C`: {encoded_cwd}"
         );
         assert!(
             !encoded_cwd.contains('/'),
