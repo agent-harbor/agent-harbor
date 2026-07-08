@@ -1393,3 +1393,86 @@
     - test_name: inventory_lease_single_worker_per_account_region
       description: only the inventory_leases holder for a (provider, account, region) calls that account's list; concurrent reconcile passes share the rate budget and a peer reclaims the lease on holder death.
       status: pending
+
+** M18: SafetyDescriptorStore cross-store atomicity + reconnect-grace live-lease admission
+   :PROPERTIES:
+   :status: planned
+   :complexity: large
+   :depends_on: M16
+   :END:
+
+   Two durability gaps that surface only around a primary outage / node restart.
+   The `SafetyDescriptorStore` write (M16) spans a strongly-consistent side store
+   and the Postgres lease row, so it needs a two-phase outbox/state machine
+   (`descriptor_pending` → `committed`) to stay atomic across the two stores
+   rather than leaving a descriptor that references a generation the lease layer
+   never committed. Separately, on boot the reconnect grace window must count a
+   non-terminal lease as LIVE for admission/quota, so a just-restarted node does
+   not admit new work or double-count quota against sessions that are merely
+   mid-reconnect.
+
+*** Deliverables
+    - [ ] Cross-store atomicity for `SafetyDescriptorStore` via an outbox/state
+      machine: the descriptor is first written `descriptor_pending` alongside the
+      lease `resource_generation` transition, then a committer advances it to
+      `committed` in the side store; a crash between the two leaves a resumable
+      `descriptor_pending` record, never a `committed` descriptor pointing at a
+      generation the lease row never reached.
+    - [ ] Recovery reconciles `descriptor_pending` records forward (commit) or
+      back (invalidate) deterministically from the durable lease generation, so
+      the safety store and the lease never disagree after a restart.
+    - [ ] Boot reconnect-grace admission: during the reconnect grace window a
+      non-terminal lease (a session still eligible to reconnect) counts as LIVE
+      for admission control and quota accounting, so a restarted node neither
+      admits work that would exceed capacity nor releases quota still owed to a
+      reconnecting session.
+    - [ ] The grace window is bounded: a lease that does not reconnect before the
+      grace deadline transitions to terminal and its admission/quota is released,
+      so the live-count cannot be pinned open by an abandoned session.
+
+*** Verification
+    - test_name: safety_descriptor_two_phase_atomic_across_stores
+      description: a crash between the descriptor_pending write and the committed transition leaves a resumable pending record and never a committed descriptor referencing a generation the lease row never committed; recovery reconciles it deterministically from the durable lease generation.
+      status: pending
+    - test_name: reconnect_grace_counts_non_terminal_lease_as_live_for_admission
+      description: during the boot reconnect-grace window a non-terminal lease counts as live for admission and quota, so a restarted node does not admit over-capacity work nor double-release a reconnecting session's quota.
+      status: pending
+    - test_name: reconnect_grace_deadline_releases_abandoned_lease
+      description: a lease that does not reconnect before the grace deadline transitions to terminal and its admission/quota is released, so the live count cannot be pinned open indefinitely.
+      status: pending
+
+** M19: Canonical mutation-identity derivation chain
+   :PROPERTIES:
+   :status: planned
+   :complexity: medium
+   :depends_on: M4
+   :END:
+
+   Fenced external effects, the operations outbox, and downstream idempotency
+   keys all need to agree on ONE mutation identity for a given logical change.
+   Land the canonical mutation-identity derivation chain — a deterministic
+   derivation from the originating request/session down through each hop — so the
+   same logical mutation yields the same identity everywhere it is observed, and
+   a replay or a second hop cannot mint a colliding-yet-distinct identity. The
+   per-hop extension (e.g. the executor `rpc_id` hop) is defined here and consumed
+   by Executor-Enrollment.
+
+*** Deliverables
+    - [ ] A canonical mutation-identity derivation: a root identity derived from
+      the originating request/session, extended deterministically at each hop by
+      a stable hop key, so the full chain (root → … → leaf effect) is
+      reproducible and collision-resistant for the same logical mutation.
+    - [ ] The derivation is the single source of the idempotency key used by the
+      operations outbox / fenced external effects (M4), so a replayed mutation
+      resolves to the SAME outbox identity rather than a duplicate effect.
+    - [ ] A documented per-hop extension point (the executor `rpc_id` hop) that
+      Executor-Enrollment extends, so the executor's identity is the same chain
+      continued, not an independently minted id.
+
+*** Verification
+    - test_name: mutation_identity_derivation_is_deterministic_and_collision_resistant
+      description: the same logical mutation derives the same canonical identity across hops while two distinct mutations never collide, and each hop extension is reproducible from the root plus its hop key.
+      status: pending
+    - test_name: mutation_identity_backs_outbox_idempotency_key
+      description: a replayed mutation resolves to the same operations-outbox identity via the canonical derivation, so the fenced external effect is not duplicated.
+      status: pending

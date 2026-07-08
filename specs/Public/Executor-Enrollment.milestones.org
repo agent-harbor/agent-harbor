@@ -136,3 +136,46 @@
     - test_name: policy_decision_log_records_allow_and_deny_with_epoch
       description: each privileged allow and deny appends a policy_decision_log row pinning policy_version, access_epoch, principal, tenant, executor, verb, and outcome.
       status: pending
+
+** M3: policy_decision_log tamper-evident conformance + executor mutation-identity hop
+   :PROPERTIES:
+   :status: planned
+   :complexity: medium
+   :depends_on: M2
+   :END:
+
+   The M2 `policy_decision_log` is conformed to the ECP §1.4 tamper-evident audit
+   contract — a tenant-hashed actor plus a per-tenant hash chain — so the
+   executor RBAC decision log is a first-class audit stream an enterprise
+   customer can verify, not a private table. The same milestone lands the
+   executor `rpc_id` hop of the canonical mutation-identity derivation chain
+   (Durable-Execution-State-and-HA), so a server→executor RPC continues the one
+   mutation identity rather than minting its own.
+
+*** Deliverables
+    - [ ] Conform `policy_decision_log` to the ECP §1.4 tamper-evident contract:
+      the actor is written as a tenant-scoped hash (tenant-hashed actor, no
+      raw cross-tenant-correlatable principal), matching the ECP audit-record
+      shape.
+    - [ ] Each appended row extends a per-tenant hash chain (`prev_hash` →
+      `row_hash`), so a deletion or in-place edit of any decision row breaks the
+      chain and is detectable — the log is tamper-evident, not merely
+      append-intended.
+    - [ ] The executor RBAC decision carries the `rpc_id` hop of the canonical
+      mutation-identity derivation chain: the server→executor RPC extends the
+      inbound mutation identity by its stable `rpc_id` hop key rather than
+      generating an independent id, so the decision is correlatable end-to-end
+      to the originating mutation.
+    - [ ] The hash chain and tenant-hashed actor are verifiable by the ECP audit
+      export path with no raw-principal leakage across tenants.
+
+*** Verification
+    - test_name: policy_decision_log_hash_chain_detects_tamper
+      description: each policy_decision_log row extends a per-tenant prev_hash→row_hash chain; deleting or editing any row breaks the chain and is detected on verification.
+      status: pending
+    - test_name: policy_decision_log_actor_is_tenant_hashed
+      description: the logged actor is a tenant-scoped hash conforming to ECP §1.4, so no raw cross-tenant-correlatable principal is stored and export leaks no raw actor across tenants.
+      status: pending
+    - test_name: executor_rpc_id_hop_extends_canonical_mutation_identity
+      description: a server→executor RPC decision extends the inbound canonical mutation identity by its rpc_id hop key rather than minting an independent id, so the executor decision correlates end-to-end to the originating mutation.
+      status: pending
