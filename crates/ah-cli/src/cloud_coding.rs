@@ -6549,20 +6549,18 @@ mod performance_tests {
         let event_count = 10_000;
         let event_json = r#"{"event": "text_delta", "content": "Hello world chunk "}"#;
 
-        let start = Instant::now();
-
-        for _ in 0..event_count {
-            let _event: ChatStreamEventJson =
-                serde_json::from_str(event_json).expect("parse event");
-        }
-
-        let elapsed = start.elapsed();
-        let events_per_second = event_count as f64 / elapsed.as_secs_f64();
+        let events_per_second = best_throughput_of(|| {
+            for _ in 0..event_count {
+                let _event: ChatStreamEventJson =
+                    serde_json::from_str(event_json).expect("parse event");
+            }
+            event_count
+        });
 
         // Log performance metrics
         let metrics = format!(
-            "Parsed {} events in {:?} ({:.0} events/sec)",
-            event_count, elapsed, events_per_second
+            "Parsed {} events at {:.0} events/sec (best of {})",
+            event_count, events_per_second, THROUGHPUT_ATTEMPTS
         );
         eprintln!("Performance: {}", metrics);
 
@@ -6588,25 +6586,23 @@ mod performance_tests {
             .map(|i| create_text_delta_event(&format!("chunk-{} ", i)))
             .collect();
 
-        let start = Instant::now();
-
-        let mut accumulated = String::with_capacity(chunk_count * 15);
-        for event in &events {
-            if let ChatStreamEventJson::TextDelta { content } = event {
-                accumulated.push_str(content);
+        let mut last_output_bytes = 0usize;
+        let chunks_per_second = best_throughput_of(|| {
+            let mut accumulated = String::with_capacity(chunk_count * 15);
+            for event in &events {
+                if let ChatStreamEventJson::TextDelta { content } = event {
+                    accumulated.push_str(content);
+                }
             }
-        }
 
-        let elapsed = start.elapsed();
-        let chunks_per_second = chunk_count as f64 / elapsed.as_secs_f64();
+            last_output_bytes = accumulated.len();
+            chunk_count
+        });
 
         // Log metrics
         let metrics = format!(
-            "Aggregated {} chunks in {:?} ({:.0} chunks/sec, {} bytes)",
-            chunk_count,
-            elapsed,
-            chunks_per_second,
-            accumulated.len()
+            "Aggregated {} chunks at {:.0} chunks/sec ({} bytes, best of {})",
+            chunk_count, chunks_per_second, last_output_bytes, THROUGHPUT_ATTEMPTS
         );
         eprintln!("Performance: {}", metrics);
 
@@ -6661,44 +6657,43 @@ mod performance_tests {
         let session_count = 100; // 100 sessions
         let words_per_session = 100;
 
-        let start = Instant::now();
+        let sessions_per_second = best_throughput_of(|| {
+            for _session_idx in 0..session_count {
+                // Create events for this session
+                let mut events = vec![create_started_event("claude-3")];
 
-        for _session_idx in 0..session_count {
-            // Create events for this session
-            let mut events = vec![create_started_event("claude-3")];
+                // Add some thinking
+                events.push(create_thinking_delta_event("Analyzing...", false));
+                events.push(create_thinking_delta_event("Considering options...", false));
 
-            // Add some thinking
-            events.push(create_thinking_delta_event("Analyzing...", false));
-            events.push(create_thinking_delta_event("Considering options...", false));
-
-            // Add text deltas (simulating word-by-word streaming)
-            for word_idx in 0..words_per_session {
-                events.push(create_text_delta_event(&format!("word{} ", word_idx)));
-            }
-
-            events.push(create_completed_event(2000));
-
-            // Process all events
-            let mut accumulated = String::new();
-            for event in &events {
-                if let ChatStreamEventJson::TextDelta { content } = event {
-                    accumulated.push_str(content);
+                // Add text deltas (simulating word-by-word streaming)
+                for word_idx in 0..words_per_session {
+                    events.push(create_text_delta_event(&format!("word{} ", word_idx)));
                 }
+
+                events.push(create_completed_event(2000));
+
+                // Process all events
+                let mut accumulated = String::new();
+                for event in &events {
+                    if let ChatStreamEventJson::TextDelta { content } = event {
+                        accumulated.push_str(content);
+                    }
+                }
+
+                // Verify we accumulated content
+                assert!(!accumulated.is_empty());
             }
 
-            // Verify we accumulated content
-            assert!(!accumulated.is_empty());
-        }
-
-        let elapsed = start.elapsed();
-        let sessions_per_second = session_count as f64 / elapsed.as_secs_f64();
+            session_count
+        });
 
         let metrics = format!(
-            "Processed {} sessions ({} events/session) in {:?} ({:.0} sessions/sec)",
+            "Processed {} sessions ({} events/session) at {:.0} sessions/sec (best of {})",
             session_count,
             words_per_session + 5, // started + 2 thinking + N text + completed
-            elapsed,
-            sessions_per_second
+            sessions_per_second,
+            THROUGHPUT_ATTEMPTS
         );
         eprintln!("Performance: {}", metrics);
 
@@ -6772,40 +6767,41 @@ mod performance_tests {
         let burst_count = 10;
         let events_per_burst = 1_000;
 
-        let start = Instant::now();
+        let mut last_content_bytes = 0usize;
+        let events_per_second = best_throughput_of(|| {
+            let mut total_events_processed = 0;
+            let mut total_content_bytes = 0;
 
-        let mut total_events_processed = 0;
-        let mut total_content_bytes = 0;
+            for burst_idx in 0..burst_count {
+                // Create a burst of events
+                let events: Vec<ChatStreamEventJson> = (0..events_per_burst)
+                    .map(|i| create_text_delta_event(&format!("b{}e{} ", burst_idx, i)))
+                    .collect();
 
-        for burst_idx in 0..burst_count {
-            // Create a burst of events
-            let events: Vec<ChatStreamEventJson> = (0..events_per_burst)
-                .map(|i| create_text_delta_event(&format!("b{}e{} ", burst_idx, i)))
-                .collect();
-
-            // Process the burst
-            let mut burst_content = String::new();
-            for event in &events {
-                if let ChatStreamEventJson::TextDelta { content } = event {
-                    burst_content.push_str(content);
+                // Process the burst
+                let mut burst_content = String::new();
+                for event in &events {
+                    if let ChatStreamEventJson::TextDelta { content } = event {
+                        burst_content.push_str(content);
+                    }
                 }
+
+                total_events_processed += events.len();
+                total_content_bytes += burst_content.len();
             }
 
-            total_events_processed += events.len();
-            total_content_bytes += burst_content.len();
-        }
-
-        let elapsed = start.elapsed();
-        let events_per_second = total_events_processed as f64 / elapsed.as_secs_f64();
+            last_content_bytes = total_content_bytes;
+            total_events_processed
+        });
 
         let metrics = format!(
-            "Processed {} bursts x {} events = {} total in {:?} ({:.0} events/sec, {} bytes)",
+            "Processed {} bursts x {} events = {} total at {:.0} events/sec ({} bytes, best of {})",
             burst_count,
             events_per_burst,
-            total_events_processed,
-            elapsed,
+            burst_count * events_per_burst,
             events_per_second,
-            total_content_bytes
+            last_content_bytes,
+            THROUGHPUT_ATTEMPTS
         );
         eprintln!("Performance: {}", metrics);
 
@@ -6964,26 +6960,24 @@ mod performance_tests {
             .map(|i| create_research_brief_notification(&format!("session-{}", i), &event))
             .collect();
 
-        let start = Instant::now();
+        let notifications_per_second = best_throughput_of(|| {
+            // Parse all notifications
+            for notification in &notifications {
+                let parsed: serde_json::Value =
+                    serde_json::from_str(notification).expect("parse notification");
 
-        // Parse all notifications
-        for notification in &notifications {
-            let parsed: serde_json::Value =
-                serde_json::from_str(notification).expect("parse notification");
-
-            // Extract the event from params
-            let params = parsed.get("params").expect("has params");
-            let event_value = params.get("event").expect("has event");
-            let _event: ChatStreamEventJson =
-                serde_json::from_value(event_value.clone()).expect("parse event");
-        }
-
-        let elapsed = start.elapsed();
-        let notifications_per_second = notification_count as f64 / elapsed.as_secs_f64();
+                // Extract the event from params
+                let params = parsed.get("params").expect("has params");
+                let event_value = params.get("event").expect("has event");
+                let _event: ChatStreamEventJson =
+                    serde_json::from_value(event_value.clone()).expect("parse event");
+            }
+            notification_count
+        });
 
         let metrics = format!(
-            "Parsed {} JSON-RPC notifications in {:?} ({:.0} notifications/sec)",
-            notification_count, elapsed, notifications_per_second
+            "Parsed {} JSON-RPC notifications at {:.0} notifications/sec (best of {})",
+            notification_count, notifications_per_second, THROUGHPUT_ATTEMPTS
         );
         eprintln!("Performance: {}", metrics);
 

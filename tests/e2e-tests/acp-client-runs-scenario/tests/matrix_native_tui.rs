@@ -686,9 +686,7 @@ async fn e2e_native_tui_question_real_agent_gemini() -> Result<()> {
             // selection, Gemini received it and continued through the post-answer
             // run_shell_command approval, and the echo ran — `notes.md` genuinely
             // gained the marker (authoritative filesystem effect).
-            info!(
-                "RA-Gemini real-agent native-TUI round-trip PASSED (ask_user → JWT → continued)"
-            );
+            info!("RA-Gemini real-agent native-TUI round-trip PASSED (ask_user → JWT → continued)");
             Ok(())
         }
         (true, true) => skip!(&format!(
