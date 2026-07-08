@@ -517,6 +517,10 @@ fn wrap_command_with_prompt_stdin(original: Command, prompt_file: &Path) -> Comm
     // see the detailed rationale in `codex::wrap_command_with_prompt_stdin`.
     #[cfg(windows)]
     {
+        // `tokio::process::Command::stdin` takes `&mut self`; rebind `original`
+        // as mutable so the redirect can be installed on the owned value we
+        // ultimately return.
+        let mut original = original;
         match std::fs::File::open(prompt_file) {
             Ok(file) => {
                 original.stdin(std::process::Stdio::from(file));

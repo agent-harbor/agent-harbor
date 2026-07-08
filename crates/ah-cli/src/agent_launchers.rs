@@ -1908,21 +1908,36 @@ mod tests {
 
     #[test]
     fn recording_backend_keeps_full_recorder_when_hooks_need_snapshot_ipc() {
-        assert_eq!(
-            recording_backend_for(true, false, None),
-            RecordingBackend::FullRecorder
-        );
+        // Non-headless calls always resolve to the full recorder — no
+        // platform exception applies because interactive sessions have a
+        // controlling terminal and ConPTY works fine there.
         assert_eq!(
             recording_backend_for(false, false, None),
             RecordingBackend::FullRecorder
         );
+
+        // Headless behaviour is platform-dependent: Windows explicitly
+        // downgrades to `PassthroughApi` because the ConPTY-backed full
+        // recorder cannot reliably execute a headless child (see the
+        // `recording_backend_for` doc-comment and the fix in commit
+        // `3cd7e8166`). Encode that explicitly so the invariant does not
+        // silently drift again.
+        let expected_for_headless = if cfg!(windows) {
+            RecordingBackend::PassthroughApi
+        } else {
+            RecordingBackend::FullRecorder
+        };
+        assert_eq!(
+            recording_backend_for(true, false, None),
+            expected_for_headless
+        );
         assert_eq!(
             recording_backend_for(true, true, None),
-            RecordingBackend::FullRecorder
+            expected_for_headless
         );
         assert_eq!(
             recording_backend_for(true, false, Some("prompt\\r")),
-            RecordingBackend::FullRecorder
+            expected_for_headless
         );
     }
 
