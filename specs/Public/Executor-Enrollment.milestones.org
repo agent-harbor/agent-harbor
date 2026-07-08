@@ -179,3 +179,47 @@
     - test_name: executor_rpc_id_hop_extends_canonical_mutation_identity
       description: a server→executor RPC decision extends the inbound canonical mutation identity by its rpc_id hop key rather than minting an independent id, so the executor decision correlates end-to-end to the originating mutation.
       status: pending
+
+** M4: connection_epoch fencing token + atomic enrollments.toml upsert
+   :PROPERTIES:
+   :status: planned
+   :complexity: medium
+   :depends_on: M1
+   :END:
+
+   Two durability hardenings for the per-host multiplexer. A server-assigned
+   `connection_epoch` fences a stale connection loop from a prior incarnation so
+   it cannot interleave frames with the live connection, and the local
+   `enrollments.toml` record store becomes an atomic, keyed upsert so a crash
+   mid-write never truncates the file and a re-install never appends a duplicate.
+
+*** Deliverables
+    - [ ] Server-assigned `connection_epoch` fencing token: on each (re)connection
+      the server assigns a monotonic `connection_epoch` the daemon MUST echo in
+      every frame; the server drops any frame carrying a superseded epoch, so a
+      stale or duplicated connection loop from a prior incarnation cannot
+      interleave frames with the live one.
+    - [ ] Reconnect adopts the newest `connection_epoch` and abandons in-flight
+      frames stamped with the old epoch rather than replaying them under the new
+      connection, so a takeover is clean and no superseded frame is re-applied.
+    - [ ] Atomic `enrollments.toml` upsert: adding or updating an enrollment
+      record takes a file lock and writes via temp-file + atomic rename, so a
+      crash mid-write never leaves a truncated or half-parsed `enrollments.toml`.
+    - [ ] Records keyed by `(name, URL-hash)`: an `ah enroll install` for an
+      already-present `(name, server-URL)` upserts the existing record in place
+      instead of appending a duplicate, and a name collision across distinct URLs
+      is disambiguated by the URL hash.
+    - [ ] Concurrent upserts from two `ah enroll install` invocations serialize on
+      the lock and merge into the record set (last-writer-merges, not
+      last-writer-wins-whole-file), so neither invocation loses the other's record.
+
+*** Verification
+    - test_name: connection_epoch_supersedes_stale_frames
+      description: after the server assigns a newer connection_epoch on reconnect, a frame echoing a superseded epoch from a prior connection loop is dropped and the reconnect abandons old-epoch in-flight frames.
+      status: pending
+    - test_name: enrollments_toml_upsert_is_atomic_temp_rename
+      description: an enrollment upsert writes via a locked temp-file + atomic rename so a crash mid-write leaves the prior enrollments.toml intact rather than a truncated file.
+      status: pending
+    - test_name: enroll_install_upserts_by_name_url_hash_no_duplicate
+      description: `ah enroll install` for an already-present (name, server-URL) upserts in place keyed by (name, URL-hash) rather than appending a duplicate record.
+      status: pending

@@ -138,3 +138,50 @@
     - test_name: test_epoch_bump_drops_sandbox_sessions
       description: Bumping access_epoch drops the token's live QUIC/AHR transports via the same synchronous teardown path as an explicit token DELETE.
       status: pending
+
+** M2: Preamble failure-capture + inline-SHA / signed-manifest binary pin
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M0
+   :END:
+
+   The Stage A preamble currently runs the bootstrap through an ~eval~ that
+   swallows a download or parse failure, so a run can proceed un-instrumented
+   with a clean exit. The preamble is rewritten to capture-check-source (or run
+   as the entrypoint wrapper), and the ~ah~ agent/interpose binary it fetches is
+   pinned to an inline SHA-256 or a signed manifest so a tampered download can
+   never execute.
+
+*** Deliverables
+    - [ ] Replace the ~eval~-swallow preamble with a **capture-check-source**
+      pattern: the preamble writes the bootstrap script to a file, checks its
+      exit status explicitly, and only then sources it — a non-zero
+      download/parse failure STOPs the run fail-closed instead of being
+      swallowed by ~eval~ and proceeding un-instrumented.
+    - [ ] Entrypoint-wrap variant: where the provider lets ~ah~ own the launch
+      command (MS3), the preamble runs as the entrypoint wrapper so a preamble
+      failure surfaces as a non-zero entrypoint exit rather than a silently
+      skipped ~eval~.
+    - [ ] Inline-SHA binary pin: the ~ah~ agent/interpose binary the preamble
+      fetches is pinned to an inline SHA-256 embedded in the preamble; a digest
+      mismatch aborts before the binary runs, so a swapped or tampered download
+      cannot execute.
+    - [ ] Signed-manifest alternative for enterprise mode: the preamble verifies
+      a detached signature over the binary digest by the operator trust root
+      instead of a bare inline SHA, so the pin rotates without editing the
+      preamble.
+    - [ ] The failure path reports a distinct reason
+      (~preamble_download_failed~ / ~preamble_digest_mismatch~) to the server so
+      the WebUI coverage banner distinguishes a bootstrap failure from a
+      coverage-canary failure.
+
+*** Verification
+    - test_name: test_preamble_capture_check_source_stops_on_failure
+      description: A failed bootstrap download/parse under the capture-check-source preamble exits non-zero and STOPs the run instead of being swallowed by eval and proceeding un-instrumented.
+      status: pending
+    - test_name: test_preamble_inline_sha_mismatch_aborts
+      description: A fetched ah binary whose SHA-256 does not match the preamble's inline pin aborts with preamble_digest_mismatch before the binary is executed.
+      status: pending
+    - test_name: test_preamble_signed_manifest_verified
+      description: In enterprise mode the preamble accepts the binary only when a detached signature over its digest verifies against the operator trust root, and rejects an unsigned or wrongly-signed binary.
+      status: pending

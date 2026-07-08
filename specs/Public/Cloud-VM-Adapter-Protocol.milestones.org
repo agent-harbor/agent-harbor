@@ -379,3 +379,171 @@
     - test_name: test_prepare_failed_falls_back_or_not_supported
       description: A failed SnapshotPrepare against a stronger request falls back to crash_consistent honestly or returns not_supported, never overstating.
       status: pending
+
+** M7: Snapshot/restore/clone executor-identity scrub, re-enrollment and duplicate-SVID/incarnation fencing
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M0 M6
+   :END:
+
+   A snapshot, clone, or restore carries the source VM's executor identity —
+   its SVID, enrollment key material, and machine-id. Restoring or cloning
+   without scrubbing produces two live VMs presenting the same identity, an
+   identity collision the fleet must never admit. The identity is scrubbed at
+   snapshot/first-boot, the derived VM re-enrolls from scratch, and the server
+   fences any duplicate SVID/incarnation fail-closed.
+
+*** Deliverables
+    - [ ] Identity scrub at snapshot/first-boot: taking a snapshot (or the
+      first boot of a restored/cloned VM) wipes the executor identity material
+      — SVID + private key, enrollment token, ~machine-id~, and the incarnation
+      nonce — so no two VMs ever share one identity.
+    - [ ] First-boot re-enrollment: a restored/cloned VM detecting a
+      scrubbed/absent identity re-enrolls from scratch under a fresh
+      ~owner_nonce~ and a new incarnation, obtaining a new SVID rather than
+      reusing the source's.
+    - [ ] Server-side duplicate-SVID/incarnation fencing: the enrollment server
+      rejects a second live presentation of an already-bound SVID or
+      incarnation id, so a restore that failed to scrub cannot register a
+      colliding identity — fail-closed.
+    - [ ] Monotonic ~incarnation~ recorded on the ~vm_lifecycle~ row; the server
+      binds session/exec/stream tokens to the current incarnation so a stale
+      clone's tokens are refused after the live VM advances.
+    - [ ] ~restore~/~clone~ stamp fresh canonical tags and an ~owner_nonce~
+      distinct from the source so ownership and lifecycle tracking never alias
+      the parent VM.
+
+*** Verification
+    - test_name: test_snapshot_scrubs_executor_identity
+      description: Taking a snapshot or first-booting a restored VM wipes the SVID, key material, enrollment token, machine-id, and incarnation nonce so the derived VM shares no identity with the source.
+      status: pending
+    - test_name: test_restored_vm_reenrolls_with_fresh_svid
+      description: A restored/cloned VM with a scrubbed identity re-enrolls under a fresh owner_nonce and incarnation and obtains a new SVID rather than reusing the source's.
+      status: pending
+    - test_name: test_duplicate_svid_incarnation_fenced
+      description: A second live presentation of an already-bound SVID or incarnation id is rejected fail-closed, and a stale clone's incarnation-bound tokens are refused.
+      status: pending
+
+** M8: IID enrollment bound to the durable vm_lifecycle row with single-use consume
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M0
+   :END:
+
+   Instance-Identity-Document enrollment must prove the enrolling VM is the one
+   AH provisioned. The provider-signed IID is bound to the durable
+   ~vm_lifecycle~ row by ~(instance_id, ah_owner_nonce)~ and consumed single-use
+   under a compare-and-set, so a leaked or replayed document cannot mint a
+   second identity against the same provisioning attempt.
+
+*** Deliverables
+    - [ ] IID enrollment binds the provider-signed instance-identity document to
+      the durable ~vm_lifecycle~ row by matching ~(instance_id,
+      ah_owner_nonce)~ against the row the daemon wrote at provision; an IID
+      whose ~instance_id~/~owner_nonce~ has no matching ~planned~/~creating~ row
+      is refused.
+    - [ ] Single-use consume: the row records ~enrollment_consumed_at~ under a
+      compare-and-set, so a replayed IID — or a second VM presenting the same
+      document — cannot enroll a second identity against the same row.
+    - [ ] The IID's provider-attested fields (~instance_id~, account/project,
+      region) are cross-checked against the row's ~cloud_account~/~adapter~
+      before an SVID is issued; any mismatch is fail-closed.
+    - [ ] Enrollment advances the ~vm_lifecycle~ state
+      (~enrolling→ready~) atomically with the consume, so a crash between
+      IID-verify and SVID-issue recovers idempotently instead of double-issuing.
+
+*** Verification
+    - test_name: test_iid_enrollment_binds_vm_lifecycle_row
+      description: An IID enrolls only when its (instance_id, ah_owner_nonce) matches a non-terminal vm_lifecycle row; an IID with no matching row is refused.
+      status: pending
+    - test_name: test_iid_single_use_consume_rejects_replay
+      description: A replayed IID against a row whose enrollment_consumed_at is already set is rejected by the compare-and-set, minting no second identity.
+      status: pending
+    - test_name: test_iid_field_mismatch_refused
+      description: An IID whose attested account/project or region does not match the vm_lifecycle row's cloud_account/adapter is refused before any SVID is issued.
+      status: pending
+
+** M9: Async-provision crash recovery and cloud-native TTL / independent reaper
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M0
+   :END:
+
+   Some clouds provision asynchronously behind a long-running operation. The
+   operation handle is persisted before the provider call is acked so a daemon
+   crash mid-operation resumes rather than loses the in-flight VM, and paid
+   clouds gain a cloud-native self-destruct TTL plus an independent reaper so a
+   totally-lost resource cannot bill indefinitely.
+
+*** Deliverables
+    - [ ] Async provision persists ~{operation_handle, operation_kind,
+      operation_deadline, last_observed_status}~ into the ~vm_lifecycle~ row
+      **before** acking the provider call, so a crash mid-operation resumes by
+      polling the persisted handle instead of losing the VM.
+    - [ ] Recovery poll: on restart the daemon re-drives every non-terminal
+      ~operation_handle~ to a terminal outcome and reconciles the row,
+      classifying a handle past ~operation_deadline~ as failed and sweeping any
+      resource it created; ~last_observed_status~ transitions are idempotent so
+      a duplicate poll cannot double-count or re-create.
+    - [ ] Cloud-native TTL: where the provider supports it, every provisioned
+      resource is stamped with a native self-destruct TTL sized to outlive the
+      session, so a resource AH has entirely lost track of is still reaped by
+      the cloud.
+    - [ ] Independent reaper for paid clouds: a reaper separate from the
+      provision path lists by canonical tags and destroys any resource whose
+      ~vm_lifecycle~ row is terminal or absent past a grace window, so a leak on
+      a metered cloud cannot bill unbounded.
+
+*** Verification
+    - test_name: test_async_operation_handle_persisted_before_ack
+      description: The operation_handle/kind/deadline/last_observed_status are committed to the vm_lifecycle row before the async provider call is acked; a crash there resumes by polling the persisted handle.
+      status: pending
+    - test_name: test_recovery_polls_inflight_operation_to_terminal
+      description: On restart the daemon re-drives a non-terminal operation_handle to a terminal outcome idempotently and sweeps a resource whose handle is past its deadline.
+      status: pending
+    - test_name: test_independent_reaper_destroys_orphan_past_grace
+      description: The independent reaper destroys a tag-matched resource whose vm_lifecycle row is terminal/absent past the grace window, so a metered leak cannot bill indefinitely.
+      status: pending
+
+** M10: Per-carrier bootstrap array, durable bootstrap.done marker and existing-SVID-first read
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M1
+   :END:
+
+   Bootstrap can arrive over several carriers that differ by cloud and can be
+   truncated. The in-guest reader tries an ordered carrier array, checks for an
+   existing SVID before reading any carrier, records a durable ~bootstrap.done~
+   marker, and scrubs the Azure ~customData~ carrier after read so a bootstrap
+   secret is not left on disk or captured into a later snapshot.
+
+*** Deliverables
+    - [ ] Per-carrier bootstrap **array**: the in-guest reader tries an ordered
+      list of carriers (user-data, instance metadata, tag/label, mounted
+      config) and uses the first that yields a valid ~BootstrapPayload~ or
+      ~SecondStageDescriptor~, so a cloud that truncates one carrier still
+      bootstraps.
+    - [ ] Existing-SVID-before-carrier-read: on boot the reader checks for an
+      already-enrolled SVID/identity first and skips all carrier reads when one
+      is present, so a reboot never re-enrolls or re-consumes a one-time
+      bootstrap token still sitting in a carrier.
+    - [ ] Durable ~bootstrap.done~ marker written after successful enrollment; a
+      later boot that sees the marker short-circuits bootstrap even if a carrier
+      still holds the payload.
+    - [ ] Azure ~customData~ scrub: after reading the Azure ~customData~ carrier
+      the reader wipes it (it persists on the OS disk and into any snapshot), so
+      a bootstrap secret is not left readable or captured downstream.
+    - [ ] Fail-closed carrier parsing: a truncated or oversized carrier is
+      skipped rather than half-parsed, and the reader falls through to the next
+      carrier or the §5 SecondStage pickup.
+
+*** Verification
+    - test_name: test_bootstrap_tries_carriers_in_order
+      description: The reader walks the carrier array in order and bootstraps from the first carrier yielding a valid payload, skipping a truncated earlier carrier.
+      status: pending
+    - test_name: test_existing_svid_skips_carrier_read
+      description: A boot with an already-enrolled SVID skips every carrier read and does not re-enroll or re-consume a one-time bootstrap token.
+      status: pending
+    - test_name: test_azure_customdata_scrubbed_after_read
+      description: After the Azure customData carrier is read the reader wipes it so the bootstrap secret is not left on the OS disk or captured into a later snapshot.
+      status: pending
