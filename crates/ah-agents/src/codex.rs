@@ -84,7 +84,7 @@ async fn write_prompt_stdin_file(home_dir: &Path, prompt: &str) -> AgentResult<P
     Ok(prompt_file)
 }
 
-fn wrap_command_with_prompt_stdin(mut original: Command, prompt_file: &Path) -> Command {
+fn wrap_command_with_prompt_stdin(original: Command, prompt_file: &Path) -> Command {
     // Windows: bypass the `sh -c` wrapper entirely.
     //
     // MSYS bash re-parses the Windows command line when re-executing a native

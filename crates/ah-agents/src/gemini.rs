@@ -511,7 +511,7 @@ async fn write_prompt_stdin_file(home_dir: &Path, prompt: &str) -> AgentResult<P
     Ok(prompt_file)
 }
 
-fn wrap_command_with_prompt_stdin(mut original: Command, prompt_file: &Path) -> Command {
+fn wrap_command_with_prompt_stdin(original: Command, prompt_file: &Path) -> Command {
     // Windows: bypass the `sh -c` wrapper. MSYS bash mangles argv when
     // re-executing a Windows exe with args containing embedded double quotes;
     // see the detailed rationale in `codex::wrap_command_with_prompt_stdin`.

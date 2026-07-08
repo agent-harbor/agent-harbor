@@ -4226,6 +4226,26 @@ async fn handle_list_models(
 /// the response and broadcasts them as expected events.
 ///
 /// See: https://platform.openai.com/docs/api-reference/responses-streaming
+fn openai_responses_failed_event(error_message: String, model: Option<&str>) -> serde_json::Value {
+    serde_json::json!({
+        "type": "response.failed",
+        "sequence_number": 0,
+        "response": {
+            "id": format!("resp_{}", uuid::Uuid::new_v4()),
+            "object": "response",
+            "created_at": chrono::Utc::now().timestamp(),
+            "model": model.filter(|value| !value.is_empty()).unwrap_or("gpt-4o"),
+            "status": "failed",
+            "output": [],
+            "error": {
+                "code": "server_error",
+                "message": error_message,
+                "type": "internal_error"
+            }
+        }
+    })
+}
+
 async fn handle_openai_responses(
     proxy: std::sync::Arc<tokio::sync::RwLock<LlmApiProxy>>,
     headers: HeaderMap,
@@ -4289,23 +4309,15 @@ async fn handle_openai_responses(
             tracing::error!("Proxy error: {}", e);
             // Return error in OpenAI Responses API format.
             //
-            // The `error` object schema on `response.failed` events
-            // (https://platform.openai.com/docs/api-reference/responses-streaming/response/failed)
-            // requires both `code` and `message`. Omitting `code` causes
-            // strict clients (Codex / Grok Build's `ResponseStreamEvent`
-            // deserializer) to fail parsing with `missing field \`code\``,
-            // masking the actual proxy error.
-            let error_event = serde_json::json!({
-                "type": "response.failed",
-                "response": {
-                    "status": "failed",
-                    "error": {
-                        "code": "server_error",
-                        "message": format!("Proxy error: {}", e),
-                        "type": "internal_error"
-                    }
-                }
-            });
+            // `response.failed` carries the same response metadata envelope as
+            // other Responses lifecycle events. Strict clients deserialize that
+            // full envelope before surfacing the proxy error, so a skeletal
+            // `{status,error}` response masks the real failure as a JSON shape
+            // error (e.g. `missing field created_at`).
+            let error_event = openai_responses_failed_event(
+                format!("Proxy error: {}", e),
+                request_payload_for_events.get("model").and_then(|value| value.as_str()),
+            );
             // Return as SSE event stream
             use axum::http::header;
             Response::builder()
@@ -6039,6 +6051,41 @@ mod tests {
             )
             .await,
             "standalone proxy launches should not wait forever for an optional subscriber"
+        );
+    }
+
+    #[test]
+    fn openai_responses_failed_event_is_strict_client_parseable() {
+        let event = openai_responses_failed_event(
+            "Proxy error: scenario failed".to_string(),
+            Some("grok-build"),
+        );
+
+        serde_json::from_value::<async_openai::types::responses::ResponseEvent>(event.clone())
+            .expect("strict Responses clients should parse proxy-generated failure events");
+        assert_eq!(
+            event.get("type").and_then(|value| value.as_str()),
+            Some("response.failed")
+        );
+        assert_eq!(
+            event.get("sequence_number").and_then(|value| value.as_u64()),
+            Some(0)
+        );
+        let response = event.get("response").expect("failed event should include response");
+        assert!(
+            response.get("created_at").and_then(|value| value.as_i64()).is_some(),
+            "response.failed must carry lifecycle response metadata"
+        );
+        assert_eq!(
+            response.get("model").and_then(|value| value.as_str()),
+            Some("grok-build")
+        );
+        assert_eq!(
+            response
+                .get("error")
+                .and_then(|error| error.get("code"))
+                .and_then(|value| value.as_str()),
+            Some("server_error")
         );
     }
 

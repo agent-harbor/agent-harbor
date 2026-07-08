@@ -2631,6 +2631,7 @@ if not path.exists():
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DeclaredTools {
     names: std::collections::HashSet<String>,
+    argument_names: HashMap<String, std::collections::HashSet<String>>,
 }
 
 impl DeclaredTools {
@@ -2642,6 +2643,7 @@ impl DeclaredTools {
     {
         Self {
             names: names.into_iter().map(Into::into).collect(),
+            argument_names: HashMap::new(),
         }
     }
 
@@ -2656,14 +2658,23 @@ impl DeclaredTools {
     /// present, so callers can always thread the result through unconditionally.
     pub fn from_request_payload(payload: &serde_json::Value) -> Self {
         let mut names = std::collections::HashSet::new();
+        let mut argument_names = HashMap::new();
         if let Some(tools) = payload.get("tools").and_then(|t| t.as_array()) {
             for tool in tools {
                 if let Some(name) = Self::tool_entry_name(tool) {
-                    names.insert(name.to_string());
+                    let name = name.to_string();
+                    let arguments = Self::tool_entry_argument_names(tool);
+                    if !arguments.is_empty() {
+                        argument_names.insert(name.clone(), arguments);
+                    }
+                    names.insert(name);
                 }
             }
         }
-        Self { names }
+        Self {
+            names,
+            argument_names,
+        }
     }
 
     /// Extract the declared name of a single tool entry.
@@ -2682,6 +2693,25 @@ impl DeclaredTools {
             .or_else(|| tool.get("function").and_then(|f| f.get("name")).and_then(|n| n.as_str()))
     }
 
+    fn tool_entry_argument_names(tool: &serde_json::Value) -> std::collections::HashSet<String> {
+        let Some(schema) = tool
+            .get("parameters")
+            .or_else(|| tool.get("input_schema"))
+            .or_else(|| tool.get("function").and_then(|f| f.get("parameters")))
+        else {
+            return std::collections::HashSet::new();
+        };
+
+        let mut names = std::collections::HashSet::new();
+        if let Some(properties) = schema.get("properties").and_then(|value| value.as_object()) {
+            names.extend(properties.keys().cloned());
+        }
+        if let Some(required) = schema.get("required").and_then(|value| value.as_array()) {
+            names.extend(required.iter().filter_map(|value| value.as_str().map(str::to_string)));
+        }
+        names
+    }
+
     /// Whether the agent declared no tools (no live request observed).
     pub fn is_empty(&self) -> bool {
         self.names.is_empty()
@@ -2690,6 +2720,13 @@ impl DeclaredTools {
     /// Whether the agent declared a tool with exactly this name.
     pub fn contains(&self, name: &str) -> bool {
         self.names.contains(name)
+    }
+
+    fn declared_argument_names(
+        &self,
+        tool_name: &str,
+    ) -> Option<&std::collections::HashSet<String>> {
+        self.argument_names.get(tool_name)
     }
 }
 
@@ -2866,6 +2903,42 @@ impl ToolProfiles {
                 }
             }
             call.name = reconciled;
+        }
+        Self::reconcile_declared_argument_alias(call, declared, &["file_path", "filePath"]);
+    }
+
+    fn reconcile_declared_argument_alias(
+        call: &mut super::ToolCall,
+        declared: &DeclaredTools,
+        aliases: &[&str],
+    ) {
+        let Some(declared_arguments) = declared.declared_argument_names(&call.name) else {
+            return;
+        };
+        let Some(target_key) =
+            aliases.iter().copied().find(|alias| declared_arguments.contains(*alias))
+        else {
+            return;
+        };
+        if call.args.contains_key(target_key) {
+            return;
+        }
+        let Some(source_key) = aliases
+            .iter()
+            .copied()
+            .find(|alias| *alias != target_key && call.args.contains_key(*alias))
+        else {
+            return;
+        };
+        if let Some(value) = call.args.remove(source_key) {
+            tracing::info!(
+                "tool reconciliation: declared tool '{}' expects argument '{}'; \
+                 renaming stale argument '{}'",
+                call.name,
+                target_key,
+                source_key
+            );
+            call.args.insert(target_key.to_string(), value);
         }
     }
 
@@ -4102,6 +4175,94 @@ mod tests {
         assert_eq!(
             call.args.get("content"),
             Some(&string_arg("Hello from launcher test"))
+        );
+    }
+
+    #[test]
+    fn map_grok_write_file_reconciles_legacy_declared_file_path_argument() {
+        let profiles = ToolProfiles::new();
+        let declared = DeclaredTools::from_request_payload(&serde_json::json!({
+            "tools": [{
+                "type": "function",
+                "name": "write",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "filePath": { "type": "string" },
+                        "content": { "type": "string" }
+                    },
+                    "required": ["filePath", "content"]
+                }
+            }]
+        }));
+
+        let mut args = HashMap::new();
+        args.insert("path".to_string(), string_arg("greeting.txt"));
+        args.insert("text".to_string(), string_arg("Hello from launcher test"));
+
+        let call = profiles
+            .map_tool_call_for_declared(
+                AgentSoftware::Grok,
+                "writeFile",
+                &args,
+                Some("grok-write-legacy"),
+                &declared,
+            )
+            .expect("writeFile should map for legacy Grok");
+
+        assert_eq!(call.name, "write");
+        assert_eq!(
+            call.args.get("filePath"),
+            Some(&string_arg("greeting.txt")),
+            "Grok 0.2.73-acp declares camelCase filePath"
+        );
+        assert!(
+            !call.args.contains_key("file_path"),
+            "legacy declared schema should receive only the argument key it accepts"
+        );
+    }
+
+    #[test]
+    fn map_grok_write_file_keeps_current_declared_file_path_argument() {
+        let profiles = ToolProfiles::new();
+        let declared = DeclaredTools::from_request_payload(&serde_json::json!({
+            "tools": [{
+                "type": "function",
+                "name": "write",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "file_path": { "type": "string" },
+                        "content": { "type": "string" }
+                    },
+                    "required": ["file_path", "content"]
+                }
+            }]
+        }));
+
+        let mut args = HashMap::new();
+        args.insert("path".to_string(), string_arg("greeting.txt"));
+        args.insert("text".to_string(), string_arg("Hello from launcher test"));
+
+        let call = profiles
+            .map_tool_call_for_declared(
+                AgentSoftware::Grok,
+                "writeFile",
+                &args,
+                Some("grok-write-current"),
+                &declared,
+            )
+            .expect("writeFile should map for current Grok");
+
+        assert_eq!(call.name, "write");
+        assert_eq!(
+            call.args.get("file_path"),
+            Some(&string_arg("greeting.txt")),
+            "Grok 0.2.82+ declares snake_case file_path"
+        );
+        assert!(
+            !call.args.contains_key("filePath"),
+            "current declared schema should not be downgraded to legacy camelCase"
         );
     }
 

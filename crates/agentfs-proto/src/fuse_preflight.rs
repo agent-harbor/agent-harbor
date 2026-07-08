@@ -184,10 +184,7 @@ fn probe_impl() -> FusePreflight {
 
     // Registry lookup — WOW6432Node holds the definitive InstallDir on
     // 64-bit hosts (WinFsp registers its keys under the 32-bit view).
-    let reg_paths = [
-        r"SOFTWARE\WOW6432Node\WinFsp",
-        r"SOFTWARE\WinFsp",
-    ];
+    let reg_paths = [r"SOFTWARE\WOW6432Node\WinFsp", r"SOFTWARE\WinFsp"];
     for subkey in reg_paths {
         if let Some(install_dir) = read_winfsp_install_dir(subkey) {
             let candidate = PathBuf::from(&install_dir).join("bin").join(launcher);
@@ -254,8 +251,7 @@ fn read_winfsp_install_dir(subkey: &str) -> Option<String> {
     const REG_SZ: u32 = 1;
     const REG_EXPAND_SZ: u32 = 2;
 
-    let subkey_wide: Vec<u16> =
-        std::ffi::OsStr::new(subkey).encode_wide().chain(once(0)).collect();
+    let subkey_wide: Vec<u16> = std::ffi::OsStr::new(subkey).encode_wide().chain(once(0)).collect();
     let value_wide: Vec<u16> =
         std::ffi::OsStr::new("InstallDir").encode_wide().chain(once(0)).collect();
 
