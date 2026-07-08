@@ -368,6 +368,16 @@ impl ToolProfiles {
                 name: "request_user_input".to_string(),
                 args: scenario_args.clone(),
             }),
+            "wait_agent" => Some(super::ToolCall {
+                id,
+                name: "wait_agent".to_string(),
+                args: scenario_args.clone(),
+            }),
+            "close_agent" => Some(super::ToolCall {
+                id,
+                name: "close_agent".to_string(),
+                args: scenario_args.clone(),
+            }),
             _ => None,
         }
     }
@@ -1311,6 +1321,8 @@ if not path.exists():
         codex_tools.insert("shell_command".to_string());
         codex_tools.insert("send_input".to_string());
         codex_tools.insert("spawn_agent".to_string());
+        codex_tools.insert("wait_agent".to_string());
+        codex_tools.insert("close_agent".to_string());
         // Keep legacy names for backward compat with older codex versions
         codex_tools.insert("write_file".to_string());
         codex_tools.insert("read_file".to_string());
@@ -3046,6 +3058,58 @@ mod tests {
         assert!(
             !shell.args.contains_key("description"),
             "scenario descriptions are not part of Codex exec_command arguments"
+        );
+    }
+
+    #[test]
+    fn codex_manager_tools_map_as_passthrough_and_are_valid() {
+        let profiles = ToolProfiles::new();
+        let wait_args = HashMap::from([
+            (
+                "targets".to_string(),
+                serde_yaml::Value::Sequence(vec![string_arg("agent-123")]),
+            ),
+            (
+                "timeout_ms".to_string(),
+                serde_yaml::Value::Number(serde_yaml::Number::from(30_000)),
+            ),
+        ]);
+
+        let call = profiles
+            .map_tool_call_with_id(
+                AgentSoftware::Codex,
+                "wait_agent",
+                &wait_args,
+                Some("codex-wait-tests"),
+            )
+            .expect("wait_agent should map for Codex");
+
+        assert_eq!(call.id, "codex-wait-tests");
+        assert_eq!(call.name, "wait_agent");
+        assert_eq!(call.args, wait_args);
+        assert!(
+            profiles.valid_tools_for_agent_type(AgentSoftware::Codex).contains("wait_agent"),
+            "Codex valid-tools profile must include wait_agent"
+        );
+
+        let close_args = HashMap::from([("target".to_string(), string_arg("agent-123"))]);
+        let call = profiles
+            .map_tool_call_with_id(
+                AgentSoftware::Codex,
+                "close_agent",
+                &close_args,
+                Some("codex-close-tests"),
+            )
+            .expect("close_agent should map for Codex");
+
+        assert_eq!(call.id, "codex-close-tests");
+        assert_eq!(call.name, "close_agent");
+        assert_eq!(call.args, close_args);
+        assert!(
+            profiles
+                .valid_tools_for_agent_type(AgentSoftware::Codex)
+                .contains("close_agent"),
+            "Codex valid-tools profile must include close_agent"
         );
     }
 

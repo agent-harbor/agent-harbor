@@ -4260,9 +4260,10 @@ impl TaskExecutor {
                 tokio::time::sleep(Duration::from_millis(200)).await;
             }
 
-            if agent_sw == AgentSoftware::Claude {
+            if agent_uses_multi_session_file_watcher(agent_sw) {
                 let mut watched_files = HashSet::new();
                 let mut watchers: Vec<Box<dyn SessionFileWatcher>> = Vec::new();
+                let seen_user_messages = Arc::new(Mutex::new(HashSet::new()));
 
                 loop {
                     if !running_tasks.read().await.contains_key(&session_id_owned) {
@@ -4277,20 +4278,29 @@ impl TaskExecutor {
                         info!(
                             session_id = %session_id_owned,
                             session_file = %session_file.display(),
-                            "Session file watcher: found Claude session file, starting watcher"
+                            agent = ?agent_sw,
+                            "Session file watcher: found native session file, starting watcher"
                         );
 
-                        let mut watcher: Box<dyn SessionFileWatcher> =
-                            Box::new(ah_agents::session_watchers::ClaudeCodeSessionWatcher::new(
-                                session_file,
-                            ));
+                        let mut watcher: Box<dyn SessionFileWatcher> = match agent_sw {
+                            AgentSoftware::Claude => Box::new(
+                                ah_agents::session_watchers::ClaudeCodeSessionWatcher::new(
+                                    session_file,
+                                ),
+                            ),
+                            AgentSoftware::Codex => Box::new(
+                                ah_agents::session_watchers::CodexSessionWatcher::new(session_file),
+                            ),
+                            _ => return,
+                        };
                         let mut rx = match watcher.start(false).await {
                             Ok(rx) => rx,
                             Err(e) => {
                                 warn!(
                                     session_id = %session_id_owned,
                                     error = %e,
-                                    "Session file watcher: failed to start Claude watcher"
+                                    agent = ?agent_sw,
+                                    "Session file watcher: failed to start watcher"
                                 );
                                 continue;
                             }
@@ -4298,8 +4308,20 @@ impl TaskExecutor {
 
                         let session_id_for_events = session_id_owned.clone();
                         let session_store_for_events = Arc::clone(&session_store);
+                        let seen_user_messages_for_events = Arc::clone(&seen_user_messages);
                         tokio::spawn(async move {
                             while let Some(session_event) = rx.recv().await {
+                                {
+                                    let mut seen_user_messages =
+                                        seen_user_messages_for_events.lock().await;
+                                    if !should_forward_multi_file_session_event(
+                                        agent_sw,
+                                        &session_event,
+                                        &mut seen_user_messages,
+                                    ) {
+                                        continue;
+                                    }
+                                }
                                 if let Some(api_event) =
                                     session_file_event_to_api_event(&session_event)
                                 {
@@ -4320,7 +4342,8 @@ impl TaskExecutor {
                         debug!(
                             session_id = %session_id_owned,
                             error = %e,
-                            "Session file watcher: error stopping Claude watcher"
+                            agent = ?agent_sw,
+                            "Session file watcher: error stopping watcher"
                         );
                     }
                 }
@@ -5227,6 +5250,26 @@ fn native_agent_home_dir(
     };
 
     Some(base_dir.join("agents").join(agent_name))
+}
+
+fn agent_uses_multi_session_file_watcher(agent_software: AgentSoftware) -> bool {
+    matches!(agent_software, AgentSoftware::Claude | AgentSoftware::Codex)
+}
+
+fn should_forward_multi_file_session_event(
+    agent_software: AgentSoftware,
+    session_event: &SessionFileEvent,
+    seen_user_messages: &mut HashSet<String>,
+) -> bool {
+    if agent_software != AgentSoftware::Codex {
+        return true;
+    }
+
+    let SessionEntryType::UserMessage { content } = &session_event.entry_type else {
+        return true;
+    };
+
+    seen_user_messages.insert(content.clone())
 }
 
 fn native_session_watch_root(
@@ -6640,6 +6683,72 @@ mod tests {
         let files = find_native_session_files(&sessions_root, AgentSoftware::Codex);
 
         assert_eq!(files, vec![legacy, current]);
+    }
+
+    #[test]
+    fn codex_session_watcher_tracks_multiple_rollout_files() {
+        assert!(agent_uses_multi_session_file_watcher(AgentSoftware::Codex));
+        assert!(agent_uses_multi_session_file_watcher(AgentSoftware::Claude));
+        assert!(!agent_uses_multi_session_file_watcher(AgentSoftware::Grok));
+    }
+
+    #[test]
+    fn codex_multi_rollout_watcher_deduplicates_replayed_user_messages() {
+        let mut seen = HashSet::new();
+        let first = SessionFileEvent::new(
+            "first".to_string(),
+            SessionEntryType::UserMessage {
+                content: "Create tests".to_string(),
+            },
+            0,
+            AgentType::Codex,
+        );
+        let duplicate = SessionFileEvent::new(
+            "duplicate".to_string(),
+            SessionEntryType::UserMessage {
+                content: "Create tests".to_string(),
+            },
+            0,
+            AgentType::Codex,
+        );
+        let tool = SessionFileEvent::new(
+            "tool".to_string(),
+            SessionEntryType::ToolUse {
+                tool_name: "exec_command".to_string(),
+                tool_id: Some("tool-1".to_string()),
+                args: serde_json::json!({"cmd": "cargo test"}),
+            },
+            0,
+            AgentType::Codex,
+        );
+
+        assert!(should_forward_multi_file_session_event(
+            AgentSoftware::Codex,
+            &first,
+            &mut seen
+        ));
+        assert!(!should_forward_multi_file_session_event(
+            AgentSoftware::Codex,
+            &duplicate,
+            &mut seen
+        ));
+        assert!(should_forward_multi_file_session_event(
+            AgentSoftware::Codex,
+            &tool,
+            &mut seen
+        ));
+
+        let mut claude_seen = HashSet::new();
+        assert!(should_forward_multi_file_session_event(
+            AgentSoftware::Claude,
+            &first,
+            &mut claude_seen
+        ));
+        assert!(should_forward_multi_file_session_event(
+            AgentSoftware::Claude,
+            &duplicate,
+            &mut claude_seen
+        ));
     }
 
     #[test]

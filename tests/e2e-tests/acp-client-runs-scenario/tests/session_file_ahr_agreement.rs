@@ -56,7 +56,7 @@ use anyhow::{Context, Result};
 use futures::StreamExt;
 use llm_api_proxy::scenario::tool_profiles::ToolProfiles;
 use rusqlite::{Connection, OpenFlags};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -1436,6 +1436,14 @@ fn extract_ahr_tool_use_names(ahr_events: &[ApiSessionEvent]) -> Vec<String> {
 }
 
 fn extract_ahr_user_message_evidence(ahr_events: &[ApiSessionEvent]) -> Vec<String> {
+    let user_input_messages = ahr_events
+        .iter()
+        .filter_map(|event| match event {
+            ApiSessionEvent::UserInput(ui) => String::from_utf8(ui.content.clone()).ok(),
+            _ => None,
+        })
+        .collect::<HashSet<_>>();
+
     let mut messages = Vec::new();
     for event in ahr_events {
         match event {
@@ -1458,7 +1466,9 @@ fn extract_ahr_user_message_evidence(ahr_events: &[ApiSessionEvent]) -> Vec<Stri
                     continue;
                 };
                 if let Some(message) = args.get("message").and_then(|value| value.as_str()) {
-                    messages.push(message.to_string());
+                    if !user_input_messages.contains(message) {
+                        messages.push(message.to_string());
+                    }
                 }
             }
             _ => {}
@@ -2585,7 +2595,7 @@ fn codex_session_parsing_merges_parent_and_sub_agent_rollouts() {
 }
 
 #[test]
-fn codex_all_events_sub_agent_tools_use_inherited_session_cursor() {
+fn codex_all_events_sub_agent_tools_use_sub_agent_cursor_and_parent_waits() {
     let scenario_path = scenarios_dir().join("codex_all_events.yaml");
     let scenario = Scenario::from_file(&scenario_path).expect("parse Codex all-events scenario");
 
@@ -2608,28 +2618,105 @@ fn codex_all_events_sub_agent_tools_use_inherited_session_cursor() {
                 .then_some((tagged.role.as_deref(), tool_call_id.to_string()))
         })
         .collect::<Vec<_>>();
+    let scripted_tool_steps = scenario
+        .timeline
+        .iter()
+        .enumerate()
+        .filter_map(|(index, tagged)| {
+            let TimelineEvent::AgentToolUse { agent_tool_use, .. } = &tagged.event else {
+                return None;
+            };
+            let tool_call_id = agent_tool_use.tool_call_id.as_deref()?;
+            matches!(
+                tool_call_id,
+                "codex-task-tests"
+                    | "codex-sub-read-validate"
+                    | "codex-sub-write-tests"
+                    | "codex-sub-run-tests"
+                    | "codex-wait-tests"
+                    | "codex-close-tests"
+            )
+            .then_some((index, tagged.role.as_deref(), tool_call_id.to_string()))
+        })
+        .collect::<Vec<_>>();
+    let wait_tool = scenario.timeline.iter().find_map(|tagged| {
+        let TimelineEvent::AgentToolUse { agent_tool_use, .. } = &tagged.event else {
+            return None;
+        };
+        (agent_tool_use.tool_call_id.as_deref() == Some("codex-wait-tests"))
+            .then_some(agent_tool_use)
+    });
+    let close_tool = scenario.timeline.iter().find_map(|tagged| {
+        let TimelineEvent::AgentToolUse { agent_tool_use, .. } = &tagged.event else {
+            return None;
+        };
+        (agent_tool_use.tool_call_id.as_deref() == Some("codex-close-tests"))
+            .then_some(agent_tool_use)
+    });
 
     write_test_log(
-        "codex_all_events_sub_agent_tools_use_inherited_session_cursor",
+        "codex_all_events_sub_agent_tools_use_sub_agent_cursor_and_parent_waits",
         &format!(
             "codex_sub_agent_prompt_marker={codex_sub_agent_prompt_marker:?}\n\
-             sub_agent_tool_steps={sub_agent_tool_steps:?}"
+             sub_agent_tool_steps={sub_agent_tool_steps:?}\n\
+             scripted_tool_steps={scripted_tool_steps:?}\n\
+             wait_tool={wait_tool:?}\n\
+             close_tool={close_tool:?}"
         ),
     );
 
     assert_eq!(
         codex_sub_agent_prompt_marker,
-        Some("__codex_sub_agent_role_disabled__"),
-        "Codex task sub-agent prompts must stay on the inherited Responses session"
+        Some("You are a sub-agent. Create unit tests"),
+        "Codex task sub-agent prompts must route to the sub-agent scenario cursor"
     );
     assert_eq!(
         sub_agent_tool_steps,
         vec![
-            (Some("main_agent"), "codex-sub-read-validate".to_string()),
-            (Some("main_agent"), "codex-sub-write-tests".to_string()),
-            (Some("main_agent"), "codex-sub-run-tests".to_string()),
+            (Some("sub_agent"), "codex-sub-read-validate".to_string()),
+            (Some("sub_agent"), "codex-sub-write-tests".to_string()),
+            (Some("sub_agent"), "codex-sub-run-tests".to_string()),
         ],
-        "Codex sub-agent tool calls must remain visible to the inherited main_agent session"
+        "Codex sub-agent tool calls must remain on the sub-agent cursor"
+    );
+    let scripted_tool_roles = scripted_tool_steps
+        .iter()
+        .map(|(_, role, tool_call_id)| (*role, tool_call_id.as_str()))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        scripted_tool_roles,
+        vec![
+            (Some("main_agent"), "codex-task-tests"),
+            (Some("main_agent"), "codex-wait-tests"),
+            (Some("sub_agent"), "codex-sub-read-validate"),
+            (Some("sub_agent"), "codex-sub-write-tests"),
+            (Some("sub_agent"), "codex-sub-run-tests"),
+            (Some("main_agent"), "codex-close-tests"),
+        ],
+        "Parent Codex waits and closes the child while the sub-agent's scripted tool work runs"
+    );
+    let wait_tool = wait_tool.expect("codex-wait-tests tool use should exist");
+    assert_eq!(wait_tool.tool_name, "wait_agent");
+    assert_eq!(
+        wait_tool.args.get("targets"),
+        Some(&serde_yaml::Value::Sequence(vec![
+            serde_yaml::Value::String("${spawn_agent_id:codex-task-tests}".to_string())
+        ])),
+        "wait_agent must target the dynamic id returned by codex-task-tests"
+    );
+    assert_eq!(
+        wait_tool.args.get("timeout_ms").and_then(|value| value.as_i64()),
+        Some(30000),
+        "wait_agent should allow the child session enough time to finish"
+    );
+    let close_tool = close_tool.expect("codex-close-tests tool use should exist");
+    assert_eq!(close_tool.tool_name, "close_agent");
+    assert_eq!(
+        close_tool.args.get("target"),
+        Some(&serde_yaml::Value::String(
+            "${spawn_agent_id:codex-task-tests}".to_string()
+        )),
+        "close_agent must target the dynamic id returned by codex-task-tests"
     );
 }
 
@@ -2807,6 +2894,36 @@ fn ahr_user_message_evidence_includes_spawn_agent_message() {
     );
 
     assert_eq!(messages, vec!["Create tests in a sub-agent"]);
+}
+
+#[test]
+fn ahr_user_message_evidence_does_not_duplicate_spawn_message_captured_as_user_input() {
+    let sub_agent_prompt = "Create tests in a sub-agent";
+    let events = vec![
+        ApiSessionEvent::ToolUse(ah_rest_api_contract::SessionToolUseEvent {
+            tool_name: b"spawn_agent".to_vec(),
+            tool_args: br#"{"message":"Create tests in a sub-agent","fork_context":true}"#.to_vec(),
+            tool_execution_id: b"task-1".to_vec(),
+            status: SessionToolStatus::Completed,
+            timestamp: 1,
+        }),
+        ApiSessionEvent::UserInput(SessionUserInputEvent {
+            content: sub_agent_prompt.as_bytes().to_vec(),
+            input_type: b"text".to_vec(),
+            user_id: None,
+            user_name: None,
+            timestamp: 2,
+        }),
+    ];
+
+    let messages = extract_ahr_user_message_evidence(&events);
+
+    write_test_log(
+        "ahr_user_message_evidence_does_not_duplicate_spawn_message_captured_as_user_input",
+        &format!("messages={messages:?}"),
+    );
+
+    assert_eq!(messages, vec![sub_agent_prompt]);
 }
 
 #[test]
