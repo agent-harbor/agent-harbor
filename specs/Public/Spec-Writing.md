@@ -55,6 +55,34 @@ A comprehensive specification process suitable for:
 - May take 1-4 hours of agent time
 - Includes business and marketing documents
 
+### `/refinespec [<subsystem-glob>]`
+
+A **refinement** process that hardens an **existing** specification suite through
+rounds of independent, adversarial external design review — as opposed to
+`/quickspec` and `/deepspec`, which _generate_ a suite from a description.
+Refinement is the workflow that takes a spec from "internally plausible" to
+"reviewed by strong independent critics and found sound." Suitable for:
+
+- Maturing a spec before an implementation campaign commits engineering time
+- Enterprise/commercial specs where design defects are expensive to discover late
+- Any suite that has grown large enough that cross-document contradictions and
+  under-specified seams are likely
+
+**Characteristics:**
+
+- Bundles the suite into focused per-subsystem review packs (see
+  [Refinement methodology](#specification-refinement-methodology)); an optional
+  `<subsystem-glob>` restricts the round to matching packs.
+- Sends each pack to **independent external reviewers** (distinct models, and
+  distinct framings) for **open-ended** design review, not a fixed checklist.
+- Deduplicates findings against the current spec with an **un-primed** triage,
+  applies genuinely-new findings in **design-as-planned voice**, and **re-reviews
+  to convergence**, with periodic **consolidation** passes that remove redundancy
+  and resolve contradictions.
+- Runs indefinitely by design: a subsystem is "converged" only under the strict
+  test in the methodology section, and refinement is expected to keep finding
+  frame-level improvements long after gap-finding tapers off.
+
 ## Document Taxonomy
 
 ### Tier 1: Core Documents (Both quickspec and deepspec)
@@ -325,19 +353,26 @@ After all documents are generated, perform consistency checking:
 3. Generate correction report
 4. Apply corrections to affected documents
 
-**deepspec (3-5 iterations):**
+**deepspec (iterate; do not stop merely because a review was short):**
 
-1. Feed all documents to extended thinking model (GPT Pro or Claude with max thinking)
-2. Comprehensive analysis covering:
-   - Logical consistency
-   - Technical feasibility
-   - Business viability
-   - Security implications
-   - Performance considerations
-   - User experience coherence
-3. Generate detailed correction report with severity ratings
-4. Apply corrections
-5. Repeat until no high-severity issues remain
+Deepspec error-correction is the internal-consistency floor. Maturing a suite to
+review-hardened is the job of `/refinespec`, which follows the
+[Specification Refinement Methodology](#specification-refinement-methodology).
+Apply that methodology here rather than a naive "repeat until quiet" loop:
+
+1. Bundle by subsystem and review with **≥2 independent reviewers/framings**,
+   each in an isolated no-memory conversation (open-ended
+   [External Design Review](#external-design-review-prompt), not only the
+   checklist).
+2. **Un-primed triage** deduplicates findings against the current spec; apply the
+   genuinely-new ones in **design-as-planned voice** (no changelog / no history
+   markers).
+3. Run a **consolidation pass** every few rounds — remove redundancy, resolve
+   contradictions, and treat any newly-introduced contradiction as a regression.
+4. Stop a subsystem only when it meets the strict
+   [convergence test](#convergence-defined): ≥2 independent reviewers find no new
+   must-fix gap, the last round introduced zero contradictions, a frame-challenge
+   lens is empty, and the subsystem has survived **at least two** re-reviews.
 
 ### Phase 5: Finalization
 
@@ -345,6 +380,166 @@ After all documents are generated, perform consistency checking:
 2. Generate `Spec-Index.md` listing all documents with summaries
 3. Create initial `<Initiative>.status.md` with milestones
 4. Notify user that specification is ready for review
+
+## Specification Refinement Methodology
+
+Generation (`/quickspec`, `/deepspec`) produces a suite that is internally
+plausible. **Refinement** (`/refinespec`) hardens an existing suite by subjecting
+it to rounds of independent, adversarial, _open-ended_ external design review.
+This section is normative for `/refinespec` and for the deepspec error-correction
+phase.
+
+The **anti-goal** frames everything below: refinement must not optimize for _a
+reviewer running out of things to say_. A spec can silence one model simply by
+absorbing everything that model previously raised — that is accretion, not
+correctness. Refinement optimizes for a design that independent strong critics
+judge sound, that contains no internal contradictions, and whose framing has been
+challenged — not for an empty findings list.
+
+### The refinement loop
+
+Each round, per subsystem:
+
+1. **Bundle by subsystem.** Assemble a focused review pack (e.g. one `repomix`
+   target per subsystem: the specs under review, preceded by the Glossary and an
+   Architecture-Map primer so a cold reviewer can orient). Keep packs small
+   enough for a single review submission; the full suite in one bundle produces
+   shallow reviews.
+2. **Review — independent and open-ended.** Send each pack to independent
+   external reviewers (see [Reviewer diversity](#reviewer-diversity-and-isolation)).
+   The review is open-ended (see [Open-ended review](#open-ended-review-not-a-checklist)),
+   not a fixed checklist.
+3. **Triage — un-primed** (see [Un-primed triage](#un-primed-triage)). Deduplicate
+   each finding against the current spec, separating "already present" from
+   "genuinely new," without telling the triage what proportion to expect.
+4. **Apply — in design-as-planned voice** (see
+   [Design-as-planned voice](#design-as-planned-voice-and-why)). Fold genuinely-new
+   findings into the spec as if the design was always this way.
+5. **Re-review to convergence.** Repeat 1–4. A subsystem is converged only under
+   the strict [Convergence](#convergence-defined) test — never merely because the
+   latest review was short.
+6. **Consolidate periodically** (see [Consolidation](#consolidation-is-not-optional)).
+   Every few rounds, run a pass that removes redundancy, resolves contradictions,
+   and questions whether subsystems can be simplified or merged.
+
+### Open-ended review, not a checklist
+
+Distinguish two review kinds and do not conflate them:
+
+- **Internal editorial-consistency check** (the
+  [Consistency Check Prompt](#consistency-check-prompt)) is legitimately a
+  checklist: cross-references resolve, terminology is uniform, IDs are unique.
+- **External design review** must be **open-ended**. A checklist only finds gaps
+  _within the spec's own frame_; it never asks whether the frame is right. Every
+  external-review prompt must additionally direct the reviewer to challenge the
+  design itself. Required lenses (in addition to gap-finding):
+  - **Frame challenge** — what does this design _assume_ that could be false?
+    What unstated requirement is missing? Is this even the right problem framing?
+  - **Is-this-the-right-design** — what is the simplest thing that could replace
+    this subsystem? Is there a materially different approach that is better?
+  - **Adversarial / red-team** — what does a malicious actor, a partial failure,
+    or a race do here?
+  - **Scale** — what breaks at 10×–100× tenants/load/data?
+
+  These lenses do not "converge" — they stay productive indefinitely, which is
+  the point. Their continued output is a sign of health, not of an unfinished
+  spec.
+
+### Reviewer diversity and isolation
+
+- **Diversity is required.** A single model's convergence measures only that
+  _one model_ has exhausted its way of looking at the problem; models have
+  correlated blind spots. A round should use **≥2 independent reviewers** —
+  different model families where possible, and, failing that, the same model run
+  with **different framings** (e.g. one run as a security architect, one as an
+  SRE, one as a cost/finance reviewer). Convergence claimed from a single
+  reviewer is not credible.
+- **Isolation is required for batched reviews.** When several packs are reviewed
+  in one automated session, cross-conversation memory/history can bleed one
+  subsystem's context into the next (a later pack gets reviewed "against the
+  previous bundle"). Run each review in a **no-memory / temporary** conversation
+  (e.g. `ah ask --incognito`) and **verify each output is on-topic** before
+  accepting it; reject and retry any review that references the wrong subsystem.
+
+### Un-primed triage
+
+The dedup step decides what to apply; it must not also quietly define "done."
+
+- **Never prime the judge.** Do not tell the triage "expect mostly already-covered"
+  or "we are near convergence." A judge told what to expect will confirm it. Give
+  it the finding and the current spec and let it decide.
+- **Separate two verdicts.** "Already present in §X line Y" (literal dedup — safe
+  to skip applying) is _not_ the same as "concern resolved." A reviewer's point
+  can be deeper than the section that happens to share its keywords. When in
+  doubt, treat it as new.
+- **Report honestly.** "Already-covered" means "the spec already contains this
+  text," never "this concern is settled." Do not let a dedup verdict masquerade
+  as a quality judgment.
+
+### Design-as-planned voice (and why)
+
+The refined spec MUST read as though the design was always this way. In the spec
+body:
+
+- **No changelog, no diff, no history.** Do not add "Changelog" sections, do not
+  mark refined content with per-round status markers, and never use
+  change-history phrasing ("previously", "was", "now", "fixed", "updated",
+  "addresses round-N", "the review found").
+- **Rationale (measured, not stylistic).** Change-history in the spec body
+  anchors the _next_ reviewer on the diff — they review the change instead of
+  judging the whole design — which measurably lowers review quality and biases
+  the next round toward the last round's framing. Keep the body a clean statement
+  of the current design.
+- **Track changes out-of-band.** What changed and why belongs in the commit
+  message / an external refinement log, never in the specification text.
+
+> This supersedes the older guidance to "add a changelog section" during
+> refinement; the changelog moves out of the document.
+
+### Consolidation is not optional
+
+Additive-only refinement has a bad fixed point: because every finding is answered
+by _adding_ text (a new table, a new clause), and nothing is ever removed, the
+spec converges on **internally complete but baroque and self-contradictory** —
+new clauses contradict old ones faster than fundamental gaps close. (Observed
+concretely: a seat charge specified in two mutually-exclusive Stripe modes; the
+same authority defined in two places; one control-log table defined twice with
+incompatible schemas — each _introduced_ by a well-meaning additive round.)
+
+The counterweight is a mandatory **consolidation pass** every few rounds that:
+
+- removes redundant and superseded text,
+- resolves internal contradictions (single source of truth per concept),
+- questions whether a subsystem can be simplified, merged, or deleted, and
+- treats **a round that introduces a new internal contradiction as a regression**,
+  not progress.
+
+### Convergence, defined
+
+A subsystem is **converged** only when ALL of the following hold — not merely
+because the most recent review was short:
+
+1. **Independent reviewers** (≥2 models/framings) surface **no new must-fix design
+   gap**;
+2. the **most recent round introduced zero new internal contradictions**;
+3. a **frame-challenge lens produces nothing actionable** (the design withstands
+   "is this even the right approach?"); and
+4. the subsystem has **survived at least two independent re-reviews** — subsystems
+   reliably surface a fresh tail on their _first_ re-review and confirm on the
+   _second_, so a once-reviewed subsystem is never "converged."
+
+Track, per round: **new must-fix findings**, **contradictions introduced**, and
+**rounds since the last new must-fix**. These are the real convergence signals;
+"the reviewer had less to say" is not one.
+
+### Failure modes (each observed, each to avoid)
+
+- **Priming the judge** toward "already-covered" manufactures false convergence.
+- **Single reviewer** hides correlated blind spots as "done."
+- **Additive-only, no consolidation** → baroque, self-contradictory specs.
+- **Treating "already-covered" as "resolved"** conflates dedup with quality.
+- **Batched reviews without isolation** bleed context across subsystems.
+- **Reviewing a subsystem once** and calling it converged.
 
 ## User Feedback Integration
 
@@ -1353,6 +1548,53 @@ Mark all content as [status:proposed].
 
 ### Phase 4: Error Correction Prompts
 
+The **Consistency Check Prompt** below is the internal editorial pass — a
+legitimate checklist. The **External Design Review Prompt** is the open-ended
+adversarial pass used by `/refinespec`; it deliberately goes beyond a checklist
+(see [Open-ended review](#open-ended-review-not-a-checklist)). Run external
+reviews with **≥2 independent reviewers / framings**, each in an isolated
+no-memory conversation, and verify each output is on-topic before triage.
+
+#### External Design Review Prompt
+
+```markdown
+# External Design Review
+
+You are a rigorous, skeptical {{REVIEWER_PERSONA}} (e.g. security architect / SRE
+/ cost-and-billing reviewer) reviewing ONE subsystem of a larger system. The
+bundle opens with a Glossary and an Architecture Map for orientation, then the
+specs under review. Review ONLY this bundle; ignore any prior conversation.
+
+Do not limit yourself to gaps in the text as written. In priority order:
+
+1. **Frame challenge** — What does this design ASSUME that could be false? What
+   unstated requirement is missing? Is this the right problem framing at all?
+2. **Is-this-the-right-design** — What is the simplest thing that could replace
+   this subsystem? Is there a materially different, better approach? Say so even
+   if the current design is internally coherent.
+3. **Oversights & functionality gaps** — missing states, unhandled cases,
+   contracts named but never defined.
+4. **Domain correctness** — races, idempotency, consistency, lifecycle/edge cases,
+   ordering.
+5. **Adversarial / failure** — what a malicious actor, a partial failure, or a
+   race does here.
+6. **Scale** — what breaks at 10×–100× tenants/load/data.
+
+For each finding: SEVERITY (CRITICAL/HIGH/MEDIUM/LOW), exact location
+(document + section), the precise problem, a concrete failure scenario, and a
+specific recommended fix. If a genuine design path is sound, you may say so
+briefly — but a short review is not a goal; frame-level improvements are welcome
+even for a mature spec.
+
+MANDATORY closing section — "External dependencies I could not verify": every
+concept, table, contract, or mechanism this bundle references but does not fully
+contain. This drives the cross-cutting integration review.
+
+## Subsystem under review
+
+{{SUBSYSTEM_BUNDLE}}
+```
+
 #### Consistency Check Prompt
 
 ```markdown
@@ -1466,15 +1708,15 @@ For each issue:
 
 ## Output Format
 
-Provide the complete updated document.
-Mark any new content as [status:proposed].
-Add a changelog section at the end noting what was changed.
+Provide the complete updated document in **design-as-planned voice**: it must
+read as though the design was always this way. Do NOT mark refined content with
+status/history markers, do NOT add a changelog, and do NOT use change-history
+phrasing ("previously", "was", "now", "fixed", "addresses issue N"). What changed
+and why is recorded out-of-band (commit message / refinement log), never in the
+document body — see [Design-as-planned voice](#design-as-planned-voice-and-why).
 
-## Changelog Format
-
-## Changelog
-
-- **Issue #N:** [What was changed]
+Before returning, check that no change you made contradicts existing text; a fix
+that introduces a new internal contradiction is a regression, not a fix.
 ```
 
 ### Phase 5: Finalization Prompts
