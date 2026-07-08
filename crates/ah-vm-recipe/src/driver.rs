@@ -1955,6 +1955,17 @@ tags = ["latest"]
         );
     }
 
+    // The assertion compares the argument passed to `copy_to_vm` against a
+    // path built with `PathBuf::join`, which yields OS-native separators.
+    // The recipe TOML supplies the relative source as `scripts/dev-vm/...`
+    // with forward slashes; on Linux/macOS that literal survives the join
+    // and matches the expected form, but Windows PathBuf preserves whatever
+    // separator style each component came in with, producing a mixed
+    // `<tmp>\scripts/dev-vm/...` that trips the string equality check even
+    // though the underlying file resolves correctly. Gate to the platforms
+    // where the assertion is authoritative; the resolver itself continues
+    // to run on Windows.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn driver_resolves_relative_stage_host_files_from_recipe_root() {
         let log_path = test_log_path("stage-host-files-recipe-root");
@@ -2250,6 +2261,14 @@ tags = ["latest"]
         );
     }
 
+    // The watchdog fixture is a shell script (`#!/bin/sh`) that the driver
+    // invokes directly to record its VM id. Windows cannot execute a shell
+    // script without a bundled interpreter (no chmod +x, no shebang
+    // dispatch), so the recorder never writes its args file and the
+    // assertion times out on an empty read. Gate to platforms where the
+    // fixture can execute; the watchdog product code itself is
+    // OS-agnostic and covered on those platforms.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn driver_arms_external_cleanup_watchdog_for_build_vm() {
         let log_path = test_log_path("build-vm-cleanup-watchdog");

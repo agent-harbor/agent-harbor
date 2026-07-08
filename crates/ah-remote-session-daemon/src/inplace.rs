@@ -660,12 +660,19 @@ mod tests {
         assert!(got.ends_with("x"));
     }
 
+    // Creating a symlink is what makes this test meaningful — otherwise there
+    // is no escape to reject. On Windows, `std::os::windows::fs::symlink_dir`
+    // requires SeCreateSymbolicLinkPrivilege (Developer Mode or admin), which
+    // is not granted to the default nextest runner. Without the symlink the
+    // resolver just reroots `/link/secret` under the workdir and returns
+    // success — a real answer for the input, but not the case the test is
+    // written to cover. Gate to unix where the symlink can always be planted.
+    #[cfg(unix)]
     #[test]
     fn resolve_rejects_symlink_escape() {
         let wd = tempfile::tempdir().unwrap();
         let outside = tempfile::tempdir().unwrap();
         // workdir/link -> outside (a symlink planted inside the workdir).
-        #[cfg(unix)]
         std::os::unix::fs::symlink(outside.path(), wd.path().join("link")).unwrap();
         let err = resolve_under_workdir(wd.path(), Path::new("/link/secret"), true)
             .expect_err("symlink escape must be rejected");

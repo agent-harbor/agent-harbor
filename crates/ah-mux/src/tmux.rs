@@ -2201,6 +2201,15 @@ mod tests {
     /// `tmux new-window -e PATH=...` can exceed tmux's imsg buffer and fail
     /// with "command too long". Large environments must be moved into the
     /// launcher script instead of inlined as `-e` arguments.
+    ///
+    /// The fake tmux under `bin/tmux` here is a `#!/usr/bin/env bash` script
+    /// that logs whatever args were passed. Windows cannot execute such a
+    /// script directly (no shebang dispatch, no chmod +x), so the tmux
+    /// invocation the driver makes ends up spawning nothing and the log
+    /// file the assertion reads never gets written. tmux itself is a
+    /// Linux/macOS multiplexer, so this integration path only exists on
+    /// those platforms.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn open_window_uses_launcher_script_for_large_env() {
         let mut log = TestLog::new("open_window_uses_launcher_script_for_large_env");
