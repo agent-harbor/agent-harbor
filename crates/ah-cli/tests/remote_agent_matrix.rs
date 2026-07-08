@@ -4471,54 +4471,63 @@ async fn remote_agent_matrix_gemini_native_tui_lands_on_real_remote_fs() {
 ///      authenticates against the loopback MITM (GetMe/GetServerConfig/
 ///      GetUsableModels all 200) and runs a full agent turn.
 ///
-/// The proxy's `cursor_proto` DOES deliver cursor's shell tool: the
-/// `agent.v1.AgentService/RunSSE` response carries the ShellArgs frame with the
-/// canonical compound `printf … > 'm12_marker.txt'; …; cat 'm12_marker.txt'; …` +
-/// tool id `m12-edit-and-command` (verified in the captured plaintext). But cursor
-/// receives it WITHOUT self-executing it — the GENUINE residual, ORTHOGONAL to the
-/// allowlist: cursor completes the RunSSE turn text-only, running ONLY its own
-/// startup env probes (`dump_bash_state`, `git rev-parse`, `base64`, `tr`, all
-/// correctly LOCAL in the shim log) and NEVER the delegated marker command (no
-/// `sh -c '<marker>'` exec appears; no marker lands locally OR remotely; no shell
-/// result is ever sent back over the wire). The approval config is NOT the cause
-/// (the written cli-config.json has `approvalMode: unrestricted`, `permissions.allow:
-/// ["Shell(*)"]`, `sandbox: disabled`, and `config_load_ms>0` confirms cursor loaded
-/// it). This is a cursor R3/M17 protobuf WIRE-COMPLETENESS gap: `cursor_proto`
-/// encodes the ShellArgs into the Connect-streaming RunSSE response, but not in the
-/// exact tool-call framing cursor's client requires to enter its shell-execution
-/// loop. Crucially this gap was NEVER exercised before M20 step 5 — cursor always
-/// collapsed at launch (layer 1) before reaching a turn, so the R3 wire was wired
-/// speculatively and is only now, with the launch+auth fixed, observed to be
-/// incomplete. Closing it is proxy-wire work (cursor_proto RunSSE tool-call framing)
-/// beyond the M20-step-5 allowlist scope. Un-gate once `cursor_proto` frames the
-/// ShellArgs so cursor self-execs it (then the shim routes that exec to the remote
-/// command-exec service and the marker lands).
+/// The proxy's `cursor_proto` DELIVERS cursor's shell tool AND cursor now
+/// SELF-EXECUTES it: the ShellArgs frame carries the mandatory `parsing_result`
+/// (field 8) — without it `LocalShellExecutor.execute` short-circuits with a
+/// `spawnError` "Parsing result is required" BEFORE consulting `skip_approval`,
+/// which is exactly why the write tool ran (WriteArgs has no such guard) while the
+/// shell tool was previously inert. With that fixed, cursor runs the compound
+/// marker command, and the proxy now also POPULATES the server-owned allowlist
+/// from the protobuf ShellArgs frame (the JSON/SSE tool-command scan cannot see
+/// cursor's protobuf), so the shim MATCHES cursor's exec and ROUTES it to the
+/// remote command-exec daemon (verified: the shim rewrite-decision log shows the
+/// marker `bash -O extglob -c … -- '<marker>'` with `allowed:true`).
+///
+/// REMAINING GENUINE residual, ORTHOGONAL to `cursor_proto` framing: the marker
+/// still does not land on the remote FS. cursor's shell tool ALWAYS wraps the
+/// command in a bash-state-continuity harness —
+/// `snap=$(command cat <&3) && builtin eval -- "$snap" && { … builtin eval "$1"; };
+/// COMMAND_EXIT_CODE=$?; dump_bash_state >&4; builtin exit $COMMAND_EXIT_CODE` —
+/// spawned with `stdio:[stdin,stdout,stderr,pipe,pipe]`, i.e. it hard-depends on
+/// LOCAL file descriptors 3 (state-in) and 4 (state-out) for cwd/env continuity.
+/// The remote command-exec daemon spawns the routed command under a PTY with only
+/// fds 0/1/2, so on the remote host `snap=$(command cat <&3)` fails on the closed
+/// fd 3 and the leading `&&` chain aborts BEFORE `builtin eval "$1"` (the marker)
+/// ever runs → the remote marker is empty. This is architecturally analogous to
+/// the grok-native residual (a native-TUI agent whose shell-tool exec is
+/// incompatible with the remote-routing model), but for a distinct, precisely
+/// identified reason: gemini-native is GREEN because it execs a self-contained
+/// `bash -c '<command>'` with no out-of-band local-fd dependency, whereas cursor's
+/// stateful harness cannot cross the remote boundary. Un-gate once the remote
+/// command-exec daemon provides fd 3 (EOF) + fd 4 (sink) to routed commands (so
+/// cursor's harness degrades gracefully: empty snap → no-op `eval -- ""` → the
+/// marker runs) or cursor gains a stateless shell-exec mode.
 ///
 /// @tag ah-cli ssh-remote-sessions m12 m19 m20 native-tui loopback layer3
 /// @spec specs/Public/Proxy-Driven-Command-Routing.md
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "M20 step 5 attached the proxy-sourced allowlist to cursor-native + wired its production \
-            isolated-home auth. TWO layers are now cured end-to-end: (1) LAUNCH — the allowlist runs \
-            cursor's `realpath`/`dirname`/`basename` launch helpers + `node --use-system-ca index.js` \
-            LOCAL (shim log), so cursor launches (was: route-everything ate the `$(…)` helper stdout \
-            → node launch collapsed to `/node` → ENOENT); (2) AUTH — CURSOR_AUTH_TOKEN selects \
-            cursor's native-endpoint `--auth-token` mode + AH_CURSOR_FORCE_FILE_CREDENTIALS/ \
-            AH_CURSOR_FORCE_HTTP1_AGENT engage the production file-cred/mock-CLI-config preload, so \
-            cursor authenticates against the loopback MITM (GetMe/GetServerConfig/GetUsableModels 200) \
-            and runs a full turn (was: `--api-key` → hosted validation → 'The provided API key is \
-            invalid'). REMAINING GENUINE residual, ORTHOGONAL to the allowlist: the proxy's \
-            cursor_proto DELIVERS cursor's shell tool (the agent.v1 RunSSE response carries the \
-            ShellArgs frame with the canonical `printf … > m12_marker.txt; …; cat …` + tool id \
-            m12-edit-and-command, verified in the captured plaintext), but cursor does NOT self-exec \
-            it — it completes the turn text-only, running ONLY its own env probes (dump_bash_state / \
-            git rev-parse / base64 / tr, all LOCAL in the shim log) and never the delegated command \
-            (no marker lands anywhere, no shell result is sent back). Approval is NOT the cause \
-            (cli-config.json has approvalMode unrestricted + Shell(*) + sandbox disabled and cursor \
-            loaded it). This is a cursor R3/M17 protobuf wire-completeness gap (cursor_proto frames \
-            the ShellArgs in the RunSSE Connect stream but not in the exact tool-call framing cursor \
-            requires to enter its shell-execution loop) — never exercised before M20 step 5 because \
-            cursor always collapsed at launch first. Closing it is proxy-wire work beyond the \
-            allowlist scope. Un-gate once cursor_proto frames the ShellArgs so cursor self-execs it."]
+#[ignore = "Launch + auth + self-exec + remote routing are all now cured; ONE genuine residual \
+            remains in the remote command-exec daemon (NOT cursor_proto framing). Fixed here: (1) the \
+            ShellArgs frame carries the mandatory parsing_result (field 8) — cursor's \
+            LocalShellExecutor bails with spawnError 'Parsing result is required' BEFORE skip_approval \
+            when it is absent, which is exactly why write ran (WriteArgs has no such guard) and shell \
+            was inert — so cursor now SELF-EXECS the compound marker command; (2) the proxy now \
+            populates the server-owned allowlist from the protobuf ShellArgs frame (the JSON/SSE \
+            tool-command scan cannot see cursor's protobuf), so the shim MATCHES cursor's exec and \
+            ROUTES it to the remote command-exec daemon (verified: shim rewrite-decision log shows the \
+            marker `bash -O extglob -c … -- '<marker>'` with allowed:true). REMAINING residual: the \
+            remote marker is still empty because cursor ALWAYS wraps its shell command in a \
+            bash-state-continuity harness `snap=$(command cat <&3) && builtin eval -- \"$snap\" && { … \
+            builtin eval \"$1\"; }; dump_bash_state >&4` spawned with stdio [in,out,err,pipe,pipe] — it \
+            hard-depends on LOCAL fds 3 (state-in) and 4 (state-out). The remote daemon spawns routed \
+            commands under a PTY with only fds 0/1/2, so on the remote host `cat <&3` fails on the \
+            closed fd 3 and the leading && chain aborts before `builtin eval \"$1\"` (the marker) runs. \
+            This is analogous to the grok-native residual (native-TUI shell-tool exec incompatible \
+            with remote routing) for a distinct reason: gemini-native is GREEN because it execs a \
+            self-contained `bash -c '<command>'` with no out-of-band local-fd dependency. Un-gate once \
+            the remote command-exec daemon provides fd 3 (EOF) + fd 4 (sink) to routed commands (so \
+            cursor's harness degrades: empty snap → no-op eval → marker runs) or cursor gains a \
+            stateless shell-exec mode."]
 async fn remote_agent_matrix_cursor_native_tui_lands_on_real_remote_fs() {
     assert_native_real_agent_lands_marker_on_remote(AgentType::CursorCli).await;
 }

@@ -2083,6 +2083,23 @@ fn tool_commands_from_response(body: &[u8]) -> Vec<String> {
             }
         }
     }
+    // Cursor CLI: the shell tool is delivered as a Connect/protobuf
+    // `ExecServerMessage` (`shell_args`), not a JSON/SSE tool-call, so the scans
+    // above never see it. Extract the command straight from the protobuf frame so
+    // the server-owned allowlist gets the cursor-native shell command and the
+    // agent's self-exec'd command routes to the remote command-exec service
+    // instead of leaking onto the local FS. Gated on the leading Connect message
+    // frame flag byte (`0x00`), which a JSON (`{`/whitespace) or SSE (`data:`)
+    // body never starts with, so this never runs for the other provider wires.
+    // @spec specs/Public/Proxy-Driven-Command-Routing.md
+    if matches!(body.first(), Some(0x00)) {
+        for shell in crate::cursor_proto::parse_agent_shell_commands_from_connect_body(body) {
+            let command = shell.command.trim();
+            if !command.is_empty() {
+                out.push(command.to_string());
+            }
+        }
+    }
     out
 }
 
