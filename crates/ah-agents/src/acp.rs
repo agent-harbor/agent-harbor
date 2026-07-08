@@ -123,7 +123,7 @@ impl AcpAgent {
     }
 
     #[cfg(feature = "grok-build")]
-    fn is_grok_acp_command(launch: &AcpLaunchCommand) -> bool {
+    pub fn is_grok_acp_command(launch: &AcpLaunchCommand) -> bool {
         let binary_name = launch.binary.file_name().and_then(|name| name.to_str()).unwrap_or("");
         let is_grok_binary = matches!(binary_name, "grok" | "grok.exe");
         is_grok_binary
@@ -158,10 +158,20 @@ impl AcpAgent {
     }
 
     #[cfg(feature = "grok-build")]
-    async fn prepare_grok_acp_launch(
+    fn push_or_replace_env(env_vars: &mut Vec<(String, String)>, key: &str, value: String) {
+        if value.trim().is_empty() {
+            return;
+        }
+
+        env_vars.retain(|(existing, _)| existing != key);
+        env_vars.push((key.to_string(), value));
+    }
+
+    #[cfg(feature = "grok-build")]
+    pub async fn prepare_grok_acp_session_launch(
         launch: &mut AcpLaunchCommand,
         config: &AgentLaunchConfig,
-        cmd: &mut Command,
+        env_vars: &mut Vec<(String, String)>,
     ) -> AgentResult<()> {
         if !Self::is_grok_acp_command(launch) {
             return Ok(());
@@ -169,23 +179,50 @@ impl AcpAgent {
 
         let grok_home =
             crate::grok::GrokAgent::prepare_session_grok_home_for_launch(config).await?;
-        cmd.env("GROK_HOME", &grok_home);
+        Self::push_or_replace_env(
+            env_vars,
+            "GROK_HOME",
+            grok_home.to_string_lossy().into_owned(),
+        );
 
         Self::ensure_grok_arg_before_stdio(launch, "--no-leader");
         Self::ensure_grok_arg_before_stdio(launch, "--always-approve");
 
         if let Some(proxy) = crate::grok::GrokAgent::proxy_base_url(config) {
-            cmd.env("GROK_CLI_CHAT_PROXY_BASE_URL", &proxy);
-            cmd.env("GROK_API_BASE_URL", &proxy);
-            cmd.env("GROK_MODELS_BASE_URL", &proxy);
+            Self::push_or_replace_env(env_vars, "GROK_CLI_CHAT_PROXY_BASE_URL", proxy.clone());
+            Self::push_or_replace_env(env_vars, "GROK_API_BASE_URL", proxy.clone());
+            Self::push_or_replace_env(env_vars, "GROK_MODELS_BASE_URL", proxy.clone());
             Self::ensure_grok_proxy_arg(launch, "--cli-chat-proxy-base-url", &proxy);
             Self::ensure_grok_proxy_arg(launch, "--xai-api-base-url", &proxy);
         }
 
         if let Some(api_key) = crate::grok::GrokAgent::xai_api_key(config) {
-            cmd.env("XAI_API_KEY", api_key);
+            Self::push_or_replace_env(env_vars, "XAI_API_KEY", api_key);
         }
 
+        Ok(())
+    }
+
+    #[cfg(not(feature = "grok-build"))]
+    pub async fn prepare_grok_acp_session_launch(
+        _launch: &mut AcpLaunchCommand,
+        _config: &AgentLaunchConfig,
+        _env_vars: &mut Vec<(String, String)>,
+    ) -> AgentResult<()> {
+        Ok(())
+    }
+
+    #[cfg(feature = "grok-build")]
+    async fn prepare_grok_acp_launch(
+        launch: &mut AcpLaunchCommand,
+        config: &AgentLaunchConfig,
+        cmd: &mut Command,
+    ) -> AgentResult<()> {
+        let mut env_vars = Vec::new();
+        Self::prepare_grok_acp_session_launch(launch, config, &mut env_vars).await?;
+        for (key, value) in env_vars {
+            cmd.env(key, value);
+        }
         Ok(())
     }
 
@@ -924,6 +961,69 @@ mod tests {
             tokio::fs::read_to_string(&grok_config).await.expect("read Grok config");
         assert!(config_content.contains("permission_mode = \"always-approve\""));
         assert!(config_content.contains("project_picker_disabled = true"));
+    }
+
+    #[cfg(feature = "grok-build")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn acp_prepare_grok_session_launch_returns_direct_session_env() {
+        let home = TempDir::new().expect("home tempdir");
+        let work = TempDir::new().expect("work tempdir");
+        let proxy_url = "http://127.0.0.1:43827/v1";
+        let mut launch =
+            AcpLaunchCommand::from_command_string("grok agent stdio").expect("parse command");
+        let config = AgentLaunchConfig::new(home.path())
+            .working_dir(work.path())
+            .copy_credentials(false)
+            .api_server(proxy_url)
+            .api_key("xai-test-key");
+        let mut env_vars = vec![
+            ("FOO".to_string(), "bar".to_string()),
+            ("GROK_HOME".to_string(), "/stale/grok".to_string()),
+        ];
+
+        AcpAgent::prepare_grok_acp_session_launch(&mut launch, &config, &mut env_vars)
+            .await
+            .expect("prepare Grok ACP session launch");
+
+        assert_eq!(launch.binary, PathBuf::from("grok"));
+        assert_eq!(launch.args.first().map(String::as_str), Some("agent"));
+        assert!(launch.args.iter().any(|arg| arg == "--no-leader"));
+        assert!(launch.args.iter().any(|arg| arg == "--always-approve"));
+        assert!(
+            launch.args.windows(2).any(|w| w == ["--cli-chat-proxy-base-url", proxy_url]),
+            "expected Grok proxy CLI flag in delegated args, got {:?}",
+            launch.args
+        );
+        assert!(
+            launch.args.windows(2).any(|w| w == ["--xai-api-base-url", proxy_url]),
+            "expected Grok xAI API base URL flag in delegated args, got {:?}",
+            launch.args
+        );
+        assert_eq!(launch.args.last().map(String::as_str), Some("stdio"));
+
+        let envs: HashMap<String, String> = env_vars.into_iter().collect();
+        let grok_home = home.path().join(".grok");
+        assert_eq!(envs.get("FOO").map(String::as_str), Some("bar"));
+        assert_eq!(
+            envs.get("GROK_HOME").map(String::as_str),
+            Some(grok_home.to_str().unwrap())
+        );
+        assert_eq!(
+            envs.get("GROK_CLI_CHAT_PROXY_BASE_URL").map(String::as_str),
+            Some(proxy_url)
+        );
+        assert_eq!(
+            envs.get("GROK_API_BASE_URL").map(String::as_str),
+            Some(proxy_url)
+        );
+        assert_eq!(
+            envs.get("GROK_MODELS_BASE_URL").map(String::as_str),
+            Some(proxy_url)
+        );
+        assert_eq!(
+            envs.get("XAI_API_KEY").map(String::as_str),
+            Some("xai-test-key")
+        );
     }
 
     /// Verifies prepare_launch forwards model selection to `ah tui acp-client`.

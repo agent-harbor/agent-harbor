@@ -5832,6 +5832,22 @@ impl AgentStartArgs {
         Ok(base_dir.join("agents").join(agent_name))
     }
 
+    async fn prepare_direct_acp_session_launch(
+        mut acp_command: AcpLaunchCommand,
+        config: &AgentLaunchConfig,
+    ) -> anyhow::Result<(AcpLaunchCommand, Vec<(String, String)>)> {
+        let mut agent_env_vars = config.env_vars.clone();
+        ah_agents::acp::AcpAgent::prepare_grok_acp_session_launch(
+            &mut acp_command,
+            config,
+            &mut agent_env_vars,
+        )
+        .await
+        .map_err(|error| anyhow::anyhow!("Failed to prepare ACP agent launch: {error}"))?;
+
+        Ok((acp_command, agent_env_vars))
+    }
+
     /// Run an ACP agent with task manager socket forwarding.
     ///
     /// This is used when `--task-manager-socket` is provided. Instead of exec'ing
@@ -5884,7 +5900,10 @@ impl AgentStartArgs {
         // Get the ACP agent command from config
         let acp_command = config
             .acp_stdio_command
+            .clone()
             .ok_or_else(|| anyhow::anyhow!("No ACP agent command configured"))?;
+        let (acp_command, agent_env_vars) =
+            Self::prepare_direct_acp_session_launch(acp_command, &config).await?;
 
         // Build sandbox configuration from CLI arguments if sandbox mode is enabled.
         // This configuration is passed to the TerminalCommandExecutor which wraps
@@ -5918,7 +5937,7 @@ impl AgentStartArgs {
             backlog_size: 0,
             event_cache_size: 0,
             task_manager_socket: self.task_manager_socket.clone(),
-            agent_env_vars: Vec::new(),
+            agent_env_vars,
         };
 
         // Create and start ACP session
@@ -12225,6 +12244,72 @@ trust_level = "trusted"
         assert!(
             !should_use_acp_socket_forwarding(AgentSoftware::Acp, false, false),
             "ACP launches without a task-manager socket can use the normal exec path"
+        );
+    }
+
+    #[tokio::test]
+    async fn direct_acp_socket_launch_prepares_grok_env_and_preserves_config_env() {
+        let _log = create_test_log("direct-acp-grok-env");
+        let home = tempfile::tempdir().expect("home tempdir");
+        let work = tempfile::tempdir().expect("work tempdir");
+        let proxy_url = "http://127.0.0.1:43827/v1";
+        let launch =
+            AcpLaunchCommand::from_command_string("grok agent stdio").expect("parse command");
+        let config = AgentLaunchConfig::new(home.path())
+            .working_dir(work.path())
+            .copy_credentials(false)
+            .api_server(proxy_url)
+            .api_key("xai-test-key")
+            .env("FOO", "bar")
+            .env("GROK_HOME", "/stale/grok");
+
+        let (prepared_launch, env_vars) =
+            AgentStartArgs::prepare_direct_acp_session_launch(launch, &config)
+                .await
+                .expect("prepare direct ACP session launch");
+
+        assert_eq!(prepared_launch.binary, PathBuf::from("grok"));
+        assert!(
+            prepared_launch.args.iter().any(|arg| arg == "--no-leader"),
+            "direct ACP Grok launch should disable the Grok leader, got {:?}",
+            prepared_launch.args
+        );
+        assert!(
+            prepared_launch.args.iter().any(|arg| arg == "--always-approve"),
+            "direct ACP Grok launch should run without approval prompts, got {:?}",
+            prepared_launch.args
+        );
+        assert!(
+            prepared_launch
+                .args
+                .windows(2)
+                .any(|w| w == ["--cli-chat-proxy-base-url", proxy_url]),
+            "direct ACP Grok launch should include proxy CLI args, got {:?}",
+            prepared_launch.args
+        );
+
+        let env_map: std::collections::HashMap<String, String> = env_vars.into_iter().collect();
+        let grok_home = home.path().join(".grok");
+        assert_eq!(env_map.get("FOO").map(String::as_str), Some("bar"));
+        assert_eq!(
+            env_map.get("GROK_HOME").map(String::as_str),
+            Some(grok_home.to_str().unwrap())
+        );
+        assert_eq!(
+            env_map.get("GROK_CLI_CHAT_PROXY_BASE_URL").map(String::as_str),
+            Some(proxy_url)
+        );
+        assert_eq!(
+            env_map.get("GROK_API_BASE_URL").map(String::as_str),
+            Some(proxy_url)
+        );
+        assert_eq!(
+            env_map.get("GROK_MODELS_BASE_URL").map(String::as_str),
+            Some(proxy_url)
+        );
+        assert_eq!(
+            env_map.get("XAI_API_KEY").map(String::as_str),
+            Some("xai-test-key")
         );
     }
 
