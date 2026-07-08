@@ -1339,37 +1339,63 @@
 
 ** RA-Copilot: real Copilot approval-gate consent round-trip
    :PROPERTIES:
-   :status: planned
+   :status: blocked
    :depends_on: M13
    :END:
    github-copilot-cli 1.0.40 has no captured structured question tool (M13
-   ApprovalPromptOnly). Prove the genuine on-screen approval/consent round-trip
-   (real binary + mock LLM); capture the real request fixtures while at it.
+   ApprovalPromptOnly). EVIDENCED EXTERNAL BLOCKER (not an AH bug; genuine
+   hermetic pass impossible), verified against the real 1.0.40 binary and
+   documented in =crates/ah-cli/tests/remote_agent_matrix.rs=
+   (=remote_agent_matrix_copilot_real_agent_over_ssh=, =#[ignore]=): copilot's ACP
+   =session/new= gate validates a REAL GitHub-issued Copilot credential OVER THE
+   NETWORK (strace shows a =connect()= to GitHub Inc.'s netblock
+   =140.82.121.5:443= with a =GH_TOKEN= set, then rejects a fake token;
+   =COPILOT_OFFLINE=true= skips the call but fails closed with the same
+   "Authentication required"; BYOK =COPILOT_PROVIDER_*= only configures the LLM
+   backend, NOT the session-auth gate). The only satisfying path is an interactive
+   =copilot login= device-flow against live GitHub, which a hermetic loopback
+   matrix cannot/must not perform. AH's side is READY: the ACP =authenticate=
+   handshake is implemented (=crates/ah-agents/src/acp_session.rs=) and copilot's
+   sole =copilot-login= method is answered. Un-gate only if a future copilot build
+   honors a headless BYOK/offline credential for its session-auth gate.
 *** Verification
     - test_name: e2e_copilot_consent_round_trip
-      description: Real Copilot hits its consent surface, AH answers, Copilot continues; LLM-only mocked. Capture copilot request fixtures.
-      status: pending
+      description: Real Copilot hits its consent surface, AH answers, Copilot continues; LLM-only mocked. EVIDENCED-BLOCKED — copilot's ACP session/new requires a network-validated GitHub credential (no headless path); see remote_agent_matrix_copilot_real_agent_over_ssh. AH ACP handshake ready.
+      status: blocked
 
 ** RA-Cursor: real Cursor CLI approval-gate consent round-trip
    :PROPERTIES:
-   :status: planned
+   :status: blocked
    :depends_on: M13
    :END:
-   cursor-agent (cursor-cli) — ApprovalPromptOnly. Prove the genuine consent
-   round-trip (real binary + mock LLM); capture the real request fixtures.
+   cursor-agent (cursor-cli) — ApprovalPromptOnly. EVIDENCED EXTERNAL BLOCKER (not
+   an AH bug), documented in =crates/ah-cli/tests/remote_agent_matrix.rs=
+   (=remote_agent_matrix_cursor_real_agent_over_ssh=, =#[ignore]=): cursor-agent
+   authenticates ONLY against Cursor's cloud (=CURSOR_API_KEY= / a bundled
+   credential helper) and exposes NO provider base-URL override to re-point the
+   LLM at the mock proxy (=crates/ah-agents/src/cursor.rs= configures cloud auth,
+   never a custom endpoint). Because the LLM cannot be redirected to the scripted
+   backend, a mock-LLM round-trip is impossible hermetically. AH code ready.
+   Un-gate if a future cursor build exposes a base-URL/endpoint override.
 *** Verification
     - test_name: e2e_cursor_consent_round_trip
-      description: Real Cursor CLI hits its consent surface, AH answers, Cursor continues; LLM-only mocked. Capture cursor request fixtures.
-      status: pending
+      description: Real Cursor CLI hits its consent surface, AH answers, Cursor continues; LLM-only mocked. EVIDENCED-BLOCKED — cursor is cloud-auth-only with no LLM endpoint override; see remote_agent_matrix_cursor_real_agent_over_ssh.
+      status: blocked
 
 ** RA-Amp: real Amp approval-gate consent round-trip
    :PROPERTIES:
-   :status: planned
+   :status: blocked
    :depends_on: M13
    :END:
-   amp-cli — ApprovalPromptOnly (permission delegate). Prove the genuine consent
-   round-trip (real binary + mock LLM); capture the real request fixtures.
+   amp-cli — ApprovalPromptOnly (permission delegate). EVIDENCED EXTERNAL BLOCKER
+   (not an AH bug), documented in =crates/ah-cli/tests/remote_agent_matrix.rs=
+   (=remote_agent_matrix_amp_real_agent_over_ssh=, =#[ignore]=): amp cannot speak
+   ACP over stdio (the hermetic harness drives agents over ACP-stdio) and runs a
+   native TUI backed by Sourcegraph cloud auth, so it can neither be driven over
+   the ACP path nor have its LLM redirected to the mock proxy hermetically. AH
+   code ready. Un-gate if a future amp build speaks ACP-over-stdio or exposes a
+   redirectable LLM endpoint.
 *** Verification
     - test_name: e2e_amp_consent_round_trip
-      description: Real Amp hits its permission delegate, AH answers, Amp continues; LLM-only mocked. Capture amp request fixtures.
-      status: pending
+      description: Real Amp hits its permission delegate, AH answers, Amp continues; LLM-only mocked. EVIDENCED-BLOCKED — amp can't speak ACP over stdio + cloud-only auth; see remote_agent_matrix_amp_real_agent_over_ssh.
+      status: blocked
