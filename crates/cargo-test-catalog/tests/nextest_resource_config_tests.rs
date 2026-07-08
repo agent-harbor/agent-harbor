@@ -1270,6 +1270,61 @@ fn cleanup_test_processes_matches_installed_version_daemons_in_worktree_tmp_root
 
 #[cfg(unix)]
 #[test]
+fn cleanup_test_processes_matches_logged_test_server_processes() {
+    let root = workspace_root();
+    let temp = tempfile::tempdir().expect("create temp root");
+    let hash = worktree_hash(&root);
+    let fixture = temp.path().join("ps.txt");
+    let ah_bin = root.join("target/debug/ah");
+    let repo_log =
+        root.join("target/test-logs/repo_init_runs_agent_session_with_mock_provider/test.log");
+    let temp_log = format!("/home/test/.aht-{hash}/run-123/.tmpA/ah-home-stale-daemon/server.log");
+    let other_hash_log = "/home/test/.aht-deadbeef/run-456/.tmpB/ah-home-stale-daemon/server.log";
+    let process_list = format!(
+        "\
+111 1 {} --log-file {} server start --no-access-point-loop
+222 1 {} --log-file {} server start --acp-uds /tmp/test.sock --no-access-point-loop
+333 1 {} --log-file {} server start --no-access-point-loop
+444 1 {} server start --no-access-point-loop --rest-port 3104
+",
+        ah_bin.display(),
+        repo_log.display(),
+        ah_bin.display(),
+        temp_log,
+        ah_bin.display(),
+        other_hash_log,
+        ah_bin.display()
+    );
+    fs::write(&fixture, process_list).expect("write fake ps fixture");
+
+    let output = Command::new(root.join("scripts/cleanup-test-processes.sh"))
+        .arg("unit-test")
+        .env("AH_TEST_WORKTREE_ROOT", &root)
+        .env("AH_TEST_CLEANUP_PS_FIXTURE", &fixture)
+        .env("AH_TEST_CLEANUP_DRY_RUN", "1")
+        .output()
+        .expect("run cleanup-test-processes dry run");
+    assert!(
+        output.status.success(),
+        "cleanup-test-processes.sh failed: status={} stdout={} stderr={}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("Cleaning stale Agent Harbor test processes during unit-test: 111 222"),
+        "dry run should select only logged test-owned server processes; stderr={stderr}"
+    );
+    assert!(
+        !stderr.contains("333") && !stderr.contains("444"),
+        "dry run must ignore other worktree hashes and unlogged server processes; stderr={stderr}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
 fn run_test_suite_defaults_isolate_ah_daemon_paths() {
     let root = workspace_root();
     let temp = tempfile::tempdir().expect("create temp root");

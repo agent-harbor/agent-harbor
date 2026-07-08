@@ -46,6 +46,16 @@ collect_test_pids() {
       continue
     fi
 
+    if [[ "$args" == "$repo_root"/target/*"/ah --log-file "$repo_root"/target/test-logs/"*" server start "* ]]; then
+      printf '%s\n' "$pid"
+      continue
+    fi
+
+    if [[ "$args" == "$repo_root"/target/*"/ah --log-file "*"/.aht-${repo_hash}/run-"*" server start "* ]]; then
+      printf '%s\n' "$pid"
+      continue
+    fi
+
     if [[ "$args" == *"/.aht-${repo_hash}/run-"* &&
       "$args" == *"/external-installed-roots/"*"/bin/ah daemon serve --daemon-child --upgrade-from "* ]]; then
       printf '%s\n' "$pid"
