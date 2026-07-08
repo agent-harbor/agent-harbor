@@ -143,6 +143,8 @@ The loop driver assigns roles to sessions it creates. These roles are conceptual
 
 When the Manager Agent recognizes a task as a request to build a new project (e.g., "Build me a clone of product P with features X, Y, Z"), it selects the SPEC_WRITING strategy and initiates a structured research-first workflow. The goal is to discover all features the project needs and organize them into a navigable **Feature Catalog** before planning implementation milestones.
 
+The phases below map onto the [`ah research`](CLI.md#ah-research-feature-discovery-lifecycle) command surface: Phases 1–2 are the rigid `ah research discover` fan-out; Phase 3 is the agentic `ah research refine` campaign (mirroring `ah spec refine`), which reuses the `ah implement --loop` runtime, named bundles, and workspace isolation modes, and is resumable via its coverage ledger.
+
 #### Phase 1: Broad Feature Discovery
 
 The research phase begins with broad discovery. The Manager Agent:

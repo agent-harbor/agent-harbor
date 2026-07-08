@@ -1,11 +1,11 @@
-#+TITLE: ah spec — Command Redesign Milestones
+#+TITLE: ah spec & ah research — Command Redesign Milestones
 
 * Document
   :PROPERTIES:
   :next_steps: Implement M0 — the first-class `ah bundle` command + `[bundles.*]` config that the refinement loop (and `ah ask`/`ah research`) depend on.
   :last_updated: 2026-07-08
   :current_milestone: M0
-  :executive_summary: Redesign `ah spec` from a rigid generate-only pipeline into a lifecycle command: rigid generation (`ah spec new`) plus a first-class agentic refinement campaign (`ah spec refine`) that runs external design review to a strict convergence bar, with a durable ledger, reusing the ah implement --loop runtime, its workspace isolation modes, first-class named bundles (ah bundle), and ah ask --incognito.
+  :executive_summary: Redesign `ah spec` from a rigid generate-only pipeline into a lifecycle command: rigid generation (`ah spec new`) plus a first-class agentic refinement campaign (`ah spec refine`) that runs external design review to a strict convergence bar, with a durable ledger, reusing the ah implement --loop runtime, its workspace isolation modes, first-class named bundles (ah bundle), and ah ask --incognito. M7 generalizes the same runtime to `ah research`, where completeness is the analogue of soundness.
   :END:
 
 * Introduction
@@ -189,7 +189,37 @@
       description: a round that introduces a new internal contradiction is recorded as a regression and blocks the convergence gate
       status: pending
 
+** M7: Generalize the refinement runtime to `ah research`
+   :PROPERTIES:
+   :status: planned
+   :complexity: large
+   :depends_on: M5 M6
+   :END:
+
+   Completeness (research) is the analogue of soundness (specs); `ah research`
+   mirrors `ah spec`'s command surface and reuses this runtime. See
+   [[file:Long-Horizon-Task-Execution.md][Long-Horizon-Task-Execution.md]] Phase 3.
+
+*** Deliverables
+    - [ ] `ah research discover|refine|consolidate|status` subcommands mirroring `ah spec`; bare `ah research <desc>` == `discover`
+    - [ ] `ah research refine` reuses the agentic supervisor + workspace isolation from M5 via a `subagent-feature-discovery.md` workflow
+    - [ ] `--facets` is the reviewer-diversity analogue (market/technical/competitive/user + personas); a single-facet completeness claim is refused; facet angles run `--incognito`
+    - [ ] A completeness gate (≥2 independent facet angles surface no new feature/coverage gap; zero new contradictions; completeness critic empty; survived ≥2 re-sweeps) and a `.feature-discovery/coverage.status.org` coverage ledger
+    - [ ] Consolidation (dedup/merge/split, contradiction-as-regression) reusing the M6 machinery
+
+*** Verification
+    - test_name: test_research_refine_reaches_completeness_gate
+      description: ah research refine runs facet-angle sweeps and stops exactly at the completeness gate, not on an iteration count
+      status: pending
+    - test_name: test_research_refine_refuses_single_facet_completeness
+      description: a completeness claim from a single facet angle is refused
+      status: pending
+    - test_name: test_research_status_renders_coverage_ledger
+      description: ah research status shows features-added, contradictions-introduced, rounds-since-new-feature, and completeness state
+      status: pending
+
 * References
   - [[file:Spec-Writing.md][Spec-Writing.md]] — the command architecture + refinement methodology this plan implements.
+  - [[file:Long-Horizon-Task-Execution.md][Long-Horizon-Task-Execution.md]] — the `ah research` feature-discovery lifecycle that reuses this runtime (M7).
   - [[file:Agentic-Loop-Design-Insights.md][Agentic-Loop-Design-Insights.md]] — why refinement is agentic and the scaffolding it needs.
   - [[file:Milestones-Files.md][Milestones-Files.md]] — the milestone file format this plan conforms to.

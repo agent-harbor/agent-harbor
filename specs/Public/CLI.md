@@ -3017,45 +3017,70 @@ ah ask --deep-research "Latest advances in quantum error correction"
 ah ask --deep-research --all --topic "quantum-ec" --output-dir ./research/
 ```
 
-#### ah research (feature discovery)
+#### ah research (feature-discovery lifecycle)
+
+`ah research` mirrors `ah spec`: **discovery** is a rigid fan-out, **completeness
+refinement** is a first-class agentic campaign. Completeness is the research
+analogue of soundness, so refinement follows the same doctrine — see
+[Spec-Writing.md §Specification Refinement Methodology](Spec-Writing.md#specification-refinement-methodology)
+and [Long-Horizon-Task-Execution.md Phase 3](Long-Horizon-Task-Execution.md#phase-3-coherence--completeness-refinement).
+It reuses the `ah implement --loop` runtime, named [bundles](CLI.md#ah-bundle),
+and the standard workspace isolation modes (isolation-agnostic — worktree
+optional).
 
 ```text
-ah research [OPTIONS] <DESCRIPTION>
+ah research discover [OPTIONS] <DESCRIPTION>   # rigid — broad multi-facet fan-out
+ah research refine [OPTIONS] [<facet-glob>]    # agentic (default) — to the completeness gate
+ah research consolidate [OPTIONS] [<glob>]     # smart — dedup/merge/split, resolve contradictions
+ah research status                             # render the coverage ledger
 
 SYNOPSIS
-  ah research "Build me a clone of product P with features X, Y, Z"
-  ah research --output-dir specs/features/ "Real-time collaboration app"
+  ah research "Build me a clone of product P"        # shortcut for `ah research discover`
+  ah research refine --facets market,technical,competitive,user
+  ah research status
 
 DESCRIPTION
-  Feature discovery for a project idea. Fans out research queries to multiple
-  AI services, consolidates findings into a feature catalog (collection of small
-  org-mode files). This command replaces the old deep research behavior, which
-  has moved to `ah ask --deep-research`.
-
-  Produces feature catalog files following the ah-lib/specs/Feature-Catalog.md org-mode format,
-  plus a Feature-Index.org with a dependency graph summary.
+  discover     Broad feature discovery (rigid): fan research queries across
+               facets and services into a feature catalog of small org-mode
+               files (ah-lib/specs/Feature-Catalog.md format) + Feature-Index.org.
+               (Old deep-research behavior moved to `ah ask --deep-research`.)
+  refine       Drive the catalog to the completeness gate (agentic by default):
+               bundle -> >=2 independent isolated facet angles -> completeness
+               critic -> apply -> consolidate -> gate. Resumable via a durable
+               coverage ledger.
+  consolidate  Dedup/merge/split features and resolve contradictions only.
+  status       Render coverage signals from the ledger.
 
 ARGUMENTS
-  DESCRIPTION           Project description or idea to research
+  DESCRIPTION           Project description (discover)
+  facet-glob            Select facet angles by name (refine/consolidate)
 
-OPTIONS
-  --output-dir <DIR>    Directory for feature catalog files
-                        (default: specs/Public/<Project>/features/)
+OPTIONS (discover)
+  --output-dir <DIR>    Feature catalog dir (default: specs/Public/<Project>/features/)
   --service <SERVICE>   Use specific service for research queries
   --all                 Fan out to all online services (default)
   --include <SERVICES>  Restrict to named services (comma-separated)
   --exclude <SERVICES>  Skip named services (comma-separated)
-  --attach-bundle <NAMES>   Attach named context bundles (see `ah bundle`) to the
-                        research queries, replacing ad-hoc repomix interpolation.
-                        Comma-separated; repeatable.
+
+OPTIONS (refine / consolidate)
+  --facets <SPEC>       Independent angles (market,technical,competitive,user
+                        and/or personas). Default >=2 distinct; a single-facet
+                        completeness claim is refused (correlated blind spots).
+  --attach-bundle <NAMES>   Attach named context bundles as query context
+  --loop <MODE>         agentic (default) | rigid (weaker deterministic fallback)
+  --until-complete      Run to the completeness gate (default)
+  --rounds <N>          Cap the number of rounds instead
+  --sandbox / --working-copy  Standard workspace isolation (see `ah implement`)
+
+SHARED
   --task-executor <ENGINE>  native | agent-harbor (ah) | manager-harness (mh).
                         Default: agent-harbor (so --auto-answer defaults to `all`).
-  --auto-answer <CATEGORIES>  Categories AH may answer automatically (see `ah task`
-                        and Configuration.md).
+  --auto-answer <CATEGORIES>  Categories AH may answer automatically.
 
 OUTPUT FILES
-  specs/Public/<Project>/features/*.org   Individual feature files
-  specs/Public/<Project>/Feature-Index.org  Dependency graph summary
+  specs/Public/<Project>/features/*.org       Individual feature files
+  specs/Public/<Project>/Feature-Index.org    Dependency graph summary
+  .feature-discovery/coverage.status.org      Durable coverage ledger (refine)
 
 CONFIGURATION
   [research]
@@ -3065,14 +3090,14 @@ CONFIGURATION
 ```
 
 ```bash
-# Discover features for a project idea
+# Discover features for a project idea (shortcut for `ah research discover`)
 ah research "Build me a clone of product P with features X, Y, Z"
-# Creates: specs/Public/my-project/features/canvas-rendering.org
-#          specs/Public/my-project/features/real-time-collaboration.org
-#          specs/Public/my-project/Feature-Index.org
 
-# Custom output location
-ah research --output-dir ./my-features/ "Task management app"
+# Drive the catalog to completeness with independent facet angles
+ah research refine --facets market,technical,competitive,user
+
+# Inspect coverage signals
+ah research status
 
 # For deep research (old ah research behavior), use:
 ah ask --deep-research --all --topic "quantum-ec" --output-dir ./research/
