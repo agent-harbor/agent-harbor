@@ -33,6 +33,12 @@ pub(crate) struct QueryConfig {
     /// Electron-hosted browser; `--browser <name|path>` selects a real system
     /// Chromium driven via Playwright. Ignored by local agent CLIs.
     pub browser_engine: BrowserEngine,
+    /// When true (`--incognito` / `--temporary`), open a TEMPORARY /
+    /// no-memory / no-history conversation so the model neither reads nor
+    /// writes cross-conversation memory and the chat is not saved to history.
+    /// The automation server selects the provider's temporary-chat start URL.
+    /// Ignored by local agent CLIs.
+    pub incognito: bool,
     /// When true (`--non-interactive`), a login-acquisition retry never falls
     /// back to an interactive login surface; it fails fast with
     /// `not_authenticated`. Ignored by local agent CLIs.
@@ -142,6 +148,7 @@ async fn query_single(
                     config.thinking_level,
                     &config.continuation,
                     &config.browser_engine,
+                    config.incognito,
                     config.non_interactive,
                     &display_session,
                 )

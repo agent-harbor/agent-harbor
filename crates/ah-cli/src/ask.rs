@@ -137,6 +137,18 @@ pub struct AskArgs {
     #[arg(long, value_name = "NAME_OR_PATH", alias = "browser-executable")]
     pub browser: Option<String>,
 
+    /// Open a TEMPORARY / no-memory / no-history conversation, so the model
+    /// neither reads nor writes cross-conversation memory (e.g. ChatGPT's
+    /// Memory) and the chat is not saved to history.
+    ///
+    /// This isolates each query — crucial for batched review sweeps where
+    /// cross-conversation memory would otherwise bleed topic context across
+    /// calls. Absence keeps the normal memory-backed chat. Providers without a
+    /// temporary mode fall back to a normal chat (with a diagnostic). The
+    /// `--temporary` alias is equivalent.
+    #[arg(long, alias = "temporary")]
+    pub incognito: bool,
+
     /// Continue the MOST RECENT conversation for the chosen service/profile,
     /// instead of starting a fresh chat, so the model keeps its prior context.
     /// Use for multi-turn workflows (send a review, then ask "now propose
@@ -364,6 +376,7 @@ impl AskArgs {
             thinking_level,
             continuation,
             browser_engine,
+            incognito: self.incognito,
             non_interactive: self.non_interactive,
         };
 

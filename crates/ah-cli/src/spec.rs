@@ -277,6 +277,7 @@ impl SpecArgs {
             thinking_level: ah_config_types::ask::ThinkingLevel::DeepThink,
             continuation: Default::default(),
             browser_engine: Default::default(),
+            incognito: false,
         };
 
         // Create output directory

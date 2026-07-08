@@ -155,6 +155,19 @@ export const PROVIDER_URLS: Record<ProviderType, string> = {
   jules: 'https://jules.ai',
 };
 
+/**
+ * Per-provider TEMPORARY / incognito start URLs (`ah ask --incognito` /
+ * `--temporary`). A temporary chat opens a no-memory, no-history conversation:
+ * the model neither reads nor writes cross-conversation memory (e.g. ChatGPT's
+ * Memory) and the chat is not saved to history — isolating each query. Only
+ * providers that expose a temporary mode are listed; a provider absent from
+ * this map has no temporary URL, so `incognito` falls back to the normal URL
+ * (with a diagnostic emitted at the call site).
+ */
+export const TEMPORARY_CHAT_URLS: Partial<Record<ProviderType, string>> = {
+  chatgpt: 'https://chatgpt.com/?temporary-chat=true',
+};
+
 const AGENT_BROWSER_PROFILES_DIR_ENV = 'AGENT_BROWSER_PROFILES_DIR';
 const PROVIDER_URL_OVERRIDES_ENV = 'AH_AUTOMATION_PROVIDER_URL_OVERRIDES';
 const PROFILE_NAME_PATTERN = /^[a-z0-9][a-z0-9-_]{0,62}$/;
@@ -483,6 +496,16 @@ export interface SubmitResearchBriefRequest {
      * fingerprint clears Cloudflare bot challenges the Electron browser trips.
      */
     engine?: BrowserEngineDirective;
+    /**
+     * Open a TEMPORARY / no-memory / no-history conversation (`ah ask
+     * --incognito` / `--temporary`). When true, the automation selects the
+     * provider's temporary-chat start URL (see {@link TEMPORARY_CHAT_URLS}) so
+     * the model neither reads nor writes cross-conversation memory and the chat
+     * is not saved to history. Providers without a temporary URL fall back to
+     * the normal start URL (a diagnostic is emitted). Omitted/false keeps the
+     * normal memory-backed chat.
+     */
+    incognito?: boolean;
   };
 }
 
@@ -2494,7 +2517,7 @@ export class AutomationRpcServer {
       const continueConversationId = request.options?.conversationId;
       const startUrl = continueConversationId
         ? adapter.conversationUrl(continueConversationId)
-        : providerUrlFor(request.provider);
+        : providerStartUrlFor(request.provider, request.options?.incognito ?? false);
 
       const engineDirective = request.options?.engine;
       let page: Page;
@@ -3039,6 +3062,10 @@ export class AutomationRpcServer {
           JsonRpcErrorCode.InvalidParams,
           'options.continueSession must be a boolean',
         );
+      }
+
+      if (options.incognito !== undefined && typeof options.incognito !== 'boolean') {
+        throw new RpcError(JsonRpcErrorCode.InvalidParams, 'options.incognito must be a boolean');
       }
 
       validateEngineDirective(options.engine);
@@ -4262,6 +4289,29 @@ function providerUrlFor(provider: ProviderType): string {
     }
   }
   return PROVIDER_URLS[provider];
+}
+
+/**
+ * Resolve the start URL for a fresh chat, honoring `incognito`
+ * (`ah ask --incognito` / `--temporary`). When `incognito` is true and the
+ * provider exposes a temporary-chat URL (see {@link TEMPORARY_CHAT_URLS}), that
+ * no-memory/no-history URL is used. When the provider has no temporary URL, the
+ * flag is accepted but falls back to the normal start URL and a protocol-safe
+ * diagnostic (stderr) is emitted — never an error. When `incognito` is false,
+ * the normal start URL (respecting any env override) is returned.
+ */
+function providerStartUrlFor(provider: ProviderType, incognito: boolean): string {
+  if (!incognito) {
+    return providerUrlFor(provider);
+  }
+  const temporary = TEMPORARY_CHAT_URLS[provider];
+  if (temporary !== undefined) {
+    return temporary;
+  }
+  console.error(
+    `[AutomationRpcServer] --incognito requested for provider '${provider}', which has no temporary-chat mode; falling back to the normal chat URL (memory/history are NOT isolated).`,
+  );
+  return providerUrlFor(provider);
 }
 
 function validateProviderUrlOverride(provider: ProviderType, override: string): string | null {

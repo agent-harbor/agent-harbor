@@ -256,6 +256,8 @@ impl ResearchArgs {
             verbose: self.verbose,
             // `ah research`'s deprecated --browser-executable maps to --browser.
             browser: self.browser_executable.as_ref().map(|p| p.to_string_lossy().to_string()),
+            // `ah research` always uses normal (memory-backed) chats.
+            incognito: false,
             instant: self.instant,
             think: self.think,
             xthink: self.xthink,
@@ -387,6 +389,7 @@ impl ResearchArgs {
             thinking_level: ah_config_types::ask::ThinkingLevel::DeepThink,
             continuation: Default::default(),
             browser_engine: Default::default(),
+            incognito: false,
         };
 
         // Create output directory upfront

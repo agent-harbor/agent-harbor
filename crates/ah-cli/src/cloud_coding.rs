@@ -657,6 +657,13 @@ pub(crate) struct SubmitResearchBriefOptions {
     /// system Chromium via Playwright instead of the Electron BrowserWindow.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) engine: Option<BrowserEngineDirective>,
+    /// Open a TEMPORARY / no-memory / no-history conversation (`--incognito` /
+    /// `--temporary`). Serialized as `incognito`; omitted unless set so a normal
+    /// memory-backed chat stays the default. When true, the automation server
+    /// selects the provider's temporary-chat start URL so the model neither
+    /// reads nor writes cross-conversation memory and the chat is not saved.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) incognito: Option<bool>,
 }
 
 /// Engine directive sent to the Electron automation server. `electron` (the
@@ -718,6 +725,8 @@ fn build_submit_research_brief_params(
             continue_session: None,
             // `ah agent ask-expert` always uses the Electron browser.
             engine: None,
+            // `ah agent ask-expert` always uses a normal (memory-backed) chat.
+            incognito: None,
         }),
     }
 }
@@ -2160,6 +2169,7 @@ pub(crate) fn query_chat_service(
     thinking_level: ah_config_types::ask::ThinkingLevel,
     continuation: &ChatContinuation,
     browser_engine: &crate::browser_engine::BrowserEngine,
+    incognito: bool,
     non_interactive: bool,
     display_session: &crate::display_session::DisplaySession,
 ) -> Result<ProviderResult> {
@@ -2174,6 +2184,7 @@ pub(crate) fn query_chat_service(
         thinking_level,
         continuation,
         browser_engine,
+        incognito,
         display_session,
     );
 
@@ -2233,6 +2244,7 @@ pub(crate) fn query_chat_service(
                     thinking_level,
                     continuation,
                     browser_engine,
+                    incognito,
                     display_session,
                 ) {
                     Ok(response) => Ok(ProviderResult {
@@ -2302,6 +2314,7 @@ fn query_chat_service_once(
     thinking_level: ah_config_types::ask::ThinkingLevel,
     continuation: &ChatContinuation,
     browser_engine: &crate::browser_engine::BrowserEngine,
+    incognito: bool,
     display_session: &crate::display_session::DisplaySession,
 ) -> Result<SubmitResearchBriefResponse> {
     // Resolve the engine directive up-front so a misconfigured `--browser`
@@ -2345,6 +2358,7 @@ fn query_chat_service_once(
                 None
             },
             engine,
+            incognito: if incognito { Some(true) } else { None },
         }),
     };
 
@@ -4775,6 +4789,7 @@ mod ask_expert_tests {
                 conversation_id: None,
                 continue_session: None,
                 engine: None,
+                incognito: None,
             }),
         };
 
@@ -4811,6 +4826,7 @@ mod ask_expert_tests {
                 conversation_id: None,
                 continue_session: None,
                 engine: None,
+                incognito: None,
             }),
         };
 
@@ -4841,6 +4857,7 @@ mod ask_expert_tests {
                 conversation_id: None,
                 continue_session: None,
                 engine: None,
+                incognito: None,
             }),
         };
 
@@ -4873,6 +4890,7 @@ mod ask_expert_tests {
                 conversation_id: None,
                 continue_session: None,
                 engine: None,
+                incognito: None,
             }),
         };
 
