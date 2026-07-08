@@ -166,6 +166,20 @@ Behaviour notes:
 - `install` is **idempotent** keyed by `<name>`. Re-installing
   with different flags updates the entry and triggers a per-
   enrollment reconnect on the daemon side.
+- **All `enrollments.toml` mutations are atomic and lock-guarded.**
+  Every writer — `ah enroll install/uninstall`, `ah enroll set-default`,
+  and the cloud-VM bootstrap seeding
+  ([Cloud-VM-Bootstrap-Wire.md §9](Cloud-VM-Bootstrap-Wire.md#9-bootstrap-lifecycle-and-handoff-to-the-enrollment-agent-daemon)
+  Phase 1) — takes an exclusive lock on the state directory, reads the
+  current TOML, applies an **upsert keyed by the enrollment `<name>`**,
+  and installs the result by **temp-write + atomic rename**, never an
+  in-place append. This keeps a concurrent seed + `install` (common on a
+  cloud VM's first boot, where the bootstrap script and an operator's
+  `ah enroll` can race) safe and prevents a torn half-written entry from
+  being hot-reloaded. Because the key is the operator-chosen `<name>` —
+  and an auto-derived `<name>` hashes the **full** `remote-server` URL,
+  not just its hostname — two servers that share a hostname but differ by
+  path (`https://ap.example.com/prod` vs `…/staging`) never collide.
 - `uninstall` removes the entry, signals reload, and **wipes the
   per-enrollment identity materials** under
   `$STATE/agent-harbor/enrollment-daemon/<name>/`. Without the
@@ -482,6 +496,36 @@ Two enrollment methods are supported:
    identity token) and posts it as the auth proof. The server
    validates against the cloud's signing keys. Removes the JWT
    from the trust path entirely.
+
+**Binding the IID to the AH-provisioned VM (not just the cloud
+account).** Validating an instance-identity document against the
+cloud's signing keys proves only that the caller is _some_ VM in the
+cloud account — every VM in that account (including one an attacker
+spun up) presents an equally-valid IID. Enrollment via any `iid_*`
+method (and the `k8s_projected_token` / `nomad_workload_identity`
+variants) MUST therefore additionally match the presented instance
+against the daemon's durable `vm_lifecycle` row
+([Cloud-VM-Adapter-Protocol.md §3.2.4](Cloud-VM-Adapter-Protocol.md#324-crash-safe-lifecycle-idempotency-canonical-tags-and-the-vm_lifecycle-state-machine))
+before issuing an SVID:
+
+1. The IID's cloud instance-id MUST equal the `vm_id` /
+   `cloud_resource_uri` recorded on an AH-provisioned row in state
+   `cloud_seen`/`enrolling`.
+2. The row's `ah_owner_nonce` MUST match the nonce AH stamped at
+   provision (proof AH created _this specific_ VM), and the row's
+   `tenant_id`/`session_id`/principal MUST match the enrollment's
+   expected `ExecutionPrincipalContext` (epoch-checked per
+   [Cloud-VM-Bootstrap-Wire.md §11](Cloud-VM-Bootstrap-Wire.md#11-execution-principal-context-and-epoch-threading)).
+3. The registration is **single-use**: the server consumes it
+   atomically (the row transitions `enrolling → ready`), so a second
+   VM replaying the same instance-id — or the same VM re-enrolling
+   after a clone — is rejected `enrollment_already_consumed`. The
+   `jwt_token` method's `jti` store gives the same single-use property;
+   the `iid_*` methods bind to the row + nonce instead of a token `jti`.
+
+An IID that validates against the cloud but matches no live
+`cloud_seen`/`enrolling` row (or matches a row whose nonce/principal
+differs) is refused — a foreign VM in the same account cannot enroll.
 
 Adapters declare which methods their images accept in
 `capabilities.bootstrap_enrollment_methods` (per
@@ -934,6 +978,22 @@ State machine the server tracks per executor:
   process resurfacing on the original host can't re-attach as the
   same identity.
 
+**Duplicate-identity (incarnation) fencing.** The presence model above
+assumes one live executor per identity. A **cloned or snapshot-restored
+VM** that skipped the in-guest identity scrub
+([Cloud-VM-Bootstrap-Wire.md §4.1](Cloud-VM-Bootstrap-Wire.md#41-snapshot--restore--clone-identity-scrub))
+would present the **same** SVID/executor-id as its still-live source,
+producing two concurrent `Hello`s for one identity. The server records
+an **incarnation token** per executor (the `connection_epoch` of §6.7.2
+plus the SVID serial) and admits only the latest: a second live `Hello`
+for an identity that already has an active connection from a
+**different** transport/host is flagged `incarnation_conflict` — the
+server supersedes the older connection, refuses to let both run as the
+same executor, and raises an operator alert (a duplicate identity is
+either a mis-scrubbed clone or a stolen SVID). Combined with SVID
+revocation on `Reaped`, this guarantees an SVID authorizes at most one
+live executor at a time.
+
 Executor-side reconnect (the `ah-enrollment-daemon.service` unit):
 
 - QUIC's built-in connection migration handles short blips
@@ -975,6 +1035,32 @@ the bootstrap log (Phase 1, did the carrier deliver?), the enroll
 log (Phase 2, did the server accept the proof?), and the daemon
 log (Phase 3, did the QUIC link drop?). Each lives in its own
 systemd unit so post-mortem reading is straightforward.
+
+#### 6.7.2 Connection-incarnation fencing (stale-reconnect rejection)
+
+The `access_epoch` in the `ExecutionPrincipalContext`
+([Cloud-VM-Bootstrap-Wire.md §11](Cloud-VM-Bootstrap-Wire.md#11-execution-principal-context-and-epoch-threading))
+fences a **deprovisioned** principal, but it does not fence a benign
+**reconnect/reschedule** race: an executor whose connection drops, is
+superseded by a fresh connection (a reattach, or a reschedule of the
+same VM), and then has its _old_ transport briefly recover could
+otherwise deliver stale Heartbeat/RPC frames the server still honours —
+`request_id` is optional (§6.3), so there is no per-frame identity to
+reject them by.
+
+The server therefore assigns a **monotonic `connection_epoch`** each
+time it accepts a `Hello` for an executor (persisted on the executor
+row alongside the SVID serial as the incarnation token of §6.7.1). It
+returns the epoch in its `Ack`, and the executor MUST echo it on
+**every** subsequent frame on that connection — Heartbeat, RPC
+requests/responses, AHR frames, and tunnel opens. The server **drops,
+without side effect, any frame whose `connection_epoch` is older than
+the current one** for that executor, and closes the superseded
+transport. A reconnecting executor (§6.7.1) always re-`Hello`s first
+and receives a **new** `connection_epoch`, so its own earlier in-flight
+frames are fenced; this composes with the duplicate-identity fencing of
+§6.7.1 (a cloned/restored VM reusing an SVID is a distinct incarnation
+and is likewise superseded).
 
 ### 6.8 Capability advertisement
 
@@ -1414,7 +1500,7 @@ Client (agent) → Server
   Hello{executor_id, version, resources, labels}
   ⟲ Heartbeat{running, load, free_slots}
 Server → Client
-  Ack{now, config_hash}
+  Ack{now, config_hash, connection_epoch}   # epoch echoed on every later frame (§6.7.2)
 ```
 
 ### 10.2 OpenTcp (SSH)

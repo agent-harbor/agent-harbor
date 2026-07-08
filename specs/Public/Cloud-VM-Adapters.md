@@ -90,9 +90,20 @@ guarantee:
   restart, AH discovers all unfinalized provisioning attempts and
   reconciles with the cloud (delete if not needed, attach if still
   needed).
-- A pre-provisioning **shutdown timer** is registered with the
-  adapter (or with a sidecar process) so that an AH crash within the
-  next N minutes still results in VM teardown.
+- A pre-provisioning **shutdown timer** is registered so that an AH
+  crash within the next N minutes still results in VM teardown. **For
+  any paid cloud this timer MUST be enforced by a mechanism that
+  survives the AH daemon's own crash** — a cloud-native TTL /
+  self-deleting resource (`ttl_enforcement` ∈ {`cloud_delete`,
+  `cloud_deallocate`, `cluster_cronjob`, `nomad_periodic`, `heat_stack`},
+  per [Cloud-VM-Adapter-Protocol.md §4.2](Cloud-VM-Adapter-Protocol.md#42-ttl-request--response))
+  or an independent out-of-process reaper with its own liveness. The
+  in-process `daemon_reaper` alone does **not** satisfy this: a daemon
+  that crashes stops reaping. If neither a cloud-native TTL nor an
+  independent reaper is available for the target substrate, provisioning
+  on a paid cloud **fails closed** rather than creating a VM a daemon
+  crash would leak indefinitely (an `in_vm` timer MAY back it up but is
+  not sufficient alone — a VM that never boots would leak).
 - Cleanup-on-restart logic applies symmetrically to **local VMs** —
   this fixes the orphan-Tart-VM problem that prepare.sh's
   manual-iteration model has bumped into already.

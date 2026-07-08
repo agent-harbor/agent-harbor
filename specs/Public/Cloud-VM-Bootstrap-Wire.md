@@ -233,10 +233,67 @@ The script:
 6. **Scrubs the original carrier** per §6.
 7. Triggers `ah-enrollment-daemon.service`.
 
-The script is idempotent. If `/var/lib/ah/bootstrap.json` already
-exists from a prior boot of the same VM, the script exits 0 without
-re-reading the carrier — boot-restart and snapshot-resume are not
-re-enrollment events.
+The script's re-run guard is bound to the **instance identity**, not to
+the mere presence of `/var/lib/ah/bootstrap.json` — that file is deleted
+once the SVID materializes (§6, §9 Phase 2), and some carriers (`fw_cfg`,
+NoCloud ISO, config-drive) cannot be scrubbed, so keying idempotency on
+the bootstrap file alone would re-read the carrier and re-enroll on every
+reboot. The script instead keys on a durable **`/var/lib/ah/bootstrap.done`**
+marker that survives the bootstrap-file deletion and records the identity
+enrollment completed for: `{ instance_id, ah_owner_nonce }` (read from the
+cloud instance-identity document / adapter-stamped tags). On every boot,
+**before reading any carrier**, the script:
+
+1. Reads the current instance's `{ instance_id, ah_owner_nonce }`.
+2. If `bootstrap.done` exists, its recorded identity **matches** the
+   current instance, **and** a valid SVID is present at the
+   IdentityProvider path → this is a reboot or an in-place
+   snapshot-resume of the _same_ instance: exit 0 without touching the
+   carrier. Boot-restart and same-instance snapshot-resume are not
+   re-enrollment events.
+3. If `bootstrap.done` exists but its recorded identity **differs** from
+   the current instance (the disk image was **restored, cloned, or
+   captured into a new VM**, §4.1) → the on-disk identity is inherited
+   and MUST NOT be reused: perform the §4.1 identity scrub, then fall
+   through to a fresh enrollment.
+4. Otherwise (no marker, no SVID) → fresh first boot: run the normal
+   read/validate/scrub/enroll flow and write `bootstrap.done` (stamped
+   with the current identity) only **after** the SVID materializes.
+
+### 4.1 Snapshot / restore / clone identity scrub
+
+A block/image snapshot captures the VM's disk **including** its
+materialized SVID + private key, its enrollment registry, the
+`bootstrap.done` marker, the creator `authorized_keys`, and any cached
+executor-id. A VM **restored or cloned** from that snapshot (adapter
+`restore` into a fresh VM, `snapshot_vm` → new instance, or any
+provider-side clone) is a **new executor** that must never inherit the
+source's identity — otherwise two live VMs present the same
+SVID/executor-id and the clone silently reuses a possibly-revoked
+enrollment.
+
+When the §4 guard detects an identity mismatch (step 3) it scrubs the
+inherited material before re-enrolling:
+
+- delete the materialized SVID + private key at the IdentityProvider
+  path and clear the enrollment registry's per-enrollment identity dir;
+- delete any stale `/var/lib/ah/bootstrap.json` and the stale
+  `/var/lib/ah/bootstrap.done`;
+- remove the inherited creator entry from `~<ssh_user>/.ssh/authorized_keys`
+  (the source VM's ephemeral creator key does not authorize the clone);
+- clear any cached executor-id so a fresh one is derived at enrollment.
+
+The scrubbed VM then reads its own carrier — the daemon injects a fresh
+`BootstrapPayload` for the restored instance exactly as for any new
+provision (see
+[Cloud-VM-Adapter-Protocol.md §10.1](Cloud-VM-Adapter-Protocol.md#101-restore-and-clone-are-re-enrollment-events-identity-is-not-clonable))
+— and enrolls anew. Server-side, enrollment redemption and the executor
+gateway **fence duplicate identities**
+([Executor-Enrollment.md §6.7.1](Executor-Enrollment.md#671-presence-state-machine-and-connection-interrupt-handling)):
+two concurrently-live executors presenting the same SVID/executor-id are
+an incarnation conflict and the older incarnation is superseded, so a
+clone that skipped the scrub cannot run alongside its source under one
+identity.
 
 ## 5. Payload-too-large fallback (second-stage fetch)
 
@@ -291,12 +348,23 @@ Server contract:
 The image's bootstrap script and systemd ordering MUST ensure the
 enrollment token is never readable by general processes:
 
-1. **Scrub user-data where the cloud lets us.** Azure `userData` is
-   mutable from inside the VM via IMDS; the image issues an
-   `IMDS-PUT /userData` of an empty string immediately after copying
-   the bootstrap to `/var/lib/ah/bootstrap.json`. AWS, GCE, OCI,
-   Hetzner, DO user-data is not mutable from inside the VM — the
-   defense is the next step.
+1. **Scrub the actual carrier, on disk.** The payload rides the
+   platform's **carrier** field (§3), and on Azure the carrier is
+   `customData` (boot-only), **not** `userData`. `customData` is decoded
+   by the guest agent + cloud-init into an on-disk cache
+   (`/var/lib/waagent/ovf-env.xml` and the cloud-init
+   `/var/lib/cloud/instances/<id>/` datasource cache), so an
+   `IMDS-PUT /userData=""` — which clears a field the payload was never
+   in — does **not** remove it. The image therefore scrubs the
+   **carrier's** on-disk landing sites: it truncates/removes the
+   `customData` copy in the waagent OVF env and the cloud-init instance
+   cache immediately after copying the payload to
+   `/var/lib/ah/bootstrap.json`, and _additionally_ issues
+   `IMDS-PUT /userData=""` to neutralise the IMDS-mutable `userData`
+   field in case an operator ever placed the payload there. AWS, GCE,
+   OCI, Hetzner, DO user-data is not mutable from inside the VM; its
+   on-disk cloud-init cache is likewise removed here and its IMDS reach
+   is closed by the next step.
 2. **Firewall IMDS.** Install a host-local firewall rule that blocks
    `169.254.169.254` (and `fd00:ec2::254/128` for AWS IPv6 IMDS)
    from every UID except the `ah-enroll` and `spire-agent`
@@ -335,14 +403,17 @@ on second-stage fetch before sending `provision`:
 {
   // Existing bits …
 
-  // §5: max bytes the adapter can deliver via its native first-boot
-  // channel without falling back to second-stage fetch.
-  bootstrap_max_user_data_bytes: u32,
-
-  // §3: which carrier this adapter uses. Daemon emits the right
-  // wire format per the table in §3.
-  bootstrap_carrier: "user_data" | "nocloud_iso" | "shared_folder"
-                   | "fw_cfg" | "k8s_secret_nocloud",
+  // §3/§5: the carrier(s) this adapter can use, each with its own
+  // ceiling. A provider may support more than one (QEMU: fw_cfg OR
+  // NoCloud ISO). The daemon picks one carrier — emitting the right
+  // wire format per the table in §3 — and reads that carrier's
+  // `max_user_data_bytes` to decide whether to fall back to
+  // second-stage fetch. Entries are in preference order.
+  bootstrap_carriers: {
+    carrier: "user_data" | "nocloud_iso" | "shared_folder"
+           | "fw_cfg" | "k8s_secret_nocloud",
+    max_user_data_bytes: u32,
+  }[],
 
   // §6: whether the cloud's user-data is mutable from inside the VM
   // (Azure userData = true; AWS UserData = false). If false, the
@@ -426,11 +497,18 @@ multiplexes enrollments per
   scrubs (§6), writes `/var/lib/ah/bootstrap.json`.
 - Performs second-stage fetch if needed (§5).
 - Writes `creator.ssh_authorized_key` if present.
-- **Seeds the enrollment registry**: appends one entry to
-  `/var/lib/ah/enrollment-daemon/enrollments.toml` keyed by
-  `bootstrap.json::enrollment.server_url` (default `<name>` =
-  the URL's hostname), pointing at the bootstrap file as the
-  redemption source.
+- **Seeds the enrollment registry**: performs an atomic, lock-guarded
+  **upsert** (not a raw append) into
+  `/var/lib/ah/enrollment-daemon/enrollments.toml` keyed by the
+  enrollment `<name>`, pointing at the bootstrap file as the redemption
+  source. The `<name>` defaults to a hash of the **full**
+  `bootstrap.json::enrollment.server_url` (not just its hostname, so
+  `…/prod` and `…/staging` on one host do not collide), and the write
+  goes through the same temp-write + rename + lock path as
+  `ah enroll install`
+  ([Executor-Enrollment.md §2.3](Executor-Enrollment.md#23-data-driven-enrollment-management--ah-enroll))
+  so a concurrent first-boot seed and operator `ah enroll` cannot tear
+  the file.
 - Triggers `ah-enrollment-daemon.service` and exits.
 
 **Phase 2 — initial redemption** _(inside

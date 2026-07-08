@@ -97,11 +97,17 @@ close that gap:
   best-effort literal IP. A known-provider connection that cannot be routed through
   the MITM is refused, not allowed to leak.
 - **Per-agent capture self-tests.** At session start (and periodically) each agent
-  runs a capture self-test that issues a known provider-shaped request and confirms
-  it was observed at the MITM. If a known provider request is seen to **bypass**
-  capture, the session **downgrades its capability below `full`** (to `degraded`),
-  and for a `third_party_no_store` grant the **grant fails** rather than running with
-  a monitoring gap. See [Monitoring Capability Model](#monitoring-capability-model).
+  runs a capture self-test that issues a **provider-shaped request to a synthetic,
+  loopback-terminated sink** — a provider hostname the interpose resolves to the
+  MITM's own `self-test` endpoint — and confirms it was observed at the MITM. The
+  self-test **never reaches the real provider upstream**: it is short-circuited at
+  the proxy so it cannot spend a BYOS third party's real token budget, and it is
+  **excluded from the usage ledger / exactly-once accounting** (see [Preflight
+  token-budget gate](#preflight-token-budget-gate-and-exactly-once-egress-accounting)).
+  If a known provider request is seen to **bypass** capture, the session
+  **downgrades its capability below `full`** (to `degraded`), and for a
+  `third_party_no_store` grant the **grant fails** rather than running with a
+  monitoring gap. See [Monitoring Capability Model](#monitoring-capability-model).
 
 The public launcher contract should stay boolean:
 
@@ -267,9 +273,14 @@ budget gate**:
 2. **Reserve** that maximum against the authoritative usage ledger (the
    `usage_ledger` in
    [Platform-Commercial.md](../../platform/specs/Platform-Commercial.md#5-standalone-billing-service-ah-billing),
-   keyed by the request's idempotency key so a retried request reserves once). If
-   the reservation would exceed the session/grant budget, the request is **blocked**
-   with a typed `budget_exceeded` error before any bytes egress.
+   keyed by the **proxy-minted logical-call id** — the same stable id the retry
+   lineage and the reconcile step (4) use — **not** by the client-supplied
+   idempotency key, which agents may omit. Keying on the logical-call id makes a
+   keyless retry reserve **once** (a client-key-only reservation would double-reserve
+   when the agent sends no key); the client idempotency key, when present, is recorded
+   alongside for cross-checking but is not the reservation key). If the reservation
+   would exceed the session/grant budget, the request is **blocked** with a typed
+   `budget_exceeded` error before any bytes egress.
 3. **Stream-enforce output caps** while relaying the response, aborting the upstream
    stream if the output exceeds the reserved cap.
 4. **Reconcile on completion:** replace the reservation with the provider's

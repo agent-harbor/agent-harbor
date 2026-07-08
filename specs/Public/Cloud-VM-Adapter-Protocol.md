@@ -160,7 +160,7 @@ not Appendix A — §A is the op↔research-item mapping, not a schema):
   size_class: string,                          // adapter-specific shape/flavor/instance-type
   locality: Locality,                          // §7
   bootstrap: BootstrapPayload,                 // §3.2.3, replaces ssh_pubkey + user_data
-  user_data_extra?: string,                    // optional: caller-supplied cloud-init fragment merged with the AH-rendered bootstrap (e.g. extra Packer-grade write_files); adapter MUST refuse if combined size > bootstrap_max_user_data_bytes (see §4.1)
+  user_data_extra?: string,                    // optional: caller-supplied cloud-init fragment merged with the AH-rendered bootstrap (e.g. extra Packer-grade write_files); adapter MUST refuse if combined size > the daemon-chosen carrier's max_user_data_bytes (see §4.1)
   tags?: Record<string,string>,                // extra caller KV; MERGED with (never overriding) the mandatory canonical tags of §3.2.4
   ttl?: TtlRequest,                            // §4.2
   session_group_id?: string,                   // AZ-3 / OCI-5 group-lifecycle unit
@@ -314,9 +314,9 @@ type SecondStageDescriptor = {
 
 Adapter responsibilities at `provision` time:
 
-1. Reject if the rendered payload exceeds
-   `capabilities.bootstrap_max_user_data_bytes` (§4.1) — the daemon
-   is responsible for switching to the `SecondStageDescriptor`
+1. Reject if the rendered payload exceeds the daemon-chosen carrier's
+   `max_user_data_bytes` in `capabilities.bootstrap_carriers` (§4.1) —
+   the daemon is responsible for switching to the `SecondStageDescriptor`
    (top-level `method: "second_stage"`) before sending.
 2. Render the payload into the platform's first-boot configuration
    channel per
@@ -404,6 +404,13 @@ type VmLifecycle = {
   vm_id?: string; // filled once the cloud returns it
   cloud_resource_uri?: string;
   deterministic_name: string;
+  // Async-operation recovery (§3.2 `async:true` / §3.12 `wait_operation`).
+  // Persisted BEFORE the async response is acknowledged so a crash can
+  // resume the poll instead of leaking the in-flight operation.
+  operation_handle?: string; // opaque handle to pass to wait_operation
+  operation_kind?: 'provision' | 'restore' | 'destroy' | 'snapshot';
+  operation_deadline?: string; // ISO-8601; reconcile via `list` after this
+  last_observed_status?: 'pending' | 'running' | 'succeeded' | 'failed' | 'cancelled';
   updated_at: string; // ISO-8601
 };
 ```
@@ -439,6 +446,18 @@ planned ──► creating ──► cloud_seen ──► enrolling ──► re
 - `destroying` / `destroyed` — teardown in progress / confirmed.
 - `orphaned` — a resource AH is unsure it still controls; the
   sweeper (§3.4) reconciles it by `ah_owner_nonce`.
+
+**Async-operation durability.** When `provision` (or any op) is issued
+with `async: true`, the daemon persists `operation_handle`,
+`operation_kind`, `operation_deadline`, and the initial
+`last_observed_status` **into the `vm_lifecycle` row before the async
+response is acknowledged** — never only in memory. A daemon that
+crashes after `provision(async:true)` returns then resumes driving
+[`wait_operation`](#312-wait_operation-gcp-2--oci-2) from the durable
+handle rather than losing the in-flight operation (and leaking the VM
+it is creating). `operation_deadline` bounds how long recovery polls
+the handle before it falls back to a `list` reconcile and treats the
+attempt as `orphaned`.
 
 Both the sync and async `provision` responses carry the current
 `state`; the daemon maps the adapter's `"provisioning" | "running"`
@@ -890,13 +909,16 @@ type Capabilities = {
   // Auth — first-boot enrollment (replaces the legacy in_vm_identity bit
   // which was scoped to the SSH-tunnel callback model). Mapping table
   // and rationale in Cloud-VM-Bootstrap-Wire.md §§3, 7.
-  bootstrap_carrier:
-    | 'user_data'
-    | 'nocloud_iso'
-    | 'shared_folder'
-    | 'fw_cfg'
-    | 'k8s_secret_nocloud';
-  bootstrap_max_user_data_bytes: number; // Bootstrap-Wire §3
+  // A provider may expose several first-boot carriers with different
+  // ceilings (QEMU: `fw_cfg` ≤ ~32 KiB OR NoCloud ISO unbounded; a cloud
+  // that supports both `user_data` and a config-drive/NoCloud path). The
+  // daemon picks one carrier (entries in preference order) and reads that
+  // carrier's ceiling. Supersedes the former scalar
+  // `bootstrap_carrier` + `bootstrap_max_user_data_bytes` pair.
+  bootstrap_carriers: {
+    carrier: 'user_data' | 'nocloud_iso' | 'shared_folder' | 'fw_cfg' | 'k8s_secret_nocloud';
+    max_user_data_bytes: number; // this carrier's hard ceiling (Bootstrap-Wire §3)
+  }[];
   bootstrap_user_data_mutable_in_vm: boolean; // Bootstrap-Wire §6 (Azure userData = true; AWS UserData = false)
   bootstrap_user_data_imds_leakable: boolean; // Hetzner / DO / IMDSv1 AWS = true → image firewalls IMDS
   bootstrap_enrollment_methods: (
@@ -1189,6 +1211,26 @@ Three permitted result shapes for `restore`:
 NM-7 (Nomad: restore is always to a new VM) is captured by the
 `new_vm_id_differs_from_target: true` outcome — adapters report it
 honestly rather than special-casing.
+
+### 10.1 Restore and clone are re-enrollment events (identity is not clonable)
+
+A `restore` that materializes a **new** VM (shape 1), an in-place
+restore that swaps a snapshot disk into `target_vm_id` (shape 2), and
+any provider-side VM clone all carry the source's disk image —
+**including its materialized SVID, enrollment state, creator key, and
+executor-id**. That baked identity MUST NOT be reused: the
+restored/cloned VM is a distinct executor. The in-guest
+scrub-and-re-enroll contract is normative in
+[Cloud-VM-Bootstrap-Wire.md §4.1](Cloud-VM-Bootstrap-Wire.md#41-snapshot--restore--clone-identity-scrub);
+the adapter's responsibilities are to (a) stamp the restored VM with
+its **own** fresh canonical tags + `ah_owner_nonce` (§3.2.4) rather
+than copying the source's, so `list`/`destroy` never conflate the two
+identities, and (b) surface `restored_consistency` honestly (§3.8.1).
+The daemon renders a fresh `provision`-style `BootstrapPayload` for the
+restored instance; the in-guest guard detects the identity change and
+forces re-enrollment, and the server rejects a second live executor
+presenting the source's identity
+([Executor-Enrollment.md §6.7.1](Executor-Enrollment.md#671-presence-state-machine-and-connection-interrupt-handling)).
 
 ## 11. Session-group lifecycle unit
 

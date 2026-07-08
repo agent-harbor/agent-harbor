@@ -120,6 +120,7 @@ CREATE TABLE instance_leases (
   -- bookkeeping
   cost_estimate_usd_per_hr REAL,
   last_seen_at        TEXT,                      -- last time the reconciler confirmed it alive via `list`/heartbeat
+  resource_generation INTEGER NOT NULL DEFAULT 0,-- §4 fencing generation for the safety-descriptor / degraded-stop path
   attributes          TEXT,                      -- JSON: instance type, image ref, starting-point id, etc.
   created_at          TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
   updated_at          TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
@@ -135,6 +136,18 @@ observed lifecycle `state`. The reconciler's only job is to drive `state`
 toward `desired` for every row, idempotently — exactly the
 controller/reconcile pattern Kubernetes and Nomad use, but for the small
 set of resources AH itself provisions.
+
+The lease also carries **`resource_generation`**, the monotonic counter
+that fences the emergency-stop path (§4): the `SafetyDescriptorStore`
+and the safety controller reject any action whose expected
+`resource_generation` does not match the lease's current value. It
+starts at `0` and is **bumped in the same Postgres transaction as any
+change to the substrate identity the descriptor points at** — a fresh
+create/replace, an in-place restore/rebuild or disk swap that keeps the
+lease row but swaps the underlying resource, or an executor-id reissue —
+so a stop minted against a superseded resource can never target the
+resource that reused the id (the `descriptor_pending` outbox in §4 is
+written from this same transition).
 
 ## 2. State machine and crash-safe invariants
 

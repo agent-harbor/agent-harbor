@@ -225,10 +225,11 @@ amortized.
 `inject-into-parent` invocation)_. The user's task prompt starts
 with the AH preamble (template-supplied or user-pasted):
 
-> **AH instrumentation required.** Before doing any other work,
-> run `eval "$(ah agent inject-into-parent --task "$AH_TASK_ID")"`.
-> If the command exits non-zero, STOP and report `"AH attach
-failed: <stderr>"` instead of attempting the task.
+> **AH instrumentation required.** Before doing any other work, run the
+> §6.5 preamble (capture-check-`source`, **not** `eval "$(…)"`, which
+> would discard the command's exit status). If the command exits
+> non-zero, STOP and report `"AH attach failed: <stderr>"` instead of
+> attempting the task.
 
 The agent obeys, `ah agent inject-into-parent`:
 
@@ -322,14 +323,16 @@ falls back. Implementation order:
    env can only be changed by the parent evaluating new exports
    **itself**. Accordingly, when `ptrace` is unavailable
    `inject-into-parent` **prints `export …` lines to stdout** and
-   the preamble invokes it as `eval "$(ah agent inject-into-parent
---task "$AH_TASK_ID")"`, so the agent's own shell applies
+   the preamble **captures them to a file, checks the command's exit
+   status, and only then `source`s the file** in the agent's own shell
+   (the §6.5 form — never `eval "$(…)"`, which discards the command's
+   exit status), so the agent's own shell applies
    `LD_PRELOAD=ah-shim.so` (and the `PATH` shim below) to itself for
    all subsequent commands. This catches child commands the agent
    spawns; it still cannot instrument work the already-running agent
    does purely in-process.
 3. **PATH-wrap interpose** (universal POSIX fallback): the same
-   `eval "$(…)"` mechanism prepends a `~/.ah/shims/` directory to
+   capture-check-`source` mechanism prepends a `~/.ah/shims/` directory to
    `PATH` in the agent shell's **own** environment (or via
    `BASH_ENV` if the agent is bash-rooted) — again never by writing
    the read-only `/proc/<ppid>/environ`. Future shell-invoked
@@ -350,7 +353,7 @@ falls back. Implementation order:
 
 **Fresh-per-command-shell failure mode.** Mechanisms 2 and 3 assume
 the agent runs its tool commands **through one persistent shell**
-whose environment the `eval "$(…)"` line mutates. Some agents
+whose environment the sourced preamble mutates. Some agents
 instead spawn **a brand-new `/bin/sh -c "<cmd>"` per tool call** (or
 call `execve` directly with a clean environment). Such an agent runs
 `inject-into-parent` in one throwaway shell, whose mutated `PATH` /
@@ -616,10 +619,14 @@ In the project's "Environment > Setup script":
 set -euo pipefail
 AH_VERSION="${AH_VERSION:-v0.4.0}"
 AH_PLATFORM="linux-x86_64"  # detect or pin
+# AH_SHA256 is rendered inline by the WebUI (same substitution path as
+# AH_ATTACH_TOKEN) — a build-time digest pinned INTO the snippet, NOT
+# fetched from the download origin. Fetching SHA256SUMS from the same
+# origin as the binary is not a pin: an origin compromise serves a
+# matching sum next to a malicious binary.
+AH_SHA256="…64-hex-digest-for-this-version+platform…"
 curl -fsSLO "https://releases.agent-harbor.com/${AH_VERSION}/ah-${AH_PLATFORM}"
-sha256sum -c <<EOF
-$(curl -fsSL "https://releases.agent-harbor.com/${AH_VERSION}/SHA256SUMS" | grep "ah-${AH_PLATFORM}")
-EOF
+echo "${AH_SHA256}  ah-${AH_PLATFORM}" | sha256sum -c -
 install -m 0755 "ah-${AH_PLATFORM}" /usr/local/bin/ah
 mkdir -p ~/.config/agent-harbor
 cat > ~/.config/agent-harbor/managed-sandbox.toml <<EOF
@@ -646,6 +653,15 @@ ah managed-sandbox probe --json > /tmp/ah-probe.json
 The user sets `AH_ATTACH_TOKEN` as a secret in the Codex Cloud
 project's secret manager; Codex makes it available as an env var
 during setup.
+
+The `AH_SHA256` digest is a **build-time pin rendered into the snippet
+by the WebUI** — trust does not rest on the download origin serving an
+honest `SHA256SUMS` alongside the binary. Where a snippet cannot carry
+a per-release digest (e.g. a floating `AH_VERSION`), it instead verifies
+a **signed release manifest** (cosign/Sigstore or a TUF metadata chain)
+against an AH release-signing public key **pinned in the snippet**, and
+installs the binary only if the manifest signature and the binary digest
+both verify.
 
 ### 6.2 Google Jules
 
@@ -674,10 +690,30 @@ paste the §6.1 body with the appropriate `provider_hint`.
 A small text block the user prepends to the task prompt (the AH
 WebUI provides a one-click "copy preamble" button):
 
-> **AH instrumentation required.** Before doing any other work,
-> run `eval "$(ah agent inject-into-parent --task "$AH_TASK_ID")"`.
-> If the command exits non-zero, STOP and report `"AH attach
-failed: <stderr>"` instead of attempting the task.
+> **AH instrumentation required.** Before doing any other work, run:
+>
+> ```sh
+> if ah agent inject-into-parent --task "$AH_TASK_ID" > /tmp/ah-attach.env; then
+>   . /tmp/ah-attach.env
+> else
+>   echo "AH attach failed"; exit 1
+> fi
+> ```
+>
+> If the command exits non-zero, STOP and report `"AH attach failed:
+<stderr>"` instead of attempting the task.
+
+The two-step **capture-check-`source`** form is required over the
+tempting `eval "$(ah agent inject-into-parent …)"`: command
+substitution discards the command's exit status, so a non-zero exit
+with empty stdout collapses to `eval ""` — which succeeds and silently
+defeats the fail-closed "if it exits non-zero, STOP" rule. The
+`if cmd > file; then . file` form tests the **command's** real status
+and still applies the exports to the agent's own shell (§4.1).
+Providers that let the user set the agent launch command SHOULD prefer
+the entrypoint-wrap mode (§4.4, `ah managed-sandbox run -- <agent> …`),
+which does not depend on the agent propagating a sourced command's
+status at all.
 
 `AH_TASK_ID` is provided by the user (or by the WebUI's task
 template) so multiple tasks in the same sandbox session are
