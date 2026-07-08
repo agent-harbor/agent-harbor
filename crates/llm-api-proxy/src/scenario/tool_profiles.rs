@@ -4091,7 +4091,10 @@ mod tests {
         // Grok 0.2.82 renamed the write tool's path arg from `filePath` to
         // `file_path`; make sure the mapping tracks the current schema (the
         // old key produces `missing field \`file_path\`` at parse time).
-        assert_eq!(call.args.get("file_path"), Some(&string_arg("greeting.txt")));
+        assert_eq!(
+            call.args.get("file_path"),
+            Some(&string_arg("greeting.txt"))
+        );
         assert!(
             !call.args.contains_key("filePath"),
             "Grok write tool no longer accepts camelCase `filePath` (>=0.2.82)"
