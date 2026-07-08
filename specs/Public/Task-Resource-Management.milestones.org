@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M0 landed (privileged-daemon FSKit reset + teardown-failure escalation). Next: M1 — the local resource-intent ledger (R1/R2 write-ahead).
+  :next_steps: M1 landed (local resource-intent ledger: R1/R2 write-ahead in ah-local-db). Next: M2 — the ResourceProvider contract + provider adoption (R3 discovery).
   :last_updated: 2026-07-09
-  :current_milestone: M1
+  :current_milestone: M2
   :executive_summary: Planning campaign to generalize crash-tight resource lifecycle (R1–R3 + reaper) to all local providers; FSKit prevention + reboot-free reset already landed as code/scripts.
   :END:
 
@@ -143,7 +143,7 @@
 
 ** M1: Local resource-intent ledger (R1/R2 write-ahead)
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on:
    :complexity: medium
    :END:
@@ -155,26 +155,99 @@
     R1/R2 from Task-Resource-Management.md §2.
 
 *** Deliverables
-    - [ ] ~resource_intents~ table in ~ah-local-db~: owning branch id, provider,
+    - [x] ~resource_intents~ table in ~ah-local-db~: owning branch id, provider,
       resource kind, planned name/path, idempotency token, state
       (creating|running|terminating|terminated|failed), created_at, last_seen.
-    - [ ] A ~plan → commit-intent → create → record-identity~ helper the
+    - [x] A ~plan → commit-intent → create → record-identity~ helper the
       providers call; create is idempotent by the intent's token.
-    - [ ] Terminal state is written only after the provider confirms the
+    - [x] Terminal state is written only after the provider confirms the
       resource is gone (confirm-before-terminal).
-    - [ ] Branch record is committed before its first resource intent (branch is
+    - [x] Branch record is committed before its first resource intent (branch is
       the ownership root).
 
 *** Verification
     - test_name: test_resource_intent_committed_before_allocation
       description: A crash injected between intent-commit and provider-create leaves a durable creating-state intent row
-      status: pending
+      status: passing
+      file: crates/ah-local-db/src/resource_intents.rs
     - test_name: test_resource_create_idempotent_by_token
       description: Re-issuing a create with the same intent token does not double-allocate
-      status: pending
+      status: passing
+      file: crates/ah-local-db/src/resource_intents.rs
     - test_name: test_intent_terminal_only_after_confirmed_gone
       description: An intent reaches terminated only after the provider confirms the resource no longer exists
-      status: pending
+      status: passing
+      file: crates/ah-local-db/src/resource_intents.rs
+
+*** Implementation Details
+    The local resource-intent ledger is a new ~resource_intents~ module in the
+    ~ah-local-db~ crate, added via the crate's normal ~sqlx::migrate!~ mechanism
+    (SQLite set in ~migrations/~, PostgreSQL-flavoured copy in
+    ~migrations/postgres/~), following the ~cloud_image_intents~ /
+    ~image_gc_reconciliation~ precedent (typed enums with ~as_db_str~/
+    ~from_db_str~, an ~AnyPool~-backed store, ~dialect::portable~ for placeholder
+    portability, ~db_time::db_now~ for DB-time RFC-3339 timestamps).
+
+    - *Schema (migration ~20260709000001_add_resource_intents~).* Two tables.
+      ~resource_branches~ is the ownership root (~id~ PK, ~created_at~,
+      ~last_seen~). ~resource_intents~ carries ~id~ (UUID PK), ~branch_id~ (FK →
+      ~resource_branches~ ~ON DELETE CASCADE~), ~provider~, ~resource_kind~,
+      ~planned_name~, ~idempotency_token~ (~UNIQUE~), ~state~ (CHECK-constrained
+      to ~creating|running|terminating|terminated|failed~, default ~creating~),
+      ~resource_identity~ (nullable until R2 write-back), ~created_at~,
+      ~last_seen~. Indexes on ~branch_id~, ~state~, and ~provider~.
+    - *R1 — persist intent before allocation.* ~ResourceIntentStore::provision~
+      is the ~plan → commit-intent → create → record-identity~ helper. It
+      *structurally* enforces the ordering: it calls ~commit_intent~ (which
+      durably inserts the row with ~state=creating~ and NULL identity) and only
+      *then* runs the caller-supplied ~create~ closure, and only then
+      ~record_identity~. A crash inside ~create~ therefore always leaves a
+      durable ~creating~ row.
+    - *R2 — record association idempotently.* ~commit_intent~ inserts with
+      ~ON CONFLICT (idempotency_token) DO NOTHING~ and returns whichever row
+      owns the token, so a re-issue with the same token never creates a second
+      intent. ~provision~ additionally short-circuits: if the intent already
+      carries a ~resource_identity~ (a prior provision completed), the ~create~
+      closure is *not* invoked again — re-issuing a create with the same token
+      cannot double-allocate. ~record_identity~ writes the resolved identity and
+      advances the row to ~running~.
+    - *Confirm-before-terminal.* ~mark_terminated(intent_id, confirm_gone: bool)~
+      refuses (returns ~Err~, leaving the state unchanged) unless the caller
+      passes ~confirm_gone == true~ as evidence the resource is gone; terminal
+      state is an observation, not an intention. ~mark_terminating~ /
+      ~mark_failed~ cover the non-terminal transitions.
+    - *Branch-before-resource.* ~commit_intent~ explicitly checks
+      ~branch_exists~ and returns a clear ~Err~ if the owning branch has not been
+      committed via ~ensure_branch~ — because SQLite does not enforce the
+      schema-level ~FOREIGN KEY~ at runtime in this deployment, this
+      application-level check is the enforcement (the FK documents the intent and
+      enforces it on PostgreSQL). ~ensure_branch~ is idempotent
+      (~ON CONFLICT (id) DO UPDATE SET last_seen~).
+
+    *Tests (all run and pass on this host; no ~#[ignore]~).*
+    ~test_resource_intent_committed_before_allocation~ opens an *on-disk* SQLite
+    DB, commits an intent, asserts a mock allocator never ran, closes the DB
+    (crash proxy), reopens it, and asserts the durable ~creating~ row survived
+    with no identity. ~test_resource_create_idempotent_by_token~ calls
+    ~provision~ twice with the same token and an allocation counter, asserting
+    the counter is 1, one intent row, one identity.
+    ~test_intent_terminal_only_after_confirmed_gone~ asserts ~mark_terminated(_,
+    false)~ errors and leaves the state ~terminating~, and ~mark_terminated(_,
+    true)~ reaches ~terminated~. An additional
+    ~test_intent_requires_branch_first~ covers branch-before-resource. Run:
+    ~scripts/run-test-suite.sh cargo nextest run -p ah-local-db -E
+    'test(test_resource_intent_committed_before_allocation) + …'~ → 4 passed.
+
+*** Key Source Files
+    - ~crates/ah-local-db/src/resource_intents.rs~ — ~ResourceProvider~ +
+      ~ResourceIntentState~ enums, ~ResourceIntentPlan~ / ~ResourceIntent~,
+      ~ResourceIntentStore~ (~ensure_branch~, ~commit_intent~,
+      ~record_identity~, ~provision~, ~mark_terminating~, ~mark_failed~,
+      ~mark_terminated~, queries), and the M1 verification tests.
+    - ~crates/ah-local-db/migrations/20260709000001_add_resource_intents.up.sql~
+      / ~.down.sql~ (+ the ~migrations/postgres/~ copies) — the ledger schema.
+    - ~crates/ah-local-db/src/lib.rs~ — ~pub mod resource_intents~ + the store
+      re-exports.
 
 ** M2: ResourceProvider contract + provider adoption (R3 discovery)
    :PROPERTIES:

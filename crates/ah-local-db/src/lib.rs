@@ -27,6 +27,7 @@ pub mod org_cell_directory;
 pub mod pending_drafts;
 pub mod placement;
 pub mod quarantine;
+pub mod resource_intents;
 pub mod safety_action_store;
 pub mod scheduled_tasks;
 pub mod schema;
@@ -130,6 +131,15 @@ pub use instance_leases::{
 };
 
 pub use quarantine::{ObservedUnknown, QuarantineRecord, QuarantineStore};
+
+/// Local resource-intent ledger (Task-Resource-Management M1): the durable
+/// R1/R2 write-ahead record — an owning-branch ownership root plus per-resource
+/// intents committed with `state=creating` BEFORE any provider create side
+/// effect (R1), identity written back idempotently keyed by the intent token
+/// (R2), and a confirm-before-terminal transition to `terminated`.
+pub use resource_intents::{
+    ResourceIntent, ResourceIntentPlan, ResourceIntentState, ResourceIntentStore, ResourceProvider,
+};
 
 /// Independent safety-action store (Durable-Execution-State-and-HA M8 §4):
 /// the emergency ledger that keeps stop/terminate available during a Postgres
