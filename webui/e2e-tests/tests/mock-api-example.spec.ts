@@ -163,7 +163,16 @@ test.describe.parallel('Parallel Test Execution', () => {
     ]);
 
     await page.goto(`/?${new URLSearchParams(context.getQueryParams())}`);
-    await expect(page.locator('[data-testid="task-card"]')).toContainText('Parallel Test A');
+    // Scope the assertion to THIS test's own session card by data-task-id.
+    // list_sessions_for_tenant intentionally returns URL-tenant sessions +
+    // default-tenant sessions in SingleUser mode (so POST /tasks tests still
+    // see their sessions), which means other in-flight tests that hit
+    // POST /tasks leak session cards into this render. The seeded session
+    // id is unique, so target it explicitly instead of asserting on the
+    // whole task-card list, which is not strict-mode-safe under leakage.
+    await expect(page.locator('[data-testid="task-card"][data-task-id="session-a"]')).toContainText(
+      'Parallel Test A',
+    );
 
     await context.cleanup();
   });
@@ -180,7 +189,11 @@ test.describe.parallel('Parallel Test Execution', () => {
     ]);
 
     await page.goto(`/?${new URLSearchParams(context.getQueryParams())}`);
-    await expect(page.locator('[data-testid="task-card"]')).toContainText('Parallel Test B');
+    // See "test A" above — scope by data-task-id to survive default-tenant
+    // session leakage under parallel execution.
+    await expect(page.locator('[data-testid="task-card"][data-task-id="session-b"]')).toContainText(
+      'Parallel Test B',
+    );
 
     await context.cleanup();
   });
