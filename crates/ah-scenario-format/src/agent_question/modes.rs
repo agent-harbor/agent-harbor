@@ -166,8 +166,9 @@ pub const MODES: &[AgentModeDescriptor] = &[
             transports: &[QuestionTransport::Native, QuestionTransport::Acp],
         },
     },
-    // ---- Gemini + the Gemini-fork Qwen: single default mode, ask_user always
-    // available.
+    // ---- Gemini + Qwen: single default mode, question tool always available.
+    // Qwen is a Gemini CLI fork, but its captured qwen-code 0.14.5 tool is named
+    // `ask_user_question` and uses a Claude-shaped schema.
     AgentModeDescriptor {
         agent: QuestionAgent::Gemini,
         versions: VersionScope::Any,
@@ -189,7 +190,7 @@ pub const MODES: &[AgentModeDescriptor] = &[
         entry: None,
         facets: ModeFacets {
             question_available: true,
-            tools: &["ask_user"],
+            tools: &["ask_user_question"],
             approval: ApprovalBehavior::PromptsForApproval,
             transports: &[QuestionTransport::Native, QuestionTransport::Acp],
         },
@@ -491,6 +492,19 @@ mod tests {
             None,
             "default",
             "AskUserQuestion"
+        ));
+        // Qwen's captured default-mode question tool is not Gemini's `ask_user`.
+        assert!(mode_offers_tool(
+            QuestionAgent::Qwen,
+            Some("0.14.5"),
+            "default",
+            "ask_user_question"
+        ));
+        assert!(!mode_offers_tool(
+            QuestionAgent::Qwen,
+            Some("0.14.5"),
+            "default",
+            "ask_user"
         ));
     }
 

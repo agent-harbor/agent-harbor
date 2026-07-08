@@ -64,7 +64,7 @@ pub enum QuestionAgent {
     /// GitHub Copilot CLI — no captured agent-initiated structured question tool
     /// (tool-approval / permission gate + TUI confirmations only).
     Copilot,
-    /// Qwen Code — Gemini-CLI-derived `ask_user` (tracked; fixtures pending).
+    /// Qwen Code — Gemini-CLI-derived, but captured with `ask_user_question`.
     Qwen,
     /// Cursor CLI (`cursor-agent`) — no captured structured question tool
     /// (approval gate + TUI confirmations only).
@@ -1232,7 +1232,8 @@ mod tests {
 
     #[test]
     fn qwen_gemini_lineage_single_choice_supported() {
-        // Qwen inherits Gemini's ask_user surface (tracked; fixtures pending).
+        // Qwen supports single-choice via its captured `ask_user_question`
+        // surface, which is Claude-shaped even though Qwen is a Gemini CLI fork.
         let v = classify_question(
             &q(QuestionKind::SingleChoice),
             QuestionAgent::Qwen,

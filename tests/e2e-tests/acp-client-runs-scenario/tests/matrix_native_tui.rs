@@ -709,11 +709,12 @@ async fn e2e_native_tui_question_real_agent_gemini() -> Result<()> {
     }
 }
 
-/// RA-Qwen: real qwen-code renders a genuine `ask_user` structured question in its
-/// native Ink TUI (qwen-code is a fork of Gemini CLI, so the surface + recognizer
-/// are SHARED with Gemini), the production recorder pipe recognizes it and injects
-/// the JWT selection, and the SAME Qwen continues to the post-answer `runCmd`
-/// (notes.md gains "Implementing JWT authentication"). Only the LLM is mocked.
+/// RA-Qwen: real qwen-code renders a genuine `ask_user_question` structured
+/// question in its native Ink TUI (qwen-code is a fork of Gemini CLI, so the
+/// Ink surface + recognizer are SHARED with Gemini), the production recorder
+/// pipe recognizes it and injects the JWT selection, and the SAME Qwen continues
+/// to the post-answer `runCmd` (notes.md gains "Implementing JWT
+/// authentication"). Only the LLM is mocked.
 #[tokio::test(flavor = "multi_thread")]
 async fn e2e_native_tui_question_real_agent_qwen() -> Result<()> {
     init_logging();
@@ -723,7 +724,10 @@ async fn e2e_native_tui_question_real_agent_qwen() -> Result<()> {
         skip!("PTY support requires Unix-like platform");
     }
     skip_if_binary_unavailable!("llm-api-proxy", "E2E tests require llm-api-proxy");
-    skip_if_binary_unavailable!("qwen", "Native-TUI ask_user E2E requires the qwen binary");
+    skip_if_binary_unavailable!(
+        "qwen",
+        "Native-TUI ask_user_question E2E requires the qwen binary"
+    );
 
     let scenario_path = native_tui_question_scenario(AgentType::Qwen)
         .expect("Qwen has a native-TUI question scenario");
@@ -758,7 +762,7 @@ async fn e2e_native_tui_question_real_agent_qwen() -> Result<()> {
     );
 
     // The recognizer scans the recording for the FIRST native-TUI question; the
-    // genuine `ask_user` auth picker renders BEFORE any post-answer
+    // genuine `ask_user_question` auth picker renders BEFORE any post-answer
     // run_shell_command approval, so a recognized prompt naming the auth question
     // confirms Qwen rendered the intended StructuredChoice (not merely that some
     // consent surface appeared). Match on the scenario's question text/header.
@@ -772,19 +776,22 @@ async fn e2e_native_tui_question_real_agent_qwen() -> Result<()> {
 
     match (rendered, continued) {
         (true, true) if recognized_ask_user => {
-            // GENUINE PASS: real Qwen rendered the `ask_user` StructuredChoice
+            // GENUINE PASS: real Qwen rendered the `ask_user_question` StructuredChoice
             // (auth question recognized), the recorder pipe injected the JWT
             // selection, Qwen received it and continued through the post-answer
             // run_shell_command approval, and the echo ran — `notes.md` genuinely
             // gained the marker (authoritative filesystem effect).
-            info!("RA-Qwen real-agent native-TUI round-trip PASSED (ask_user → JWT → continued)");
+            info!(
+                "RA-Qwen real-agent native-TUI round-trip PASSED \
+                 (ask_user_question -> JWT -> continued)"
+            );
             Ok(())
         }
         (true, true) => skip!(&format!(
             "Qwen round-trip completed (notes.md written) but the FIRST recognized native-TUI \
-             surface was {recognized_prompt:?}, not the genuine ask_user auth question — likely \
-             the post-answer run_shell_command approval (ask_user may have auto-resolved). Not \
-             scored as an RA-Qwen pass."
+             surface was {recognized_prompt:?}, not the genuine ask_user_question auth question; \
+             likely the post-answer run_shell_command approval (ask_user_question may have \
+             auto-resolved). Not scored as an RA-Qwen pass."
         )),
         (true, false) => skip!(&format!(
             "Real Qwen rendered a recognizable native-TUI question ({recognized_prompt:?}) and \
@@ -793,9 +800,9 @@ async fn e2e_native_tui_question_real_agent_qwen() -> Result<()> {
              for where it is stuck."
         )),
         (false, _) => skip!(
-            "Real Qwen native TUI did not render a recognizable ask_user question under the \
-             production `ah agent record` pipe. The recorder pipe IS wired; it had no recognizable \
-             question to answer."
+            "Real Qwen native TUI did not render a recognizable ask_user_question surface under \
+             the production `ah agent record` pipe. The recorder pipe IS wired; it had no \
+             recognizable question to answer."
         ),
     }
 }
@@ -1208,8 +1215,9 @@ fn native_tui_question_verdict(
         AgentType::Goose => Some((NoNativeTuiSurface, QuestionAgent::Goose)),
         // Gemini CLI renders a genuine structured `ask_user` choice list (Ink).
         AgentType::Gemini => Some((StructuredChoice, QuestionAgent::Gemini)),
-        // Qwen Code (Gemini-CLI fork) renders the SAME genuine structured `ask_user`
-        // choice list (Ink) and shares Gemini's recognizer.
+        // Qwen Code (Gemini-CLI fork) renders a genuine structured
+        // `ask_user_question` choice list using the same Ink picker and
+        // recognizer as Gemini.
         AgentType::Qwen => Some((StructuredChoice, QuestionAgent::Qwen)),
         AgentType::MockAgent => None,
     }
@@ -1235,7 +1243,7 @@ fn native_tui_question_scenario(agent: AgentType) -> Option<PathBuf> {
         }
         // Qwen (Gemini-CLI fork) reuses the SAME agent-agnostic AskUserQuestion
         // scenario; the proxy shapes the `agentQuestion` into qwen's genuine
-        // `ask_user` tool call.
+        // `ask_user_question` tool call.
         AgentType::Qwen => {
             Some(scenarios_dir().join("e2e").join("native_tui_ask_user_question.yaml"))
         }

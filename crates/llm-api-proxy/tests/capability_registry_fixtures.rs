@@ -203,8 +203,10 @@ fn known_tool_names(agent: QuestionAgent) -> &'static [&'static str] {
     match agent {
         QuestionAgent::Claude => &["AskUserQuestion"],
         QuestionAgent::Codex => &["request_user_input"],
-        // Qwen Code is a Gemini-CLI fork; both surface `ask_user`.
-        QuestionAgent::Gemini | QuestionAgent::Qwen => &["ask_user"],
+        QuestionAgent::Gemini => &["ask_user"],
+        // Qwen Code is a Gemini-CLI fork, but qwen-code 0.14.5 declares a
+        // Claude-shaped `ask_user_question` tool.
+        QuestionAgent::Qwen => &["ask_user_question"],
         QuestionAgent::Grok => &["ask_user_question"],
         QuestionAgent::OpenCode => &["question"],
         // No genuine agent-initiated question tool (approval gates only).
