@@ -1,0 +1,104 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# Agent-Question-Automation RA-Goose — real Goose elicitation round-trip.
+#
+# Goose 1.28.0's M13 verdict is NoNativeTuiSurface: it does NOT render a
+# scrapeable native-TUI question list. Instead it asks via an MCP-style
+# schema-form ELICITATION (capability mechanism `QuestionMechanism::GooseElicitation`,
+# answer transport `AnswerTransport::StructuredMcp`). The elicitation reaches the
+# ACP client as an `elicitation/create` / `session/request_elicitation` request
+# carrying a JSON-schema form; Agent Harbor answers it with a structured accept
+# payload (`{ "action": "accept", "content": { <id>: <value> } }`), and the same
+# Goose continues.
+#
+# This scenario shapes a GENUINE Goose schema-form question (single_choice) so the
+# harness can:
+#   1. classify it as `Supported { GooseElicitation }` for Goose over ACP, and
+#   2. build the structured elicitation accept payload Agent Harbor delivers back
+#      (the `Session::deliver` transport), then
+#   3. prove Goose continues (records the chosen backend in notes.md).
+#
+# Only the LLM is mocked. See the RA-Goose section of
+# specs/Public/Agent-Question-Automation.milestones.org.
+
+name: Goose Elicitation Round-Trip E2E
+description: Real Goose raises a schema-form elicitation; Agent Harbor answers via the structured accept payload; the same Goose continues (LLM-only mocked)
+tags: [e2e, live, agent-question, aqa, ra-goose, advanced]
+
+acp:
+  capabilities:
+    loadSession: true
+
+repo:
+  files:
+    - path: notes.md
+      contents: "project notes\n"
+
+timeline:
+  # Session start
+  - sessionStart:
+      sessionId: 'aqa-goose-elicit-001'
+
+  # User asks Goose to make a decision that requires a genuine schema-form
+  # question (Goose surfaces this as an MCP elicitation form).
+  - userInputs:
+      - relativeTime: 0
+        input: 'Set up persistence for the service — pick the storage backend you think is best, and ask me if unsure'
+        expectedResponse:
+          sessionId: 'aqa-goose-elicit-001'
+          stopReason: end_turn
+
+  # Genuine agent-initiated question: Goose raises a schema-form elicitation
+  # (single_choice). Answered by the Manager when auto-answer covers the
+  # category; otherwise the human answers.
+  - agentQuestion:
+      answeredBy: manager
+      timeoutMs: 30000
+      questions:
+        - id: storage_backend
+          prompt: 'Which storage backend should I use?'
+          header: 'Storage'
+          kind: single_choice
+          options:
+            - id: postgres
+              label: 'Postgres'
+            - id: sqlite
+              label: 'SQLite'
+          expectedAnswer:
+            optionIds: [postgres]
+
+  # After the elicitation is answered, Goose proceeds using the selected option.
+  - llmResponse:
+      - assistant:
+          - relativeTime: 100
+            content: 'Thanks — using Postgres for persistence.'
+
+  # Continuation proof: Goose records the chosen backend (mirrors the native-TUI
+  # continuation tests' marker-write).
+  - agentToolUse:
+      toolName: runCmd
+      toolCallId: aqa-goose-followup-1
+      args:
+        command: 'echo "Using Postgres for persistence" >> notes.md && cat notes.md'
+        description: 'Record the chosen storage backend'
+      toolExecution:
+        startTimeMs: 0
+        events:
+          - type: stdout
+            timeMs: 100
+            content: "project notes\nUsing Postgres for persistence\n"
+          - type: completion
+            timeMs: 200
+            exitCode: 0
+      result: "project notes\nUsing Postgres for persistence\n"
+      status: ok
+
+  # Goose confirms completion.
+  - llmResponse:
+      - assistant:
+          - relativeTime: 200
+            content: 'Done. Configured Postgres persistence as chosen.'
+
+expect:
+  stopReason: end_turn

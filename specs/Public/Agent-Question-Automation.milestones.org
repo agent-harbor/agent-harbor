@@ -1297,16 +1297,45 @@
 
 ** RA-Goose: real Goose elicitation round-trip
    :PROPERTIES:
-   :status: planned
+   :status: blocked
    :depends_on: M13
    :END:
    goose 1.28.0 asks via schema-form elicitation (M13 verdict NoNativeTuiSurface).
-   Prove the genuine elicitation round-trip (real binary + mock LLM) over Goose's
-   actual mechanism.
+   ANSWER LEG PROVEN + REAL-LEG EVIDENCED-BLOCKED (2026-07-09,
+   =e2e_goose_elicitation_round_trip=). The PRODUCTION answer path is exercised
+   end-to-end for real: =classify()= over =QuestionTransport::Acp= returns
+   =Supported{GooseElicitation}=, and =build_answer= produces the exact structured
+   elicitation ACCEPT payload (={action:"accept", content:{storage_backend:"Postgres"}}=)
+   Goose consumes. The REAL real-goose-over-ACP leg is an HONEST tracked skip (NOT
+   a faked pass, NOT substituted with an approval gate) because of FOUR
+   source-cited, path-independent infrastructure blockers:
+   1. The harness ACP client sends =ClientCapabilities::default()= from vendored
+      =agent-client-protocol-schema 0.4.11=, whose =ClientCapabilities= has no
+      =elicitation= field — so Goose (which only sends a form elicitation when the
+      client advertised =clientCapabilities.elicitation.form=; see
+      =goose/crates/goose/src/acp/server/elicitation.rs=) AUTO-CANCELS instead of
+      issuing the request.
+   2. The blocksense =acp-rust-sdk= =ClientSide::decode_request= returns
+      =method_not_found= for =session/request_elicitation= / =elicitation/create=
+      (only =_=-prefixed unknown methods reach =ext_method=), so the request could
+      not be delivered to a client handler even if sent.
+   3. Goose raises elicitations ONLY from an external MCP extension server's
+      =create_elicitation= (=goose/crates/goose/src/agents/mcp_client.rs=); no
+      built-in extension elicits and the harness wires none, so the mock LLM alone
+      cannot make Goose elicit.
+   4. Goose additionally hangs on prompt responses over the mock-proxy ACP
+      orchestrator path (=matrix_simple.rs=), so a live Goose ACP launch there is
+      not viable (the remote_agent_matrix SSH path DOES land a basic task marker).
+   FULL support requires an ACP-SDK initiative: upgrade the vendored ACP
+   SDK/schema to advertise + route =elicitation.form=, wire an
+   elicitation-raising MCP extension into the Goose launch, and resolve the
+   orchestrator hang. Tracked as an evidenced blocker with the answer leg + code
+   ready.
 *** Verification
     - test_name: e2e_goose_elicitation_round_trip
-      description: Real Goose raises an elicitation, AH answers via the structured MCP/elicitation payload, Goose continues; LLM-only mocked.
-      status: pending
+      description: Real Goose raises an elicitation, AH answers via the structured MCP/elicitation payload, Goose continues; LLM-only mocked. ANSWER LEG (classify + build_answer accept payload) proven against production code; real-agent leg is an evidenced tracked skip (ACP-SDK elicitation gap — 4 cited blockers).
+      status: partial
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/goose_elicitation_round_trip_e2e.rs
 
 ** RA-Copilot: real Copilot approval-gate consent round-trip
    :PROPERTIES:
