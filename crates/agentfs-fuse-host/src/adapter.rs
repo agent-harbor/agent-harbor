@@ -3115,9 +3115,7 @@ impl fuser::Filesystem for AgentFsFuse {
         let client_pid = self.get_client_pid(req);
         match self.branch_readlink(&client_pid, path) {
             Ok(target) => reply.data(target.as_bytes()),
-            Err(FsError::NotFound) => reply.error(ENOENT),
-            Err(FsError::InvalidArgument) => reply.error(EINVAL),
-            Err(_) => reply.error(EIO),
+            Err(err) => reply.error(errno_from_fs_error(&err)),
         }
     }
 
@@ -5084,6 +5082,13 @@ mod tests {
         );
         assert!(!fuse.paths.contains_key(b"/work/atomic_dir_a".as_slice()));
         assert!(!fuse.paths.contains_key(b"/work/atomic_dir_a/inner.txt".as_slice()));
+    }
+
+    #[test]
+    fn readlink_access_denied_uses_shared_errno_mapper() {
+        assert_eq!(errno_from_fs_error(&FsError::AccessDenied), EACCES);
+        assert_eq!(errno_from_fs_error(&FsError::NotFound), ENOENT);
+        assert_eq!(errno_from_fs_error(&FsError::InvalidArgument), EINVAL);
     }
 
     /// Helper to frame SSZ bytes with 4-byte length prefix for control ioctl.
