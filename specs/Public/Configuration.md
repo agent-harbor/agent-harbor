@@ -200,6 +200,39 @@ New keys:
   it enables status-check, browser-survey, and best-effort import recovery, but
   interactive login still fails closed until M9.
 
+### `[bundles.<name>]` Sections
+
+Named **context bundles**: reusable, config-declared sets of repository files
+packed into a single review/context artifact. A bundle is the first-class,
+configurable successor to the ad-hoc `repomix-*` Justfile targets. Bundles are
+produced by [`ah bundle`](CLI.md#ah-bundle) and attached to queries by
+`ah ask --attach-bundle` / `ah research --attach-bundle`; `ah spec refine`
+treats each subsystem as a named bundle.
+
+```toml
+[bundles.commercial-model]
+include    = ["specs/Public/Billing*.md", "specs/Public/Pricing*.md", "crates/ah-billing/**"]
+primer     = ["specs/Public/Glossary.md", "specs/Public/Architecture-Map.md"]
+header     = "Commercial model — specs + implementation"
+format     = "markdown"     # markdown | xml (packer output style)
+max-tokens = 120000         # single-submission budget; warn + split above
+```
+
+- `bundles.<name>.include`: **array of globs/paths** forming the bundle body.
+  Relative to the repo root; honors the same ignore rules as the packer.
+- `bundles.<name>.primer`: optional **array of globs/paths** emitted first, ahead
+  of the body, to orient a cold reader (e.g. a Glossary + Architecture Map). Kept
+  distinct from `include` so consumers can treat it as framing, not review target.
+- `bundles.<name>.header`: optional one-line header text for the packed artifact.
+- `bundles.<name>.format`: packer output style (`markdown` default, or `xml`).
+- `bundles.<name>.max-tokens`: soft single-submission size budget. `ah bundle`
+  warns (and may split) when a produced pack exceeds it.
+
+Bundle sections participate in the normal precedence layering: a repo-scope
+`.agents/config.toml` declares project bundles; a user- or repo-user-scope file
+may add or override bundles by name. `repomix` (or an equivalent) is the packer
+backend — an implementation detail behind the named-bundle contract.
+
 ### `[manager]` Section
 
 Configuration for the Manager Agent's autonomy surface. The one knob defined here today is

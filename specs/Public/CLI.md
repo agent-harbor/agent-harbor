@@ -2860,9 +2860,59 @@ ah acp --remote-server https://ah.example.com --daemonize=disabled
 ah acp --remote-server staging --daemonize=disabled
 ```
 
-### 9a) AI Ask & Research (`ah ask`, `ah research`, `ah spec`, `ah plan`, `ah implement`)
+### 9a) AI Ask & Research (`ah bundle`, `ah ask`, `ah research`, `ah spec`, `ah plan`, `ah implement`)
 
 Top-level commands for querying AI services and driving phase-oriented workflows from the CLI. These are user-facing commands (as opposed to `ah agent ask-expert` which is pipeline-oriented). See [Long-Horizon-Task-Execution.md SS Phase-Oriented CLI Commands](Long-Horizon-Task-Execution.md#phase-oriented-cli-commands) for how these commands map to execution phases.
+
+#### ah bundle
+
+```text
+ah bundle [OPTIONS] <NAME>
+ah bundle --list
+
+SYNOPSIS
+  ah bundle commercial-model
+  ah bundle commercial-model --out-dir .cache/bundles/
+  ah bundle webui --stdout | ah ask "Review this"
+  ah bundle --list
+
+DESCRIPTION
+  Produce a named context bundle: pack the files declared in the
+  [bundles.<name>] config (its `primer` then its `include` set) into a single
+  review/context artifact. Bundles are the first-class, config-driven successor
+  to the ad-hoc `repomix-*` Justfile targets, and are consumed by
+  `ah ask --attach-bundle`, `ah research --attach-bundle`, and `ah spec refine`
+  (one bundle per subsystem). The packer backend (repomix or equivalent) is an
+  implementation detail; the named bundle is the contract.
+
+ARGUMENTS
+  NAME                  Bundle name defined under [bundles.<name>] in config
+
+OPTIONS
+  --list                List configured bundles (name, include globs, size) and exit
+  --out <FILE>          Write the packed bundle to FILE
+  --out-dir <DIR>       Write to DIR/<name>.<ext> (default: repo bundle cache dir)
+  --stdout              Emit the packed bundle to stdout instead of a file
+  --format <FMT>        Output style: markdown (default) | xml (overrides config)
+  --max-tokens <N>      Single-submission budget (overrides config); warn + split above
+
+CONFIGURATION
+  [bundles.commercial-model]
+  include    = ["specs/Public/Billing*.md", "crates/ah-billing/**"]
+  primer     = ["specs/Public/Glossary.md", "specs/Public/Architecture-Map.md"]
+  max-tokens = 120000
+```
+
+```bash
+# Pack a named bundle into the cache dir
+ah bundle commercial-model
+
+# Attach a bundle to a question (equivalent to piping ah bundle --stdout)
+ah ask --attach-bundle commercial-model "Review the seat-charge model for contradictions"
+
+# List available bundles
+ah bundle --list
+```
 
 #### ah ask
 
@@ -2915,6 +2965,9 @@ OPTIONS
                              interactive-login flow, and on macOS M8 it enables
                              survey + best-effort import before failing closed
   --model <MODEL>            Request specific model (service-dependent)
+  --attach-bundle <NAMES>    Attach one or more named context bundles (see
+                             `ah bundle` and Configuration.md `[bundles.*]`) as
+                             question context. Comma-separated; repeatable.
   --browser-profile <NAME>   Browser profile for auth
   --timeout <SECONDS>        Per-service timeout (default: 120)
   --stream                   Enable streaming output
@@ -2992,6 +3045,9 @@ OPTIONS
   --all                 Fan out to all online services (default)
   --include <SERVICES>  Restrict to named services (comma-separated)
   --exclude <SERVICES>  Skip named services (comma-separated)
+  --attach-bundle <NAMES>   Attach named context bundles (see `ah bundle`) to the
+                        research queries, replacing ad-hoc repomix interpolation.
+                        Comma-separated; repeatable.
   --task-executor <ENGINE>  native | agent-harbor (ah) | manager-harness (mh).
                         Default: agent-harbor (so --auto-answer defaults to `all`).
   --auto-answer <CATEGORIES>  Categories AH may answer automatically (see `ah task`
@@ -3022,52 +3078,82 @@ ah research --output-dir ./my-features/ "Task management app"
 ah ask --deep-research --all --topic "quantum-ec" --output-dir ./research/
 ```
 
-#### ah spec (specification generation)
+#### ah spec (specification lifecycle)
+
+`ah spec` is a lifecycle command: **generation** is a rigid pipeline, **refinement**
+is a first-class agentic campaign. See [Spec-Writing.md](Spec-Writing.md#ah-spec--command-architecture)
+for the authoritative architecture, methodology, and convergence gate.
 
 ```text
-ah spec [OPTIONS] [DESCRIPTION]
+ah spec new [OPTIONS] [DESCRIPTION]        # rigid — generate a document suite
+ah spec refine [OPTIONS] [<bundle-glob>]   # agentic (default) — review to convergence
+ah spec consolidate [OPTIONS] [<bundle-glob>]  # smart — redundancy/contradiction pass
+ah spec status [<bundle-glob>]             # render the refinement ledger
 
 SYNOPSIS
-  ah spec "Build me a clone of product P with features X, Y, Z"
-  ah spec --from-features specs/features/
-  ah spec --deep "New billing module"
+  ah spec "Build me a clone of product P"          # shortcut for `ah spec new`
+  ah spec new --deep "New billing module"          # deep gen hands off to refine
+  ah spec refine commercial-model --reviewers chatgpt,gemini
+  ah spec status
 
 DESCRIPTION
-  Generate a complete specification suite for a project. Two modes:
-  --quick (1 iteration, minimal spec) and --deep (3-5 iterations with
-  coherence refinement). Uses feature catalog from `ah research` as input
-  if available.
+  new         Generate a complete specification suite (rigid pipeline). --quick
+              (1 iteration, minimal) | --deep (generate, then hand off to refine
+              instead of a single coherence pass). Uses an `ah research` feature
+              catalog as input if available.
+  refine      Run the external-design-review refinement loop to convergence over
+              one or more subsystem bundles: bundle -> >=2 independent isolated
+              reviewers -> un-primed triage -> design-as-planned apply ->
+              consolidate -> gate. Agentic by default, reusing the
+              `ah implement --loop agentic` runtime; resumable via a durable
+              per-subsystem ledger.
+  consolidate Removal/simplification/contradiction-resolution pass only.
+  status      Render per-subsystem convergence signals from the ledger.
 
 ARGUMENTS
-  DESCRIPTION                Project description (optional if --from-features given)
+  DESCRIPTION                Project description (new; optional if --from-features given)
+  bundle-glob                Select subsystem bundles by name (refine/consolidate/status)
 
-OPTIONS
+OPTIONS (new)
   --from-features <DIR>      Use existing feature catalog as input
-  --quick                    Quick mode: 1 research iteration, minimal spec (default)
-  --deep                     Deep mode: 3-5 iterations with coherence refinement
+  --quick                    Quick mode: 1 iteration, minimal spec (default)
+  --deep                     Deep mode: generate then hand off to `ah spec refine`
   --output-dir <DIR>         Output directory (default: specs/Public/<Project>/)
 
+OPTIONS (refine / consolidate)
+  --reviewers <SPEC>         Reviewer set: models (chatgpt,gemini) and/or personas
+                             (chatgpt:security,chatgpt:sre). Default >=2 distinct;
+                             a single-reviewer convergence claim is refused.
+  --loop <MODE>              agentic (default) | rigid (weaker deterministic fallback)
+  --until-converged          Run to the convergence gate (default)
+  --rounds <N>               Cap the number of rounds instead
+  --sandbox / --working-copy Standard workspace isolation (see `ah implement`);
+                             the loop is isolation-agnostic (worktree optional)
+
 OUTPUT FILES
-  specs/Public/<Project>/PRD.md            Product Requirements Document
-  specs/Public/<Project>/Architecture.md   Architecture document
-  specs/Public/<Project>/API.md            API contracts
-  specs/Public/<Project>/Spec-Index.md     Index of all produced spec files
+  specs/Public/<Project>/*.md                 Generated / refined spec suite
+  specs/Public/<Project>/Spec-Index.md        Index of all produced spec files
+  .spec-refinement/<subsystem>.status.org     Durable refinement ledger (refine)
 
 CONFIGURATION
   [spec]
   mode = "quick"
   output-dir = "specs/Public/"
+  # Subsystems are named bundles — see [bundles.*] and `ah bundle`.
 ```
 
 ```bash
-# Generate specs from scratch
+# Generate specs from scratch (shortcut for `ah spec new`)
 ah spec "Build me a clone of product P with features X, Y, Z"
 
-# Generate specs from existing feature catalog
-ah spec --from-features specs/Public/my-project/features/
+# Deep generation, which hands off to the refinement campaign
+ah spec new --deep "New billing and subscription module"
 
-# Deep spec with multiple refinement iterations
-ah spec --deep "New billing and subscription module"
+# Refine one subsystem bundle to convergence with two independent reviewers
+ah spec refine commercial-model --reviewers chatgpt,gemini
+
+# Inspect convergence signals across subsystems
+ah spec status
 ```
 
 #### ah plan (milestone plan generation)

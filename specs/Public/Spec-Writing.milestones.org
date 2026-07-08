@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Implement M0 — the subsystem map + `ah spec bundle` repomix wrapper that the refinement loop depends on.
+  :next_steps: Implement M0 — the first-class `ah bundle` command + `[bundles.*]` config that the refinement loop (and `ah ask`/`ah research`) depend on.
   :last_updated: 2026-07-08
   :current_milestone: M0
-  :executive_summary: Redesign `ah spec` from a rigid generate-only pipeline into a lifecycle command: rigid generation (`ah spec new`) plus a first-class agentic refinement campaign (`ah spec refine`) that runs external design review to a strict convergence bar, with a durable ledger, reusing the ah implement --loop runtime, repomix bundles, and ah ask --incognito.
+  :executive_summary: Redesign `ah spec` from a rigid generate-only pipeline into a lifecycle command: rigid generation (`ah spec new`) plus a first-class agentic refinement campaign (`ah spec refine`) that runs external design review to a strict convergence bar, with a durable ledger, reusing the ah implement --loop runtime, its workspace isolation modes, first-class named bundles (ah bundle), and ah ask --incognito.
   :END:
 
 * Introduction
@@ -24,25 +24,37 @@
 
 * Milestones
 
-** M0: Subsystem map + `ah spec bundle`
+** M0: Named bundles + `ah bundle` (general facility)
    :PROPERTIES:
    :status: planned
    :complexity: medium
    :depends_on:
    :END:
 
+   Bundling is a first-class, config-driven feature used well beyond spec
+   refinement (also `ah ask`, `ah research`). A "subsystem" is just a named
+   bundle. This retires the ad-hoc `repomix-*` Justfile targets.
+
 *** Deliverables
-    - [ ] A `spec-refinement.toml` subsystem map (subsystem → file globs + primer set: Glossary + Architecture-Map), or an adapter over the existing `repomix-*-review` targets as the precedent
-    - [ ] `ah spec bundle [<subsystem-glob>]` — emits a repomix review pack per subsystem, sized for a single review submission, into a known output dir
-    - [ ] Bundle self-check: each pack contains the primer + the subsystem's specs, and is under the single-submission size budget (warn + split otherwise)
-    - [ ] `<subsystem-glob>` selection shared by all `ah spec` subcommands
+    - [ ] `[bundles.<name>]` config sections (include globs, `primer`, header, format, max-tokens) in Configuration.md, participating in normal precedence layering
+    - [ ] `ah bundle <name>` — packs the bundle (primer then include set) into a single artifact; `--out`/`--out-dir`/`--stdout`/`--format`/`--max-tokens`; `ah bundle --list`
+    - [ ] Packer backend (repomix or equivalent) behind the named-bundle contract; existing `repomix-*` Justfile targets migrated to `[bundles.*]` declarations
+    - [ ] `ah ask --attach-bundle <names>` and `ah research --attach-bundle <names>` consume named bundles as query context (comma-separated, repeatable)
+    - [ ] Bundle self-check: each pack contains the primer + the bundle's files and is under the single-submission budget (warn + split otherwise)
+    - [ ] `<bundle-glob>` name selection shared by all `ah spec` subcommands
 
 *** Verification
-    - test_name: test_spec_bundle_emits_primer_plus_subsystem
-      description: ah spec bundle for a subsystem produces a pack containing the Glossary + Architecture-Map primer and exactly the mapped specs
+    - test_name: test_bundle_emits_primer_then_includes
+      description: ah bundle for a named bundle produces an artifact containing the primer first and exactly the mapped include set
       status: pending
-    - test_name: test_spec_bundle_glob_selects_subset
-      description: a subsystem glob restricts bundling to matching subsystems only
+    - test_name: test_bundle_list_shows_configured_bundles
+      description: ah bundle --list enumerates configured bundles with their include globs and size
+      status: pending
+    - test_name: test_ask_attach_bundle_adds_context
+      description: ah ask --attach-bundle attaches the packed bundle as question context
+      status: pending
+    - test_name: test_bundle_glob_selects_subset
+      description: a bundle-name glob restricts selection to matching bundles only
       status: pending
 
 ** M1: `ah spec new` — generation restructured
@@ -145,7 +157,7 @@
 *** Deliverables
     - [ ] `ah-lib/workflows/subagent-spec-refinement.md` driving the loop via `ah spec` sub-tools + triage sub-agents (analogous to subagent-milestone-execution.md)
     - [ ] `ah spec refine --loop agentic` (default) reuses the `ah implement` agentic runtime (supervising agent + campaign REST server + sub-agents); `--loop rigid` remains the fallback; `--loop smart` reserved
-    - [ ] `--worktree` runs the campaign in a git worktree; the runtime supplies the external relaunch watchdog and per-round checkpoint discipline
+    - [ ] The campaign runs under the standard `ah` workspace isolation modes (`--sandbox`, `--working-copy`; worktree is one option, not required); the runtime supplies the external relaunch watchdog and per-round checkpoint discipline
     - [ ] The supervisor decides open-ended choices (review lenses/framings, consolidation timing, convergence) while calling rigid tools for mechanical steps; sub-agents commit incrementally
 
 *** Verification

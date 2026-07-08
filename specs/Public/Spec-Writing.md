@@ -37,9 +37,11 @@ and refinement are different problems and get different loop modes.
 - **Agentic where judgment dominates, rigid where it doesn't**: an agentic
   supervisor for refinement that calls deterministic, verifiable tools
   (bundle / review / triage / apply / lint / commit) for every mechanical step.
-- Reuse existing machinery rather than reinvent it: `repomix` bundles, `ah ask`
-  (with `--incognito` isolation and `--browser` real-Chromium), the
-  `ah implement --loop` runtime + loop driver, git worktrees, and sub-agents.
+- Reuse existing machinery rather than reinvent it: **named bundles**
+  (`ah bundle` + the `[bundles.*]` config, see [Configuration.md](Configuration.md)),
+  `ah ask` (with `--attach-bundle`, `--incognito` isolation, and `--browser`
+  real-Chromium), the `ah implement --loop` runtime + loop driver, its workspace
+  isolation modes, and sub-agents.
 - Bake in the scaffolding that agentic loops need (checkpoint-per-round, external
   relaunch watchdog, incremental commits, output verification) so refinement
   survives multi-hour runs.
@@ -48,15 +50,20 @@ and refinement are different problems and get different loop modes.
 
 ### Subcommands
 
-| Command                                  | Loop mode             | What it does                                                                                                         |
-| ---------------------------------------- | --------------------- | -------------------------------------------------------------------------------------------------------------------- |
-| `ah spec new <description>`              | rigid                 | Generate a document suite (`--quick` \| `--deep`). Replaces the bare `ah spec <description>` form.                   |
-| `ah spec refine [<subsystem-glob>]`      | **agentic** (default) | Run the external-design-review refinement loop to convergence over one or more subsystems.                           |
-| `ah spec consolidate [<subsystem-glob>]` | smart                 | Run only a consolidation/simplification pass (remove redundancy, resolve contradictions).                            |
-| `ah spec status`                         | —                     | Render the refinement ledger: per-subsystem convergence signals.                                                     |
-| `ah spec bundle [<subsystem-glob>]`      | rigid                 | (Re)generate the `repomix` review packs for the subsystem map. A tool the refine loop calls; also runnable directly. |
+| Command                                  | Loop mode             | What it does                                                                                       |
+| ---------------------------------------- | --------------------- | -------------------------------------------------------------------------------------------------- |
+| `ah spec new <description>`              | rigid                 | Generate a document suite (`--quick` \| `--deep`). Replaces the bare `ah spec <description>` form. |
+| `ah spec refine [<subsystem-glob>]`      | **agentic** (default) | Run the external-design-review refinement loop to convergence over one or more subsystems.         |
+| `ah spec consolidate [<subsystem-glob>]` | smart                 | Run only a consolidation/simplification pass (remove redundancy, resolve contradictions).          |
+| `ah spec status`                         | —                     | Render the refinement ledger: per-subsystem convergence signals.                                   |
 
 `ah spec <description>` (no subcommand) remains a shortcut for `ah spec new`.
+
+Refinement operates over **named bundles**, not a bespoke packer. Each subsystem
+is a bundle declared in `[bundles.*]` config and produced by the general
+[`ah bundle`](CLI.md#ah-bundle) command; `ah spec refine` calls `ah bundle` for
+the bundle step and never shells out to `repomix` directly. `<subsystem-glob>`
+selects bundles by name.
 
 ### Execution model
 
@@ -72,9 +79,12 @@ and refinement are different problems and get different loop modes.
   tools** for every mechanical step. `--loop rigid` provides a deterministic,
   weaker fallback (fixed rounds, no consolidation judgment); `--loop smart` is
   reserved.
-- **Isolation & scale**: `--worktree` runs the refinement campaign in a git
-  worktree (as `ah implement` does), so a long run never blocks the primary tree.
-  The agentic runtime supplies the relaunch watchdog and checkpoint discipline
+- **Isolation & scale**: refinement inherits the standard `ah` workspace
+  isolation modes (`--sandbox`, `--working-copy` — e.g. a `worktree` or
+  `cow-overlay` working copy), so a long run never blocks the primary tree.
+  Worktree isolation is one option, not a requirement; the loop is
+  isolation-agnostic. The agentic runtime supplies the relaunch watchdog and
+  checkpoint discipline
   the [case study](Agentic-Loop-Case-Studies/2026-07-external-review-and-login-campaign.md)
   showed are mandatory.
 
@@ -83,9 +93,9 @@ and refinement are different problems and get different loop modes.
 Driven by the agentic supervisor; every numbered step is a rigid tool call the
 supervisor makes and verifies:
 
-1. **Bundle** — `ah spec bundle <subsystem>` emits a `repomix` pack (Glossary +
-   Architecture-Map primer + the subsystem's specs), sized for one review
-   submission.
+1. **Bundle** — `ah bundle <subsystem>` emits the subsystem's review pack (its
+   `primer` — Glossary + Architecture-Map — plus the subsystem's specs), sized
+   for one review submission.
 2. **Review** — dispatch the pack to **≥2 independent reviewers** (distinct models
    via `ah ask --include chatgpt,gemini`, and/or distinct personas via the
    `{{REVIEWER_PERSONA}}` slot: security / SRE / cost), each in an **isolated
@@ -105,12 +115,14 @@ supervisor makes and verifies:
    subsystem `converged` only under the strict test below, else queue another
    round.
 
-### Subsystem map and reviewer configuration
+### Subsystem bundles and reviewer configuration
 
-- **Subsystem map.** A `spec-refinement.toml` (or the existing `repomix-*-review`
-  Justfile targets, which are the precedent) maps each subsystem to its file
-  globs and primer. `ah spec bundle` reads it; `<subsystem-glob>` on any command
-  selects a subset.
+- **Subsystem bundles.** Each subsystem is a named bundle in `[bundles.*]`
+  config (see [Configuration.md](Configuration.md) and
+  [`ah bundle`](CLI.md#ah-bundle)), giving its `include` globs and `primer`
+  (Glossary + Architecture-Map). This replaces the ad-hoc `repomix-*` Justfile
+  targets — those become bundle declarations. `<subsystem-glob>` on any `ah spec`
+  command selects bundles by name.
 - **Reviewers.** `--reviewers <spec>` — e.g. `chatgpt,gemini` (models) or
   `chatgpt:security,chatgpt:sre,chatgpt:cost` (personas). Default is **≥2
   distinct** perspectives; a single-reviewer run is refused for a convergence
@@ -526,9 +538,10 @@ challenged — not for an empty findings list.
 
 Each round, per subsystem:
 
-1. **Bundle by subsystem.** Assemble a focused review pack (e.g. one `repomix`
-   target per subsystem: the specs under review, preceded by the Glossary and an
-   Architecture-Map primer so a cold reviewer can orient). Keep packs small
+1. **Bundle by subsystem.** Assemble a focused review pack (one named
+   [bundle](CLI.md#ah-bundle) per subsystem: the specs under review, preceded by
+   the bundle's Glossary and Architecture-Map primer so a cold reviewer can
+   orient). Keep packs small
    enough for a single review submission; the full suite in one bundle produces
    shallow reviews.
 2. **Review — independent and open-ended.** Send each pack to independent
