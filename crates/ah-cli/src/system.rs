@@ -560,15 +560,22 @@ async fn unmount_fskit(
 ) -> Result<()> {
     use agentfs::hdiutil::detach_device;
 
-    // 1. Unmount (force fallback) if mounted.
+    // 1. Unmount CLEANLY if mounted. Never force-unmount an FSKit mount: a
+    //    forced unmount (`umount -f` / `diskutil unmount force`) does not tear
+    //    down the FileProvider-backed volume — it leaves a zombie that stays
+    //    registered in livefsd (blocking the next mount at this path with
+    //    LiveFS error 516) and keeps the device pinned. A clean umount removes
+    //    the registration and releases the device.
     if is_mount_point_mounted(&mount_point).await? {
-        if !run_umount(&mount_point, false).await {
-            println!("Normal unmount failed, trying force unmount...");
-            if !run_umount(&mount_point, true).await {
-                eprintln!("WARNING: Failed to unmount {}", mount_point.display());
-            }
-        } else {
+        if run_umount(&mount_point).await {
             println!("Unmounted {}", mount_point.display());
+        } else {
+            eprintln!(
+                "WARNING: clean unmount of {} failed; refusing to force-unmount \
+                 (would leave a zombie livefsd registration). A fskitd reset may \
+                 be required.",
+                mount_point.display()
+            );
         }
     } else {
         println!("Mount point {} was not mounted", mount_point.display());
@@ -746,14 +753,16 @@ async fn run_mount_with_retry(device: &str, mount_point: &std::path::Path) -> Re
     )
 }
 
+/// Run a CLEAN `umount` (never `-f`). Forcing does not tear down a
+/// FileProvider-backed FSKit volume; it leaves a zombie livefsd registration.
 #[cfg(target_os = "macos")]
-async fn run_umount(mount_point: &std::path::Path, force: bool) -> bool {
+async fn run_umount(mount_point: &std::path::Path) -> bool {
     use tokio::process::Command;
 
-    let mut cmd = Command::new("umount");
-    if force {
-        cmd.arg("-f");
-    }
-    cmd.arg(mount_point);
-    cmd.output().await.map(|o| o.status.success()).unwrap_or(false)
+    Command::new("umount")
+        .arg(mount_point)
+        .output()
+        .await
+        .map(|o| o.status.success())
+        .unwrap_or(false)
 }

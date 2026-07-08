@@ -1568,6 +1568,13 @@ cleanup-test-filesystems:
 cleanup-leaked-fskit-attachments:
     scripts/cleanup-leaked-fskit-attachments.sh
 
+# Reboot-free reset of a wedged macOS FSKit stack: clears phantom livefsd mount
+# registrations (LiveFS error 516) and fskitd descriptor exhaustion via
+# `sudo killall fskitd`. Self-gates: acts only when it confirms the problem and
+# no live AgentHarborFS mount is present. Use `--check` to just report status.
+reset-fskitd *ARGS:
+    scripts/reset-fskitd.sh {{ARGS}}
+
 # Launch the AH filesystem snapshots daemon for testing (requires sudo)
 legacy-start-ah-fs-snapshots-daemon:
     legacy/scripts/launch-ah-fs-snapshots-daemon.sh

@@ -88,9 +88,16 @@ else
   for line in "${ATTACHMENTS[@]}"; do
     dev="${line%%$'\t'*}"
     path="${line#*$'\t'}"
-    # Force-unmount any volumes on this whole-disk device first, then detach
-    # with a few force retries (fskitd may briefly hold a probe descriptor).
-    diskutil unmountDisk force "$dev" >/dev/null 2>&1 || true
+    # Cleanly unmount any volume on this device first. NEVER force-unmount an
+    # FSKit mount: `diskutil unmountDisk force` / `umount -f` do not tear down
+    # the FileProvider-backed volume — they leave a "zombie" that stays
+    # registered in livefsd (blocking future mounts at that path with error
+    # 516) and keeps the device pinned. A clean `umount` removes the livefsd
+    # registration and releases the device (and even recovers a prior zombie).
+    while IFS= read -r mp; do
+      [[ -n "$mp" ]] || continue
+      umount "$mp" 2>/dev/null || true
+    done < <(mount | awk -v d="$dev" '$1 == d { print $3 }')
     ok=false
     for _ in 1 2 3 4 5; do
       if hdiutil detach "$dev" >/dev/null 2>&1 ||
@@ -114,9 +121,12 @@ if [[ "$busy" -gt 0 ]]; then
   cat >&2 <<EOF
 
 WARNING: $busy cache image attachment(s) could not be detached ("Resource
-busy"). macOS \`fskitd\` is pinning them and is SIP-protected (cannot be
-restarted), so a REBOOT is required to release them. Until then, APFS create
-may report "Resource busy" and FSKit mounts may fail with LiveFS error 516.
+busy") because macOS \`fskitd\` is pinning their descriptors. \`fskitd\` cannot
+be restarted via \`launchctl\` under SIP, but it CAN be reset reboot-free with
+\`sudo killall fskitd\`. Run \`scripts/reset-fskitd.sh\` (or \`just
+cleanup-test-filesystems\`, which escalates to it) to release them without a
+reboot. Until then, APFS create may report "Resource busy" and FSKit mounts may
+fail with LiveFS error 516.
 EOF
 fi
 
