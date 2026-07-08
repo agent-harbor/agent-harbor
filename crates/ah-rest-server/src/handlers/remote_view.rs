@@ -90,9 +90,34 @@ pub(crate) fn any_pid_alive(pids: &[u32]) -> bool {
         .any(|&pid| unsafe { libc::kill(pid as libc::pid_t, 0) == 0 })
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+pub(crate) fn any_pid_alive(pids: &[u32]) -> bool {
+    // Windows has no `kill(pid, 0)`; the equivalent existence-only probe is
+    // `OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid)`. That
+    // succeeds for live processes we can query, and for exited but not-yet-
+    // reaped ones we detect via `GetExitCodeProcess != STILL_ACTIVE`. Sentinel
+    // PIDs (`<= 4` — 0/System-idle, 4/System) are skipped to match the Unix
+    // filter's intent (never probe init-shaped IDs).
+    use windows_sys::Win32::Foundation::{CloseHandle, STILL_ACTIVE};
+    use windows_sys::Win32::System::Threading::{
+        GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    pids.iter().filter(|&&p| p > 4).any(|&pid| unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() {
+            return false;
+        }
+        let mut exit_code: u32 = 0;
+        let alive = GetExitCodeProcess(handle, &mut exit_code) != 0
+            && exit_code == STILL_ACTIVE as u32;
+        CloseHandle(handle);
+        alive
+    })
+}
+
+#[cfg(not(any(unix, windows)))]
 pub(crate) fn any_pid_alive(_pids: &[u32]) -> bool {
-    // Liveness probing via signals is Unix-only; on other platforms assume the
+    // Liveness probing is OS-specific; on unsupported targets assume the
     // persisted session is authoritative.
     true
 }

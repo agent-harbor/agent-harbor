@@ -337,3 +337,12 @@ fuser = { workspace = true, features = ["abi-7-40"] }
 # non-optional would put a hard libfuse.2.dylib load command in the shipped `ah`.
 [target.'cfg(target_os = "macos")'.dependencies]
 fuser = { workspace = true, features = ["libfuse"], optional = true }
+
+# Windows: process-liveness probing for `handlers::remote_view::any_pid_alive`
+# needs `OpenProcess` + `GetExitCodeProcess` (the equivalent of Unix
+# `kill(pid, 0)`), which live in Win32 System.Threading.
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-sys = { version = "0.60", features = [
+  "Win32_Foundation",
+  "Win32_System_Threading",
+] }

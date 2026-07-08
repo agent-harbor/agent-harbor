@@ -487,9 +487,20 @@ fn check_identity_materials(
 // ---------------------------------------------------------------------------
 
 fn rel_to_root(root: &Path, path: &Path) -> PathBuf {
-    path.strip_prefix(root)
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|_| path.to_path_buf())
+    let rel = path.strip_prefix(root).map(Path::to_path_buf).unwrap_or_else(|_| path.to_path_buf());
+    // Reported paths describe a location *inside a Linux container image*
+    // regardless of the host OS running the guard, so they must be reported
+    // with POSIX separators. On Windows, `PathBuf` preserves whatever
+    // separator each component was joined with (backslash for
+    // `PathBuf::join`), which would leak host-specific `\` into the JSON
+    // artifact and break every downstream consumer that expects a stable
+    // image-path shape.
+    if cfg!(windows) {
+        let normalized: String = rel.to_string_lossy().replace('\\', "/");
+        PathBuf::from(normalized)
+    } else {
+        rel
+    }
 }
 
 /// Extracts a `.tar` or `.tar.gz` (sniffed by file extension and magic) to a

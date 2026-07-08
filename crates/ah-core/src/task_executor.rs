@@ -834,7 +834,19 @@ impl AgentHarborExecutor {
             OsString::from("--prompt"),
             OsString::from(&config.task_prompt),
             OsString::from("--dump"),
-            config.working_dir.join(".ah").join("loop-state").as_os_str().to_owned(),
+            {
+                // The loop-driver `--dump` argument is fed to a Node.js CLI
+                // that treats the value as a plain string prefix; forward
+                // slashes work on every platform Node runs on. Joining with
+                // `PathBuf::join` here would emit `\` separators on Windows
+                // (`C:\workspace\.ah\loop-state`), which is still valid for
+                // Node but silently drifts from the documented shape the
+                // spec pins down. Build the string with `/` explicitly so
+                // the argument shape is stable across platforms.
+                let ws = config.working_dir.to_string_lossy();
+                let ws = ws.trim_end_matches(['/', '\\']);
+                OsString::from(format!("{ws}/.ah/loop-state"))
+            },
             OsString::from("--strategy"),
             OsString::from(LOOP_DRIVER_AUTO_STRATEGY),
             OsString::from("--agent"),
