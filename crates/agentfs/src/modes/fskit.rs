@@ -636,6 +636,39 @@ pub(crate) mod fskit_impl {
         )))
     }
 
+    /// Escalate a wedged FSKit teardown to the privileged daemon's reboot-free
+    /// `fskitd` reset (Task-Resource-Management M0). Best-effort: returns a
+    /// human-readable note describing the escalation outcome, which the caller
+    /// folds into the teardown error for diagnosis.
+    ///
+    /// NOTE on the live-mount interaction: the daemon reset refuses while a live
+    /// `AgentHarborFS` mount is still present (it is designed for the
+    /// *post-unmount* leaked-registration / descriptor-exhaustion case,
+    /// FsKit-Resource-Management.md §3.4 step 1). When a clean umount is
+    /// genuinely exhausted the volume may still be listed, in which case the
+    /// reset reports a refusal here rather than tearing down a live mount — that
+    /// refusal is surfaced (not swallowed) so an operator can act.
+    async fn escalate_teardown_to_daemon_reset() -> String {
+        use ah_fs_snapshots_daemon::client::DaemonClient;
+
+        // The client is blocking I/O; run it off the async runtime.
+        let result = tokio::task::spawn_blocking(|| DaemonClient::new().reset_fskitd(false)).await;
+        match result {
+            Ok(Ok(message)) => {
+                info!("escalated wedged FSKit teardown to daemon fskitd reset: {message}");
+                format!("escalated to daemon fskitd reset: {message}")
+            }
+            Ok(Err(err)) => {
+                warn!("daemon fskitd reset escalation failed: {err}");
+                format!("daemon fskitd reset escalation failed: {err}")
+            }
+            Err(join_err) => {
+                warn!("daemon fskitd reset escalation task panicked: {join_err}");
+                format!("daemon fskitd reset escalation task error: {join_err}")
+            }
+        }
+    }
+
     /// Wait for the filesystem to become ready after mounting.
     ///
     /// After `mount -F` succeeds and the mount is verified, there may be a
@@ -969,13 +1002,18 @@ pub(crate) mod fskit_impl {
                     state.device_path
                 );
 
-                // Step 1: Unmount the filesystem (with force fallback)
+                // Step 1: Unmount the filesystem cleanly. `unmount` refuses to
+                // force-unmount (which would leave a zombie livefsd
+                // registration), so an Err here means the clean umount is
+                // genuinely exhausted. Escalate to the privileged daemon's
+                // reboot-free fskitd reset rather than surfacing a raw error.
                 if let Err(err) = unmount(&state.mount_point).await {
+                    let reset_note = escalate_teardown_to_daemon_reset().await;
                     let mut guard = self.state.lock().unwrap();
                     if guard.is_none() {
                         *guard = Some(state);
                     }
-                    return Err(err);
+                    return Err(AgentFsError::MountFailed(format!("{err}; {reset_note}")));
                 }
 
                 // Step 2: Detach the backing device

@@ -131,6 +131,23 @@ pub enum SystemCommands {
     /// Exit code 0 = all prerequisites satisfied; non-zero = something
     /// to fix.  Each failed check prints an actionable next step.
     CheckFusePassthrough,
+    /// macOS-only: perform the reboot-free `fskitd` reset via the privileged
+    /// daemon (Task-Resource-Management M0).
+    ///
+    /// The root `ah-fs-snapshots-daemon` detects phantom `livefsd`
+    /// registrations + `fskitd` descriptor exhaustion, refuses if a live
+    /// `AgentHarborFS` mount is present, then `killall fskitd`, clears the stale
+    /// `livefsd` registry while it is down, and reclaims the now-unpinned cache
+    /// attachments. Without `--force` it is a no-op unless a reset is warranted.
+    /// This replaces the `scripts/reset-fskitd.sh` escalation for daemon-managed
+    /// hosts.
+    ResetFskitd {
+        /// Reset even if no phantoms/exhaustion are detected. The live-mount
+        /// safety gate still applies (a live `AgentHarborFS` mount always
+        /// refuses the reset).
+        #[arg(long)]
+        force: bool,
+    },
 }
 
 impl SystemCommands {
@@ -158,6 +175,31 @@ impl SystemCommands {
                 block_size,
             } => configure_fskit_backstore(mount_point, capacity_mb, block_size).await,
             SystemCommands::CheckFusePassthrough => check_fuse_passthrough().await,
+            SystemCommands::ResetFskitd { force } => reset_fskitd(force).await,
+        }
+    }
+}
+
+/// Ask the privileged daemon to perform the reboot-free `fskitd` reset
+/// (Task-Resource-Management M0). Prints the daemon's status message; a refusal
+/// (e.g. a live `AgentHarborFS` mount) or transport failure is surfaced as an
+/// error.
+async fn reset_fskitd(force: bool) -> Result<()> {
+    use ah_fs_snapshots_daemon::client::DaemonClient;
+
+    let client = DaemonClient::new();
+    // The client I/O is blocking; run it off the async runtime.
+    let outcome = tokio::task::spawn_blocking(move || client.reset_fskitd(force))
+        .await
+        .map_err(|e| anyhow::anyhow!("fskitd reset task failed to join: {e}"))?;
+
+    match outcome {
+        Ok(message) => {
+            println!("{message}");
+            Ok(())
+        }
+        Err(err) => {
+            anyhow::bail!("fskitd reset failed: {err}");
         }
     }
 }

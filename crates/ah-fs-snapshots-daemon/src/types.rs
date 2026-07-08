@@ -66,6 +66,16 @@ pub enum Request {
     /// Added in Sudo-Broker M7. Lives at the end of the union to preserve
     /// byte-stable selectors for earlier variants.
     RunElevated(RunElevatedRequest),
+    /// macOS-only: perform the reboot-free `fskitd` reset (Task-Resource-
+    /// Management M0 / FsKit-Resource-Management.md §3.4–§3.5). The root daemon
+    /// detects phantom `livefsd` registrations + `fskitd` descriptor exhaustion,
+    /// refuses if a live `AgentHarborFS` mount is present, then `killall fskitd`,
+    /// clears the stale `livefsd` registry while it is down, and reclaims the
+    /// now-unpinned cache attachments. `force` bypasses the warranted-gate (it
+    /// still refuses over a live mount). Reuses `Response::Success`/`Error`.
+    /// Lives at the end of the union to preserve byte-stable selectors for
+    /// earlier variants.
+    ResetFskit(ResetFskitRequest),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
@@ -152,6 +162,17 @@ pub struct ElevatedResult {
     pub status: u32,
     /// Stdio mode actually used by the daemon.
     pub stdio_mode: u8,
+}
+
+/// Request to perform the reboot-free `fskitd` reset (Task-Resource-Management
+/// M0). Carries a single `force` flag; when set, the daemon resets even without
+/// detected phantoms/exhaustion (it still refuses over a live `AgentHarborFS`
+/// mount).
+#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
+pub struct ResetFskitRequest {
+    /// When true, reset even if no phantoms/exhaustion are detected. The
+    /// live-mount safety gate still applies.
+    pub force: bool,
 }
 
 /// macOS privileged launch request (trampoline).
@@ -460,6 +481,13 @@ impl Request {
     /// (`<pool>/<ds>@<label>`).
     pub fn zfs_list_snapshot(snapshot_id: String) -> Self {
         Self::ZfsListSnapshot(snapshot_id.into_bytes())
+    }
+
+    /// Create a request for the reboot-free `fskitd` reset (Task-Resource-
+    /// Management M0). `force` bypasses the warranted-gate; the live-mount
+    /// safety gate still applies.
+    pub fn reset_fskit(force: bool) -> Self {
+        Self::ResetFskit(ResetFskitRequest { force })
     }
 }
 

@@ -641,6 +641,27 @@ impl DaemonClient {
             )),
         }
     }
+
+    /// Request the privileged daemon perform the reboot-free `fskitd` reset
+    /// (Task-Resource-Management M0). macOS-only.
+    ///
+    /// Returns the daemon's human-readable status message on success — this
+    /// includes the *no-op* case (nothing warranted a reset). Returns
+    /// `Err(DaemonError::DaemonError)` when the reset is refused (e.g. a live
+    /// `AgentHarborFS` mount is present) or fails. When `force` is set the reset
+    /// runs even without detected phantoms/exhaustion, but the live-mount safety
+    /// gate still applies.
+    pub fn reset_fskitd(&self, force: bool) -> Result<String, DaemonError> {
+        match self.send_request(Request::reset_fskit(force))? {
+            Response::Success(msg) => Ok(String::from_utf8_lossy(&msg).to_string()),
+            Response::Error(msg) => Err(DaemonError::DaemonError(
+                String::from_utf8_lossy(&msg).to_string(),
+            )),
+            _ => Err(DaemonError::ProtocolError(
+                "Unexpected response to ResetFskit".to_string(),
+            )),
+        }
+    }
 }
 
 impl Default for DaemonClient {
