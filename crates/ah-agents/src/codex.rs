@@ -84,38 +84,75 @@ async fn write_prompt_stdin_file(home_dir: &Path, prompt: &str) -> AgentResult<P
     Ok(prompt_file)
 }
 
-fn wrap_command_with_prompt_stdin(original: Command, prompt_file: &Path) -> Command {
-    let program = original.as_std().get_program().to_os_string();
-    let args: Vec<OsString> = original.as_std().get_args().map(|arg| arg.to_os_string()).collect();
-    let current_dir = original.as_std().get_current_dir().map(PathBuf::from);
-    let envs: Vec<(OsString, Option<OsString>)> = original
-        .as_std()
-        .get_envs()
-        .map(|(key, value)| (key.to_os_string(), value.map(|v| v.to_os_string())))
-        .collect();
-
-    let mut wrapped = Command::new("sh");
-    if let Some(current_dir) = current_dir {
-        wrapped.current_dir(current_dir);
-    }
-    for (key, value) in envs {
-        if let Some(value) = value {
-            wrapped.env(key, value);
-        } else {
-            wrapped.env_remove(key);
+fn wrap_command_with_prompt_stdin(mut original: Command, prompt_file: &Path) -> Command {
+    // Windows: bypass the `sh -c` wrapper entirely.
+    //
+    // MSYS bash re-parses the Windows command line when re-executing a native
+    // Windows exe. It mangles argv when the wrapped process is passed args
+    // containing embedded double quotes — which is exactly what codex's `-c`
+    // TOML overrides look like, e.g.
+    //   `-c model_providers.agent_harbor={ name = "agent_harbor", base_url = "http://…" }`
+    // — because the trailing `"` gets absorbed into the next argv token,
+    // producing errors like `unexpected argument '=' found` from codex's clap
+    // parser (or `Model provider `\agent_harbor" --skip-git-repo-check …` not
+    // found` when the `-c model_provider="agent_harbor"` arg is what leaks).
+    //
+    // Instead, open the prompt file directly and hand it to std::process::Stdio.
+    // The file's ownership moves into the child's stdin handle, so it stays
+    // valid across spawn. Cleanup happens when the session home dir is torn
+    // down (the sh wrapper's `trap 'rm -f'` cleanup is Unix-only anyway).
+    #[cfg(windows)]
+    {
+        match std::fs::File::open(prompt_file) {
+            Ok(file) => {
+                original.stdin(std::process::Stdio::from(file));
+            }
+            Err(e) => {
+                warn!(
+                    prompt_file = %prompt_file.display(),
+                    error = %e,
+                    "Failed to open Codex prompt file for stdin redirection"
+                );
+            }
         }
+        return original;
     }
 
-    wrapped
-        .arg("-c")
-        .arg(
-            r#"prompt_file=$1; shift; trap 'rm -f -- "$prompt_file"' EXIT HUP INT TERM; "$@" < "$prompt_file"; status=$?; exit "$status""#,
-        )
-        .arg("ah-codex-stdin-prompt")
-        .arg(prompt_file)
-        .arg(program)
-        .args(args);
-    wrapped
+    #[cfg(not(windows))]
+    {
+        let program = original.as_std().get_program().to_os_string();
+        let args: Vec<OsString> =
+            original.as_std().get_args().map(|arg| arg.to_os_string()).collect();
+        let current_dir = original.as_std().get_current_dir().map(PathBuf::from);
+        let envs: Vec<(OsString, Option<OsString>)> = original
+            .as_std()
+            .get_envs()
+            .map(|(key, value)| (key.to_os_string(), value.map(|v| v.to_os_string())))
+            .collect();
+
+        let mut wrapped = Command::new("sh");
+        if let Some(current_dir) = current_dir {
+            wrapped.current_dir(current_dir);
+        }
+        for (key, value) in envs {
+            if let Some(value) = value {
+                wrapped.env(key, value);
+            } else {
+                wrapped.env_remove(key);
+            }
+        }
+
+        wrapped
+            .arg("-c")
+            .arg(
+                r#"prompt_file=$1; shift; trap 'rm -f -- "$prompt_file"' EXIT HUP INT TERM; "$@" < "$prompt_file"; status=$?; exit "$status""#,
+            )
+            .arg("ah-codex-stdin-prompt")
+            .arg(prompt_file)
+            .arg(program)
+            .args(args);
+        wrapped
+    }
 }
 
 /// Credential paths for Codex CLI and codex-acp.
@@ -1136,13 +1173,23 @@ impl AgentExecutor for CodexAgent {
             );
         }
 
+        let has_stdin_prompt_wrap = prompt_file.is_some();
         if let Some(prompt_file) = prompt_file {
             cmd = wrap_command_with_prompt_stdin(cmd, &prompt_file);
         }
 
         // Configure stdio for piped I/O
+        //
+        // On Windows the wrap above sets stdin directly to the prompt file
+        // via `Stdio::from(File)`; overriding it with `Stdio::piped()` here
+        // would clobber that redirection and leave codex waiting on an empty
+        // stdin. On Unix the wrap creates a fresh outer `sh` command whose
+        // stdin is unused (sh redirects codex's stdin from the file via `<`),
+        // so setting piped is harmless.
         use std::process::Stdio;
-        cmd.stdin(Stdio::piped());
+        if !(cfg!(windows) && has_stdin_prompt_wrap) {
+            cmd.stdin(Stdio::piped());
+        }
         cmd.stdout(Stdio::piped());
         cmd.stderr(Stdio::piped());
 

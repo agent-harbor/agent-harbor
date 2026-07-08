@@ -1104,7 +1104,7 @@ enum RecordingBackend {
 }
 
 fn recording_backend_for(
-    _headless: bool,
+    headless: bool,
     _hooks_available: bool,
     _initial_input: Option<&str>,
 ) -> RecordingBackend {
@@ -1112,6 +1112,25 @@ fn recording_backend_for(
     // agents need that IPC; unhooked agents need the bridge. Passthrough is
     // intentionally not selected by direct agent launchers because recorded
     // agent sessions must preserve snapshot indicators in every mode.
+    //
+    // Windows exception: the full recorder spawns the recorded child through
+    // portable-pty's ConPTY backend, which does not reliably execute a
+    // headless (`--non-interactive`) child on Windows — the recorder gets
+    // stuck before the child produces any output, and `ah <agent>
+    // --non-interactive` hangs indefinitely (see
+    // launcher-commands-e2e::launcher_basic). The passthrough backend uses a
+    // dedicated piped-stdio path on Windows
+    // (`ah_recorder::passthrough_recorder::spawn_piped_backend`) that mirrors
+    // the ConPTY event stream without depending on ConPTY. For headless runs
+    // — which is what non-interactive direct launchers use — the shim-based
+    // snapshot indicators are already off (the recorder does not attach a
+    // command-trace shim in the piped backend), so nothing is lost by taking
+    // this route. Interactive Windows sessions still use the full recorder.
+    #[cfg(windows)]
+    if headless {
+        return RecordingBackend::PassthroughApi;
+    }
+    let _ = headless;
     RecordingBackend::FullRecorder
 }
 
@@ -1251,7 +1270,7 @@ macro_rules! define_agent_launcher {
                     env_vars.push(format!("{key}={value}"));
                 }
 
-                let record_args = ah_tui::record::RecordArgs {
+                let mut record_args = ah_tui::record::RecordArgs {
                     command,
                     args,
                     env_vars,
@@ -1306,6 +1325,26 @@ macro_rules! define_agent_launcher {
                 if recording_backend == RecordingBackend::PassthroughApi {
                     // Simple headless mode: use the passthrough API when the
                     // run does not need recorder-owned IPC or PTY injection.
+                    //
+                    // When we default to PassthroughApi purely to work around the
+                    // Windows ConPTY headless-child limitation
+                    // (see `recording_backend_for`), no ambient daemon is wired
+                    // — the caller only expected local AHR file recording. Clear
+                    // the auto-derived task-manager socket so
+                    // `execute_with_passthrough_api` does not try to open a
+                    // `DaemonSessionClient` against a socket path that resolves
+                    // to a daemon that was never spawned. `close()` on that
+                    // client uses the 120 s daemon-discovery budget and would
+                    // hang the whole recording session for the full launch
+                    // timeout otherwise (see
+                    // `ah_daemon::recorder::DaemonSessionClient::close`).
+                    if std::env::var("AH_TASK_MANAGER_SOCKET")
+                        .ok()
+                        .filter(|value| !value.is_empty())
+                        .is_none()
+                    {
+                        record_args.task_manager_socket = None;
+                    }
                     ah_tui::record::execute_with_passthrough_api(record_args).await
                 } else {
                     // Full recorder mode: need TuiDependencies.
