@@ -597,7 +597,18 @@ impl SessionStore for ScenarioSessionStore {
                     runtime: request.runtime.clone(),
                     workspace: WorkspaceInfo {
                         snapshot_provider: "git".to_string(),
-                        mount_path: "/tmp/workspace".to_string(),
+                        // Prefer the request's workspace_path so downstream
+                        // endpoints (fs-snapshots, moments, seek) get an
+                        // absolute path. The old literal "/tmp/workspace"
+                        // fallback is not absolute on Windows and made every
+                        // /sessions/{id}/fs-snapshots call 400 with
+                        // "workspace path '/tmp/workspace' must be absolute"
+                        // even when the client passed a real absolute path
+                        // in POST /tasks.
+                        mount_path: request
+                            .workspace_path
+                            .clone()
+                            .unwrap_or_else(|| "/tmp/workspace".to_string()),
                         host: None,
                         devcontainer_details: None,
                     },

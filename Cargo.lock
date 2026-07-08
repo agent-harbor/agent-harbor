@@ -2752,6 +2752,7 @@ dependencies = [
  "uuid",
  "validator 0.20.0",
  "which 6.0.3",
+ "windows-sys 0.60.2",
  "wiremock",
  "x509-parser 0.16.0",
 ]
