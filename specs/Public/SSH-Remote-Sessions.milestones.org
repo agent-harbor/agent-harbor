@@ -1253,6 +1253,45 @@
       status: passing
       file: crates/ah-cli/tests/remote_agent_matrix.rs
 
+** M20: Proxy-driven command routing (shared allowlist) — greens the native-path architectural limits
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+   Design spec: [[file:Proxy-Driven-Command-Routing.md]]. Generalizes the
+   per-command allowlist (today ACP-only, from ~session/update~) so it is SOURCED
+   FROM THE LLM API PROXY (the MITM sees each ~tool_use~ before the agent execs it)
+   and thus available to EVERY agent on BOTH native + ACP paths. Retires native
+   "route-everything" (which forwards the agent's own launch machinery to the
+   remote and breaks gemini-native's runtime relaunch, grok-native's static-pie
+   whole-process remoting, and cursor-native's launch-helper command-substitutions —
+   see M18/R1/R5 and the spec's Motivation). Extracts allowlist management +
+   matching into ONE reusable module (shim reader + ACP client + proxy writers use
+   the same code), moves the authoritative allowlist into the command-exec/session
+   service with an atomic ~match_and_consume~ RPC (adds CONSUME-ON-MATCH so an entry
+   is removed the instant its exec is routed, keeping the set to the ~1 pending tool
+   command), and adds a HAPPENS-BEFORE handshake (proxy inserts + awaits ack BEFORE
+   forwarding the model response, so the agent can never exec ahead of its entry).
+
+*** Deliverables (see spec §"Milestone plan (M20)")
+    - [ ] Extract shared ~cmdtrace-allowlist~ module (entry model + management +
+      matching) from acp_session.rs + passthrough.rs; migrate ACP path onto it, no
+      behavior change.
+    - [ ] Server-owned allowlist with atomic ~match_and_consume~ + ~insert~; shim
+      uses the RPC; consume-on-match.
+    - [ ] Proxy-sourced population + streaming-aware happens-before handshake in the
+      MITM response path (proxy inserts + awaits ack BEFORE forwarding the model
+      response).
+    - [ ] Prototype: gemini-native GREEN through the shared proxy-sourced allowlist.
+    - [ ] Extend to grok-native + cursor-native (launch machinery now runs local).
+    - [ ] Migrate qwen-native/codex-native onto the same allowlist for uniformity.
+
+*** Verification
+    - test_name: remote_agent_matrix_gemini_native_tui_lands_on_real_remote_fs
+      description: gemini-native GREEN via the shared proxy-sourced allowlist — launch-internal execs (Node runtime relaunch) run LOCAL, only the declared tool command routes to the remote command-exec daemon; marker + nonce on the real remote FS, hermeticity proven, route-everything retired
+      status: planned
+      file: crates/ah-cli/tests/remote_agent_matrix.rs
+
 * Appendix A: RemoteMode matrix-cell sketch (illustrative)
 
   Illustrative only — the exact harness wiring is confirmed against
