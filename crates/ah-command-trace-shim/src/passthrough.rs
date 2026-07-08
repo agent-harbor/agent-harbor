@@ -186,8 +186,8 @@ impl PassthroughConfig {
         // Allowlist mode is active when EITHER the service socket
         // (`ENV_ALLOWLIST_SOCKET`, primary) or the legacy file
         // (`ENV_ALLOWLIST_FILE`, fallback) is configured.
-        let allowlist_env = std::env::var_os(ENV_ALLOWLIST_SOCKET)
-            .or_else(|| std::env::var_os(ENV_ALLOWLIST_FILE));
+        let allowlist_env =
+            std::env::var_os(ENV_ALLOWLIST_SOCKET).or_else(|| std::env::var_os(ENV_ALLOWLIST_FILE));
         if is_truthy(std::env::var(ENV_SKIP).ok().as_deref()) {
             if allowlist_env.is_some() && current_executable_is_not_ah() {
                 std::env::remove_var(ENV_SKIP);

@@ -101,7 +101,10 @@ pub type SharedAllowlist = Arc<Mutex<Allowlist>>;
 /// entry (consume-on-match). A poisoned lock fails safe — insert reports "not
 /// inserted" and match reports "route = false" (run local), never routing on an
 /// internal error. @spec specs/Public/Proxy-Driven-Command-Routing.md
-pub fn handle_allowlist_request(allowlist: &SharedAllowlist, request: &Request) -> Option<Response> {
+pub fn handle_allowlist_request(
+    allowlist: &SharedAllowlist,
+    request: &Request,
+) -> Option<Response> {
     match request {
         Request::AllowlistInsert(req) => {
             let command = String::from_utf8_lossy(&req.command).into_owned();
@@ -110,13 +113,16 @@ pub fn handle_allowlist_request(allowlist: &SharedAllowlist, request: &Request) 
             entry.tool_use_id =
                 req.tool_use_id.as_ref().map(|t| String::from_utf8_lossy(t).into_owned());
             let inserted = allowlist.lock().map(|mut list| list.insert(entry)).unwrap_or(false);
-            Some(Response::AllowlistInsert(AllowlistInsertResponse { inserted }))
+            Some(Response::AllowlistInsert(AllowlistInsertResponse {
+                inserted,
+            }))
         }
         Request::AllowlistMatchConsume(req) => {
             let command = String::from_utf8_lossy(&req.command);
-            let route =
-                allowlist.lock().map(|mut list| list.take_match(&command)).unwrap_or(false);
-            Some(Response::AllowlistMatchConsume(AllowlistMatchConsumeResponse { route }))
+            let route = allowlist.lock().map(|mut list| list.take_match(&command)).unwrap_or(false);
+            Some(Response::AllowlistMatchConsume(
+                AllowlistMatchConsumeResponse { route },
+            ))
         }
         _ => None,
     }

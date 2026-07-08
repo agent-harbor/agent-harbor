@@ -1830,8 +1830,9 @@ impl AcpAgentSession {
             .context("create allowlist socket temp dir")?;
         let socket_path = dir.path().join("allowlist.sock");
 
-        let allowlist: ah_command_trace_server::SharedAllowlist =
-            Arc::new(std::sync::Mutex::new(ah_cmdtrace_allowlist::Allowlist::new()));
+        let allowlist: ah_command_trace_server::SharedAllowlist = Arc::new(std::sync::Mutex::new(
+            ah_cmdtrace_allowlist::Allowlist::new(),
+        ));
 
         let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
 

@@ -44,7 +44,7 @@ use ah_domain_types::{AgentSoftware, AgentSoftwareBuild};
 use ah_rest_api_contract::{
     AgentChoice, CreateTaskRequest, LlmApiStyle, LlmProviderConfig, OutputConfig,
     OutputFlavorConfig, OutputFormatConfig, RepoConfig, RepoMode, RuntimeConfig, RuntimeType,
-    SessionEvent as ApiSessionEvent, SessionStatus, SessionToolStatus,
+    SessionEvent as ApiSessionEvent, SessionStatus, SessionToolStatus, SessionUserInputEvent,
 };
 use ah_rest_client::RestClient;
 use ah_rest_client::auth::AuthConfig;
@@ -1498,6 +1498,35 @@ fn extract_session_file_user_messages(events: &[SessionFileEvent]) -> Vec<String
         .collect()
 }
 
+/// Normalize user message content before comparing native session files to AHR.
+///
+/// Some Grok Build execution paths persist agent-injected metadata as user-role
+/// messages. Grok Build currently writes a synthetic `<user_info>` preamble with
+/// OS, shell, and workspace details before the actual prompt. Depending on
+/// where the recorder observes the prompt stream, the same synthetic preamble
+/// may appear in the native session file, in AHR, or in both. The raw native
+/// parser remains observable; only the agreement comparison normalizes this
+/// agent-injected metadata.
+fn normalize_user_messages_for_ahr_agreement(
+    software: AgentSoftware,
+    messages: Vec<String>,
+) -> Vec<String> {
+    messages
+        .into_iter()
+        .filter(|content| !(software == AgentSoftware::Grok && is_grok_user_info_preamble(content)))
+        .collect()
+}
+
+fn is_grok_user_info_preamble(content: &str) -> bool {
+    let trimmed = content.trim();
+    trimmed.starts_with("<user_info>")
+        && trimmed.ends_with("</user_info>")
+        && trimmed.contains("OS Version:")
+        && trimmed.contains("Shell:")
+        && trimmed.contains("Workspace Path:")
+        && trimmed.contains("Today's date:")
+}
+
 /// Check if `needle` is a subsequence of `haystack`.
 ///
 /// Each element in `needle` must appear in `haystack` in order, but they
@@ -2207,14 +2236,20 @@ async fn run_session_file_ahr_agreement(config: AgreementTestConfig) -> Result<(
         );
 
         // 7b. Verify user messages from the session file are present in AHR events.
-        let session_user_msgs = extract_session_file_user_messages(&session_file_events);
+        let session_user_msgs = normalize_user_messages_for_ahr_agreement(
+            config.software,
+            extract_session_file_user_messages(&session_file_events),
+        );
         assert!(
             !session_user_msgs.is_empty(),
             "[{}] Native session file produced zero user messages; cannot verify AHR agreement",
             config.name,
         );
 
-        let ahr_user_msgs = extract_ahr_user_message_evidence(&ahr_events);
+        let ahr_user_msgs = normalize_user_messages_for_ahr_agreement(
+            config.software,
+            extract_ahr_user_message_evidence(&ahr_events),
+        );
 
         tracing::info!(
             "[{}] Session file user messages: {} | AHR user messages: {}",
@@ -2772,6 +2807,75 @@ fn ahr_user_message_evidence_includes_spawn_agent_message() {
     );
 
     assert_eq!(messages, vec!["Create tests in a sub-agent"]);
+}
+
+#[test]
+fn grok_ahr_agreement_ignores_synthetic_user_info_preamble() {
+    let user_info = "<user_info>\n\
+OS Version: linux\n\
+Shell: /run/current-system/sw/bin/zsh\n\
+Workspace Path: /tmp/workspace\n\
+Today's date: 2026-07-08\n\
+Note: Prefer using relative paths over absolute paths as tool call args when possible.\n\
+</user_info>";
+    let prompt = "<user_query>\nCreate validation helpers\n</user_query>";
+    let events = vec![
+        SessionFileEvent::new(
+            "grok-user-info".to_string(),
+            SessionEntryType::UserMessage {
+                content: user_info.to_string(),
+            },
+            0,
+            ah_core::observed_events::AgentType::Grok,
+        ),
+        SessionFileEvent::new(
+            "grok-user-query".to_string(),
+            SessionEntryType::UserMessage {
+                content: prompt.to_string(),
+            },
+            1,
+            ah_core::observed_events::AgentType::Grok,
+        ),
+    ];
+
+    let ahr_events = vec![
+        ApiSessionEvent::UserInput(SessionUserInputEvent {
+            content: user_info.as_bytes().to_vec(),
+            input_type: b"text".to_vec(),
+            user_id: None,
+            user_name: None,
+            timestamp: 0,
+        }),
+        ApiSessionEvent::UserInput(SessionUserInputEvent {
+            content: prompt.as_bytes().to_vec(),
+            input_type: b"text".to_vec(),
+            user_id: None,
+            user_name: None,
+            timestamp: 1,
+        }),
+    ];
+
+    let raw_messages = extract_session_file_user_messages(&events);
+    let native_agreement_messages =
+        normalize_user_messages_for_ahr_agreement(AgentSoftware::Grok, raw_messages.clone());
+    let ahr_raw_messages = extract_ahr_user_message_evidence(&ahr_events);
+    let ahr_agreement_messages =
+        normalize_user_messages_for_ahr_agreement(AgentSoftware::Grok, ahr_raw_messages.clone());
+
+    write_test_log(
+        "grok_ahr_agreement_ignores_synthetic_user_info_preamble",
+        &format!(
+            "native_raw={raw_messages:?}\n\
+             native_agreement={native_agreement_messages:?}\n\
+             ahr_raw={ahr_raw_messages:?}\n\
+             ahr_agreement={ahr_agreement_messages:?}"
+        ),
+    );
+
+    assert_eq!(raw_messages, vec![user_info, prompt]);
+    assert_eq!(ahr_raw_messages, vec![user_info, prompt]);
+    assert_eq!(native_agreement_messages, vec![prompt]);
+    assert_eq!(ahr_agreement_messages, vec![prompt]);
 }
 
 #[test]

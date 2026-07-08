@@ -723,10 +723,7 @@ async fn e2e_native_tui_question_real_agent_qwen() -> Result<()> {
         skip!("PTY support requires Unix-like platform");
     }
     skip_if_binary_unavailable!("llm-api-proxy", "E2E tests require llm-api-proxy");
-    skip_if_binary_unavailable!(
-        "qwen",
-        "Native-TUI ask_user E2E requires the qwen binary"
-    );
+    skip_if_binary_unavailable!("qwen", "Native-TUI ask_user E2E requires the qwen binary");
 
     let scenario_path = native_tui_question_scenario(AgentType::Qwen)
         .expect("Qwen has a native-TUI question scenario");
@@ -780,9 +777,7 @@ async fn e2e_native_tui_question_real_agent_qwen() -> Result<()> {
             // selection, Qwen received it and continued through the post-answer
             // run_shell_command approval, and the echo ran — `notes.md` genuinely
             // gained the marker (authoritative filesystem effect).
-            info!(
-                "RA-Qwen real-agent native-TUI round-trip PASSED (ask_user → JWT → continued)"
-            );
+            info!("RA-Qwen real-agent native-TUI round-trip PASSED (ask_user → JWT → continued)");
             Ok(())
         }
         (true, true) => skip!(&format!(
