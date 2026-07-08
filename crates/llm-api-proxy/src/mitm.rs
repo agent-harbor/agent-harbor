@@ -119,6 +119,17 @@ pub struct TlsMitmConfig {
     /// Optional pattern-backstop detection sink. When set, the MITM emits one
     /// promotable detection event per undeclared secret the M3 backstop catches.
     pub pattern_event_tx: Option<broadcast::Sender<PatternDetectionEvent>>,
+    /// Optional server-owned per-command allowlist shared with an in-process
+    /// [`CommandTraceServer`](ah_command_trace_server::CommandTraceServer). When
+    /// set (the native SSH-Remote-Sessions path), the MITM response path extracts
+    /// the model's `tool_use`/tool-call command(s) and `insert`s them into this
+    /// allowlist BEFORE releasing the completing response bytes to the agent — the
+    /// happens-before handshake that lets the agent's command-trace shim route
+    /// exactly its declared tool command to the remote command-exec service. The
+    /// same `Arc` backs the socket the agent's shim consumes from via
+    /// `AllowlistMatchConsume`. `None` (ACP path / no routing) leaves the response
+    /// path untouched. @spec specs/Public/Proxy-Driven-Command-Routing.md
+    pub allowlist: Option<ah_command_trace_server::SharedAllowlist>,
     /// Optional plaintext artifact directory. When set, the MITM writes
     /// per-exchange request/response header files and exact body bytes for
     /// manual inspection under stable numbered filenames.
@@ -206,6 +217,7 @@ pub struct TlsMitmProxy {
     pattern_event_tx: Option<broadcast::Sender<PatternDetectionEvent>>,
     expected_tools: Arc<Mutex<HashMap<String, ExpectedEventData>>>,
     completed_tools: Arc<Mutex<HashSet<String>>>,
+    allowlist: Option<ah_command_trace_server::SharedAllowlist>,
     plaintext_recorder: Option<Arc<PlaintextRecorder>>,
     task_tracker: Option<TaskTracker>,
 }
@@ -280,6 +292,7 @@ impl TlsMitmProxy {
             pattern_event_tx: config.pattern_event_tx,
             expected_tools: Arc::new(Mutex::new(HashMap::new())),
             completed_tools: Arc::new(Mutex::new(HashSet::new())),
+            allowlist: config.allowlist,
             plaintext_recorder,
             task_tracker: config.task_tracker,
         })
@@ -306,6 +319,7 @@ impl TlsMitmProxy {
                 pattern_event_tx: self.pattern_event_tx.clone(),
                 expected_tools: self.expected_tools.clone(),
                 completed_tools: self.completed_tools.clone(),
+                allowlist: self.allowlist.clone(),
                 plaintext_recorder: self.plaintext_recorder.clone(),
             };
 
@@ -451,6 +465,7 @@ struct MitmProxyContext {
     pattern_event_tx: Option<broadcast::Sender<PatternDetectionEvent>>,
     expected_tools: Arc<Mutex<HashMap<String, ExpectedEventData>>>,
     completed_tools: Arc<Mutex<HashSet<String>>>,
+    allowlist: Option<ah_command_trace_server::SharedAllowlist>,
     plaintext_recorder: Option<Arc<PlaintextRecorder>>,
 }
 
@@ -596,6 +611,7 @@ where
         plaintext_response_body.as_mut(),
         inference_endpoint && response_is_event_stream(&headers),
         rehydrator_for(&context, inference_endpoint),
+        context.allowlist.as_ref().filter(|_| inference_endpoint),
         &context,
         &origin_host,
     )
@@ -786,6 +802,7 @@ async fn handle_h2_request(
         plaintext_response_body.as_mut(),
         inference_endpoint && response_is_event_stream(&headers),
         rehydrator_for(&context, inference_endpoint),
+        context.allowlist.as_ref().filter(|_| inference_endpoint),
         &context,
         &origin_host,
     )
@@ -1648,6 +1665,7 @@ async fn write_http11_upstream_response_stream<W>(
     mut plaintext_body: Option<&mut tokio::fs::File>,
     terminate_on_sse_terminal: bool,
     rehydrator: Option<&ResponseRehydrator>,
+    allowlist: Option<&ah_command_trace_server::SharedAllowlist>,
     context: &MitmProxyContext,
     session_id: &str,
 ) -> Result<(usize, Vec<u8>)>
@@ -1680,10 +1698,19 @@ where
     let mut upstream_stream = response.bytes_stream();
     let mut stream_rehydrate = rehydrator.filter(|r| !r.is_noop()).map(|r| r.stream());
     let mut terminal_detector = terminate_on_sse_terminal.then(SseTerminalDetector::default);
+    let mut allowlist_scan = allowlist.map(|list| AllowlistPopulator::new(list.clone()));
     while let Some(chunk) = upstream_stream.next().await {
         let chunk = chunk.context("read upstream response chunk")?;
         response_body_bytes += chunk.len();
         append_response_summary(&mut response_summary, &chunk);
+        // Happens-before handshake: before releasing this chunk to the agent,
+        // register any COMPLETE tool_use command it completes into the allowlist
+        // and await the (in-process) ack, so the agent's shim finds the entry the
+        // instant it execs the tool command. @spec
+        // specs/Public/Proxy-Driven-Command-Routing.md
+        if let Some(populator) = allowlist_scan.as_mut() {
+            populator.observe_and_insert(&chunk);
+        }
         if let Some(file) = plaintext_body.as_deref_mut() {
             file.write_all(&chunk).await?;
             file.flush().await?;
@@ -1717,12 +1744,14 @@ where
     Ok((response_body_bytes, response_summary))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn send_h2_upstream_response_stream(
     send_stream: &mut h2::SendStream<Bytes>,
     response: reqwest::Response,
     mut plaintext_body: Option<&mut tokio::fs::File>,
     terminate_on_sse_terminal: bool,
     rehydrator: Option<&ResponseRehydrator>,
+    allowlist: Option<&ah_command_trace_server::SharedAllowlist>,
     context: &MitmProxyContext,
     session_id: &str,
 ) -> Result<(usize, Vec<u8>)> {
@@ -1731,10 +1760,16 @@ async fn send_h2_upstream_response_stream(
     let mut upstream_stream = response.bytes_stream();
     let mut stream_rehydrate = rehydrator.filter(|r| !r.is_noop()).map(|r| r.stream());
     let mut terminal_detector = terminate_on_sse_terminal.then(SseTerminalDetector::default);
+    let mut allowlist_scan = allowlist.map(|list| AllowlistPopulator::new(list.clone()));
     while let Some(chunk) = upstream_stream.next().await {
         let chunk = chunk.context("read upstream response chunk")?;
         response_body_bytes += chunk.len();
         append_response_summary(&mut response_summary, &chunk);
+        // Happens-before handshake: register any complete tool_use command before
+        // releasing this chunk to the agent (see the HTTP/1.1 path).
+        if let Some(populator) = allowlist_scan.as_mut() {
+            populator.observe_and_insert(&chunk);
+        }
         if let Some(file) = plaintext_body.as_deref_mut() {
             file.write_all(&chunk).await?;
             file.flush().await?;
@@ -1960,6 +1995,209 @@ fn append_response_summary(summary: &mut Vec<u8>, chunk: &[u8]) {
     let remaining = RESPONSE_SUMMARY_BYTES.saturating_sub(summary.len());
     if remaining > 0 {
         summary.extend_from_slice(&chunk[..chunk.len().min(remaining)]);
+    }
+}
+
+/// Upper bound on the response bytes buffered for tool_use command extraction.
+/// Tool-call responses (a single `functionCall`/`tool_use` block) are small; the
+/// cap only guards against an unbounded accumulation on a pathological stream.
+const ALLOWLIST_SCAN_BYTES: usize = 256 * 1024;
+
+/// Proxy-sourced allowlist population with the happens-before handshake.
+///
+/// As the MITM streams a model response to the agent, this accumulates the body
+/// (across SSE / chunk boundaries) and, when a COMPLETE tool_use / tool-call
+/// command becomes parseable, inserts it into the server-owned allowlist and
+/// awaits the ack (an in-process lock+insert on the same `Arc` the agent's shim
+/// consumes from). The caller invokes [`observe_and_insert`](Self::observe_and_insert)
+/// on each chunk BEFORE releasing that chunk downstream, so a partial tool_use
+/// never reaches the agent ahead of its allowlist entry.
+/// @spec specs/Public/Proxy-Driven-Command-Routing.md
+struct AllowlistPopulator {
+    allowlist: ah_command_trace_server::SharedAllowlist,
+    scan_buf: Vec<u8>,
+    inserted: HashSet<String>,
+}
+
+impl AllowlistPopulator {
+    fn new(allowlist: ah_command_trace_server::SharedAllowlist) -> Self {
+        Self {
+            allowlist,
+            scan_buf: Vec::new(),
+            inserted: HashSet::new(),
+        }
+    }
+
+    /// Append `chunk` to the scan buffer, then insert (idempotently) every
+    /// complete, not-yet-registered tool command it now reveals. The insert is a
+    /// synchronous lock+insert on the shared allowlist, so it is durably
+    /// registered (ack) by the time this returns and before the caller forwards
+    /// the chunk to the agent.
+    fn observe_and_insert(&mut self, chunk: &[u8]) {
+        if self.scan_buf.len() < ALLOWLIST_SCAN_BYTES {
+            let room = ALLOWLIST_SCAN_BYTES - self.scan_buf.len();
+            self.scan_buf.extend_from_slice(&chunk[..chunk.len().min(room)]);
+        }
+        for command in tool_commands_from_response(&self.scan_buf) {
+            if !self.inserted.insert(command.clone()) {
+                continue;
+            }
+            if let Ok(mut list) = self.allowlist.lock() {
+                let newly =
+                    list.insert(ah_cmdtrace_allowlist::AllowlistEntry::new(command.clone()));
+                tracing::info!(
+                    command_len = command.len(),
+                    newly_inserted = newly,
+                    "proxy-sourced allowlist insert (tool_use → allowlist)"
+                );
+            }
+        }
+    }
+}
+
+/// Extract the full shell-command string(s) of every COMPLETE tool call in a
+/// model response body (whole-body JSON) or SSE buffer (`data:` lines). Tolerant
+/// of a partial buffer: an incomplete JSON simply yields no commands until the
+/// completing bytes arrive. Format-agnostic — it recognizes the tool-call shape
+/// of every provider wire the MITM sees (Gemini `functionCall`, OpenAI chat
+/// `tool_calls` + Responses `function_call`, Anthropic `tool_use`) and pulls the
+/// command out of the tool arguments, so the extraction and the ACP client's
+/// insert cannot drift on the command signature.
+fn tool_commands_from_response(body: &[u8]) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Ok(json) = serde_json::from_slice::<serde_json::Value>(body) {
+        collect_tool_commands_from_json(&json, &mut out);
+        return out;
+    }
+    if let Ok(text) = std::str::from_utf8(body) {
+        for line in text.lines() {
+            let Some(data) = line.trim_start().strip_prefix("data:") else {
+                continue;
+            };
+            let data = data.trim();
+            if data.is_empty() || data == "[DONE]" {
+                continue;
+            }
+            if let Ok(json) = serde_json::from_str::<serde_json::Value>(data) {
+                collect_tool_commands_from_json(&json, &mut out);
+            }
+        }
+    }
+    out
+}
+
+/// Collect shell-command strings from any tool call in one parsed response
+/// payload, across every provider wire format. See [`tool_commands_from_response`].
+fn collect_tool_commands_from_json(payload: &serde_json::Value, out: &mut Vec<String>) {
+    // Gemini: candidates[].content.parts[].functionCall.args.
+    if let Some(candidates) = payload.get("candidates").and_then(|v| v.as_array()) {
+        for candidate in candidates {
+            let Some(parts) = candidate
+                .get("content")
+                .and_then(|content| content.get("parts"))
+                .and_then(|parts| parts.as_array())
+            else {
+                continue;
+            };
+            for part in parts {
+                if let Some(args) = part.get("functionCall").and_then(|fc| fc.get("args")) {
+                    push_command_from_args(args, out);
+                }
+            }
+        }
+    }
+    // OpenAI chat completions: choices[].message.tool_calls[].function.arguments
+    // (a JSON *string*).
+    if let Some(choices) = payload.get("choices").and_then(|v| v.as_array()) {
+        for choice in choices {
+            let Some(tool_calls) = choice
+                .get("message")
+                .and_then(|message| message.get("tool_calls"))
+                .and_then(|calls| calls.as_array())
+            else {
+                continue;
+            };
+            for call in tool_calls {
+                push_command_from_json_string_args(call.get("function"), out);
+            }
+        }
+    }
+    // OpenAI Responses API (non-streaming): output[].type == function_call.
+    if let Some(output) = payload.get("output").and_then(|v| v.as_array()) {
+        for item in output {
+            if matches!(
+                item.get("type").and_then(|t| t.as_str()),
+                Some("function_call" | "custom_tool_call")
+            ) {
+                push_command_from_json_string_args(Some(item), out);
+            }
+        }
+    }
+    // OpenAI Responses API (streaming): response.output_item.done frames.
+    if payload.get("type").and_then(|t| t.as_str()) == Some("response.output_item.done") {
+        if let Some(item) = payload.get("item") {
+            if matches!(
+                item.get("type").and_then(|t| t.as_str()),
+                Some("function_call" | "custom_tool_call")
+            ) {
+                push_command_from_json_string_args(Some(item), out);
+            }
+        }
+    }
+    // Anthropic: content[].type == tool_use, input.command.
+    if let Some(content) = payload.get("content").and_then(|v| v.as_array()) {
+        for block in content {
+            if block.get("type").and_then(|t| t.as_str()) == Some("tool_use") {
+                if let Some(input) = block.get("input") {
+                    push_command_from_args(input, out);
+                }
+            }
+        }
+    }
+}
+
+/// Pull a shell command out of a tool-call arguments object. Recognizes the
+/// common field names (`command` / `cmd` / `script`) and accepts either a string
+/// or an argv array (joined with spaces). A blank / missing command is skipped
+/// (not every tool call is a shell command — those correctly contribute nothing).
+fn push_command_from_args(args: &serde_json::Value, out: &mut Vec<String>) {
+    for key in ["command", "cmd", "script"] {
+        match args.get(key) {
+            Some(serde_json::Value::String(s)) => {
+                let s = s.trim();
+                if !s.is_empty() {
+                    out.push(s.to_string());
+                }
+                return;
+            }
+            Some(serde_json::Value::Array(arr)) => {
+                let joined = arr.iter().filter_map(|v| v.as_str()).collect::<Vec<_>>().join(" ");
+                let joined = joined.trim();
+                if !joined.is_empty() {
+                    out.push(joined.to_string());
+                }
+                return;
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Like [`push_command_from_args`] but for a container whose `arguments` field is
+/// a JSON-encoded *string* (OpenAI `function.arguments` / Responses
+/// `function_call.arguments`). Parses it first, then extracts the command.
+fn push_command_from_json_string_args(
+    container: Option<&serde_json::Value>,
+    out: &mut Vec<String>,
+) {
+    let Some(container) = container else {
+        return;
+    };
+    let Some(raw) = container.get("arguments").and_then(|a| a.as_str()) else {
+        return;
+    };
+    if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(raw) {
+        push_command_from_args(&parsed, out);
     }
 }
 
@@ -3116,6 +3354,115 @@ fn merge_stream_usage_object(
 mod tests {
     use super::*;
 
+    /// Gemini native wire: a `functionCall` with a `run_shell_command`-style
+    /// `command` arg yields exactly the full command string for the allowlist.
+    #[test]
+    fn tool_commands_extract_gemini_function_call() {
+        let body = br#"{"candidates":[{"content":{"parts":[{"functionCall":{"name":"run_shell_command","args":{"command":"printf 'edit+command marker %s\\n' \"$AH_REMOTE_EXEC_NONCE\" > 'm12_marker.txt'; cat 'm12_marker.txt'"}}}]}}]}"#;
+        let cmds = tool_commands_from_response(body);
+        assert_eq!(cmds.len(), 1, "one shell command extracted");
+        assert!(cmds[0].contains("m12_marker.txt"));
+        assert!(cmds[0].starts_with("printf"));
+    }
+
+    /// Gemini streaming (`streamGenerateContent`) SSE: the `functionCall` arrives
+    /// inside a `data:` event and is extracted the same way.
+    #[test]
+    fn tool_commands_extract_gemini_sse_stream() {
+        let body = b"data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"ok\"}]}}]}\n\ndata: {\"candidates\":[{\"content\":{\"parts\":[{\"functionCall\":{\"name\":\"run_shell_command\",\"args\":{\"command\":\"echo hello > out.txt\"}}}]}}]}\n\ndata: [DONE]\n";
+        let cmds = tool_commands_from_response(body);
+        assert_eq!(cmds, vec!["echo hello > out.txt".to_string()]);
+    }
+
+    /// OpenAI chat completions: `tool_calls[].function.arguments` is a JSON
+    /// string; the command inside it is extracted.
+    #[test]
+    fn tool_commands_extract_openai_tool_calls() {
+        let body = br#"{"choices":[{"message":{"tool_calls":[{"function":{"name":"run_shell_command","arguments":"{\"command\":\"ls -la /tmp\"}"}}]}}]}"#;
+        assert_eq!(
+            tool_commands_from_response(body),
+            vec!["ls -la /tmp".to_string()]
+        );
+    }
+
+    /// Anthropic: `content[].tool_use.input.command` is extracted.
+    #[test]
+    fn tool_commands_extract_anthropic_tool_use() {
+        let body = br#"{"content":[{"type":"text","text":"hi"},{"type":"tool_use","name":"bash","input":{"command":"git status"}}]}"#;
+        assert_eq!(
+            tool_commands_from_response(body),
+            vec!["git status".to_string()]
+        );
+    }
+
+    /// A partial tool_use buffer (JSON not yet complete) yields NO command — the
+    /// streaming gate holds until the completing bytes arrive.
+    #[test]
+    fn tool_commands_partial_buffer_yields_nothing() {
+        let partial = br#"{"candidates":[{"content":{"parts":[{"functionCall":{"name":"run_shell_command","args":{"command":"printf hi >"#;
+        assert!(tool_commands_from_response(partial).is_empty());
+    }
+
+    /// A tool call with no shell command (e.g. a file read) contributes nothing.
+    #[test]
+    fn tool_commands_non_shell_tool_yields_nothing() {
+        let body = br#"{"candidates":[{"content":{"parts":[{"functionCall":{"name":"read_file","args":{"file_path":"a.txt"}}}]}}]}"#;
+        assert!(tool_commands_from_response(body).is_empty());
+    }
+
+    /// The happens-before handshake: [`AllowlistPopulator`] inserts a command into
+    /// the shared allowlist BEFORE the completing chunk is released, and does so
+    /// idempotently (a repeated observation is not re-inserted). We prove the
+    /// ordering by driving the SAME `match_and_consume` the shim uses: after the
+    /// populator observes the completing chunk, the allowlist matches+consumes the
+    /// exec'd command exactly once, and a partial-only observation matches nothing.
+    #[test]
+    fn allowlist_populator_inserts_before_release_and_is_idempotent() {
+        let allowlist: ah_command_trace_server::SharedAllowlist =
+            Arc::new(Mutex::new(ah_cmdtrace_allowlist::Allowlist::new()));
+        let mut populator = AllowlistPopulator::new(Arc::clone(&allowlist));
+
+        // Chunk 1: partial tool_use — no complete command yet, nothing inserted,
+        // so the shim (match_and_consume) would find nothing → run Local.
+        let chunk1 = br#"{"candidates":[{"content":{"parts":[{"functionCall":{"name":"run_shell_command","args":{"command":"printf hi > "#;
+        populator.observe_and_insert(chunk1);
+        assert!(
+            allowlist.lock().unwrap().is_empty(),
+            "a partial tool_use must not register an allowlist entry"
+        );
+
+        // Chunk 2 completes the tool_use. observe_and_insert runs BEFORE this chunk
+        // is forwarded to the agent (per the streaming loop), so by the time the
+        // agent could exec, the entry is registered.
+        let chunk2 = br#"m12_marker.txt'"}}}]}}]}"#;
+        populator.observe_and_insert(chunk2);
+        assert_eq!(
+            allowlist.lock().unwrap().len(),
+            1,
+            "complete tool_use registered"
+        );
+
+        // The agent's shim now match_and_consumes the exec'd (eval-wrapped) command
+        // — a hit that consumes exactly once.
+        let exec_rendered = "/bin/bash -c printf hi >  m12_marker.txt";
+        assert!(
+            allowlist.lock().unwrap().take_match(exec_rendered),
+            "the declared tool command must match its exec and route"
+        );
+        assert!(
+            allowlist.lock().unwrap().is_empty(),
+            "consume-on-match removed the entry"
+        );
+
+        // Re-observing the same completing buffer does NOT re-insert (idempotent by
+        // the populator's own dedup AND the allowlist's signature dedup).
+        populator.observe_and_insert(chunk2);
+        assert!(
+            allowlist.lock().unwrap().is_empty(),
+            "a re-observed, already-consumed command is not re-inserted"
+        );
+    }
+
     fn test_capture() -> MitmCapture {
         MitmCapture {
             origin_host: "api.test.local".to_string(),
@@ -4001,6 +4348,7 @@ data: [DONE]
             pattern_event_tx: None,
             expected_tools: Arc::new(Mutex::new(HashMap::new())),
             completed_tools: Arc::new(Mutex::new(HashSet::new())),
+            allowlist: None,
             plaintext_recorder: None,
         }
     }

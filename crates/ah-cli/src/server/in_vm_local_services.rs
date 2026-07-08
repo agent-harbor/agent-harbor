@@ -5510,6 +5510,7 @@ pub(crate) async fn spawn_session_mitm_proxy(
         response_rehydrator: None,
         shield_event_tx: None,
         pattern_event_tx: None,
+        allowlist: None,
         plaintext_dir: Some(plaintext_dir),
         task_tracker: Some(tracker.clone()),
     };

@@ -605,6 +605,16 @@ enum Commands {
         #[arg(long = "strip-cmdtrace-skip-guard")]
         strip_cmdtrace_skip_guard: bool,
 
+        /// Own an in-process server-owned per-command allowlist and populate it
+        /// from the model's `tool_use` in the MITM response path (the happens-
+        /// before handshake), exporting `AH_CMDTRACE_ALLOWLIST_SOCKET` to the agent
+        /// so its command-trace shim routes ONLY its declared tool command to the
+        /// remote (retiring route-everything for the native path). Emitted by
+        /// `ah agent start` for native agents whose launch machinery must run local
+        /// (currently gemini). @spec specs/Public/Proxy-Driven-Command-Routing.md
+        #[arg(long = "populate-command-allowlist")]
+        populate_command_allowlist: bool,
+
         /// Outbound Secret Shielding mode (off|on|strict). When not `off`, the
         /// MITM tokenizes known secret values on the request path and rehydrates
         /// placeholders on the response path. Defaults to `off`.
@@ -774,6 +784,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             inject_codex_ca,
             inherit_child_stdio,
             strip_cmdtrace_skip_guard,
+            populate_command_allowlist,
             secret_shield_mode,
             shield_secret,
             shield_from,
@@ -798,6 +809,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 inject_codex_ca,
                 inherit_child_stdio,
                 strip_cmdtrace_skip_guard,
+                populate_command_allowlist,
                 SecretShieldingCliArgs {
                     mode: secret_shield_mode,
                     secrets: shield_secret,
@@ -968,6 +980,7 @@ async fn run_raw_tls_mitm_launch(
     inject_codex_ca: bool,
     inherit_child_stdio: bool,
     strip_cmdtrace_skip_guard: bool,
+    populate_command_allowlist: bool,
     secret_shielding: SecretShieldingCliArgs,
     command: Vec<String>,
 ) -> Result<i32, Box<dyn std::error::Error>> {
@@ -1101,6 +1114,42 @@ async fn run_raw_tls_mitm_launch(
         ),
         None => (None, None),
     };
+    // Native SSH-Remote-Sessions routing (Proxy-Driven-Command-Routing, M20
+    // steps 3-4): when the launcher requests proxy-sourced command routing
+    // (`--populate-command-allowlist`, emitted by `ah agent start` for native
+    // agents whose launch machinery must run local — currently gemini), stand up
+    // an in-process server-owned per-command allowlist THIS proxy owns. The MITM
+    // response path inserts the model's declared tool command(s) into it (the
+    // happens-before handshake, before the response reaches the agent); the
+    // agent's command-trace shim consumes matches from the SAME shared allowlist
+    // over `AH_CMDTRACE_ALLOWLIST_SOCKET`, so its runtime relaunch + launch helpers
+    // run LOCAL and only its declared tool command routes to the remote
+    // command-exec service. This RETIRES route-everything for that agent. When the
+    // flag is absent (the ACP chain, or a native agent still on route-everything)
+    // this stays `None` and the MITM insert is a no-op — no behavior change.
+    // @spec specs/Public/Proxy-Driven-Command-Routing.md
+    let allowlist_service = if populate_command_allowlist {
+        match start_native_allowlist_service().await {
+            Ok(service) => {
+                tracing::info!(
+                    socket = %service.socket_path.display(),
+                    "native command-routing allowlist service bound (proxy-sourced population)"
+                );
+                Some(service)
+            }
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    "failed to start native allowlist service; agent falls back to route-everything"
+                );
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let allowlist_handle = allowlist_service.as_ref().map(|service| service.allowlist.clone());
+
     let proxy = TlsMitmProxy::bind(TlsMitmConfig {
         listen_addr: SocketAddr::new(bind_host, 0),
         ca_cert_path: ca_cert_path.clone(),
@@ -1114,6 +1163,7 @@ async fn run_raw_tls_mitm_launch(
         response_rehydrator,
         shield_event_tx: None,
         pattern_event_tx: None,
+        allowlist: allowlist_handle,
         plaintext_dir: Some(plaintext_dir.clone()),
         task_tracker: Some(mitm_connection_tracker.clone()),
     })
@@ -1215,6 +1265,15 @@ async fn run_raw_tls_mitm_launch(
     }
     for assignment in expand_child_env_templates(&child_env_templates, mitm_addr)? {
         child.env(assignment.0, assignment.1);
+    }
+    // Export the proxy-owned allowlist socket so the agent's command-trace shim
+    // runs in allowlist mode (consume-on-match) against the SAME allowlist the
+    // MITM populates from the model's tool_use — retiring route-everything for the
+    // native path. Present only when the native allowlist service is owned
+    // (native, `--strip-cmdtrace-skip-guard`). @spec
+    // specs/Public/Proxy-Driven-Command-Routing.md
+    if let Some(service) = allowlist_service.as_ref() {
+        child.env("AH_CMDTRACE_ALLOWLIST_SOCKET", &service.socket_path);
     }
     // AH_CMDTRACE_SOCKET / AH_CMDTRACE_LOG are propagated from the recorder
     // through this wrapper so the agent's shim can report CommandStart/Chunk
@@ -1323,6 +1382,82 @@ fn expand_child_env_templates(
         assignments.push((key.to_string(), expanded));
     }
     Ok(assignments)
+}
+
+/// Owns the proxy's in-process server-owned per-command allowlist for the native
+/// SSH-Remote-Sessions path (Proxy-Driven-Command-Routing). Holds the shared
+/// [`Allowlist`](ah_cmdtrace_allowlist::Allowlist) (the MITM response path inserts
+/// declared tool commands into it; the agent's shim consumes matches from it over
+/// the socket), the socket path exported to the agent as
+/// `AH_CMDTRACE_ALLOWLIST_SOCKET`, and the resources that keep the socket server
+/// alive for the agent's lifetime (the shutdown sender and the temp dir holding
+/// the short socket path). @spec specs/Public/Proxy-Driven-Command-Routing.md
+struct NativeAllowlistService {
+    /// The authoritative allowlist, shared with the socket server and the MITM.
+    allowlist: ah_command_trace_server::SharedAllowlist,
+    /// The unix-socket path exported to the agent as `AH_CMDTRACE_ALLOWLIST_SOCKET`.
+    socket_path: PathBuf,
+    /// Dropping this stops the [`CommandTraceServer`](ah_command_trace_server::CommandTraceServer)
+    /// accept loop when the wrapper returns.
+    _shutdown: tokio::sync::oneshot::Sender<()>,
+    /// Keeps the (short) socket directory alive; dropped on wrapper exit.
+    _dir: tempfile::TempDir,
+}
+
+/// Bind an in-process [`CommandTraceServer`](ah_command_trace_server::CommandTraceServer)
+/// with a fresh server-owned allowlist and return a [`NativeAllowlistService`]
+/// once the socket is routable. Mirrors the ACP client's
+/// `start_allowlist_service` (crates/ah-agents/src/acp_session.rs): the same
+/// shared `Allowlist` answers the agent shim's atomic `AllowlistMatchConsume`
+/// RPCs (consume-on-match) and this process's in-process `insert`s from the MITM.
+/// The socket lives in a short-lived temp dir to dodge the unix-socket path-length
+/// limit. Bounded bind wait so a bind failure falls back to route-everything
+/// rather than hanging launch.
+async fn start_native_allowlist_service()
+-> Result<NativeAllowlistService, Box<dyn std::error::Error>> {
+    use ah_command_trace_server::CommandTraceServer;
+
+    let dir = tempfile::Builder::new().prefix("ah-cmdtrace-allowlist-").tempdir()?;
+    let socket_path = dir.path().join("allowlist.sock");
+
+    let allowlist: ah_command_trace_server::SharedAllowlist =
+        Arc::new(Mutex::new(ah_cmdtrace_allowlist::Allowlist::new()));
+
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+    let mut server = CommandTraceServer::new(&socket_path).with_allowlist(Arc::clone(&allowlist));
+    // The allowlist ops are answered by the server's own authority; no other
+    // request is expected on this socket, so the user handler is a no-op.
+    let handler = move |_req: ah_command_trace_proto::Request| async move {
+        None::<ah_command_trace_proto::Response>
+    };
+    tokio::spawn(async move {
+        if let Err(err) = server.run(handler, shutdown_rx).await {
+            tracing::warn!(error = %err, "native allowlist socket server exited with error");
+        }
+    });
+
+    let mut bound = false;
+    for _ in 0..200 {
+        if socket_path.exists() {
+            bound = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    if !bound {
+        return Err(format!(
+            "native allowlist socket {} did not bind within timeout",
+            socket_path.display()
+        )
+        .into());
+    }
+
+    Ok(NativeAllowlistService {
+        allowlist,
+        socket_path,
+        _shutdown: shutdown_tx,
+        _dir: dir,
+    })
 }
 
 enum Redirector {
@@ -1658,6 +1793,7 @@ async fn run_raw_tls_mitm(config: RawTlsMitmRunConfig) -> Result<(), Box<dyn std
         response_rehydrator: None,
         shield_event_tx: None,
         pattern_event_tx: None,
+        allowlist: None,
         plaintext_dir: None,
         task_tracker: None,
     })

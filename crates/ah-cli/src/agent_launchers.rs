@@ -924,6 +924,20 @@ pub(crate) fn wrap_command_with_transparent_request_capture(
     if !matches!(agent, AgentSoftware::Acp) {
         wrapper_args.push("--strip-cmdtrace-skip-guard".to_string());
     }
+    // Proxy-Driven-Command-Routing (M20 steps 3-4): for native agents whose launch
+    // machinery re-execs a runtime and forks local-only helper probes,
+    // route-everything is wrong — those must run LOCAL while only the declared tool
+    // command routes to the remote. Ask the wrapped proxy to OWN a per-command
+    // allowlist and populate it from the model's `tool_use` (happens-before the
+    // response reaching the agent), exporting `AH_CMDTRACE_ALLOWLIST_SOCKET` so the
+    // agent's shim runs in allowlist mode instead. gemini-cli is exactly this shape
+    // (Node runtime self-relaunch + hardware-probe helpers). Other native agents
+    // (qwen, codex) remain on route-everything for now (migrated in a later step);
+    // ACP agents own their own allowlist in the ACP client. @spec
+    // specs/Public/Proxy-Driven-Command-Routing.md
+    if matches!(agent, AgentSoftware::Gemini) {
+        wrapper_args.push("--populate-command-allowlist".to_string());
+    }
     if inject_node_ca {
         wrapper_args.push("--inject-node-extra-ca".to_string());
     }
