@@ -931,11 +931,30 @@ pub(crate) fn wrap_command_with_transparent_request_capture(
     // allowlist and populate it from the model's `tool_use` (happens-before the
     // response reaching the agent), exporting `AH_CMDTRACE_ALLOWLIST_SOCKET` so the
     // agent's shim runs in allowlist mode instead. gemini-cli is exactly this shape
-    // (Node runtime self-relaunch + hardware-probe helpers). Other native agents
-    // (qwen, codex) remain on route-everything for now (migrated in a later step);
-    // ACP agents own their own allowlist in the ACP client. @spec
-    // specs/Public/Proxy-Driven-Command-Routing.md
-    if matches!(agent, AgentSoftware::Gemini) {
+    // (Node runtime self-relaunch + hardware-probe helpers).
+    //
+    // M20 step 5: grok-native and cursor-native join gemini. Both were previously
+    // "architectural limits" of route-everything:
+    //   - grok-native: static-pie binary whose WHOLE process got remoted, so the
+    //     provider env never propagated and it hung. Under the allowlist its
+    //     launcher/relaunch are NOT tool commands → they run LOCAL, so grok's
+    //     HTTP(S)_PROXY env reaches the local MITM directly (no remote-spawn env
+    //     propagation needed). Only grok's shell tool command routes remote. This
+    //     is orthogonal/additive to grok's static-pie HTTP(S)_PROXY + HTTP/1.1
+    //     provider redirect below — keep both.
+    //   - cursor-native: its launch helpers (`$(realpath …)` / `$(dirname …)`)
+    //     had their stdout eaten by the remote PTY, collapsing the launch. Under
+    //     the allowlist those helpers run LOCAL → their stdout returns to the
+    //     wrapper's `$(…)` → cursor launches; only cursor's self-exec shell tool
+    //     command routes remote. This is additive to cursor's connect-redirect +
+    //     CA injection (M19).
+    // Other native agents (qwen, codex) remain on route-everything for now
+    // (migrated in a later step); ACP agents own their own allowlist in the ACP
+    // client. @spec specs/Public/Proxy-Driven-Command-Routing.md
+    if matches!(
+        agent,
+        AgentSoftware::Gemini | AgentSoftware::Grok | AgentSoftware::CursorCli
+    ) {
         wrapper_args.push("--populate-command-allowlist".to_string());
     }
     if inject_node_ca {

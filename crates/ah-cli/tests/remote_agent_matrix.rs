@@ -1441,6 +1441,24 @@ fn request_capture_process_env(
             format!("test-session-{session_id}"),
         ));
     }
+    // Cursor: engage the production isolated-home auth path on the `ah agent
+    // start` PROCESS env, which `crates/ah-agents/src/cursor.rs::prepare_launch`
+    // reads via std::env BEFORE spawning cursor. Without this, prepare_launch
+    // falls back to `--api-key`, which triggers cursor's HOSTED api-key validation
+    // (a cloud round-trip the local Connect/protobuf mock cannot satisfy →
+    // "The provided API key is invalid"). Setting CURSOR_AUTH_TOKEN selects
+    // cursor's NATIVE-endpoint auth-token mode (`--auth-token`) — the token is
+    // trusted locally and the Connect wire is driven against the connect-redirected
+    // loopback MITM (NOT a base-URL override; routing is still the connect-redirect).
+    // AH_CURSOR_FORCE_FILE_CREDENTIALS + AH_CURSOR_FORCE_HTTP1_AGENT engage the
+    // production file-credentials preload + mock CLI config (approvalMode
+    // unrestricted, Shell(*) permissions, HTTP/1.1 agent stream).
+    if matches!(agent, AgentType::CursorCli) {
+        let token = format!("test-session-{session_id}");
+        env.push(("CURSOR_AUTH_TOKEN".into(), token));
+        env.push(("AH_CURSOR_FORCE_FILE_CREDENTIALS".into(), "1".into()));
+        env.push(("AH_CURSOR_FORCE_HTTP1_AGENT".into(), "1".into()));
+    }
     env
 }
 
@@ -3727,10 +3745,22 @@ fn native_agent_provider_env(
         AgentType::CursorCli => {
             // cursor-agent dials api2.cursor.sh; the Node connect shim redirects
             // the connect to the loopback MITM (CURSOR_API_ENDPOINT is ignored by
-            // cursor, so there is no base-URL override anyway). Cell `#[ignore]`d
-            // pending the cursor protobuf shell-tool wire (M17).
+            // cursor, so there is no base-URL override anyway). The auth-selection
+            // env (CURSOR_AUTH_TOKEN / AH_CURSOR_FORCE_*) is set on the `ah agent
+            // start` PROCESS env in `request_capture_process_env` (prepare_launch
+            // reads it via std::env before spawning the agent), not here.
+            //
+            // Deliberately DO NOT override HOME: cursor's production launcher
+            // (crates/ah-agents/src/cursor.rs::prepare_launch) writes the file
+            // credentials (auth.json) AND the mock CLI config (cli-config.json with
+            // approvalMode: unrestricted + Shell(*) permission) under the ISOLATED
+            // `config.home_dir`, and points cursor at it via HOME/XDG. Overriding
+            // HOME to a separate session_home (as the Node agents do) would divorce
+            // cursor from that approval/credential config, so cursor would receive
+            // the shell tool over the wire but refuse to auto-execute it. Leaving
+            // HOME as the isolated home keeps cursor's approval config aligned so it
+            // self-execs the delegated shell command.
             env.push(("CURSOR_API_KEY".into(), api_key));
-            env.push(("HOME".into(), session_home.to_string_lossy().into_owned()));
         }
         _ => {}
     }
@@ -4104,48 +4134,65 @@ async fn assert_native_real_agent_lands_marker_on_remote(agent: AgentType) {
     );
 }
 
-/// `remote_agent_matrix_grok_native_tui_lands_on_real_remote_fs` (M12 / native
-/// path): the REAL grok (xAI Grok Build) agent driven through its OWN native TUI
-/// (`ah agent start --agent grok`, NO `--acp-agent-cmd`). M19: grok keeps dialing
-/// its REAL provider hosts and the production connect-redirect + CA-injection path
-/// routes its traffic to the loopback MITM (NO base-URL override). Its self-exec'd
-/// marker command must persist on the **real remote FS** with the daemon-injected
-/// nonce. Genuine `which`/proxy/daemon skip when absent.
+/// `remote_agent_matrix_grok_native_tui_lands_on_real_remote_fs` (M12 / M19 / M20
+/// native path): the REAL grok (xAI Grok Build) agent driven through its OWN native
+/// TUI (`ah agent start --agent grok`, NO `--acp-agent-cmd`).
 ///
-/// @tag ah-cli ssh-remote-sessions m12 m19 native-tui loopback layer3
-/// @spec specs/Public/SSH-Remote-Sessions.md
+/// M20 step 5 attached the PROXY-SOURCED per-command allowlist to grok-native
+/// (`ah agent start --agent grok` now emits `--populate-command-allowlist`). This
+/// RETIRES the old route-everything hang: verified via the shim allowlist debug log
+/// that grok's launcher/relaunch (`bwrap … grok-launcher`, `grok-launcher -p …`,
+/// `grok --no-auto-update -p …`) now correctly run LOCAL (`allowed:false`), so
+/// grok's static-pie HTTP(S)_PROXY/HTTP-1.1 provider redirect reaches the LOCAL
+/// MITM directly — grok completes its turn in ~9s instead of hanging to the 600s
+/// timeout, and its provider sockets stay loopback-only. So the allowlist DID green
+/// grok's LLM leg + launch. But the marker still leaks LOCALLY and never reaches
+/// the remote FS — a GENUINE residual ORTHOGONAL to the allowlist:
+///
+/// grok is `static-pie linked` (verified: `file …/libexec/grok/grok` →
+/// "static-pie linked"), so on Linux the LD_PRELOAD command-trace shim CANNOT load
+/// into grok itself — it can intercept grok's dynamically-linked CHILDREN but NOT
+/// grok's OWN exec of its shell tool. grok's `run_terminal_command` tool spawns a
+/// shell to run the canonical compound `printf … > 'm12_marker.txt'; …; cat
+/// 'm12_marker.txt'; …`. That shell (grok's child) IS shimmed, but by then it is
+/// already running the compound: the FS-mutating `printf > file` is a shell BUILTIN
+/// (no exec → the shim has nothing to intercept → the write lands on the LOCAL FS),
+/// and the only interceptable child exec is `cat m12_marker.txt`, which (a) does not
+/// mutate the FS and (b) does not match the full-compound allowlist entry. Routing
+/// the WHOLE `sh -c '<compound>'` (as gemini/cursor-dynamic agents do, where the
+/// shim IS in the agent and intercepts its exec of the shell) is impossible here
+/// because grok's exec of the shell is un-interposable. This is the same conclusion
+/// the M19 investigation reached ("a static-pie native-TUI agent has no channel
+/// that satisfies BOTH the local-MITM LLM leg AND the remote-FS tool command"); the
+/// allowlist realizes the "keep grok local" half but cannot cure the un-interposable
+/// builtin write. grok IS greened over ACP, where it delegates its tool command via
+/// ACP terminal/create (see `remote_agent_matrix_grok_real_agent_over_ssh`).
+/// Un-gate only if grok ships a dynamically-linked build (so the shim can interpose
+/// its shell-tool exec) or the native path gains a non-exec tool-command delegation
+/// channel.
+///
+/// @tag ah-cli ssh-remote-sessions m12 m19 m20 native-tui loopback layer3
+/// @spec specs/Public/Proxy-Driven-Command-Routing.md
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "VERIFIED ARCHITECTURAL BLOCKER (ssh-commands, grok-build 0.2.82, hang reproduced to the \
-            600s nextest timeout on an unloaded host that DOES provide grok — NOT a load flake). \
-            grok is a static-pie Rust binary, so on Linux the LD_PRELOAD command-trace shim cannot \
-            load into grok itself — it can NEITHER connect-redirect grok's provider dial NOR \
-            intercept grok's self-exec of its tool command. In the native path the shim is loaded \
-            into grok's PARENT (`ah agent start` under `raw-tls-mitm-launch`), whose exec of grok is \
-            rewritten by the one-shot AH_CMDTRACE_PASSTHROUGH into `ah agent record --passthrough \
-            --headless -- bwrap … grok-launcher -p \"Create the marker file …\"`, which the \
-            AH_REMOTE_COMMAND_EXEC_SOCKET hook routes to the remote command-exec daemon (verified in \
-            the debug log: `record.rs` \"Routing passthrough recording to remote command-exec \
-            service\", command `bwrap … grok-launcher`). So grok's ENTIRE process runs on the remote \
-            under bwrap. But the remote command-exec SpawnRequest env is built by `record.rs` ONLY \
-            from explicit `--env KEY=VALUE` flags (`compose_recorder_env`), while the shim's rewrite \
-            preserves the M19 provider env (HTTPS_PROXY/SSL_CERT_FILE/XAI_API_KEY set by \
-            `raw-tls-mitm-launch`) ONLY via the local process `environ` — which `record.rs` does NOT \
-            propagate into the remote SpawnRequest. The remoted grok therefore receives NONE of the \
-            connect-redirect/CA/key env, dials its REAL provider host without valid credentials, and \
-            never completes a turn -> 600s timeout (this is the redirect-not-reaching-remoted-process \
-            issue, NOT load). Forwarding that env would only work on a LOOPBACK test (the local MITM \
-            at 127.0.0.1 is reachable from the daemon's bwrap because it does not --unshare-net) and \
-            is UNSOUND for a real remote deployment, where 127.0.0.1:<mitm> is the agent host's \
-            loopback, unreachable from the remote daemon. The alternative — keep grok LOCAL so its \
-            LLM leg reaches the local MITM — leaves its tool command (a pure-shell-builtin `printf > \
-            file`) with no exec for the shim to intercept and no ACP terminal/create delegation \
-            channel (the native path has none), so the marker lands LOCALLY and can never reach the \
-            remote FS. A static-pie native-TUI agent thus has no channel that satisfies BOTH the \
-            local-MITM LLM leg AND the remote-FS tool command. grok IS greened over ACP, where it \
-            delegates its tool command via ACP terminal/create (see \
-            `remote_agent_matrix_grok_real_agent_over_ssh`). Un-gate only if grok ships a \
-            dynamically-linked build (so the shim can interpose it) or the native path gains a \
-            non-exec tool-command delegation channel."]
+#[ignore = "M20 step 5 attached the proxy-sourced allowlist to grok-native and RETIRED the old \
+            route-everything hang (shim log: grok's `bwrap … grok-launcher` / `grok-launcher -p …` \
+            / `grok --no-auto-update -p …` now run LOCAL, so grok's static-pie HTTP(S)_PROXY reaches \
+            the local MITM directly — grok completes its turn in ~9s, provider sockets loopback-only). \
+            But a GENUINE residual ORTHOGONAL to the allowlist keeps this red: grok is static-pie \
+            linked (verified `file …/libexec/grok/grok` → 'static-pie linked'), so the LD_PRELOAD \
+            command-trace shim CANNOT load into grok — it can interpose grok's dynamic CHILDREN but \
+            NOT grok's OWN exec of its shell tool. grok's `run_terminal_command` spawns a shell that \
+            runs the canonical compound `printf … > 'm12_marker.txt'; …; cat 'm12_marker.txt'; …`; \
+            that child shell IS shimmed but the FS-mutating `printf > file` is a shell BUILTIN (no \
+            exec to intercept → the write lands LOCALLY, verified by the local-leak assertion firing), \
+            and the only interceptable child exec (`cat m12_marker.txt`) neither mutates the FS nor \
+            matches the full-compound allowlist entry. Routing the whole `sh -c '<compound>'` (as \
+            gemini/cursor-dynamic agents do, where the shim is IN the agent and intercepts its exec of \
+            the shell) is impossible because grok's exec of the shell is un-interposable — the same \
+            conclusion the M19 investigation reached. grok IS greened over ACP \
+            (`remote_agent_matrix_grok_real_agent_over_ssh`). Un-gate only if grok ships a \
+            dynamically-linked build or the native path gains a non-exec tool-command delegation \
+            channel."]
 async fn remote_agent_matrix_grok_native_tui_lands_on_real_remote_fs() {
     assert_native_real_agent_lands_marker_on_remote(AgentType::Grok).await;
 }
@@ -4262,62 +4309,79 @@ async fn remote_agent_matrix_gemini_native_tui_lands_on_real_remote_fs() {
     assert_native_real_agent_lands_marker_on_remote(AgentType::Gemini).await;
 }
 
-/// `remote_agent_matrix_cursor_native_tui_lands_on_real_remote_fs` (M12 / native
-/// path): the REAL cursor-cli (`cursor-agent`) agent's native TUI. cursor speaks
-/// Cursor's Connect/protobuf wire (api2.cursor.sh `StreamChat`) over TLS to a
-/// hardcoded origin (CURSOR_API_ENDPOINT is ignored — verified empirically).
-/// M19: the provider routing is now the PRODUCTION connect-redirect + CA-injection
-/// path — the Node connect shim redirects cursor's connect for api2.cursor.sh to
-/// the loopback MITM (NO base-URL override), so cursor reaches the local backend
-/// instead of the real endpoint. The M17 shell-tool WIRE GAP is now CLOSED (this
-/// branch): `cursor_proto` drives cursor's `agent.v1.ShellArgs` tool via
-/// `ExecServerMessage.shell_args` (field 2), so a scenario `runCmd`/`shell` tool
-/// call makes cursor self-exec the command. The REMAINING blocker is a native
-/// LAUNCH-PATH defect (NOT a protobuf gap): cursor ships as a bash wrapper whose
-/// last line is `exec -a "$0" "$NODE_BIN" --use-system-ca "$SCRIPT_DIR/index.js"
-/// "$@"`. Under the route-everything native path the command-trace shim (injected
-/// into the wrapper for its children) intercepts EVERY wrapper exec — its
-/// basename/realpath/dirname helpers AND the `node index.js` launch — and routes
-/// them to the remote command-exec. The node launch is additionally MANGLED
-/// because `exec -a "$0"` sets argv[0]=`cursor-agent` (≠ the real `$NODE_BIN`), so
-/// the reconstructed routed command is `cursor-agent --use-system-ca /index.js …`,
-/// which cursor's own CLI rejects (`unknown option '--use-system-ca'`). cursor
-/// dies at launch, never reaching an LLM turn, so the (now-working) shell tool is
-/// never exercised. See the `#[ignore]` note for the precise fix.
+/// `remote_agent_matrix_cursor_native_tui_lands_on_real_remote_fs` (M12 / M19 / M20
+/// native path): the REAL cursor-cli (`cursor-agent`) agent's native TUI. cursor
+/// speaks Cursor's Connect/protobuf wire (api2.cursor.sh) over TLS to a hardcoded
+/// origin; M19 routes it to the loopback MITM via the PRODUCTION connect-redirect +
+/// CA-injection Node connect shim (NO base-URL override).
 ///
-/// @tag ah-cli ssh-remote-sessions m12 m19 native-tui loopback layer3
-/// @spec specs/Public/SSH-Remote-Sessions.md
+/// M20 step 5 attached the PROXY-SOURCED allowlist to cursor-native
+/// (`--populate-command-allowlist`) and this test now drives cursor's PRODUCTION
+/// isolated-home auth path. TWO previously-blocking layers are now CURED, verified
+/// end-to-end:
+///   1. LAUNCH (was: cursor's bash wrapper computes `SCRIPT_DIR="$(dirname
+///      "$(realpath "$0")")"` etc. with command substitutions; route-everything
+///      forwarded `realpath`/`dirname`/`basename` to the remote PTY, which consumed
+///      their stdout → `$(…)` read EMPTY → node launch collapsed to `/node …` →
+///      ENOENT). Under the allowlist those helpers + the `node --use-system-ca
+///      index.js` launch match NOTHING → run LOCAL (shim log confirms), so cursor
+///      LAUNCHES.
+///   2. AUTH (was: `--api-key` triggers cursor's HOSTED api-key validation, which
+///      the local mock cannot satisfy → "The provided API key is invalid"). Setting
+///      CURSOR_AUTH_TOKEN selects cursor's native-endpoint `--auth-token` mode +
+///      the production file-credentials/mock-CLI-config preload
+///      (AH_CURSOR_FORCE_FILE_CREDENTIALS / AH_CURSOR_FORCE_HTTP1_AGENT) → cursor
+///      authenticates against the loopback MITM (GetMe/GetServerConfig/
+///      GetUsableModels all 200) and runs a full agent turn.
+///
+/// The proxy's `cursor_proto` DOES deliver cursor's shell tool: the
+/// `agent.v1.AgentService/RunSSE` response carries the ShellArgs frame with the
+/// canonical compound `printf … > 'm12_marker.txt'; …; cat 'm12_marker.txt'; …` +
+/// tool id `m12-edit-and-command` (verified in the captured plaintext). But cursor
+/// receives it WITHOUT self-executing it — the GENUINE residual, ORTHOGONAL to the
+/// allowlist: cursor completes the RunSSE turn text-only, running ONLY its own
+/// startup env probes (`dump_bash_state`, `git rev-parse`, `base64`, `tr`, all
+/// correctly LOCAL in the shim log) and NEVER the delegated marker command (no
+/// `sh -c '<marker>'` exec appears; no marker lands locally OR remotely; no shell
+/// result is ever sent back over the wire). The approval config is NOT the cause
+/// (the written cli-config.json has `approvalMode: unrestricted`, `permissions.allow:
+/// ["Shell(*)"]`, `sandbox: disabled`, and `config_load_ms>0` confirms cursor loaded
+/// it). This is a cursor R3/M17 protobuf WIRE-COMPLETENESS gap: `cursor_proto`
+/// encodes the ShellArgs into the Connect-streaming RunSSE response, but not in the
+/// exact tool-call framing cursor's client requires to enter its shell-execution
+/// loop. Crucially this gap was NEVER exercised before M20 step 5 — cursor always
+/// collapsed at launch (layer 1) before reaching a turn, so the R3 wire was wired
+/// speculatively and is only now, with the launch+auth fixed, observed to be
+/// incomplete. Closing it is proxy-wire work (cursor_proto RunSSE tool-call framing)
+/// beyond the M20-step-5 allowlist scope. Un-gate once `cursor_proto` frames the
+/// ShellArgs so cursor self-execs it (then the shim routes that exec to the remote
+/// command-exec service and the marker lands).
+///
+/// @tag ah-cli ssh-remote-sessions m12 m19 m20 native-tui loopback layer3
+/// @spec specs/Public/Proxy-Driven-Command-Routing.md
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "Empirically re-verified 2026-07-07 (cursor-agent unstable-2026-04-08) AFTER fixing the \
-            command-trace shim's argv[0]-spoofing reconstruction bug. THE ARGV0 BUG IS FIXED (this \
-            branch): the shim now reconstructs a routed exec from the REAL exec TARGET (the \
-            execve/posix_spawn `pathname`/`file` argument), not the possibly-spoofed argv[0] — see \
-            `crates/ah-command-trace-shim/src/passthrough.rs::PassthroughConfig::rewrite` (now takes \
-            `exec_path`) + the exec/posix_spawn hooks in `posix.rs`, plus the unit test \
-            `rewrite_uses_exec_path_not_spoofed_argv0`. cursor's `exec -a \"$0\" \"$NODE_BIN\" \
-            --use-system-ca \"$SCRIPT_DIR/index.js\" \"$@\"` is now routed as `<NODE_BIN> \
-            --use-system-ca <index.js> …` instead of the old `cursor-agent --use-system-ca …` (which \
-            cursor's own CLI rejected with `unknown option '--use-system-ca'`). \
-            REMAINING BLOCKER — a SECOND, independent native-route-everything defect the argv0 fix \
-            cannot cure (verified via the shim's rewrite-decision log): cursor ships as a bash \
-            wrapper that computes its own launch paths with COMMAND SUBSTITUTIONS — \
-            `SCRIPT_DIR=\"$(dirname \"$(realpath \"$0\")\")\"`, `NODE_BIN=\"$SCRIPT_DIR/node\"`. On \
-            the native path (allowlist mode OFF) the shim route-everything forwards those \
-            launch-internal helper execs (`realpath`, `dirname`, `basename`) to the remote \
-            command-exec daemon, which runs each under a PTY and CONSUMES its stdout — so the \
-            `$(…)` substitution in the LOCAL wrapper reads EMPTY. The log shows exactly this: \
-            `realpath …/bin/cursor-agent` routed, then `dirname ''` (empty!), then the node launch \
-            reconstructs to `/node --use-system-ca /index.js …` (SCRIPT_DIR collapsed to \"\", so \
-            NODE_BIN=`/node`) → the daemon spawns `/node` → ENOENT → `Failed to spawn command in \
-            PTY`, retried to exhaustion. cursor never launches, no LLM turn, no marker. This is the \
-            SAME architectural limitation as gemini-native: the native (non-ACP) path has no \
-            protocol to distinguish an agent's launch-internal helper commands (which MUST run \
-            locally and return their stdout to the agent's own `$( )`) from its DECLARED tool \
-            command (which must route to the remote FS). The ACP path solves this with a \
-            runtime-populated command allowlist seeded from `session/update` — the native TUI \
-            declares no commands before exec'ing them. Un-gate when the native path grows a \
-            runtime allowlist / launch-internal-helper carve-out (or cursor exposes an ACP server; \
-            see `remote_agent_matrix_cursor_real_agent_over_ssh`)."]
+#[ignore = "M20 step 5 attached the proxy-sourced allowlist to cursor-native + wired its production \
+            isolated-home auth. TWO layers are now cured end-to-end: (1) LAUNCH — the allowlist runs \
+            cursor's `realpath`/`dirname`/`basename` launch helpers + `node --use-system-ca index.js` \
+            LOCAL (shim log), so cursor launches (was: route-everything ate the `$(…)` helper stdout \
+            → node launch collapsed to `/node` → ENOENT); (2) AUTH — CURSOR_AUTH_TOKEN selects \
+            cursor's native-endpoint `--auth-token` mode + AH_CURSOR_FORCE_FILE_CREDENTIALS/ \
+            AH_CURSOR_FORCE_HTTP1_AGENT engage the production file-cred/mock-CLI-config preload, so \
+            cursor authenticates against the loopback MITM (GetMe/GetServerConfig/GetUsableModels 200) \
+            and runs a full turn (was: `--api-key` → hosted validation → 'The provided API key is \
+            invalid'). REMAINING GENUINE residual, ORTHOGONAL to the allowlist: the proxy's \
+            cursor_proto DELIVERS cursor's shell tool (the agent.v1 RunSSE response carries the \
+            ShellArgs frame with the canonical `printf … > m12_marker.txt; …; cat …` + tool id \
+            m12-edit-and-command, verified in the captured plaintext), but cursor does NOT self-exec \
+            it — it completes the turn text-only, running ONLY its own env probes (dump_bash_state / \
+            git rev-parse / base64 / tr, all LOCAL in the shim log) and never the delegated command \
+            (no marker lands anywhere, no shell result is sent back). Approval is NOT the cause \
+            (cli-config.json has approvalMode unrestricted + Shell(*) + sandbox disabled and cursor \
+            loaded it). This is a cursor R3/M17 protobuf wire-completeness gap (cursor_proto frames \
+            the ShellArgs in the RunSSE Connect stream but not in the exact tool-call framing cursor \
+            requires to enter its shell-execution loop) — never exercised before M20 step 5 because \
+            cursor always collapsed at launch first. Closing it is proxy-wire work beyond the \
+            allowlist scope. Un-gate once cursor_proto frames the ShellArgs so cursor self-execs it."]
 async fn remote_agent_matrix_cursor_native_tui_lands_on_real_remote_fs() {
     assert_native_real_agent_lands_marker_on_remote(AgentType::CursorCli).await;
 }
