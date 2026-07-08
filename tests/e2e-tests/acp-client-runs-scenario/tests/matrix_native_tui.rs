@@ -83,6 +83,12 @@ fn native_tui_agents() -> [AgentType; 6] {
     ]
 }
 
+const NATIVE_TUI_QUESTION_PER_AGENT_CAP: Duration = Duration::from_secs(60);
+const NATIVE_TUI_QUESTION_HARNESS_TIMEOUT: Duration = Duration::from_secs(50);
+const NATIVE_TUI_QUESTION_IDLE_TIMEOUT: Duration = Duration::from_secs(20);
+const NATIVE_TUI_QUESTION_SINGLE_PROFILE_TIMEOUT: Duration = Duration::from_secs(240);
+const NATIVE_TUI_QUESTION_TIMEOUT_HEADROOM: Duration = Duration::from_secs(30);
+
 fn assert_text_event_contains(events: &[TestEvent], needle: &str, source: &str) {
     assert!(
         events.iter().any(|event| {
@@ -1084,6 +1090,18 @@ fn native_tui_question_scenario(agent: AgentType) -> Option<PathBuf> {
     }
 }
 
+fn structured_native_tui_question_agent_count() -> usize {
+    native_tui_agents()
+        .into_iter()
+        .filter(|agent| {
+            matches!(
+                native_tui_question_verdict(*agent),
+                Some((NativeTuiQuestionVerdict::StructuredChoice, _))
+            )
+        })
+        .count()
+}
+
 /// Drive one real agent through the production recorder pipe for a native-TUI
 /// question and report whether the real terminal rendered a recognizable question
 /// and the same agent continued past the answer. `auto_answer` selects the Manager
@@ -1103,8 +1121,8 @@ async fn drive_native_tui_question_roundtrip(
     let mut harness = NativeTuiHarnessBuilder::new(scenario_path)
         .agent_type(agent)
         .working_dir(temp_dir.path().to_path_buf())
-        .timeout(Duration::from_secs(120))
-        .idle_timeout(Duration::from_secs(30))
+        .timeout(NATIVE_TUI_QUESTION_HARNESS_TIMEOUT)
+        .idle_timeout(NATIVE_TUI_QUESTION_IDLE_TIMEOUT)
         .capture_terminal_output(true)
         .native_tui_auto_answer(auto_answer)
         .ahr_output_file(&ahr_path)
@@ -1392,15 +1410,18 @@ async fn run_native_tui_question_matrix(human: bool, mode_label: &str) -> usize 
                 let auto_answer = !human;
 
                 // Hard per-agent wall-clock bound: the real round-trip drives a
-                // real agent under the harness (its own 120s timeout), but under
-                // host contention spawn/settle/collect (and the recorder's blocking
-                // socket ops) can stall longer, and the drive future is not `Send`
-                // (nor cancellable at a sync-blocking call). Run it on a DEDICATED
-                // OS thread with its own runtime — the future is built inside the
-                // thread so only the `Send` owned args cross the boundary — and bound
-                // OUR wait with `recv_timeout`, abandoning the thread on timeout so a
-                // slow agent degrades to an honest tracked skip rather than hanging
-                // the whole matrix test.
+                // real agent under the harness, but under host contention
+                // spawn/settle/collect (and the recorder's blocking socket ops)
+                // can stall longer, and the drive future is not `Send` (nor
+                // cancellable at a sync-blocking call). Run it on a DEDICATED OS
+                // thread with its own runtime — the future is built inside the
+                // thread so only the `Send` owned args cross the boundary — and
+                // bound OUR wait with `recv_timeout`, abandoning the thread on
+                // timeout so a slow agent degrades to an honest tracked skip
+                // rather than hanging the whole matrix test. Keep this cap below
+                // the focused `profile.single` PTY timeout budget for all
+                // StructuredChoice agents; see
+                // `native_tui_question_per_agent_cap_fits_single_profile_timeout`.
                 let (done_tx, done_rx) = std::sync::mpsc::channel();
                 std::thread::spawn(move || {
                     let rt = match tokio::runtime::Builder::new_multi_thread().enable_all().build()
@@ -1420,15 +1441,16 @@ async fn run_native_tui_question_matrix(human: bool, mode_label: &str) -> usize 
                     ));
                     let _ = done_tx.send(r);
                 });
-                let result = match done_rx.recv_timeout(Duration::from_secs(210)) {
+                let result = match done_rx.recv_timeout(NATIVE_TUI_QUESTION_PER_AGENT_CAP) {
                     Ok(inner) => inner,
                     Err(_) => {
                         ci_skip_tracker::record_skipped_test(
                             &test_name,
                             &format!(
                                 "real {agent:?} native-TUI {mode_label} round-trip exceeded the \
-                                 210s per-agent cap under host load — tracked skip. Re-run \
-                                 isolated at low load."
+                                 {}s per-agent cap under host load — tracked skip. Re-run \
+                                 isolated at low load.",
+                                NATIVE_TUI_QUESTION_PER_AGENT_CAP.as_secs()
                             ),
                         );
                         continue;
@@ -1503,6 +1525,29 @@ async fn e2e_native_tui_question_human_path_per_agent() -> Result<()> {
         "every native-TUI matrix agent must get an explicit M14 human-path verdict"
     );
     Ok(())
+}
+
+#[test]
+fn native_tui_question_per_agent_cap_fits_single_profile_timeout() {
+    let structured_agents = structured_native_tui_question_agent_count() as u32;
+    let worst_case = NATIVE_TUI_QUESTION_PER_AGENT_CAP * structured_agents
+        + NATIVE_TUI_QUESTION_TIMEOUT_HEADROOM;
+
+    assert!(
+        NATIVE_TUI_QUESTION_HARNESS_TIMEOUT < NATIVE_TUI_QUESTION_PER_AGENT_CAP,
+        "inner harness timeout must expire before the outer per-agent cap so slow \
+         agents return a tracked skip instead of continuing on abandoned threads"
+    );
+    assert!(
+        worst_case <= NATIVE_TUI_QUESTION_SINGLE_PROFILE_TIMEOUT,
+        "native-TUI question matrix can outlive the focused nextest PTY timeout: \
+         structured_agents={structured_agents}, per_agent_cap={:?}, headroom={:?}, \
+         worst_case={:?}, timeout={:?}",
+        NATIVE_TUI_QUESTION_PER_AGENT_CAP,
+        NATIVE_TUI_QUESTION_TIMEOUT_HEADROOM,
+        worst_case,
+        NATIVE_TUI_QUESTION_SINGLE_PROFILE_TIMEOUT
+    );
 }
 
 /// M14 Manager-path: for each supported native-TUI agent, an explicit verdict;
