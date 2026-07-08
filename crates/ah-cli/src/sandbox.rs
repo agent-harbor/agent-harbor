@@ -1717,7 +1717,34 @@ impl SandboxRunArgs {
             } else {
                 None
             };
-            let sandbox_working_dir = if winfsp_overlay_map.is_some() {
+            // For AgentFS interpose, keep the child's CWD at the original
+            // host `workspace_path` even though `exec_dir` is the branch's
+            // physical location under the WinFsp mount. Two reasons:
+            //   1. The shim's WORKDIR_ROOT is set from
+            //      `AGENTFS_INTERPOSE_WORKDIR` to `workspace_path`. Every
+            //      relative-to-CWD open in the child resolves to
+            //      `<CWD>\<file>`; if CWD is `exec_dir`, the absolute path
+            //      the shim sees on `NtCreateFile` is
+            //      `\??\<branch>\...\<workspace_path>\<file>`, which does
+            //      NOT begin with WORKDIR_ROOT — so the shim treats every
+            //      workspace read as an out-of-scope passthrough and the
+            //      daemon is never consulted. That's the exact
+            //      "cat: file: No such file or directory" and "write
+            //      leaked to WinFsp branch" symptoms this cluster surfaces.
+            //   2. `workspace_path` is a real disk dir (the tempdir the
+            //      test created), so `CreateProcess(..., lpCurrentDirectory)`
+            //      succeeds unconditionally. Writes routed through the shim
+            //      still land in the interpose daemon's backstore, not on
+            //      the host workspace — that's the isolation invariant the
+            //      shim's per-hook coverage enforces, defense-in-depth via
+            //      the safety-net drive-letter redirect installed below.
+            let use_workspace_cwd = winfsp_overlay_map.is_some()
+                || (provider_kind == SnapshotProviderKind::AgentFs
+                    && matches!(
+                        fs_snapshots,
+                        FsSnapshotsType::AgentfsInterpose | FsSnapshotsType::Agentfs
+                    ));
+            let sandbox_working_dir = if use_workspace_cwd {
                 workspace_path.clone()
             } else {
                 exec_dir.clone()
