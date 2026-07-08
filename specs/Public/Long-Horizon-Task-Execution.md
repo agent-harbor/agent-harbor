@@ -900,37 +900,34 @@ For new products or complex features that require comprehensive specification be
 │     - Competitive analysis                                               │
 │     - Industry standards identification                                  │
 │                                                                          │
-│  3. Document Generation (iterative)                                      │
+│  3. Document Generation (rigid pipeline — `ah spec new`)                 │
 │     - Generate Tier 1-5 documents per Document Taxonomy                  │
 │     - Each document informed by all previously generated documents       │
 │     - Collect human feedback asynchronously (via Feedback API)           │
-│     - Mark all content as [status:proposed]                              │
 │                                                                          │
-│  4. Spec Review Loop                                                     │
-│     - Launch spec review agents (see Spec Review Agents below)           │
-│     - Identify gaps, inconsistencies, infeasible designs                 │
-│     - Generate correction report                                         │
-│     - Apply corrections (repeat 1-5 times based on mode)                 │
+│  4. Refinement Campaign (agentic — `ah spec refine`)                     │
+│     - Bundle by subsystem; >=2 independent isolated reviewers            │
+│     - Un-primed triage; apply in design-as-planned voice; consolidate    │
+│     - Run to the CONVERGENCE gate (not a fixed iteration count)          │
 │                                                                          │
 │  5. Finalization                                                         │
-│     - Update document statuses to [status:draft]                         │
 │     - Generate Spec-Index.md with document map                           │
 │     - Create initial .milestones.org for implementation                      │
-│     - Transition to PLANNING strategy                                    │
+│     - Transition to PLANNING strategy (specs past the convergence gate)  │
 │                                                                          │
 └─────────────────────────────────────────────────────────────────────────┘
 ```
 
 **Mode Selection:**
 
-| Criterion        | quickspec                  | deepspec                                         |
-| ---------------- | -------------------------- | ------------------------------------------------ |
-| Scope            | Feature or small subsystem | New product or major system                      |
-| Research depth   | Web search only            | Deep research + competitive analysis             |
-| Documents        | Tier 1-2 (5-8 docs)        | Tier 1-5 (15-30+ docs)                           |
-| Error correction | 1 iteration                | 3-5 iterations                                   |
-| Duration         | 15-30 minutes              | 1-4 hours                                        |
-| External AI      | Standard models            | Extended thinking (GPT Pro, Claude max thinking) |
+| Criterion      | quickspec                  | deepspec                                         |
+| -------------- | -------------------------- | ------------------------------------------------ |
+| Scope          | Feature or small subsystem | New product or major system                      |
+| Research depth | Web search only            | Deep research + competitive analysis             |
+| Documents      | Tier 1-2 (5-8 docs)        | Tier 1-5 (15-30+ docs)                           |
+| Refinement     | Optional single pass       | Agentic `ah spec refine` to the convergence gate |
+| Duration       | 15-30 minutes              | 1-4 hours                                        |
+| External AI    | Standard models            | Extended thinking (GPT Pro, Claude max thinking) |
 
 See [Spec-Writing.md](Spec-Writing.md) for the complete specification writing process, document taxonomy, and stage-specific prompts.
 
@@ -1081,26 +1078,34 @@ checks). See [CLI.md](CLI.md) for the command specification.
 The execution phases can be driven manually via CLI commands, each producing
 a well-defined set of output files:
 
-| Phase          | Command              | Input                                          | Output Files                                                                                                                                                     |
-| -------------- | -------------------- | ---------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Research       | `ah research "idea"` | Project description                            | Feature map files (`specs/features/*.org`), `Feature-Index.org`                                                                                                  |
-| Specification  | `ah spec "idea"`     | Description + feature catalog                  | PRD.md, Architecture.md, API.md, Spec-Index.md                                                                                                                   |
-| Planning       | `ah plan`            | Specs + features                               | `.milestones.org` with deliverables and verification                                                                                                             |
-| Implementation | `ah implement`       | `.milestones.org` or split milestone directory | Code changes, test results, milestone status updates (one milestone-campaign; Level 2 — see [Execution Levels](#execution-levels-and-the-rigiddynamic-spectrum)) |
-| Review         | `ah review`          | Code changes (git diff)                        | Review JSON per reviewer type                                                                                                                                    |
+| Phase          | Command                           | Input                                          | Output Files                                                                                                                                                              |
+| -------------- | --------------------------------- | ---------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Research       | `ah research discover` / `refine` | Project description                            | Feature map files (`specs/features/*.org`), `Feature-Index.org`, coverage ledger (`.feature-discovery/<project>.milestones.org`). `refine` runs to the completeness gate. |
+| Specification  | `ah spec new` / `refine`          | Description + feature catalog                  | PRD.md, Architecture.md, API.md, Spec-Index.md, refinement ledger (`.spec-refinement/<project>.milestones.org`). `refine` runs to the convergence gate.                   |
+| Planning       | `ah plan`                         | Converged specs + complete catalog             | `.milestones.org` with deliverables and verification                                                                                                                      |
+| Implementation | `ah implement`                    | `.milestones.org` or split milestone directory | Code changes, test results, milestone status updates (one milestone-campaign; Level 2 — see [Execution Levels](#execution-levels-and-the-rigiddynamic-spectrum))          |
+| Review         | `ah review`                       | Code changes (git diff)                        | Review JSON per reviewer type                                                                                                                                             |
 
 ### Workflow Pipeline
 
-The commands chain together:
+The commands chain together. Research and specification each have a rigid
+generation phase followed by a first-class **agentic refinement campaign that
+runs to a gate**; the gate is the phase transition — planning consumes a catalog
+past its **completeness gate** and specs past their **convergence gate**, never a
+one-shot draft:
 
 ```text
-ah research "Build me a clone of product P with features X, Y, Z"
-    -> specs/features/*.org
+ah research discover "Build me a clone of product P with features X, Y, Z"
+    -> specs/Public/<project>/features/*.org        # initial catalog (rigid fan-out)
+ah research refine                                  # agentic; runs to the COMPLETENESS gate
+    -> refined catalog + .feature-discovery/<project>.milestones.org (coverage ledger)
 
-ah spec --from-features specs/features/
-    -> specs/my-project/PRD.md, Architecture.md, API.md
+ah spec new --from-features specs/Public/<project>/features/
+    -> specs/Public/<project>/*.md                  # generated suite (rigid pipeline)
+ah spec refine                                      # agentic; runs to the CONVERGENCE gate
+    -> refined suite + .spec-refinement/<project>.milestones.org (refinement ledger)
 
-ah plan --from-spec specs/figma-clone/ --from-features specs/features/
+ah plan --from-spec specs/Public/<project>/ --from-features specs/Public/<project>/features/
     -> plan.milestones.org
 
 ah implement
@@ -1109,6 +1114,10 @@ ah implement
 ah implement --dry-run
     -> shows execution plan without executing
 ```
+
+`ah spec new --deep` runs the generation and hands directly into `ah spec refine`
+(likewise a deep research run flows discover → refine), so the from-scratch path
+can also be driven as two commands whose refinement stages self-gate.
 
 ### Deep Research via ah ask
 

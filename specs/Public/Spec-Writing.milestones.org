@@ -120,8 +120,8 @@
     - test_name: test_refine_rejects_off_topic_review
       description: a review whose output references a different subsystem is rejected and retried in a fresh incognito conversation
       status: pending
-    - test_name: test_reviews_run_incognito
-      description: every review query is issued with --incognito (temporary, no-memory)
+    - test_name: test_reviews_run_isolated
+      description: every review runs in an isolated session — browser --incognito (temporary, no-memory) or a fresh local-agent session
       status: pending
 
 ** M4: Refinement ledger + `ah spec status` + convergence gate
@@ -217,6 +217,32 @@
       status: pending
     - test_name: test_research_status_renders_coverage_ledger
       description: ah research status shows features-added, contradictions-introduced, rounds-since-new-feature, and completeness state
+      status: pending
+
+** M8: End-to-end "from scratch" workflow integration
+   :PROPERTIES:
+   :status: planned
+   :complexity: medium
+   :depends_on: M4 M7
+   :END:
+
+   The new refinement campaigns must be first-class phases of the build-from-
+   scratch pipeline (research → spec → plan → implement), with the gates as the
+   phase transitions. Without this, the Manager's SPEC_WRITING strategy still
+   chains one-shot generation.
+
+*** Deliverables
+    - [ ] Manager SPEC_WRITING strategy chains `ah research discover→refine` then `ah spec new→refine`, treating the completeness gate and convergence gate as the transitions into the next phase
+    - [ ] `ah plan` refuses (or warns) when the feature catalog has not passed its completeness gate or the specs have not passed their convergence gate (ledger-checked)
+    - [ ] Long-Horizon workflow narrative, phase table, pipeline listing, and SPEC_WRITING sub-loop diagram reflect the discover/refine + new/refine subcommands and gate-based transitions (no "3-5 iterations")
+    - [ ] `/quickspec` skips refinement; `/deepspec` runs generation then refinement to the gate
+
+*** Verification
+    - test_name: test_plan_gated_on_convergence_and_completeness
+      description: ah plan refuses/warns until the catalog ledger shows complete and the spec ledger shows converged
+      status: pending
+    - test_name: e2e_from_scratch_chains_discover_refine_new_refine_plan
+      description: a from-scratch run chains research discover→refine and spec new→refine, entering planning only after both gates pass
       status: pending
 
 * References
