@@ -979,6 +979,20 @@ reconnect. See
 [Durable-Execution-State-and-HA.milestones.org](Durable-Execution-State-and-HA.milestones.org)
 M6 and [Daemon-Hot-Upgrades.md](Daemon-Hot-Upgrades.md) Phase 4b.
 
+**Non-cooperative crash and the agent-level fence.** When a replica crashes
+_without_ publishing a successor or extending the window, the same path runs at
+the **default** salvage window: the shard `lease_deadline` expires in DB time, a
+peer claims + bumps the epoch and reconciles, and the revived crashed server is
+fenced by executor-side epoch validation. This server-level story does **not** by
+itself prevent split-brain _among the agents_ a crashed (or merely unreachable)
+server was running: restarting or resuming an agent — and recreating its VM —
+must fence the prior instance (bump a per-session execution epoch), STONITH its
+substrate before spawning a replacement, and resume from a fenced snapshot. That
+actor-level model is specified in
+[Task-Resource-Management.md](Task-Resource-Management.md) §8 (split-brain-safe
+restart) and §9 (the non-cooperative handoff), which build on the fencing and
+salvage machinery here.
+
 ## 7. Autoscaling decision
 
 **AH does not build a custom node/VM autoscaler.** Rationale:

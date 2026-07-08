@@ -260,6 +260,98 @@ Providers today: **Cloud VM adapters** (per
   R1–R3 invariants and reaper semantics apply; only the substrate and the
   inventory command differ.
 
+## 8. Actor liveness, fencing, and split-brain-safe restart
+
+The reaper (§4) handles resources whose owner is _gone_. This section handles
+the harder live case: an agent that has crashed — or only _appears_ to have
+crashed — must be restarted or resumed (recreating its VM if necessary) **without
+ever running two instances that mutate the same branch**. The restart decision is
+driven by the server's periodic health checks, and the central hazard is
+**split-brain**: presuming a live-but-unreachable agent dead and launching a
+replacement, so two agents concurrently push to the branch's git remote,
+interleave writes to a shared workspace, publish duplicate results, or corrupt a
+snapshot.
+
+- **8.1 Health-check semantics: unreachable ≠ dead.** Liveness is judged by the
+  _one canonical executor-liveness policy_ (heartbeats + the `reattach_window`;
+  [Executor-Enrollment.md](Executor-Enrollment.md),
+  [Durable-Execution-State-and-HA.md](Durable-Execution-State-and-HA.md) §6). A
+  missed heartbeat is **suspect**, not **dead** — a partition, a paused VM, an
+  NTP correction, or a GC pause silences a perfectly healthy agent. A restart is
+  **never** authorized on "unreachable" alone.
+
+- **8.2 Fence before replace (the session execution epoch).** Each session
+  carries a monotonic **execution epoch** — the agent-level analogue of the
+  shard epoch in [Durable-Execution-State-and-HA.md](Durable-Execution-State-and-HA.md)
+  §4. Every _authoritative side effect_ an agent performs through AH (publishing
+  a result/commit, taking a branch snapshot, pushing to the canonical git
+  remote, writing the session's durable outputs) flows through an AH-mediated
+  sink that stamps and checks the epoch and **rejects any effect carrying an
+  epoch lower than the highest accepted for that session** (the same
+  executor-side epoch validation of §4, applied to session outputs). Restarting
+  begins by **bumping the epoch**; the old instance, even if alive, becomes a
+  no-op at every sink — its work is harmless.
+
+- **8.3 STONITH the substrate before spawning a replacement.** Token-fencing
+  neutralizes a zombie at AH sinks, but a zombie can still corrupt _shared
+  mutable substrate it holds directly_ (a shared writable mount, a synced
+  follower working tree). So the strong fence removes the actor: **terminate/stop
+  the VM (or kill the local process tree/sandbox) through the idempotent
+  operations ledger and confirm it gone before launching the replacement.** The
+  substrate control plane (cloud API / kernel) is the arbiter — never the agent's
+  own cooperation. Order: bump epoch → issue idempotent terminate → confirm
+  terminated → launch replacement.
+
+- **8.4 Resume from a fenced snapshot, not from live state.** The replacement
+  resumes the branch from its **last fenced snapshot**
+  ([Session-Leadership-Migration.md](Session-Leadership-Migration.md)) plus the
+  persisted agent/session state — not from the mutable working set a zombie might
+  still be touching. Post-fence writes by a zombie are **discarded, not merged**.
+  This is what makes resume safe even in the window before STONITH confirms
+  death, and it is why 8.2 + 8.4 together permit progress without waiting
+  indefinitely for a partition to heal.
+
+- **8.5 VM recreation is ordinary R1–R3.** If health checks show the VM itself
+  gone/unhealthy (not just the agent), recreation runs through the lease/intent
+  machinery: drive the session's instance lease to `terminated` (STONITH),
+  provision a fresh instance (persist-intent-before-allocate, idempotent create,
+  `ah-owner`/branch tags), enroll, and resume the agent from the fenced snapshot
+  under the bumped epoch.
+
+- **8.6 Never a naked replacement (the hard rule).** No second instance is
+  launched until **either** (a) the substrate confirms the first is gone, **or**
+  (b) the epoch fence provably rejects the first's outputs **and** the resume is
+  from a fenced snapshot so it cannot corrupt shared mutable state. "Looks
+  unreachable" authorizes fencing + STONITH; it never authorizes a bare spawn.
+
+## 9. Server-crash recovery (the non-cooperative handoff)
+
+A hot upgrade is the _cooperative_ case of crash recovery: the outgoing replica
+publishes a successor and extends the salvage window so in-flight sessions ride
+through untouched (Durable §6, [Daemon-Hot-Upgrades.md](Daemon-Hot-Upgrades.md)).
+The **non-cooperative** case — a replica that crashes without publishing a
+successor or extending the window — uses the **same mechanism at the default
+salvage window**, so crash and upgrade differ only in latency and setting, not in
+kind:
+
+- The crashed owner's shard lease `lease_deadline` **expires in database time**;
+  a peer claims the shard leaderlessly (`FOR UPDATE SKIP LOCKED`) and **bumps the
+  epoch**, then runs the startup reconcile/salvage pass for that shard.
+- The revived crashed server is **fenced**: its now-stale epoch is rejected by
+  executor-side and session-sink epoch validation (§8.2, Durable §4), so it
+  cannot resume acting as owner — no server-level split-brain.
+- In-flight `creating` operations the crash left behind are resolved via the
+  operations ledger's `uncertain` path (adopt-by-tag, never a blind re-create).
+- Session agents on the crashed server are **salvaged, not reaped**, if they
+  re-heartbeat/reconnect to the new owner within the salvage window (which is ≥
+  `reattach_window`); the new owner re-adopts their leases. Agents still
+  unreachable past the window are recovered via §8 (fence → STONITH → resume).
+
+The only differences from the cooperative path are **latency** (waiting for lease
+expiry instead of an immediate handoff) and the **absence of a pre-published
+successor** — so the new owner must rebuild all in-flight state from the durable
+ledger + substrate inventory alone, which R1–R3 guarantee is sufficient.
+
 ## Rationale
 
 - **Persist-before-allocate (R1)** is the one ordering that makes crashes
@@ -303,5 +395,12 @@ Providers today: **Cloud VM adapters** (per
   — branch/snapshot semantics.
 - [Cloud-VM-Adapters.md](Cloud-VM-Adapters.md) — the tagged `list` +
   idempotency-token adapter contract cloud providers implement.
+- [Daemon-Hot-Upgrades.md](Daemon-Hot-Upgrades.md) — the cooperative
+  salvage-window handoff that §9's non-cooperative crash recovery is the
+  counterpart of.
+- [Session-Leadership-Migration.md](Session-Leadership-Migration.md) — the fenced
+  snapshot that §8.4 resumes an agent from.
+- [Executor-Enrollment.md](Executor-Enrollment.md) — the canonical
+  executor-liveness policy (`reattach_window`) §8.1 and §9 share.
 - Plan: [Task-Resource-Management.milestones.org](Task-Resource-Management.milestones.org)
   — the milestone campaign implementing this model for local providers.
