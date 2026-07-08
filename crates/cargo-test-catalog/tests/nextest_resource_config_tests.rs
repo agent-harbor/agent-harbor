@@ -1227,6 +1227,49 @@ fn stale_temp_cleanup_removes_only_agent_harbor_owned_dirs() {
 
 #[cfg(unix)]
 #[test]
+fn cleanup_test_processes_matches_installed_version_daemons_in_worktree_tmp_roots() {
+    let root = workspace_root();
+    let temp = tempfile::tempdir().expect("create temp root");
+    let hash = worktree_hash(&root);
+    let fixture = temp.path().join("ps.txt");
+    let process_list = format!(
+        "\
+111 1 /home/test/.aht-{hash}/run-123/.tmpA/external-installed-roots/2026.05.27-real-acp-n/bin/ah daemon serve --daemon-child --upgrade-from /home/test/.aht-{hash}/run-123/ah-home/server.pid
+222 1 /home/test/.agent-harbor/agents/codex/.aht-{hash}/run-456/.tmpB/external-installed-roots/2026.05.27-real-acp-n-plus-1/bin/ah daemon serve --daemon-child --upgrade-from /home/test/.agent-harbor/agents/codex/.aht-{hash}/run-456/ah-home/server.pid
+333 1 /home/test/.aht-deadbeef/run-789/.tmpC/external-installed-roots/2026.05.27-real-acp-n/bin/ah daemon serve --daemon-child --upgrade-from /home/test/.aht-deadbeef/run-789/ah-home/server.pid
+444 1 /home/test/.aht-{hash}/run-999/bin/ah daemon serve --daemon-child --upgrade-from /home/test/.aht-{hash}/run-999/ah-home/server.pid
+"
+    );
+    fs::write(&fixture, process_list).expect("write fake ps fixture");
+
+    let output = Command::new(root.join("scripts/cleanup-test-processes.sh"))
+        .arg("unit-test")
+        .env("AH_TEST_WORKTREE_ROOT", &root)
+        .env("AH_TEST_CLEANUP_PS_FIXTURE", &fixture)
+        .env("AH_TEST_CLEANUP_DRY_RUN", "1")
+        .output()
+        .expect("run cleanup-test-processes dry run");
+    assert!(
+        output.status.success(),
+        "cleanup-test-processes.sh failed: status={} stdout={} stderr={}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("Cleaning stale Agent Harbor test processes during unit-test: 111 222"),
+        "dry run should select only worktree-owned installed-version daemons; stderr={stderr}"
+    );
+    assert!(
+        !stderr.contains("333") && !stderr.contains("444"),
+        "dry run must ignore other worktree hashes and non-installed-root daemons; stderr={stderr}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
 fn run_test_suite_defaults_isolate_ah_daemon_paths() {
     let root = workspace_root();
     let temp = tempfile::tempdir().expect("create temp root");
@@ -1301,6 +1344,25 @@ fn run_test_suite_defaults_isolate_ah_daemon_paths() {
 fn env_line<'a>(stdout: &'a str, key: &str) -> Option<&'a str> {
     let prefix = format!("{key}=");
     stdout.lines().filter_map(|line| line.strip_prefix(&prefix)).next_back()
+}
+
+#[cfg(unix)]
+fn worktree_hash(root: &Path) -> String {
+    let output = Command::new("bash")
+        .arg("-c")
+        .arg("printf '%s' \"$1\" | md5sum | cut -c1-8")
+        .arg("bash")
+        .arg(root)
+        .output()
+        .expect("compute worktree hash");
+    assert!(
+        output.status.success(),
+        "hash command failed: status={} stdout={} stderr={}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).expect("hash is utf8").trim().to_string()
 }
 
 #[test]

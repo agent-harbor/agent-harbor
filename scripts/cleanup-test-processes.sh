@@ -20,6 +20,15 @@ repo_root="${AH_TEST_WORKTREE_ROOT:-}"
 if [[ -z "$repo_root" ]]; then
   repo_root="$(cd "$script_dir/.." && pwd)"
 fi
+repo_hash="$(printf '%s' "$repo_root" | md5sum | cut -c1-8)"
+
+ps_source() {
+  if [[ -n "${AH_TEST_CLEANUP_PS_FIXTURE:-}" ]]; then
+    cat "$AH_TEST_CLEANUP_PS_FIXTURE"
+  else
+    ps -axo pid=,ppid=,args=
+  fi
+}
 
 collect_test_pids() {
   local pid ppid args
@@ -33,6 +42,12 @@ collect_test_pids() {
     fi
 
     if [[ "$args" == "$repo_root"/target/*"/ah "* && "$args" == *" daemon serve "* ]]; then
+      printf '%s\n' "$pid"
+      continue
+    fi
+
+    if [[ "$args" == *"/.aht-${repo_hash}/run-"* &&
+      "$args" == *"/external-installed-roots/"*"/bin/ah daemon serve --daemon-child --upgrade-from "* ]]; then
       printf '%s\n' "$pid"
       continue
     fi
@@ -59,7 +74,7 @@ collect_test_pids() {
       "$args" == *"socket_path = '/tmp/wt-"*"/srv.sock'"* ]]; then
       printf '%s\n' "$pid"
     fi
-  done < <(ps -axo pid=,ppid=,args=)
+  done < <(ps_source)
 }
 
 kill_test_pids() {
@@ -69,6 +84,10 @@ kill_test_pids() {
   fi
 
   echo "Cleaning stale Agent Harbor test processes during ${phase}: ${pids[*]}" >&2
+  if [[ "${AH_TEST_CLEANUP_DRY_RUN:-0}" == "1" ]]; then
+    return 0
+  fi
+
   kill "${pids[@]}" 2>/dev/null || true
   sleep 0.3
 
@@ -86,4 +105,6 @@ kill_test_pids() {
 mapfile -t pids < <(collect_test_pids | sort -n | uniq)
 kill_test_pids "${pids[@]}"
 
-rm -rf "$repo_root/target/test-runtime/wezterm" 2>/dev/null || true
+if [[ "${AH_TEST_CLEANUP_DRY_RUN:-0}" != "1" ]]; then
+  rm -rf "$repo_root/target/test-runtime/wezterm" 2>/dev/null || true
+fi
