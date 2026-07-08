@@ -403,7 +403,17 @@ pub trait SessionFileWatcher: Send + Sync {
 /// assert_eq!(infer_agent_type_from_path(path), AgentType::Goose);
 /// ```
 pub fn infer_agent_type_from_path(path: &Path) -> AgentType {
-    let path_str = path.to_string_lossy();
+    // Normalize backslashes to forward slashes for substring matching. Every
+    // agent-directory pattern below is expressed with `/` because the on-disk
+    // conventions are defined that way in the agents' own docs — matching the
+    // native `path.to_string_lossy()` on Windows (which yields `\` separators)
+    // would spuriously miss valid session files.
+    let raw = path.to_string_lossy();
+    let path_str: std::borrow::Cow<'_, str> = if raw.contains('\\') {
+        std::borrow::Cow::Owned(raw.replace('\\', "/"))
+    } else {
+        raw
+    };
 
     // Claude Code: ~/.claude/projects/<encoded-path>/<session-id>.jsonl
     if path_str.contains(".claude/projects/") && path_str.ends_with(".jsonl") {

@@ -1031,9 +1031,15 @@ fn normalize_cloned_linked_worktree_gitdir(workspace: &Path) -> anyhow::Result<(
             local_gitdir.display()
         )
     })?;
+    // Paths that come from `Path::canonicalize` on Windows carry a `\\?\`
+    // verbatim-length prefix. Git's Windows implementation reads these
+    // metadata files as literal strings and does not always strip that
+    // prefix on lookup, which breaks `git rev-parse --git-dir` from the
+    // rehomed workspace. Emit stripped paths so the metadata is drop-in
+    // compatible with git.
     fs::write(
         local_gitdir.join("commondir"),
-        format!("{}\n", common_dir.display()),
+        format!("{}\n", strip_verbatim_prefix(&common_dir).display()),
     )
     .with_context(|| {
         format!(
@@ -1043,7 +1049,7 @@ fn normalize_cloned_linked_worktree_gitdir(workspace: &Path) -> anyhow::Result<(
     })?;
     fs::write(
         local_gitdir.join("gitdir"),
-        format!("{}\n", git_file.display()),
+        format!("{}\n", strip_verbatim_prefix(&git_file).display()),
     )
     .with_context(|| {
         format!(
@@ -1051,10 +1057,33 @@ fn normalize_cloned_linked_worktree_gitdir(workspace: &Path) -> anyhow::Result<(
             local_gitdir.join("gitdir").display()
         )
     })?;
-    fs::write(&git_file, format!("gitdir: {}\n", local_gitdir.display()))
-        .with_context(|| format!("failed to rewrite {}", git_file.display()))?;
+    fs::write(
+        &git_file,
+        format!(
+            "gitdir: {}\n",
+            strip_verbatim_prefix(&local_gitdir).display()
+        ),
+    )
+    .with_context(|| format!("failed to rewrite {}", git_file.display()))?;
 
     Ok(())
+}
+
+/// Strip the Windows `\\?\` verbatim-length prefix (and its `UNC\` sub-form)
+/// so paths written into git metadata files remain readable by both git and
+/// downstream shell tools. On non-Windows platforms this is the identity.
+fn strip_verbatim_prefix(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let s = path.as_os_str().to_string_lossy();
+        if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+            return PathBuf::from(format!(r"\\{rest}"));
+        }
+        if let Some(rest) = s.strip_prefix(r"\\?\") {
+            return PathBuf::from(rest);
+        }
+    }
+    path.to_path_buf()
 }
 
 fn resolve_gitdir_path(workspace: &Path, raw_gitdir: &str) -> anyhow::Result<PathBuf> {

@@ -5956,6 +5956,14 @@ fn claimed_fix_paths(report: &ReviewReport) -> Vec<String> {
     claimed_paths
 }
 
+/// Coerce a claimed fix path to the forward-slash form `git diff --name-only`
+/// emits on every platform, so comparisons against the changed-paths set are
+/// not tripped by a purely cosmetic separator mismatch when a report authored
+/// on Windows arrives with backslash separators.
+fn normalize_claimed_path_for_comparison(claimed: &str) -> String {
+    claimed.replace('\\', "/")
+}
+
 fn missing_claimed_fix_paths(
     workspace: &Path,
     base: &str,
@@ -5974,15 +5982,19 @@ fn missing_claimed_fix_paths(
 
     let mut missing: Vec<String> = Vec::new();
     for claimed in &claimed_paths {
-        if changed.contains(claimed) {
+        let comparison_key = normalize_claimed_path_for_comparison(claimed);
+        if changed.contains(&comparison_key) {
             continue;
         }
-        match claimed_path_inside_changed_submodule(workspace, base, claimed, &changed)? {
+        match claimed_path_inside_changed_submodule(workspace, base, &comparison_key, &changed)? {
             SubmodulePathStatus::PresentInSubmoduleDiff => continue,
             SubmodulePathStatus::NotASubmodulePath => {}
             SubmodulePathStatus::SubmoduleUnchanged
             | SubmodulePathStatus::MissingFromSubmoduleDiff => {}
         }
+        // Preserve the reviewer's own spelling in the error message so the
+        // guidance quoted back is a byte-for-byte match of what they wrote —
+        // helpful when debugging a hallucination.
         missing.push(claimed.clone());
     }
     Ok(missing)
@@ -6979,17 +6991,31 @@ mod tests {
             OsString::from("AH_DAEMON_CONTROL_SOCK"),
             OsString::from("/tmp/test-daemon.sock")
         )));
+        // Values derived through `Path::join` (AH_SOCKET_DIR, AH_HOME,
+        // AH_DAEMON_DB_PATH) use the host's native separator. Recompute the
+        // expected OS-strings via the same PathBuf::join semantics the
+        // production helper uses so the assertion checks the derivation shape
+        // rather than a Unix-specific separator literal.
+        let expected_socket_dir = PathBuf::from("/tmp/test-sockets/task-manager.sock")
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let expected_home = PathBuf::from("/tmp/test-server.pid")
+            .parent()
+            .unwrap()
+            .join("review-recording-daemon");
+        let expected_db = expected_home.join("daemon.sqlite");
         assert!(opts.spawn_env.contains(&(
             OsString::from("AH_SOCKET_DIR"),
-            OsString::from("/tmp/test-sockets")
+            expected_socket_dir.into_os_string()
         )));
         assert!(opts.spawn_env.contains(&(
             OsString::from("AH_HOME"),
-            OsString::from("/tmp/review-recording-daemon")
+            expected_home.into_os_string()
         )));
         assert!(opts.spawn_env.contains(&(
             OsString::from("AH_DAEMON_DB_PATH"),
-            OsString::from("/tmp/review-recording-daemon/daemon.sqlite")
+            expected_db.into_os_string()
         )));
 
         let args: Vec<&OsStr> = opts.spawn_args.iter().map(OsString::as_os_str).collect();

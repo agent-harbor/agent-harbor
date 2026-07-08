@@ -456,9 +456,17 @@ impl RepoInitArgs {
             .as_deref()
             .unwrap_or("Initialize this repository for Agent Harbor-driven development.");
         let deps = self.deps.as_deref().unwrap_or(&self.devenv);
+        // `fs::canonicalize` on Windows returns a `\\?\`-prefixed extended-
+        // length path. That prefix is a Win32 API artefact and is confusing
+        // when the resolved path is surfaced to a human/agent inside the
+        // prompt — strip it before templating so the prompt shows the plain
+        // drive-letter form users actually type.
         Ok(template
             .replace("{{PROJECT_DESCRIPTION}}", description)
-            .replace("{{REPO_PATH}}", &repo_path.display().to_string())
+            .replace(
+                "{{REPO_PATH}}",
+                &strip_verbatim_prefix(repo_path).display().to_string(),
+            )
             .replace("{{VCS}}", &self.vcs)
             .replace("{{DEVENV}}", &self.devenv)
             .replace("{{DEPS}}", deps)
@@ -470,6 +478,23 @@ impl RepoInitArgs {
                 build_command.unwrap_or("none"),
             ))
     }
+}
+
+/// Strip the Windows `\\?\` verbatim-length prefix (and its `UNC\` sub-form)
+/// so paths surfaced to users/agents look like plain drive-letter paths. On
+/// non-Windows platforms this is the identity.
+fn strip_verbatim_prefix(path: &std::path::Path) -> std::path::PathBuf {
+    #[cfg(windows)]
+    {
+        let s = path.as_os_str().to_string_lossy();
+        if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+            return std::path::PathBuf::from(format!(r"\\{rest}"));
+        }
+        if let Some(rest) = s.strip_prefix(r"\\?\") {
+            return std::path::PathBuf::from(rest);
+        }
+    }
+    path.to_path_buf()
 }
 
 impl RepoArgs {
