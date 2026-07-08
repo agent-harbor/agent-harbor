@@ -298,6 +298,86 @@
       description: After a simulated PITR restore, resources newer than the horizon are quarantined and require approval, not auto-deleted
       status: pending
 
+** M8: Agent liveness and split-brain-safe restart
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M2 M3
+   :complexity: large
+   :END:
+
+*** Goal
+    Restart or resume a crashed (or apparently-crashed) agent — recreating its
+    VM when needed — from server health checks, without ever running two
+    instances that mutate the same branch. Implements
+    Task-Resource-Management.md §8.
+
+*** Deliverables
+    - [ ] Per-session monotonic execution epoch (fencing token); authoritative
+      side-effect sinks (result/commit publish, branch snapshot, canonical git
+      push, durable session outputs) reject effects carrying a stale epoch —
+      reusing the executor-side epoch validation.
+    - [ ] Health checks use the canonical executor-liveness policy; a missed
+      heartbeat is "suspect", never "dead" — no restart is authorized on
+      unreachability alone.
+    - [ ] Safe-restart sequence: bump epoch → idempotent STONITH of the
+      substrate (terminate/stop VM or kill local sandbox via the operations
+      ledger) → confirm gone → launch replacement.
+    - [ ] Resume from the last fenced snapshot + persisted session state; a
+      zombie's post-fence writes are discarded, not merged.
+    - [ ] VM recreation runs through the R1–R3 lease/intent machinery and resumes
+      the agent under the bumped epoch.
+
+*** Verification
+    - test_name: e2e_no_split_brain_on_unreachable_agent_restart
+      description: A partitioned but live agent and its replacement never both mutate the branch; the old instance's outputs are fenced
+      status: pending
+    - test_name: test_session_epoch_fences_stale_output
+      description: An authoritative side effect carrying an epoch below the highest accepted for the session is rejected at the sink
+      status: pending
+    - test_name: e2e_resume_from_fenced_snapshot_discards_zombie_writes
+      description: Resume uses the fenced snapshot so a zombie agent's post-fence writes do not corrupt the branch
+      status: pending
+    - test_name: e2e_vm_recreated_and_agent_resumed_after_stonith
+      description: An unhealthy VM is STONITHed and recreated, and the agent resumes under a bumped epoch with no duplicate side effects
+      status: pending
+
+** M9: Non-cooperative server-crash recovery
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M8
+   :complexity: large
+   :external_prereqs: Durable-Execution-State-and-HA.md
+   :END:
+
+*** Goal
+    The uncooperative counterpart of the cooperative hot-upgrade handoff: a
+    server replica that crashes without publishing a successor is recovered by
+    lease-expiry takeover + epoch fencing, and its in-flight sessions are
+    salvaged or safely re-created. Implements Task-Resource-Management.md §9 and
+    extends the HA machinery in Durable-Execution-State-and-HA.md §4/§6.
+
+*** Deliverables
+    - [ ] Lease-expiry takeover: a peer claims the crashed owner's shard on
+      DB-time deadline expiry, bumps the epoch, and runs the startup
+      reconcile/salvage pass — with no pre-published successor.
+    - [ ] The revived crashed server is fenced by executor-side + session-sink
+      epoch validation (no server-level split-brain).
+    - [ ] In-flight `creating` operations are resolved via the operations
+      ledger's `uncertain` path (adopt-by-tag, never blind re-create).
+    - [ ] Session agents that re-heartbeat within the salvage window are
+      re-adopted; those still unreachable past it are recovered via M8.
+
+*** Verification
+    - test_name: e2e_noncoop_crash_shard_takeover_fences_revived_owner
+      description: After an uncoordinated crash, a peer takes over on lease expiry and a revived old owner's operations are rejected as stale
+      status: pending
+    - test_name: e2e_noncoop_crash_salvages_reconnecting_agents
+      description: Agents that re-heartbeat within the salvage window are re-adopted rather than reaped
+      status: pending
+    - test_name: test_inflight_creating_op_resolved_via_uncertain_path
+      description: An in-flight create left by the crash is resolved by inventory adoption, not a second provider create
+      status: pending
+
 * References
   - [[file:Task-Resource-Management.md][Task-Resource-Management.md]] — the abstract model this plan implements.
   - [[file:AgentFS/FsKit-Resource-Management.md][FsKit-Resource-Management.md]] — the FSKit provider details (M0, M2, M6).

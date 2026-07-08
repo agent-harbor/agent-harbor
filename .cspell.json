@@ -808,6 +808,7 @@
     "fseventsd",
     "fskit",
     "fskitd",
+    "STONITH",
     "livefsd",
     "rdisk",
     "boottime",
