@@ -11,7 +11,7 @@
 * Introduction
   :PROPERTIES:
   :initiative_goals: Implement the substrate-independent task/branch resource-lifecycle model — persist-intent-before-allocation, self-describing resources for substrate-native discovery, a local reconciler/reaper, and branch persistence + abandonment handling — for every local resource provider (AgentFS-FSKit, ZFS/Btrfs, AgentFS-FUSE, devcontainers), and complete macOS FSKit resource management, so no branch resource leaks across agent/daemon/host crashes and abandoned branches are surfaced to the user.
-  :related_specs: [[file:Task-Resource-Management.md][Task-Resource-Management.md]], [[file:AgentFS/FsKit-Resource-Management.md][FsKit-Resource-Management.md]], [[file:Durable-Execution-State-and-HA.md][Durable-Execution-State-and-HA.md]], [[file:AgentFS/AgentFS-Backing-Storage-Lifecycle.md][AgentFS-Backing-Storage-Lifecycle.md]], [[file:FS-Snapshots/FS-Snapshots-Overview.md][FS-Snapshots-Overview.md]]
+  :related_specs: [[file:Task-Resource-Management.md][Task-Resource-Management.md]], [[file:AgentFS/FsKit-Resource-Management.md][FsKit-Resource-Management.md]], [[file:Durable-Execution-State-and-HA.md][Durable-Execution-State-and-HA.md]], [[file:AgentFS/AgentFS-Backing-Storage-Lifecycle.md][AgentFS-Backing-Storage-Lifecycle.md]], [[file:FS-Snapshots/FS-Snapshots-Overview.md][FS-Snapshots-Overview.md]], [[file:Notification-Routing.md][Notification-Routing.md]]
   :END:
 
   This campaign takes the model defined in [[file:Task-Resource-Management.md][Task-Resource-Management.md]]
@@ -207,31 +207,46 @@
       description: A branch whose backing data is gone is reaped rather than half-re-established
       status: pending
 
-** M5: Branch abandonment reminders and unified cleanup surfaces
+** M5: Cleanup candidates via level-triggered inbox notifications + unified cleanup
    :PROPERTIES:
    :status: planned
    :depends_on: M3 M4
    :complexity: medium
+   :external_prereqs: Notification-Routing.md
    :END:
 
 *** Goal
-    Surface abandoned branches to the user and provide a single, provider-aware
-    cleanup path — Task-Resource-Management.md §6.
+    Surface the reaper's cleanup candidates (abandoned branches, quarantined
+    orphans, reclaimable leaks) to the user through the inbox as a
+    level-triggered, actionable, multi-select notification, and provide a single
+    provider-aware cleanup path — Task-Resource-Management.md §6 and
+    Notification-Routing.md §"Level-triggered notifications".
 
 *** Deliverables
-    - [ ] ~ah branch list~ shows per-branch age and last-activity and flags
-      abandoned branches (no session activity past a threshold).
-    - [ ] Periodic abandonment reminders (CLI notice + GUI surface) offering
-      cleanup; never auto-deletes a data-bearing branch without consent.
-    - [ ] ~ah branch rm~ reaps the branch's transitive resource closure via the
-      providers (children before parents).
+    - [ ] ~ResourceCleanupSuggested~ notification kind published by the reaper as
+      a level-triggered item: keyed by a stable ~correlation_id~, updated in place
+      each reconcile pass (no per-pass spam), retracted when the candidate set
+      empties or a candidate is cleaned up by any means.
+    - [ ] The notification is actionable and multi-select: it lists candidates
+      (provider, kind, owning branch, age, size/cost, reason) with per-item and
+      select-all checkboxes and a "Clean up selected" action; a response runs the
+      cleanup on the chosen subset via the providers and the item persists as the
+      live mirror of the remaining candidates.
+    - [ ] ~source-initiated retract_by_correlation~ wired for the WebUiInbox sink.
+    - [ ] ~ah branch list~ shows per-branch age/last-activity and flags abandoned
+      branches; ~ah branch rm~ reaps the branch's transitive resource closure via
+      the providers (children before parents).
     - [ ] Unified ~ah gc~ surface over the providers (subsumes
-      ~ah gc zfs-snapshots~ and the FSKit cleanup/reset), preview-by-default with
-      a creation-time age guard.
+      ~ah gc zfs-snapshots~ and the FSKit cleanup/reset), preview-by-default with a
+      creation-time age guard, sharing the provider destroy/recover paths the
+      inbox action invokes.
 
 *** Verification
-    - test_name: e2e_abandoned_branch_is_flagged_and_offers_cleanup
-      description: A branch with no activity past the threshold is flagged in ah branch list and a reminder offers removal
+    - test_name: e2e_cleanup_candidate_surfaces_as_level_triggered_inbox_item
+      description: A cleanup candidate appears as one inbox item keyed by correlation_id, updates in place across passes, and auto-retracts when the resource is gone
+      status: pending
+    - test_name: e2e_inbox_multiselect_cleanup_executes_on_selected_subset
+      description: Selecting a subset of candidates and invoking Clean up selected reaps exactly those resources; the item persists mirroring the remainder
       status: pending
     - test_name: e2e_branch_rm_reaps_full_resource_closure
       description: ah branch rm removes every resource associated with the branch across providers, children before parents

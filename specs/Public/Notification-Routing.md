@@ -198,6 +198,7 @@ pub enum NotificationKind {
     PrMerged,
     ExecutorUnhealthy,
     QuotaExceeded,
+    ResourceCleanupSuggested, // level-triggered: a resource is a prime cleanup candidate (see Task-Resource-Management.md)
 }
 
 pub enum Urgency {
@@ -541,6 +542,39 @@ On first `Responded` of a `Notification` with `expect_response=true`:
 Informational notifications (`expect_response=false`) never retract;
 all Deliveries proceed independently and reach `Delivered` /
 `Acknowledged` terminal states.
+
+### Level-triggered (condition-mirrored) notifications
+
+Some notifications represent a **standing condition** rather than a one-time
+event — e.g. "these resources are prime candidates for cleanup"
+(`ResourceCleanupSuggested`; see
+[Task-Resource-Management.md](Task-Resource-Management.md) §6). These are
+**level-triggered**: the inbox item must mirror the _current_ condition, appear
+while it holds, update as it changes, and disappear when it clears — never
+accumulate one stale item per evaluation pass.
+
+- **Stable `correlation_id` = idempotent update-in-place.** A level-triggered
+  source republishes on every evaluation pass with a `correlation_id` derived
+  from the condition's identity (e.g. `cleanup:<scope>`). The router treats a
+  publish whose `correlation_id` matches a live notification as an **in-place
+  update** of that notification's `payload`/`extras` — **not** a new delivery and
+  **not** a re-alert. The recipient sees one item that stays current.
+- **Source-initiated retraction on clear.** When the condition clears, the source
+  calls `retract_by_correlation(correlation_id)` (a source-side counterpart to
+  the response-driven retraction above). Every non-terminal `Delivery` is
+  `Sink::retract`ed and the parent moves to `retracted`. Sinks with
+  `supports_retraction` (e.g. `WebUiInbox`) remove the item; others rely on TTL.
+- **Actionable + multi-select (batch).** A level-triggered notification MAY be
+  actionable: its `response_schema` describes a **selection over the items listed
+  in `extras`** plus an action, so the sink renders a checklist with, e.g., a
+  "Clean up selected" button and per-item and select-all affordances. A response
+  carries the chosen item ids + action; the source **executes the action on the
+  selected subset only** and does **not** treat the notification as terminally
+  `completed` — it remains the live mirror of the _remaining_ condition. The next
+  evaluation pass drops the acted-upon items from `extras`; when the set becomes
+  empty the source retracts (auto-clear). This is the key difference from an
+  ordinary `expect_response` notification, whose first response completes it and
+  retracts siblings.
 
 ## Presence-Aware Resolution
 
