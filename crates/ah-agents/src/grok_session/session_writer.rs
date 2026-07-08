@@ -954,8 +954,14 @@ mod tests {
         // asserting on the URL-encoded storage layout — the layout is
         // conceptually POSIX, we just want to check it's structurally right.
         let normalized = pattern.to_string_lossy().replace('\\', "/");
-        assert!(normalized.contains("sessions/"), "expected sessions/ in {normalized}");
-        assert!(normalized.contains("%2Fhome%2Fuser%2Fproject"), "expected encoded cwd in {normalized}");
+        assert!(
+            normalized.contains("sessions/"),
+            "expected sessions/ in {normalized}"
+        );
+        assert!(
+            normalized.contains("%2Fhome%2Fuser%2Fproject"),
+            "expected encoded cwd in {normalized}"
+        );
         assert!(pattern.ends_with("chat_history.jsonl"));
     }
 
