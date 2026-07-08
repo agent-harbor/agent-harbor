@@ -1050,6 +1050,10 @@ fn live_agent_record_out_file(session_id: &str) -> Option<PathBuf> {
     live_agent_record_out_file_impl(session_id)
 }
 
+fn live_agent_record_session_ids() -> HashSet<String> {
+    live_agent_record_session_ids_impl()
+}
+
 fn live_codex_session_file_for_session(
     session_id: &str,
     workspace_path: &FsPath,
@@ -1105,6 +1109,14 @@ fn live_agent_record_out_file_impl(session_id: &str) -> Option<PathBuf> {
     }
 
     None
+}
+
+#[cfg(target_os = "linux")]
+fn live_agent_record_session_ids_impl() -> HashSet<String> {
+    linux_process_cmdlines()
+        .into_iter()
+        .filter_map(|(_, cmdline)| agent_record_session_id_arg(&cmdline))
+        .collect()
 }
 
 #[cfg(target_os = "linux")]
@@ -1225,6 +1237,24 @@ fn live_agent_record_out_file_impl(session_id: &str) -> Option<PathBuf> {
         let args = line.split_whitespace().map(str::to_string).collect::<Vec<_>>();
         agent_record_out_file_for_session(&args, session_id)
     })
+}
+
+#[cfg(not(target_os = "linux"))]
+fn live_agent_record_session_ids_impl() -> HashSet<String> {
+    let Ok(output) = Command::new("ps").args(["-axo", "command="]).output() else {
+        return HashSet::new();
+    };
+    if !output.status.success() {
+        return HashSet::new();
+    }
+
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|line| {
+            let args = line.split_whitespace().map(str::to_string).collect::<Vec<_>>();
+            agent_record_session_id_arg(&args)
+        })
+        .collect()
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -1389,6 +1419,15 @@ fn agent_record_out_file_for_session(args: &[String], session_id: &str) -> Optio
     })
 }
 
+fn agent_record_session_id_arg(args: &[String]) -> Option<String> {
+    args.windows(2).enumerate().find_map(|(index, pair)| {
+        if pair[0] != "agent" || pair[1] != "record" {
+            return None;
+        }
+        recorder_session_id_arg(&args[index + 2..])
+    })
+}
+
 fn recorder_out_file_arg(args: &[String]) -> Option<PathBuf> {
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
@@ -1403,6 +1442,28 @@ fn recorder_out_file_arg(args: &[String]) -> Option<PathBuf> {
         }
     }
     None
+}
+
+fn recorder_session_id_arg(args: &[String]) -> Option<String> {
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        if arg == "--" {
+            break;
+        }
+        if arg == "--session-id" {
+            return iter.next().filter(|value| safe_live_recorder_session_id(value)).cloned();
+        }
+        if let Some(value) = arg.strip_prefix("--session-id=") {
+            if safe_live_recorder_session_id(value) {
+                return Some(value.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn safe_live_recorder_session_id(session_id: &str) -> bool {
+    !session_id.trim().is_empty() && !session_id.as_bytes().contains(&0)
 }
 
 fn cmdline_suffix_has_session_id(args: &[String], session_id: &str) -> bool {
@@ -2434,7 +2495,12 @@ pub async fn list_sessions(
     // durable events. This keeps direct launcher sessions inspectable while
     // preserving tenant-scoped hosted deployments.
     let mut filtered_sessions = sessions;
-    reconcile_listed_sessions_with_legacy_recordings(&state, &mut filtered_sessions);
+    let full_reconciliation = session_list_requests_full_reconciliation(&filters);
+    if full_reconciliation {
+        reconcile_listed_sessions_with_legacy_recordings(&state, &mut filtered_sessions);
+    } else {
+        reconcile_listed_sessions_with_live_recorder_processes(&mut filtered_sessions);
+    }
     if let Some(status) = filters.status.as_deref() {
         filtered_sessions
             .retain(|session| status.eq_ignore_ascii_case(&session.status.to_string()));
@@ -2445,12 +2511,23 @@ pub async fn list_sessions(
     let total = filtered_sessions.len();
     let (start, end, next_page) = session_list_page_window(&filters, total)?;
     filtered_sessions = filtered_sessions[start..end].to_vec();
+    if !full_reconciliation {
+        reconcile_listed_sessions_with_legacy_recordings(&state, &mut filtered_sessions);
+        if let Some(status) = filters.status.as_deref() {
+            filtered_sessions
+                .retain(|session| status.eq_ignore_ascii_case(&session.status.to_string()));
+        }
+    }
 
     Ok(Json(SessionListResponse {
         items: filtered_sessions,
         next_page,
         total: Some(total as u32),
     }))
+}
+
+fn session_list_requests_full_reconciliation(filters: &FilterQuery) -> bool {
+    filters.per_page == Some(0)
 }
 
 fn session_list_page_window(
@@ -2509,6 +2586,16 @@ fn session_list_page_window(
         end,
         Some(format!("/api/v1/sessions?{}", serializer.finish())),
     ))
+}
+
+fn reconcile_listed_sessions_with_live_recorder_processes(sessions: &mut [Session]) {
+    let live_recorder_session_ids = live_agent_record_session_ids();
+    for session in sessions {
+        reconcile_session_with_live_recorder_flag(
+            session,
+            live_recorder_session_ids.contains(&session.id),
+        );
+    }
 }
 
 fn reconcile_listed_sessions_with_legacy_recordings(state: &AppState, sessions: &mut [Session]) {
@@ -2664,15 +2751,18 @@ fn legacy_recording_summary(
     let events_path = ahr_events::events_ahr_path(recordings_dir, session_id);
     legacy_recording_events_metadata(&events_path)?;
     let mut summary = LegacySessionEventSummary::default();
-    match ahr_events::visit_session_events(&events_path, |event| summary.observe(&event)) {
+    match ahr_events::visit_session_info_events(&events_path, |event| summary.observe(&event)) {
         Ok(0) => None,
-        Ok(_) => Some(summary),
+        Ok(agent_event_count) => {
+            summary.event_count = agent_event_count;
+            Some(summary)
+        }
         Err(err) => {
             warn!(
                 session_id = %session_id,
                 path = %events_path.display(),
                 error = %err,
-                "failed to read legacy recording events while listing sessions"
+                "failed to read legacy recording session-info events while listing sessions"
             );
             None
         }
@@ -6582,6 +6672,53 @@ mod session_logs_tests {
                 session_id,
             ),
             "non-recorder agent commands must not match; {}",
+            log_failure_hint(&log_path)
+        );
+    }
+
+    #[test]
+    fn agent_record_session_id_parser_stops_at_child_separator() {
+        let log_path = write_test_log(
+            "agent-record-session-id-parser",
+            "verifies live-recorder scans extract only recorder session ids\n",
+        );
+        let cmdline = [
+            "/repo/target/debug/ah",
+            "agent",
+            "record",
+            "--session-id",
+            "live-session-123",
+            "--",
+            "target/debug/ah",
+            "codex",
+            "--session-id",
+            "child-session-456",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect::<Vec<_>>();
+
+        assert_eq!(
+            agent_record_session_id_arg(&cmdline).as_deref(),
+            Some("live-session-123"),
+            "live-recorder scan must not adopt child command session ids; {}",
+            log_failure_hint(&log_path)
+        );
+
+        let equals_cmdline = [
+            "/repo/target/debug/ah",
+            "agent",
+            "record",
+            "--session-id=equals-session",
+            "--passthrough",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect::<Vec<_>>();
+        assert_eq!(
+            agent_record_session_id_arg(&equals_cmdline).as_deref(),
+            Some("equals-session"),
+            "equals-form --session-id must be parsed for live-recorder scans; {}",
             log_failure_hint(&log_path)
         );
     }

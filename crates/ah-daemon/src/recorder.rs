@@ -32,7 +32,7 @@ use ah_recorder::format::{EVENT_TAG_AGENT_MESSAGE, RecAgentEvent, Record};
 use ah_recorder::writer::now_ns;
 use ah_rest_api_contract::{SessionEvent, SessionLogLevel, SessionStatus};
 use ah_rest_server::ahr_events::{
-    AhrEventWriterRegistry, events_ahr_path, reconstruct_session_events,
+    AhrEventWriterRegistry, count_agent_events, events_ahr_path, visit_session_info_events,
 };
 use ah_rest_server::tray_metrics::TokenRateAggregator;
 use anyhow::{Context, Result, bail};
@@ -562,19 +562,18 @@ impl RecordingAggregator {
         let on_disk_max = if path.exists() {
             // We persist `event_idx` in the AHR record. For sessions that
             // wrote via the legacy globally-incrementing index (M7 pre-M9
-            // events), `reconstruct_session_events` returns an event list
-            // whose count is the number of events; the highest seq we
-            // expose to the producer is the count itself, since M9
-            // recorders assign seq starting from 1. This conflates seq
-            // with arrival order, which is fine — the producer's
+            // events), the durable count is the number of agent events; the
+            // highest seq we expose to the producer is the count itself,
+            // since M9 recorders assign seq starting from 1. This conflates
+            // seq with arrival order, which is fine — the producer's
             // sequencing is private.
-            match reconstruct_session_events(&path) {
-                Ok(events) => events.len() as u64,
+            match count_agent_events(&path) {
+                Ok(events) => events as u64,
                 Err(err) => {
                     warn!(
                         session_id = %session_id,
                         error = %err,
-                        "failed to read events.ahr for resume; assuming empty"
+                        "failed to count events.ahr for resume; assuming empty"
                     );
                     0
                 }
@@ -614,14 +613,14 @@ impl RecordingAggregator {
         if !path.exists() {
             return 0;
         }
-        match reconstruct_session_events(&path) {
-            Ok(events) => events.len() as u64,
+        match count_agent_events(&path) {
+            Ok(events) => events as u64,
             Err(err) => {
                 warn!(
                     session_id = %session_id,
                     path = %path.display(),
                     error = %err,
-                    "failed to read events.ahr while initializing recording index count"
+                    "failed to count events.ahr while initializing recording index count"
                 );
                 0
             }
@@ -888,7 +887,7 @@ fn is_terminal_status(status: &SessionStatus) -> bool {
 
 fn latest_status_from_events_file(path: &std::path::Path) -> Result<Option<SessionStatus>> {
     let mut latest = None;
-    ah_rest_server::ahr_events::visit_session_events(path, |event| {
+    visit_session_info_events(path, |event| {
         if let SessionEvent::Status(status) = event {
             latest = Some(status.status);
         }
@@ -1446,6 +1445,8 @@ mod tests {
     use super::*;
     use ah_ipc::IpcListener;
     use ah_local_db::{Database, RecordingsIndexStore};
+    use ah_recorder::format::{EVENT_TAG_SESSION_INFO, EVENT_TAG_TOOL_EXECUTION};
+    use ah_recorder::writer::{AhrWriter, WriterConfig};
     use ah_rest_api_contract::SessionStatus;
     use ah_rest_server::ahr_events::{events_ahr_path, reconstruct_session_events};
     use std::io::Write;
@@ -1488,6 +1489,42 @@ mod tests {
                 );
             }
         }
+    }
+
+    fn write_noisy_running_events_ahr(recordings_dir: &std::path::Path, session_id: &str) {
+        let path = events_ahr_path(recordings_dir, session_id);
+        let mut writer =
+            AhrWriter::create(&path, WriterConfig::default().with_max_block_size(8 * 1024))
+                .unwrap();
+        let noisy_json_string = {
+            let mut payload = Vec::with_capacity(64 * 1024 + 2);
+            payload.push(b'"');
+            payload.resize(64 * 1024 + 1, b'x');
+            payload.push(b'"');
+            payload
+        };
+
+        for idx in 0..8u32 {
+            writer
+                .append_record(Record::AgentEvent(RecAgentEvent::new(
+                    now_ns(),
+                    idx,
+                    EVENT_TAG_TOOL_EXECUTION,
+                    noisy_json_string.clone(),
+                )))
+                .unwrap();
+        }
+
+        let status = serde_json::to_vec(&SessionEvent::status(SessionStatus::Running, 1)).unwrap();
+        writer
+            .append_record(Record::AgentEvent(RecAgentEvent::new(
+                now_ns(),
+                8,
+                EVENT_TAG_SESSION_INFO,
+                status,
+            )))
+            .unwrap();
+        writer.finalize().unwrap();
     }
 
     #[tokio::test]
@@ -1797,6 +1834,48 @@ mod tests {
             statuses,
             vec![SessionStatus::Running, SessionStatus::Stopped],
             "startup reconciliation should append a stopped marker without removing history"
+        );
+    }
+
+    #[tokio::test]
+    async fn startup_reconciliation_skips_noisy_non_session_payloads() {
+        let mut log = TestLog::new("startup-reconciliation-skips-noisy-non-session-payloads");
+        let tmp = tempfile::tempdir().unwrap();
+        let session_count = 60usize;
+        for idx in 0..session_count {
+            write_noisy_running_events_ahr(tmp.path(), &format!("sess-noisy-{idx}"));
+        }
+
+        let restarted = RecordingAggregator::with_disconnect_grace_for_tests(
+            tmp.path().to_path_buf(),
+            Duration::ZERO,
+        );
+        let started = std::time::Instant::now();
+        let marked = tokio::time::timeout(Duration::from_secs(3), async {
+            restarted.mark_stale_recordings_stopped_for_tests()
+        })
+        .await
+        .expect("startup reconciliation should not replay noisy non-session payloads");
+        let elapsed = started.elapsed();
+        log.write(format!(
+            "marked={marked} elapsed_ms={}",
+            elapsed.as_millis()
+        ));
+        assert_eq!(marked, session_count);
+
+        let path = events_ahr_path(tmp.path(), "sess-noisy-0");
+        let events = reconstruct_session_events(&path).unwrap();
+        let statuses: Vec<_> = events
+            .iter()
+            .filter_map(|event| match event {
+                SessionEvent::Status(status) => Some(status.status.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            statuses,
+            vec![SessionStatus::Running, SessionStatus::Stopped],
+            "startup reconciliation should append exactly one stopped marker"
         );
     }
 

@@ -342,6 +342,109 @@ pub fn visit_session_events(
     Ok(count)
 }
 
+/// Visit only session-info [`SessionEvent`] records in an AHR events file.
+///
+/// Session list/status surfaces only need lifecycle and orchestration metadata.
+/// Filtering by the binary event-kind tag before JSON deserialization avoids
+/// replaying large tool/log payloads when a directory contains many historic
+/// recordings. Full event replay should continue using [`visit_session_events`].
+pub fn visit_session_info_events(
+    events_ahr_path: &Path,
+    mut visit: impl FnMut(SessionEvent),
+) -> Result<usize> {
+    if !events_ahr_path.exists() {
+        debug!(
+            path = %events_ahr_path.display(),
+            "Events AHR file does not exist, returning empty session-info event list"
+        );
+        return Ok(0);
+    }
+
+    let mut reader = AhrReader::new(events_ahr_path).with_context(|| {
+        format!(
+            "Failed to open events AHR file at {}",
+            events_ahr_path.display()
+        )
+    })?;
+
+    let mut session_info_count = 0;
+    let agent_event_count = reader
+        .visit_agent_event_records(|_ts_ns, _event_idx, event_kind_tag, payload| {
+            if event_kind_tag != EVENT_TAG_SESSION_INFO {
+                return Ok(());
+            }
+            match serde_json::from_slice::<SessionEvent>(payload) {
+                Ok(event) => {
+                    session_info_count += 1;
+                    visit(event);
+                }
+                Err(e) => {
+                    warn!(
+                        error = %e,
+                        path = %events_ahr_path.display(),
+                        "Failed to deserialize session-info SessionEvent from AHR payload, skipping"
+                    );
+                }
+            }
+            Ok(())
+        })
+        .with_context(|| {
+            format!(
+                "Failed to read session-info events from AHR file at {}",
+                events_ahr_path.display()
+            )
+        })?;
+
+    trace!(
+        path = %events_ahr_path.display(),
+        agent_event_count,
+        session_info_count,
+        "Visited session-info events from AHR"
+    );
+
+    Ok(agent_event_count)
+}
+
+/// Count all agent-event records in an AHR events file without decoding their
+/// JSON payloads.
+///
+/// Resume cursors and index acknowledgements only need the durable event count;
+/// replaying every payload here makes daemon startup and reconnect paths scale
+/// with historic tool/log payload volume.
+pub fn count_agent_events(events_ahr_path: &Path) -> Result<usize> {
+    if !events_ahr_path.exists() {
+        debug!(
+            path = %events_ahr_path.display(),
+            "Events AHR file does not exist, returning zero agent-event count"
+        );
+        return Ok(0);
+    }
+
+    let mut reader = AhrReader::new(events_ahr_path).with_context(|| {
+        format!(
+            "Failed to open events AHR file at {}",
+            events_ahr_path.display()
+        )
+    })?;
+
+    let count = reader
+        .visit_agent_event_records(|_ts_ns, _event_idx, _event_kind_tag, _payload| Ok(()))
+        .with_context(|| {
+            format!(
+                "Failed to count agent events from AHR file at {}",
+                events_ahr_path.display()
+            )
+        })?;
+
+    trace!(
+        path = %events_ahr_path.display(),
+        agent_event_count = count,
+        "Counted agent events from AHR"
+    );
+
+    Ok(count)
+}
+
 /// Build the path to a session's events AHR file.
 ///
 /// `session_id` must be a single safe path component (see
@@ -449,6 +552,48 @@ mod tests {
         let path = events_ahr_path(tmp.path(), "multi-session");
         let events_out = reconstruct_session_events(&path).unwrap();
         assert_eq!(events_out.len(), events_in.len());
+    }
+
+    #[test]
+    fn count_agent_events_does_not_decode_payloads() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("events.ahr");
+        let mut writer = AhrWriter::create(&path, WriterConfig::default()).unwrap();
+        let invalid_payload = vec![b'['; 4096];
+
+        writer
+            .append_record(Record::AgentEvent(RecAgentEvent::new(
+                now_ns(),
+                0,
+                EVENT_TAG_TOOL_EXECUTION,
+                invalid_payload,
+            )))
+            .unwrap();
+        let status = serde_json::to_vec(&SessionEvent::status(SessionStatus::Running, 1)).unwrap();
+        writer
+            .append_record(Record::AgentEvent(RecAgentEvent::new(
+                now_ns(),
+                1,
+                EVENT_TAG_SESSION_INFO,
+                status,
+            )))
+            .unwrap();
+        writer.finalize().unwrap();
+
+        assert_eq!(
+            count_agent_events(&path).unwrap(),
+            2,
+            "count-only scans must include non-session agent records without JSON decoding"
+        );
+        let mut statuses = Vec::new();
+        let count = visit_session_info_events(&path, |event| {
+            if let SessionEvent::Status(status) = event {
+                statuses.push(status.status);
+            }
+        })
+        .unwrap();
+        assert_eq!(count, 2);
+        assert_eq!(statuses, vec![SessionStatus::Running]);
     }
 
     #[test]

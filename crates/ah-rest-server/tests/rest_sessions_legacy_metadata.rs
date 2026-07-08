@@ -37,9 +37,13 @@ use ah_local_db::{
     CreateTaskParams, Database, PoolConfig, SessionRecord, SessionStore as DbSessionStore, TaskId,
     TaskStore, TenantContext, UpdateTaskParams,
 };
+use ah_recorder::{
+    format::{EVENT_TAG_SESSION_INFO, EVENT_TAG_TOOL_EXECUTION, RecAgentEvent, Record},
+    writer::{AhrWriter, WriterConfig},
+};
 use ah_rest_api_contract::{
     SessionEvent,
-    types::{SessionOrchestrationEvent, SessionStatus},
+    types::{SessionLogLevel, SessionOrchestrationEvent, SessionStatus},
 };
 use ah_rest_server::{
     Server, ServerConfig, ahr_events::AhrEventWriterRegistry,
@@ -197,6 +201,99 @@ fn write_reviewer_metadata_events(
     registry.flush_session(session_id);
 }
 
+fn write_noisy_reviewer_metadata_events(
+    recordings_dir: &Path,
+    session_id: &str,
+    workspace_path: &str,
+    status_timestamp: u64,
+) {
+    let events_path = ah_rest_server::ahr_events::events_ahr_path(recordings_dir, session_id);
+    let mut writer = AhrWriter::create(
+        &events_path,
+        WriterConfig::default().with_max_block_size(512 * 1024),
+    )
+    .expect("create noisy AHR writer");
+
+    let mut noisy_payload = vec![b' '; 8 * 1024];
+    noisy_payload.push(b'x');
+    for index in 0..20u32 {
+        writer
+            .append_record(Record::AgentEvent(RecAgentEvent::new(
+                1_700_000_000_000_000_000 + u64::from(index),
+                index,
+                EVENT_TAG_TOOL_EXECUTION,
+                noisy_payload.clone(),
+            )))
+            .expect("write noisy tool event");
+    }
+
+    let payload = json!({
+        "agent": reviewer_agent_choice(),
+        "workspace_path": workspace_path,
+    });
+    let metadata_event = SessionEvent::Orchestration(SessionOrchestrationEvent {
+        kind: b"session_metadata".to_vec(),
+        target_session_id: Some(session_id.as_bytes().to_vec()),
+        description: Some(b"Agent Harbor foreground session metadata".to_vec()),
+        payload: Some(serde_json::to_vec(&payload).expect("serialize metadata payload")),
+        timestamp: status_timestamp.saturating_sub(1),
+    });
+    writer
+        .append_record(Record::AgentEvent(RecAgentEvent::new(
+            1_700_000_001_000_000_000,
+            21,
+            EVENT_TAG_SESSION_INFO,
+            serde_json::to_vec(&metadata_event).expect("serialize metadata event"),
+        )))
+        .expect("write metadata event");
+
+    let status_event = SessionEvent::status(SessionStatus::Running, status_timestamp);
+    writer
+        .append_record(Record::AgentEvent(RecAgentEvent::new(
+            1_700_000_002_000_000_000,
+            22,
+            EVENT_TAG_SESSION_INFO,
+            serde_json::to_vec(&status_event).expect("serialize status event"),
+        )))
+        .expect("write status event");
+
+    writer.finalize().expect("finalize noisy AHR writer");
+}
+
+fn write_heavy_session_info_events(
+    recordings_dir: &Path,
+    session_id: &str,
+    event_count: u32,
+    payload_size: usize,
+) {
+    let events_path = ah_rest_server::ahr_events::events_ahr_path(recordings_dir, session_id);
+    let mut writer = AhrWriter::create(
+        &events_path,
+        WriterConfig::default().with_max_block_size(4 * 1024 * 1024),
+    )
+    .expect("create heavy AHR writer");
+    let message = "x".repeat(payload_size);
+
+    for index in 0..event_count {
+        let event = SessionEvent::log(
+            SessionLogLevel::Info,
+            message.clone(),
+            None,
+            1_700_000_000_000 + u64::from(index),
+        );
+        writer
+            .append_record(Record::AgentEvent(RecAgentEvent::new(
+                1_700_000_000_000_000_000 + u64::from(index),
+                index,
+                EVENT_TAG_SESSION_INFO,
+                serde_json::to_vec(&event).expect("serialize heavy session-info event"),
+            )))
+            .expect("write heavy session-info event");
+    }
+
+    writer.finalize().expect("finalize heavy AHR writer");
+}
+
 fn create_fifo(path: &Path) {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).expect("fifo parent");
@@ -204,6 +301,51 @@ fn create_fifo(path: &Path) {
     let c_path = CString::new(path.as_os_str().as_bytes()).expect("fifo path");
     let rc = unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) };
     assert_eq!(rc, 0, "mkfifo {} failed", path.display());
+}
+
+fn test_session_record(
+    session_id: &str,
+    project_id: &str,
+    status: &str,
+    started_at_ms: i64,
+) -> SessionRecord {
+    let started_at = chrono::DateTime::<chrono::Utc>::from_timestamp_millis(started_at_ms)
+        .expect("started timestamp")
+        .to_rfc3339();
+    SessionRecord {
+        id: session_id.to_string(),
+        task_id: None,
+        role: None,
+        project_id: Some(project_id.to_string()),
+        repo_id: None,
+        workspace_id: None,
+        agent_id: None,
+        runtime_id: None,
+        multiplexer_kind: None,
+        mux_session: None,
+        mux_window: None,
+        pane_left: None,
+        pane_right: None,
+        pid_agent: None,
+        status: status.to_string(),
+        log_path: None,
+        workspace_path: Some("/home/me/agent-harbor".to_string()),
+        started_at,
+        ended_at: None,
+        agent_config: Some(serde_json::to_string(&reviewer_agent_choice()).unwrap()),
+        runtime_config: None,
+        parent_session_ids: None,
+        continues_from: None,
+        forked_from_session_id: None,
+        forked_from_moment_id: None,
+        forked_from_snapshot_id: None,
+        agentfs_branch_id: None,
+        base_snapshot_id: None,
+        head_snapshot_id: None,
+        starting_point_selection_kind: None,
+        starting_point_artifact_identity: None,
+        starting_point_fallback_reason: None,
+    }
 }
 
 /// Bugs A + C combined: post a `session_metadata` + Status::Running event
@@ -651,5 +793,124 @@ async fn rest_list_sessions_ignores_old_blocking_legacy_recordings() {
     assert!(
         items.iter().all(|item| item["id"].as_str() != Some(blocking_session)),
         "old blocking recording must not be opened or surfaced in page-1 list; got {body}"
+    );
+}
+
+/// Regression for the live daemon readiness path used by `ah session`: a
+/// workstation can contain many legacy recordings with large non-session
+/// events. Listing a one-row page must summarize only lifecycle metadata
+/// instead of deserializing every tool/log payload before responding.
+#[tokio::test(flavor = "multi_thread")]
+async fn rest_list_sessions_per_page_one_skips_noisy_non_session_legacy_events() {
+    let mut log = TestLog::new("list-per-page-one-skips-noisy-events");
+    let tmp = TempDir::new().expect("tempdir");
+    let recordings_dir = tmp.path().join("recordings");
+    std::fs::create_dir_all(&recordings_dir).expect("recordings dir");
+
+    for index in 0..120u32 {
+        let session_id = format!("00000000-0000-4000-8000-noisy{index:06}");
+        write_noisy_reviewer_metadata_events(
+            &recordings_dir,
+            &session_id,
+            &format!("/tmp/workspace-{index}"),
+            1_700_000_000_000 + u64::from(index),
+        );
+    }
+
+    let newest_session = "00000000-0000-4000-8000-noisy000119";
+    let server = spawn_server(&recordings_dir).await;
+    let client = Client::new();
+    let list_url = format!("{}/api/v1/sessions?perPage=1", server.base_url);
+    log.record(format!("list url: {list_url}"));
+
+    let response = tokio::time::timeout(Duration::from_secs(3), client.get(&list_url).send())
+        .await
+        .expect("perPage=1 list request must not replay noisy non-session payloads")
+        .expect("list send");
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: Value = response.json().await.expect("list json");
+    log.record(format!("list body: {body}"));
+
+    let items = body["items"].as_array().expect("items array");
+    assert_eq!(
+        items.len(),
+        1,
+        "perPage=1 must return exactly one item; got {body}"
+    );
+    assert_eq!(
+        items[0]["id"].as_str(),
+        Some(newest_session),
+        "one-row page should return the newest reconstructed legacy recording; got {body}"
+    );
+}
+
+/// Regression for a production daemon startup failure mode: once historical
+/// sessions are present in SQLite, `/api/v1/sessions?perPage=1` must not replay
+/// every persisted row's AHR file before returning the first page. The WebUI and
+/// `ah session` readiness probes both depend on this path.
+#[tokio::test(flavor = "multi_thread")]
+async fn rest_list_sessions_per_page_one_skips_off_page_persisted_recordings() {
+    let mut log = TestLog::new("list-per-page-one-skips-off-page-persisted-recordings");
+    let tmp = TempDir::new().expect("tempdir");
+    let recordings_dir = tmp.path().join("recordings");
+    std::fs::create_dir_all(&recordings_dir).expect("recordings dir");
+
+    let server = spawn_server(&recordings_dir).await;
+    let db_url = format!("sqlite:{}", server.db_path.display());
+    let db = Database::open(&db_url, &PoolConfig::default()).await.expect("open server db");
+    let tenant = TenantContext::default();
+    let session_store = DbSessionStore::new(db.pool(), &tenant);
+    let project_id = "project-heavy-recording-list";
+    let visible_session = "00000000-0000-4000-8000-visible00001";
+
+    session_store
+        .insert(&test_session_record(
+            visible_session,
+            project_id,
+            "running",
+            1_700_010_000_000,
+        ))
+        .await
+        .expect("insert visible session row");
+
+    for index in 0..48u32 {
+        let session_id = format!("00000000-0000-4000-8000-heavy{index:06}");
+        session_store
+            .insert(&test_session_record(
+                &session_id,
+                project_id,
+                "running",
+                1_700_000_000_000 + i64::from(index),
+            ))
+            .await
+            .expect("insert heavy session row");
+        write_heavy_session_info_events(&recordings_dir, &session_id, 16, 64 * 1024);
+    }
+
+    let client = Client::new();
+    let list_url = format!(
+        "{}/api/v1/sessions?project_id={project_id}&perPage=1",
+        server.base_url
+    );
+    log.record(format!("list url: {list_url}"));
+
+    let response = tokio::time::timeout(Duration::from_secs(2), client.get(&list_url).send())
+        .await
+        .expect("perPage=1 list request must not replay off-page persisted recordings")
+        .expect("list send");
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: Value = response.json().await.expect("list json");
+    log.record(format!("list body: {body}"));
+
+    let items = body["items"].as_array().expect("items array");
+    assert_eq!(
+        items.len(),
+        1,
+        "perPage=1 must return exactly one persisted session; got {body}"
+    );
+    assert_eq!(
+        items[0]["id"].as_str(),
+        Some(visible_session),
+        "first page should return the newest persisted session without walking older recordings; got {body}"
     );
 }

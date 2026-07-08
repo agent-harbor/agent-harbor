@@ -197,8 +197,12 @@ impl DefaultServerDependencies {
             };
             Arc::new(Database::open(&db_url, &Default::default()).await?)
         };
-        if let Some(recordings_dir) = config.recordings_dir.as_ref() {
-            backfill_recordings_index_from_events_ahr(&db, recordings_dir).await?;
+        if let Some(recordings_dir) = config.recordings_dir.clone() {
+            if start_executor {
+                spawn_recordings_index_backfill(Arc::clone(&db), recordings_dir);
+            } else {
+                backfill_recordings_index_from_events_ahr(&db, &recordings_dir).await?;
+            }
         }
 
         // Notification-Routing A.1: open a dedicated SqlitePool against
@@ -1067,10 +1071,27 @@ async fn supervisor_row_to_registration(
     })
 }
 
+fn spawn_recordings_index_backfill(db: Arc<Database>, recordings_dir: PathBuf) {
+    tokio::spawn(async move {
+        if let Err(err) = backfill_recordings_index_from_events_ahr(&db, &recordings_dir).await {
+            tracing::warn!(
+                path = %recordings_dir.display(),
+                error = %err,
+                "background recordings_index backfill failed"
+            );
+        }
+    });
+}
+
+const RECORDINGS_INDEX_BACKFILL_YIELD_EVERY: usize = 32;
+const RECORDINGS_INDEX_BACKFILL_WARNING_LIMIT: usize = 5;
+
 async fn backfill_recordings_index_from_events_ahr(
     db: &Database,
     recordings_dir: &Path,
 ) -> Result<usize> {
+    maybe_delay_recordings_index_backfill_for_tests(recordings_dir).await;
+
     let entries = match std::fs::read_dir(recordings_dir) {
         Ok(entries) => entries,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(0),
@@ -1086,7 +1107,16 @@ async fn backfill_recordings_index_from_events_ahr(
 
     let store = RecordingsIndexStore::new(db.pool());
     let mut backfilled = 0usize;
+    let mut scanned = 0usize;
+    let mut non_regular_candidates = 0usize;
+    let mut read_failures = 0usize;
     for entry in entries.flatten() {
+        scanned += 1;
+        if scanned.is_multiple_of(RECORDINGS_INDEX_BACKFILL_YIELD_EVERY) {
+            tokio::task::yield_now().await;
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+
         let path = entry.path();
         if !path.is_dir() {
             continue;
@@ -1107,15 +1137,18 @@ async fn backfill_recordings_index_from_events_ahr(
             continue;
         };
         if !metadata.is_file() {
-            tracing::warn!(
-                path = %events_path.display(),
-                "skipping recordings_index backfill candidate that is not a regular file"
-            );
+            non_regular_candidates += 1;
+            if non_regular_candidates <= RECORDINGS_INDEX_BACKFILL_WARNING_LIMIT {
+                tracing::warn!(
+                    path = %events_path.display(),
+                    "skipping recordings_index backfill candidate that is not a regular file"
+                );
+            }
             continue;
         }
 
         let mut latest_status = None;
-        let event_count = match ahr_events::visit_session_events(&events_path, |event| {
+        let event_count = match ahr_events::visit_session_info_events(&events_path, |event| {
             if let SessionEvent::Status(status) = event {
                 latest_status = Some(status.status);
             }
@@ -1123,12 +1156,22 @@ async fn backfill_recordings_index_from_events_ahr(
             Ok(0) => continue,
             Ok(count) => count as i64,
             Err(err) => {
-                tracing::warn!(
-                    session_id = %session_id,
-                    path = %events_path.display(),
-                    error = %err,
-                    "failed to read events.ahr while backfilling recordings_index"
-                );
+                read_failures += 1;
+                if read_failures <= RECORDINGS_INDEX_BACKFILL_WARNING_LIMIT {
+                    tracing::warn!(
+                        session_id = %session_id,
+                        path = %events_path.display(),
+                        error = %err,
+                        "failed to read session-info events.ahr while backfilling recordings_index"
+                    );
+                } else {
+                    tracing::trace!(
+                        session_id = %session_id,
+                        path = %events_path.display(),
+                        error = %err,
+                        "failed to read session-info events.ahr while backfilling recordings_index"
+                    );
+                }
                 continue;
             }
         };
@@ -1161,6 +1204,22 @@ async fn backfill_recordings_index_from_events_ahr(
         backfilled += 1;
     }
 
+    if non_regular_candidates > RECORDINGS_INDEX_BACKFILL_WARNING_LIMIT {
+        tracing::warn!(
+            count = non_regular_candidates,
+            suppressed = non_regular_candidates - RECORDINGS_INDEX_BACKFILL_WARNING_LIMIT,
+            path = %recordings_dir.display(),
+            "suppressed recordings_index backfill warnings for non-regular events.ahr candidates"
+        );
+    }
+    if read_failures > RECORDINGS_INDEX_BACKFILL_WARNING_LIMIT {
+        tracing::warn!(
+            count = read_failures,
+            suppressed = read_failures - RECORDINGS_INDEX_BACKFILL_WARNING_LIMIT,
+            path = %recordings_dir.display(),
+            "suppressed recordings_index backfill warnings for unreadable events.ahr files"
+        );
+    }
     if backfilled > 0 {
         tracing::info!(
             count = backfilled,
@@ -1170,6 +1229,23 @@ async fn backfill_recordings_index_from_events_ahr(
     }
     Ok(backfilled)
 }
+
+#[cfg(test)]
+async fn maybe_delay_recordings_index_backfill_for_tests(recordings_dir: &Path) {
+    let delay_path = recordings_dir.join(".ah-test-backfill-delay-ms");
+    let Ok(delay_ms) = std::fs::read_to_string(delay_path) else {
+        return;
+    };
+    let Ok(delay_ms) = delay_ms.trim().parse::<u64>() else {
+        return;
+    };
+    if delay_ms > 0 {
+        tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+    }
+}
+
+#[cfg(not(test))]
+async fn maybe_delay_recordings_index_backfill_for_tests(_recordings_dir: &Path) {}
 
 fn recording_status_is_terminal(status: &SessionStatus) -> bool {
     matches!(
@@ -1322,6 +1398,10 @@ mod tests {
     use ah_config_types::starting_point::LocalVmImageLauncherConfig;
     use ah_core::WorkingCopyMode;
     use ah_domain_types::starting_point::{ProviderNativeArtifactRef, StartingPointArtifactKind};
+    use ah_recorder::{
+        format::{EVENT_TAG_SESSION_INFO, EVENT_TAG_TOOL_EXECUTION, RecAgentEvent, Record},
+        writer::{AhrWriter, WriterConfig},
+    };
     use ah_rest_api_contract::RuntimeType;
     use ah_vm::mock::MockVmOrchestrator;
     use std::collections::BTreeMap;
@@ -1887,23 +1967,29 @@ mod tests {
         let tmp = tempfile::tempdir()?;
         let recordings_dir = tmp.path().join("recordings");
         let session_id = "backfill-session";
-        let writers = AhrEventWriterRegistry::new(
-            recordings_dir.clone(),
-            ah_core::EventStoragePolicy::AhrOnly,
-        );
-        writers.write_event(
-            session_id,
-            &SessionEvent::status(SessionStatus::Running, 1),
+        let events_path = ahr_events::events_ahr_path(&recordings_dir, session_id);
+        let mut writer = AhrWriter::create(&events_path, WriterConfig::default())?;
+        let mut noisy_payload = vec![b' '; 64 * 1024];
+        noisy_payload.push(b'x');
+        writer.append_record(Record::AgentEvent(RecAgentEvent::new(
+            1_700_000_000_000_000_000,
             1,
-        )?;
-        writers.write_event(
-            session_id,
-            &SessionEvent::status(SessionStatus::Completed, 2),
+            EVENT_TAG_TOOL_EXECUTION,
+            noisy_payload,
+        )))?;
+        writer.append_record(Record::AgentEvent(RecAgentEvent::new(
+            1_700_000_001_000_000_000,
             2,
-        )?;
-        writers.flush_session(session_id);
-        writers.finalize_session(session_id);
-        drop(writers);
+            EVENT_TAG_SESSION_INFO,
+            serde_json::to_vec(&SessionEvent::status(SessionStatus::Running, 1))?,
+        )))?;
+        writer.append_record(Record::AgentEvent(RecAgentEvent::new(
+            1_700_000_002_000_000_000,
+            3,
+            EVENT_TAG_SESSION_INFO,
+            serde_json::to_vec(&SessionEvent::status(SessionStatus::Completed, 2))?,
+        )))?;
+        writer.finalize()?;
 
         let config = ServerConfig {
             database_path: tmp.path().join("daemon.sqlite").to_string_lossy().to_string(),
@@ -1925,9 +2011,64 @@ mod tests {
                 .to_string_lossy()
                 .as_ref()
         );
-        assert_eq!(row.acknowledged_seq, 2);
+        assert_eq!(row.acknowledged_seq, 3);
         assert!(row.finalized);
-        assert_eq!(row.final_event_seq, Some(2));
+        assert_eq!(row.final_event_seq, Some(3));
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn production_dependency_build_spawns_recordings_index_backfill() -> anyhow::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let recordings_dir = tmp.path().join("recordings");
+        let session_id = "background-backfill-session";
+        let events_path = ahr_events::events_ahr_path(&recordings_dir, session_id);
+        let mut writer = AhrWriter::create(&events_path, WriterConfig::default())?;
+        writer.append_record(Record::AgentEvent(RecAgentEvent::new(
+            1_700_000_000_000_000_000,
+            1,
+            EVENT_TAG_SESSION_INFO,
+            serde_json::to_vec(&SessionEvent::status(SessionStatus::Completed, 1))?,
+        )))?;
+        writer.finalize()?;
+        std::fs::write(recordings_dir.join(".ah-test-backfill-delay-ms"), "5000")?;
+
+        let config = ServerConfig {
+            database_path: tmp.path().join("daemon.sqlite").to_string_lossy().to_string(),
+            recordings_dir: Some(recordings_dir.clone()),
+            ..Default::default()
+        };
+
+        let deps = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            DefaultServerDependencies::new(config),
+        )
+        .await
+        .expect("production dependency construction must not wait for recordings_index backfill")?;
+        let (state, abort_handles) = deps.into_state_with_abort_handles();
+        let store = RecordingsIndexStore::new(state.db.pool());
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+        let row = loop {
+            if let Some(row) = store.get(session_id).await? {
+                if row.finalized {
+                    break row;
+                }
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "background recordings_index backfill did not finalize row before deadline"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        };
+
+        for handle in abort_handles {
+            handle.abort();
+        }
+        assert_eq!(row.acknowledged_seq, 1);
+        assert!(row.finalized);
+        assert_eq!(row.final_event_seq, Some(1));
 
         Ok(())
     }
