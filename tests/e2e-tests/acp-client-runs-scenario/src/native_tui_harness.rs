@@ -1386,14 +1386,23 @@ impl NativeTuiHarness {
             }
             AgentType::Gemini => {
                 // Gemini native TUI: mock-proxy base URL, isolated config under the
-                // per-test HOME, onboarding + workspace-trust skipped. We do NOT use
-                // `--yolo` here: yolo auto-answers the `ask_user` tool WITHOUT
-                // rendering the interactive picker, bypassing the recorder pipe (the
-                // thing under test). Instead `--approval-mode auto_edit` +
-                // `GEMINI_CLI_TRUST_WORKSPACE=true` keep the post-answer
-                // run_shell_command from blocking while leaving the genuine `ask_user`
-                // question to render so the pipe answers it; if a post-answer approval
-                // still shows, the pipe recognizes and auto-answers that too.
+                // per-test HOME, onboarding + workspace-trust skipped.
+                //
+                // Approval mode `--yolo` (source-backed against gemini-cli v0.40.1):
+                // yolo does NOT blanket-auto-answer `ask_user`. Its policy
+                // (`packages/core/src/policy/policies/yolo.toml`) has an EXPLICIT
+                // high-priority rule keeping `ask_user` interactive even in YOLO
+                // ("Ask-user tool always requires user interaction", decision
+                // =ask_user=, interactive=true), so the genuine `ask_user` picker
+                // still RENDERS for the recorder pipe to answer — while every OTHER
+                // tool falls to the `*` → allow rule, so the post-answer
+                // `run_shell_command` (the echo → notes.md) is AUTO-APPROVED with no
+                // second consent surface. Under `--approval-mode auto_edit` `ask_user`
+                // also renders, but the echo raises a `run_shell_command` approval the
+                // pipe must additionally answer; `--yolo` removes that second surface
+                // so the round-trip's continuation (notes.md write) is deterministic.
+                // (The earlier "yolo auto-answers ask_user" observation predated the
+                // `kind`→`type` args fix, when `ask_user` could not render in ANY mode.)
                 let base_url = format!("http://localhost:{}", self.proxy_port);
                 if let Err(e) = write_gemini_onboarding_skip(&self.working_dir) {
                     warn!("Failed to pre-write gemini onboarding-skip settings: {}", e);
@@ -1402,7 +1411,7 @@ impl NativeTuiHarness {
                 Ok(format!(
                     "HOME={} USERPROFILE={} GEMINI_API_KEY=test-session \
                      GOOGLE_GEMINI_BASE_URL={} GEMINI_CLI_TRUST_WORKSPACE=true \
-                     gemini --approval-mode auto_edit",
+                     gemini --yolo",
                     shell_escape::escape(home_str.clone().into()),
                     shell_escape::escape(home_str.into()),
                     shell_escape::escape(base_url.into()),
