@@ -215,10 +215,13 @@ fn cygwin_bash_fork_chain_survives_on_winfsp_overlay() {
         );
         return;
     };
-    if which_bash().is_none() {
-        skip("bash.exe not on PATH (need MSYS2 or Git Bash to reproduce).");
+    let Some(bash_path) = which_bash() else {
+        skip(
+            "no non-WSL bash.exe on PATH — need MSYS2 or Git Bash for this test's \
+             Cygwin-fork-on-WinFsp reproducer (WSL bash cannot exercise the bug).",
+        );
         return;
-    }
+    };
 
     // Workspace = a tempdir on the host.  ah agent sandbox sets cwd to
     // the per-branch path under the WinFsp mount (post-fix in
@@ -282,6 +285,18 @@ fn cygwin_bash_fork_chain_survives_on_winfsp_overlay() {
     // test inherits that hang; with one we get a deterministic
     // FAIL-LOUD.  120 s is comfortably more than the 5-10 s the
     // 4-round repro takes when the bug is FIXED.
+    // Pass the resolved bash's *absolute path* to `ah agent sandbox`.
+    // The sandbox's Windows launcher hands the argv straight to
+    // CreateProcess, which does PATH lookup on a bare `bash` — and on
+    // this dev box the first hit is the WSL App Execution Alias.  That
+    // launcher exits 127 with a WSL-side `chdir` error the moment it
+    // touches the WinFsp overlay (see the log referenced in the
+    // module header) and would silently break this test's premise
+    // (we're supposed to be exercising Cygwin/MSYS2 fork, not WSL).
+    // Passing the full path routes the invocation to the same
+    // MSYS2/Git Bash `which_bash()` picked, matching what the
+    // existing sibling scripts (`bench-nim-bootstrap.sh` et al.) use.
+    let bash_arg = bash_path.to_string_lossy().to_string();
     let mut child = Command::new(&ah)
         .args([
             "agent",
@@ -289,7 +304,7 @@ fn cygwin_bash_fork_chain_survives_on_winfsp_overlay() {
             "--fs-snapshots",
             "agentfs-fuse",
             "--",
-            "bash",
+            bash_arg.as_str(),
             "repro.sh",
         ])
         .env("AGENTFS_CONTROL_PATH", &control_path)
@@ -413,17 +428,46 @@ fn cygwin_bash_fork_chain_survives_on_winfsp_overlay() {
     );
 }
 
+/// Find a Cygwin/MSYS2 `bash.exe`, explicitly skipping the WSL App
+/// Execution Alias at `C:\Windows\System32\bash.exe`.
+///
+/// This test asserts specifically that the **Cygwin/MSYS2** `fork()`
+/// implementation survives on the WinFsp overlay — see the module
+/// header (`0xC0000142 STATUS_DLL_INIT_FAILED` cascade).  WSL bash
+/// runs inside a Linux VM under `/mnt/c/…` and does not exercise the
+/// Windows section-mapping path this test is a canary for; if we
+/// silently accepted the WSL launcher we would either report a
+/// spurious failure (WSL can't `chdir` into WinFsp overlays: `<3>WSL
+/// … chdir(...) failed 5` → exit 127) or, worse, a spurious pass
+/// (WSL runs bash entirely inside its VM, missing the bug).  Skip
+/// when nothing but WSL is on PATH so the test's premise stays
+/// honest.  Mirrors `env.ps1::Resolve-BashCommand`.
 fn which_bash() -> Option<PathBuf> {
-    Command::new("where").arg("bash.exe").output().ok().and_then(|o| {
-        if o.status.success() {
-            String::from_utf8_lossy(&o.stdout)
-                .lines()
-                .next()
-                .map(|s| PathBuf::from(s.trim()))
-        } else {
-            None
+    let output = Command::new("where").arg("bash.exe").output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    // Canonicalize the WSL launcher so a case- or path-form mismatch
+    // (e.g. via `%LOCALAPPDATA%` App Execution Alias vs. the
+    // System32 stub) can't slip past the compare.  The WSL launcher
+    // reliably lives at `%SystemRoot%\System32\bash.exe` AND at
+    // `%LOCALAPPDATA%\Microsoft\WindowsApps\bash.exe`; skip both.
+    let is_wsl_launcher = |p: &std::path::Path| {
+        let lower = p.to_string_lossy().to_lowercase().replace('\\', "/");
+        lower.ends_with("/system32/bash.exe")
+            || lower.contains("/windowsapps/") && lower.ends_with("/bash.exe")
+    };
+    for line in String::from_utf8_lossy(&output.stdout).lines() {
+        let candidate = PathBuf::from(line.trim());
+        if candidate.as_os_str().is_empty() {
+            continue;
         }
-    })
+        if is_wsl_launcher(&candidate) {
+            continue;
+        }
+        return Some(candidate);
+    }
+    None
 }
 
 fn truncate(s: &str, limit: usize) -> String {

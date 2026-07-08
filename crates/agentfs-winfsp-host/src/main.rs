@@ -350,6 +350,41 @@ impl AgentFsWinFsp {
         PathBuf::from(path)
     }
 
+    /// Stash the case-preserved path back into WinFsp's `OpenFileInfo`
+    /// as the *normalized name* of the just-created / just-opened
+    /// handle.  Without this, WinFsp's kernel driver keeps its own
+    /// canonicalized form of the name (uppercased when
+    /// `VolumeParams::case_sensitive_search(false)` is set — which we
+    /// set for Cygwin fork compatibility) and later dispatches — most
+    /// visibly the source name in the `rename` IRP — arrive at the
+    /// adapter in ALL CAPS.  AgentFS core does a case-sensitive path
+    /// lookup, so the caps'd path dead-ends in `NotFound` and every
+    /// `std::fs::rename` / `MoveFileExW` on the mount fails with
+    /// `ERROR_FILE_NOT_FOUND`.  This mirrors the `set_normalized_name`
+    /// call the reference `memfs-winfsp-rs` filesystem makes in its
+    /// own `create` / `open` handlers on case-insensitive volumes.
+    ///
+    /// `file_name` is exactly what WinFsp handed us — already
+    /// backslash-prefixed and case-preserved by the Win32 caller —
+    /// so we hand the raw wide slice back verbatim.
+    fn set_normalized_open_name(file_info: &mut OpenFileInfo, file_name: &U16CStr) {
+        const BACKSLASH: u16 = b'\\' as u16;
+        let name = file_name.as_slice();
+        if name.is_empty() {
+            // WinFsp's `set_normalized_name` still needs a valid slice.
+            // An empty path can only come from the root open — pass a
+            // single-backslash slice so the driver caches "root as \".
+            file_info.set_normalized_name(&[BACKSLASH], None);
+            return;
+        }
+        // `set_normalized_name` will refuse a name longer than
+        // `FSP_FSCTL_TRANSACT_RSP_BUFFER_SIZEMAX` (16 KiB) in bytes.
+        // AgentFS's own `PATH_MAX` is 4 KiB — well below that — so we
+        // let the winfsp-rs bounds check fire only if a client
+        // somehow smuggles a longer path past both limits.
+        file_info.set_normalized_name(name, Some(BACKSLASH));
+    }
+
     fn get_client_pid(&self) -> PID {
         let pid = std::process::id();
         self.core.register_process_identity_simple(pid, 0, 0)
@@ -869,6 +904,18 @@ impl FileSystemContext for AgentFsWinFsp {
         file_info: &mut OpenFileInfo,
     ) -> WinFspResult<Self::FileContext> {
         let path = Self::to_virtual_path(file_name);
+        // Tell WinFsp the case-preserved canonical name.  Without this
+        // call, WinFsp's kernel driver keeps its own uppercase
+        // canonical form (a side effect of `CaseSensitiveSearch=0` in
+        // VolumeParams) and later dispatches — notably the source name
+        // of a rename IRP — arrive at us as ALL-CAPS (`\FILE1.TXT`)
+        // even though the file was created and opened in lowercase.
+        // AgentFS core does a case-sensitive path lookup, so those
+        // uppercase paths dead-end in `NotFound` and every
+        // `MoveFile`/`std::fs::rename` on the mount fails with
+        // ERROR_FILE_NOT_FOUND.  See `memfs-winfsp-rs`, which does the
+        // same call for every case-insensitive open.
+        Self::set_normalized_open_name(file_info, file_name);
         match resolve_winfsp_path(&path, |id| self.branch_prefix_components(id)) {
             ResolvedPath::Root | ResolvedPath::BranchesContainer | ResolvedPath::ControlDir => {
                 file_info.as_mut().file_attributes = FILE_ATTRIBUTE_DIRECTORY;
@@ -993,6 +1040,12 @@ impl FileSystemContext for AgentFsWinFsp {
         let path = Self::to_virtual_path(file_name);
         let resolved = resolve_winfsp_path(&path, |id| self.branch_prefix_components(id));
         let is_dir_create = (file_attributes as u32 & FILE_ATTRIBUTE_DIRECTORY) != 0;
+        // Seed WinFsp's canonical name cache with the case-preserved
+        // path (see the identical call in `open`).  Skipping this
+        // would leak the driver's ALL-CAPS canonicalization into every
+        // subsequent rename IRP, breaking `std::fs::rename` after
+        // create.
+        Self::set_normalized_open_name(file_info, file_name);
 
         match resolved {
             ResolvedPath::BranchPath(branch_id, branch_path) => {
