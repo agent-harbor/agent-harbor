@@ -1127,11 +1127,28 @@
       =type= (choice|text|yesno), always emit =header= and per-option =description=
       (default ""). Pinned by =test_gemini_ask_user_args_match_captured_schema=
       against the captured fixture.
-   NEXT: re-run =e2e_native_tui_question_real_agent_gemini= with the corrected args
-   (and =--approval-mode default= to keep the =ask_user= decision at =ASK_USER=) and
-   assert the JWT/Sessions radio list RENDERS in the =.ahr= before scoring RA-Gemini
-   a genuine pass. This same fix unblocks RA-Qwen (Gemini-CLI fork, identical
-   =ask_user= schema).
+   RENDER CONFIRMED — EMPIRICAL (2026-07-08, e2e run 1019s): with the corrected
+   =type= args, real Gemini NOW RENDERS a recognizable native-TUI =ask_user=
+   question, the recorder pipe RECOGNIZES it, and the driver INJECTS the answer —
+   the harness explicitly reports "Real Gemini rendered a recognizable native-TUI
+   =ask_user= question and the recorder pipe injected the answer" (previously it
+   auto-resolved with no picker). The =kind→type= schema fix was the render
+   blocker, and it is now closed. REMAINING (single) BLOCKER: after the answer is
+   injected, the same Gemini does NOT reach the post-answer scenario step
+   (notes.md unchanged) — an agent-CONTINUATION gap, not a pipe-wiring gap
+   (harness diagnosis). Source rules out the submit keystroke: AskUserDialog's
+   =handleAnswer= (=packages/cli/src/ui/components/AskUserDialog.tsx=) dispatches
+   =SET_ANSWER {submit: true}= for a SINGLE-question dialog, so one Enter on the
+   focused option both answers AND submits (our driver's single Enter is correct).
+   The likely cause is a SECOND interactive surface: under =--approval-mode
+   auto_edit= the post-answer =runCmd= (→ =run_shell_command=) triggers a
+   =run_shell_command= approval that must ALSO be recognized+answered for Gemini to
+   run the echo and update notes.md. NEXT: a diagnostic run with =AH_DEBUG_AHR= to
+   confirm from the =.ahr= whether (a) the =ask_user= dialog actually submitted and
+   Gemini emitted the post-answer request, and (b) a =run_shell_command= approval
+   then appears — and verify the =RecorderQuestionPipe= handles the SEQUENTIAL
+   second surface (settle → recognize → answer) rather than one-shot. This same fix
+   chain unblocks RA-Qwen (Gemini-CLI fork, identical =ask_user= schema).
    CAPTURE + VERSION CONFIRMED (2026-07-08): the cross-version request archive now
    captures Gemini. ROOT CAUSE of the missing fixture: the native Gemini path
    (=handle_gemini_generate_content= → =gemini_generate_content_to_openai_chat=)
