@@ -11,6 +11,7 @@
 //! hooks (`finalize_as_image`, `image_digest`, `suspend_to_image`)
 //! that backends supply default-`NotAvailable` implementations of.
 
+use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -1570,6 +1571,7 @@ pub struct MockOrchestrator {
     inner: ah_vm::mock::MockVmOrchestrator,
     extra_calls: Mutex<Vec<String>>,
     next_image_digest: Mutex<Option<String>>,
+    missing_images: Mutex<BTreeSet<String>>,
     graceful_stop_timeouts_remaining: Mutex<usize>,
     graceful_stop_timeout_secs: Mutex<Vec<Option<u64>>>,
     stage_exec_timeout_secs: Mutex<Vec<Option<u64>>>,
@@ -1590,6 +1592,7 @@ impl MockOrchestrator {
             inner: ah_vm::mock::MockVmOrchestrator::new(),
             extra_calls: Mutex::new(Vec::new()),
             next_image_digest: Mutex::new(Some("sha256:mock-base-image".to_string())),
+            missing_images: Mutex::new(BTreeSet::new()),
             graceful_stop_timeouts_remaining: Mutex::new(0),
             graceful_stop_timeout_secs: Mutex::new(Vec::new()),
             stage_exec_timeout_secs: Mutex::new(Vec::new()),
@@ -1601,6 +1604,11 @@ impl MockOrchestrator {
     /// Set the digest returned by `image_digest`.
     pub fn set_image_digest(&self, digest: &str) {
         *self.next_image_digest.lock().unwrap() = Some(digest.to_string());
+    }
+
+    /// Make `image_digest` report a missing provider image for `image`.
+    pub fn mark_image_missing(&self, image: &str) {
+        self.missing_images.lock().unwrap().insert(image.to_string());
     }
 
     /// Make the next N graceful stop calls return [`VmError::Timeout`].
@@ -1771,6 +1779,9 @@ impl VmOrchestrator for MockOrchestrator {
     }
     fn image_digest(&self, image: &str) -> Result<String, VmError> {
         self.extra_calls.lock().unwrap().push(format!("image_digest:{image}"));
+        if self.missing_images.lock().unwrap().contains(image) {
+            return Err(VmError::NotFound(image.to_string()));
+        }
         Ok(self
             .next_image_digest
             .lock()

@@ -841,6 +841,24 @@ fn layer4_parent_kind_label(kind: Layer4ParentKind) -> &'static str {
     }
 }
 
+fn layer4_parent_provider_image_available<O: VmOrchestrator + ?Sized>(
+    orch: &O,
+    parent: &Layer4ParentDecision,
+) -> Result<bool> {
+    if parent.kind != Layer4ParentKind::Layer4Ancestor {
+        return Ok(true);
+    }
+    match orch.image_digest(&parent.provider_reference) {
+        Ok(_) => Ok(true),
+        Err(ah_vm::VmError::NotFound(_)) => Ok(false),
+        Err(ah_vm::VmError::NotAvailable(_)) => Ok(true),
+        Err(error) => Err(anyhow::anyhow!(
+            "probe Layer-4 starting-point parent image '{}': {error}",
+            parent.provider_reference
+        )),
+    }
+}
+
 fn starting_point_record_layer(record: &StartingPointRecord) -> Option<u8> {
     serde_json::from_str::<serde_json::Value>(&record.storage_json)
         .ok()
@@ -2232,6 +2250,17 @@ pub fn run_vm_starting_point<O: VmOrchestrator + ?Sized>(
             }
         }
     };
+    if let Some(parent) = layer4_parent.take() {
+        if layer4_parent_provider_image_available(orch.as_ref(), &parent)? {
+            layer4_parent = Some(parent);
+        } else {
+            tracing::warn!(
+                record_id = ?parent.record_id,
+                image = %parent.provider_reference,
+                "Layer-4 starting-point artifact record is stale in the selected backend; ignoring it"
+            );
+        }
+    }
 
     let mut starting_point_host_files =
         prepare_starting_point_git_bundles(&recipe_root, &resolved_commit, &sha_output)?;
@@ -4989,6 +5018,12 @@ tags = ["latest"]
             "a stale same-commit Layer-4 image must not become the rebuild parent; log={}",
             log_path.display()
         );
+        assert_ne!(
+            second["parent_layer"]["image"],
+            first_image,
+            "stale same-commit Layer-4 image must not become the derived recipe base; log={}",
+            log_path.display()
+        );
         assert_eq!(
             second["build"]["status"],
             "built",
@@ -5017,11 +5052,133 @@ tags = ["latest"]
             log_path.display()
         );
         assert!(
-            !calls_after_second
+            calls_after_second
                 .iter()
                 .any(|call| call == &format!("image_digest:{first_image}")),
-            "stale same-commit Layer-4 image must not be used as the rebuild base; calls={calls_after_second:?}; log={}",
+            "stale same-commit Layer-4 image availability should be probed before rejecting it; calls={calls_after_second:?}; log={}",
             log_path.display()
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn run_vm_starting_point_stale_layer4_ancestor_falls_back_to_layer3() {
+        use ah_domain_types::starting_point::{
+            StartingPointArchitecture, StartingPointArtifactKind,
+            StartingPointExecutionEnvironment, StartingPointExecutionEnvironmentKind,
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let ah_home = tempfile::tempdir().unwrap();
+        let _ah_home = EnvVarGuard::set_path("AH_HOME", ah_home.path());
+        let _cache_env = EnvVarGuard::set_path("XDG_CACHE_HOME", &root.join("cache"));
+        let _layer3_recording =
+            EnvVarGuard::set_str("AH_TEST_ENABLE_LAYER3_ARTIFACT_RECORDING", "1");
+        let _layer4_recording =
+            EnvVarGuard::set_str("AH_TEST_ENABLE_LAYER4_ARTIFACT_RECORDING", "1");
+        let _layer3_recording_enabled = EnvVarGuard::remove("AH_LAYER3_ARTIFACT_RECORDING");
+        let _layer4_recording_enabled = EnvVarGuard::remove("AH_LAYER4_ARTIFACT_RECORDING");
+        let parent_commit = prepare_image_backed_starting_point_project(
+            root,
+            ".ah/vm-recipe-linux.toml",
+            LINUX_VM_RECIPE,
+        );
+        let log_path = write_m66_log(
+            "run_vm_starting_point_stale_layer4_ancestor_falls_back_to_layer3",
+            format!(
+                "root={}\nah_home={}\nparent_commit={parent_commit}\n",
+                root.display(),
+                ah_home.path().display()
+            ),
+        );
+
+        let db = ah_local_db::Database::open_default().await.expect("open isolated AH database");
+        let tenant = ah_local_db::TenantContext::default();
+        let store = ah_local_db::StartingPointStore::new(db.pool(), &tenant);
+        let stale_record = store
+            .record_layer4_branch_starting_point_artifact(
+                &ah_local_db::RecordLayer4BranchStartingPointArtifactParams {
+                    repo_url: root.canonicalize().unwrap().display().to_string(),
+                    resolved_source_commit: parent_commit.clone(),
+                    source_ref: Some("refs/heads/master".to_string()),
+                    recipe_cache_key: "stale-parent-cache-key".to_string(),
+                    recipe_name: "demo".to_string(),
+                    mode: "clean".to_string(),
+                    parent_artifact_identity: "sp-artifact-sha256-layer3-stale".to_string(),
+                    artifact_kind: StartingPointArtifactKind::LocalVmImage,
+                    provider: "mock".to_string(),
+                    provider_reference: "stale-layer4-ancestor-image".to_string(),
+                    provider_metadata: Default::default(),
+                    execution_environment: StartingPointExecutionEnvironment {
+                        kind: StartingPointExecutionEnvironmentKind::LocalVm,
+                        name: "mock".to_string(),
+                    },
+                    architecture: StartingPointArchitecture {
+                        os: "linux".to_string(),
+                        arch: std::env::consts::ARCH.to_string(),
+                        variant: None,
+                    },
+                    size_bytes: 8192,
+                    actual_size_bytes: Some(4096),
+                    logical_size_bytes: Some(8192),
+                    build_duration: Duration::from_millis(100),
+                    created_at: chrono::Utc::now(),
+                },
+            )
+            .await
+            .expect("seed stale Layer-4 ancestor artifact");
+
+        write_file(&root.join("README.md"), "child\n");
+        run_git_for_test(root, &["add", "README.md"]);
+        run_git_for_test(root, &["commit", "--quiet", "-m", "child"]);
+        let child_commit = run_git_for_test(root, &["rev-parse", "HEAD"]);
+        append_m66_log(&log_path, format!("child_commit={child_commit}"));
+
+        let args = VmStartingPointArgs {
+            from_recipe: Some(root.join(".ah").join("vm-recipe-linux.toml")),
+            clean: true,
+            dirty: false,
+            r#ref: None,
+            backend: Some("qemu".to_string()),
+            rebuild: false,
+            dry_run: false,
+        };
+        let mock = Arc::new(MockOrchestrator::new());
+        mock.mark_image_missing("stale-layer4-ancestor-image");
+
+        let out = run_vm_starting_point(mock.clone(), &args, Some(root), true)
+            .expect("stale Layer-4 ancestor should be ignored");
+        let parsed: serde_json::Value = serde_json::from_str(&out).expect("valid JSON");
+
+        assert_eq!(parsed["resolved_ref"], child_commit);
+        assert_eq!(
+            parsed["parent_layer"]["kind"],
+            "layer3-project-image",
+            "missing Layer-4 ancestors must not be used as build parents; record={:?}; {}",
+            stale_record.id,
+            m66_log_context(&log_path)
+        );
+        assert_ne!(
+            parsed["parent_layer"]["image"],
+            "stale-layer4-ancestor-image",
+            "stale provider image must not become the derived recipe base; {}",
+            m66_log_context(&log_path)
+        );
+        assert_eq!(parsed["layer3"]["status"], "built");
+        assert_eq!(parsed["build"]["status"], "built");
+
+        let calls = mock.calls();
+        assert!(
+            calls.iter().any(|call| call == "image_digest:stale-layer4-ancestor-image"),
+            "stale ancestor availability must be probed; calls={calls:?}; {}",
+            m66_log_context(&log_path)
+        );
+        assert_eq!(
+            calls.iter().filter(|call| call.as_str() == "create_vm").count(),
+            2,
+            "fallback should build Layer-3 and Layer-4 instead of deriving from the stale ancestor; calls={calls:?}; {}",
+            m66_log_context(&log_path)
         );
     }
 
