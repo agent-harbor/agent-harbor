@@ -1533,9 +1533,52 @@
    protobuf backend (a substantial protocol-emulation effort), OR drive cursor's
    native TUI with a Cursor-protocol mock. Achievable, but requires building a
    Cursor-wire mock; not blocked by credentials.
+
+   DEEPER FIRST-HAND UPDATE (2026-07-09, dedicated protocol probe of the bundled
+   cursor-cli 0-unstable-2026-04-08 + live =cursor-agent acp= drive):
+   - The Connect/protobuf backend ALREADY EXISTS in the repo:
+     =crates/llm-api-proxy/src/cursor_proto.rs= (1285 lines) + cursor routes in
+     =llm-api-proxy/src/main.rs= (=handle_cursor_run_sse=, =drive_cursor_run_sse=,
+     BidiAppend, GetMe, models). So the "substantial protocol-emulation effort" is
+     largely DONE, not pending. Services: =agent.v1.AgentService/RunSSE=,
+     =aiserver.v1.BidiService/BidiAppend=, =/auth/*=, GetMe/GetUsableModels.
+   - DECISIVE finding on the native surface: cursor's approval/question is NOT a
+     backend round-trip — =permissionsService.shouldBlockShellCommand= → a local
+     =pendingDecisionProvider=. Three impls in the bundle: interactive-TUI (Ink
+     keypress), ACP (=connection.requestPermission{options: allow-once/allow-always/
+     reject-once}= + =askQuestion=), and Auto (=approvalMode:"unrestricted"= →
+     =return{approved:true}=, self-approval). The EXISTING cursor e2e forces
+     self-approval (=cursor.rs:312-324= writes =approvalMode:unrestricted= +
+     =Shell(*)=, and scenarios send =skip_approval=true=) — so today NO native
+     question/approval surface is exercised; that path is a DISQUALIFIED self-approve.
+   - The =#[ignore]= "cursor exposes no ACP server" clause is STALE: a hidden
+     =cursor-agent acp= subcommand EXISTS and is live ("Start the Cursor Agent as an
+     ACP server"). =initialize= returns protocolVersion/authMethods with NO backend.
+     Pre-seeding =~/.config/cursor/auth.json= (accessToken/refreshToken/apiKey, as
+     =cursor.rs::write_file_credentials= already does) PASSES the ACP auth gate (no
+     browser OAuth); =session/new= then fails only at =initSharedServices()= which
+     needs the cursor_proto MITM backend reachable — a wiring task, not a wall.
+   - PRECISE genuine-pass route (evidence-backed): register cursor as an ACP agent
+     driven by =cursor-agent acp= (ndjson/JSON-RPC over stdio); pre-write file creds;
+     keep the MITM connect-redirect + cursor_proto backend live; the scenario turn
+     must emit =ShellArgs{skip_approval=false}= AND launch with =approvalMode= NOT
+     unrestricted (drop =Shell(*)= for this cell) so =shouldBlockShellCommand= raises
+     =needsApproval= → ACP =session/request_permission=; AH answers =allow-once=;
+     cursor runs the shell tool → BidiAppend =shell_result= → marker lands
+     (=assert_real_agent_lands_marker_on_remote=). Decode via =ah_recorder= replay.
+   - EFFORT: LARGE / multi-component (new ACP launch mode + creds+MITM wiring for the
+     ACP path + a non-self-approving scenario turn + a new e2e cell) AND it must
+     modify =crates/ah-agents/src/acp_session.rs= (the ACP permission answer-leg),
+     which is why it was NOT attempted in the same window as the concurrent
+     Goose/elicitation work on that file. HONEST evidenced status: reachable, spec'd,
+     not yet built. NOTE the env-var nuance: the dedicated probe found cursor-agent
+     IGNORES =CURSOR_API_ENDPOINT= and dials =api2.cursor.sh= unless redirected via
+     the Node connect-shim → loopback MITM (=remote_agent_matrix.rs:1690-1696,
+     3950-3969=); the earlier "env var redirects the whole backend" note above may be
+     endpoint/version-specific — the MITM connect-shim is the reliable redirect.
 *** Verification
     - test_name: e2e_cursor_consent_round_trip
-      description: Real Cursor CLI (CURSOR_API_ENDPOINT → mock, no cloud auth) hits its consent surface, AH answers, Cursor continues; LLM-only mocked. Backend-override proven first-hand (MITM); remaining work = a Cursor Connect/gRPC-protobuf mock (the repo already wires the endpoint flags).
+      description: Real Cursor CLI (MITM connect-redirect → cursor_proto mock, no cloud auth) hits its NATIVE ACP permission surface (session/request_permission, NOT self-approval), AH answers allow-once, Cursor continues to the marker; LLM-only mocked. Reachable + spec'd first-hand (cursor-agent acp exists; file-creds pass its auth gate; cursor_proto backend already built) but NOT yet built — a large multi-component effort that also modifies acp_session.rs. The current cursor cell is DISQUALIFIED self-approval (skip_approval=true/approvalMode:unrestricted).
       status: pending
 
 ** RA-Amp: real Amp approval-gate consent round-trip
