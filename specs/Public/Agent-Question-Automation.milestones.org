@@ -955,6 +955,64 @@
       status: passing
       file: tests/e2e-tests/acp-client-runs-scenario/tests/matrix_native_tui.rs
 
+* Native-TUI Mode Support & Limitations (all 10 agents)
+  :PROPERTIES:
+  :summary: First-hand cross-agent survey (2026-07-09) of whether AH's native-TUI recorder pipe (PTY + vt100 scrape → recognize → inject keystrokes) can DETECT and DRIVE each agent's question/approval surface WHEN THE AGENT RUNS IN ITS REAL INTERACTIVE TUI. Verified against the recognizers/drivers in =crates/ah-scenario-format/src/agent_question/tui.rs=, the committed golden screens (=crates/ah-scenario-format/tests/golden-screens/=), the in-test real-layout fixtures (=crates/ah-scenario-format/tests/agent_question_tui.rs=), and the passing verdict suite (=cargo nextest -p ah-scenario-format --test agent_question_tui= → 3 passed, 0 skipped, incl. =test_native_tui_recognizer_per_supported_agent= which asserts one explicit verdict per agent). Re-confirmed first-hand 2026-07-09.
+  :END:
+  KEY STRUCTURAL FINDING: native-TUI mode has a HARD CEILING for a subset of agents
+  because their question/approval surface DOES NOT RENDER ON-SCREEN at all — it is
+  routed off-TUI (over ACP custom JSON-RPC, an elicitation form, or a server-side
+  actor). For those agents no amount of screen-scraping can help; support must come
+  through the programmatic (ACP/API) leg instead. This is the real "limitation" of
+  native-TUI mode, agent by agent:
+
+  - FULLY SUPPORTED in native-TUI (structured-choice frame recognized + driven,
+    keystrokes verified): CODEX (numbered =› N.= list; Plan-mode via
+    =-c features.default_mode_request_user_input=true=), CLAUDE (=❯=-cursor boxed
+    list, Space-to-select multi; native build only, the =-acp= build omits
+    =AskUserQuestion=), GEMINI (=●/○= radio + =[x]/[ ]= checkbox), QWEN (boxed
+    NUMBERED Claude-style picker — needs its OWN =recognize_qwen= because the box
+    border + =❯ N.= prefixes defeat both the plain-Claude and Gemini recognizers).
+  - PARTIAL — approval-gate only, but WORKING on-TUI: COPILOT (boxed numbered
+    approval "Do you want to run this command?" =❯ 1. Yes / 3. No=, via
+    =recognize_copilot_numbered_approval=; no structured-choice frame exists),
+    OPENCODE (boxed "△ Permission required" + =Allow once/Allow always/Reject= row,
+    via =recognize_opencode_permission_prompt=; the =question= tool is dropped in the
+    baseline build). Both round-trips pass first-hand; residual limitation is a
+    startup/settle TIMING RACE under host contention (honest tracked skip, not a
+    recognizer defect).
+  - PARTIAL / NOT-EXERCISED on-TUI: CURSOR — its approval is a LOCAL
+    =pendingDecisionProvider=, but the current cell forces =approvalMode:unrestricted=
+    self-approval, so no surface is actually recognized/driven today; only the generic
+    =recognize_approval_prompt= fallback exists. A genuine on-screen (or ACP) surface
+    is reachable but a large build (see RA-Cursor).
+  - UNSUPPORTED IN NATIVE-TUI (surface is architecturally OFF-SCREEN): GROK (question
+    arrives as ACP custom JSON-RPC =_x.ai/ask_user_question=, nothing on screen —
+    =recognize()= correctly returns None; ANSWERED over ACP, a GENUINE PASS), GOOSE
+    (schema-form elicitation, not a list — =recognize()= None; answered over ACP),
+    AMP (native "Approval Required" dialog IS screen-shaped but only fires AFTER a
+    server-side RivetKit thread-actor pushes =tool_approval_queue=, and =--execute=
+    auto-rejects; a full RivetKit mock is required — POC in progress).
+  - RECORDER PTY CAVEAT (first-hand): Ink/React TUIs (Copilot, etc.) paint terminal
+    capability queries (=^[[?1049h= alt-screen, =^[]11;?=/=^[]10;?= color, DA/DSR,
+    mouse, bracketed-paste) and BLOCK waiting for responses before rendering content.
+    A naive PTY that doesn't answer these stalls the TUI; the production recorder uses
+    a real portable-pty that answers them. Any native-TUI driving path MUST reply to
+    these queries or the agent never renders its question — a genuine environmental
+    limitation, not a recognizer bug.
+
+  M13-VERDICT REFINEMENTS (the three-way recognizer labels
+  StructuredChoice/ApprovalPromptOnly/NoNativeTuiSurface are all ACCURATE and the
+  verdict suite passes; what was stale is the IMPLIED support ceiling): Grok's
+  NoNativeTuiSurface is correct FOR THE TUI but grok is a genuine end-to-end pass over
+  ACP; OpenCode's true native verdict is ApprovalPromptOnly (it DOES render a driven
+  approval gate), which the matrix already encodes; Copilot now has a real per-agent
+  recognizer (not just the generic fallback) + a passing BYOK round-trip; Cursor's
+  ApprovalPromptOnly is aspirational-only until the self-approve config is dropped.
+  NET: 4 fully-supported (Codex/Claude/Gemini/Qwen), 2 working approval-only
+  (Copilot/OpenCode), 1 reachable-but-unexercised (Cursor), 3 off-TUI-by-design
+  (Grok=ACP pass, Goose=elicitation, Amp=server-side).
+
 * Per-Agent Real Integration Verification (RA milestones)
   :PROPERTIES:
   :initiative_goals: Prove — one agent at a time — that Agent Harbor's question / consent automation works END-TO-END against the REAL agent binary (from the nix dev shell), with ONLY the LLM mocked. Each supported agent is its own milestone (doctrine: one agent = one milestone). "Pass" means the strong integration test genuinely completes the round-trip on real output: the real agent asks its genuine question (or hits its genuine consent surface), Agent Harbor DETECTS it, ANSWERS it, and the SAME real agent CONTINUES to the scripted post-answer step — no fakes, no rendered-but-not-continued skips. Binaries are present via =direnv exec= (codex 0.128.0, claude-code 2.1.123, gemini 0.40.1, goose 1.28.0, grok 0.2.82, opencode 1.17.9, copilot 1.0.40, qwen 0.14.5, cursor-agent, amp). Run each with =direnv exec . scripts/run-test-suite.sh cargo test ...=. Where a host limit genuinely blocks an agent (e.g. opencode SIGILLs — needs AVX2), the milestone records an HONEST, evidenced blocker, never a faked pass.
