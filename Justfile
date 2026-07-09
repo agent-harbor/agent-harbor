@@ -276,6 +276,7 @@ ci-build-package:
 ci-test:
     cargo test -p sandbox-fs
     just check
+    just check-static-shim
     just build-sbx-helper-release
     just build-cgroup-tests
     just test-rust-verbose
@@ -520,6 +521,12 @@ telegram-bot-stats:
 # Check Rust code for compilation errors
 check:
     cargo check --workspace
+
+# SBI-M1 invariant: the static command-trace shim must be a zero-DT_NEEDED,
+# zero-undefined-dynsym cdylib (else it cannot inject into a libc-less target).
+# See specs/Public/Static-Binary-Command-Interception.md. x86_64-linux only.
+check-static-shim:
+    ./scripts/check-static-shim-invariants.sh
 
 # Build all test binaries needed for Rust workspace tests
 build-rust-test-binaries: build-fuse-test-binaries

@@ -1,0 +1,255 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! x86_64 Linux raw-syscall layer.
+//!
+//! These stubs issue the `syscall` instruction directly via `core::arch::asm!`
+//! and therefore have ZERO dependency on libc. They are the foundation the
+//! injected static shim uses for every side effect: it cannot call into the
+//! target's libc (there may not be one — static-pie / Go), so every I/O
+//! primitive bottoms out here.
+//!
+//! ## ABI (System V AMD64 syscall convention)
+//!
+//! - Syscall number in `rax`.
+//! - Arguments in `rdi`, `rsi`, `rdx`, `r10`, `r8`, `r9`
+//!   (note: `r10`, NOT `rcx`, for the 4th arg — the kernel clobbers `rcx`).
+//! - Return value in `rax`.
+//! - The kernel clobbers `rcx` (return address) and `r11` (saved rflags), and
+//!   may write memory, so those are declared clobbered.
+//!
+//! Mirrors `stackable_linux_raw_syscall6` from the Nim reference port
+//! (`nim-stackable-hooks/.../linux_raw_syscalls.nim`).
+//!
+//! NOTE (follow-up): this layer is the natural thing to promote into
+//! `crates/stackable-hooks` once a second consumer appears, but that crate
+//! currently pulls in `libc`/`ctor` and is not `no_std`, so hoisting it now
+//! would contaminate the zero-dependency build. Kept local for SBI-M1.
+
+#![allow(dead_code)]
+
+use core::arch::asm;
+
+/// x86_64 Linux syscall numbers used by the M1 substrate.
+pub mod nr {
+    pub const READ: usize = 0;
+    pub const WRITE: usize = 1;
+    pub const OPEN: usize = 2;
+    pub const CLOSE: usize = 3;
+    pub const MMAP: usize = 9;
+    pub const MUNMAP: usize = 11;
+    pub const GETPID: usize = 39;
+    pub const EXIT: usize = 60;
+    pub const FUTEX: usize = 202;
+    pub const OPENAT: usize = 257;
+    pub const EXIT_GROUP: usize = 231;
+}
+
+/// `openat` special dirfd meaning "resolve relative to CWD".
+pub const AT_FDCWD: isize = -100;
+
+// Open flags (x86_64 Linux values).
+pub const O_RDONLY: usize = 0o0;
+pub const O_WRONLY: usize = 0o1;
+pub const O_CREAT: usize = 0o100;
+pub const O_TRUNC: usize = 0o1000;
+pub const O_APPEND: usize = 0o2000;
+
+// mmap flags/prot (x86_64 Linux values).
+pub const PROT_READ: usize = 0x1;
+pub const PROT_WRITE: usize = 0x2;
+pub const MAP_PRIVATE: usize = 0x02;
+pub const MAP_ANONYMOUS: usize = 0x20;
+pub const MAP_FAILED: isize = -1;
+
+// futex ops.
+pub const FUTEX_WAIT: usize = 0;
+pub const FUTEX_WAKE: usize = 1;
+pub const FUTEX_PRIVATE_FLAG: usize = 128;
+
+#[inline]
+pub unsafe fn raw_syscall0(n: usize) -> isize {
+    let ret: isize;
+    asm!(
+        "syscall",
+        inlateout("rax") n => ret,
+        lateout("rcx") _,
+        lateout("r11") _,
+        options(nostack),
+    );
+    ret
+}
+
+#[inline]
+pub unsafe fn raw_syscall1(n: usize, a1: usize) -> isize {
+    let ret: isize;
+    asm!(
+        "syscall",
+        inlateout("rax") n => ret,
+        in("rdi") a1,
+        lateout("rcx") _,
+        lateout("r11") _,
+        options(nostack),
+    );
+    ret
+}
+
+#[inline]
+pub unsafe fn raw_syscall2(n: usize, a1: usize, a2: usize) -> isize {
+    let ret: isize;
+    asm!(
+        "syscall",
+        inlateout("rax") n => ret,
+        in("rdi") a1,
+        in("rsi") a2,
+        lateout("rcx") _,
+        lateout("r11") _,
+        options(nostack),
+    );
+    ret
+}
+
+#[inline]
+pub unsafe fn raw_syscall3(n: usize, a1: usize, a2: usize, a3: usize) -> isize {
+    let ret: isize;
+    asm!(
+        "syscall",
+        inlateout("rax") n => ret,
+        in("rdi") a1,
+        in("rsi") a2,
+        in("rdx") a3,
+        lateout("rcx") _,
+        lateout("r11") _,
+        options(nostack),
+    );
+    ret
+}
+
+#[inline]
+pub unsafe fn raw_syscall4(n: usize, a1: usize, a2: usize, a3: usize, a4: usize) -> isize {
+    let ret: isize;
+    // The 4th syscall arg lives in r10, not rcx.
+    asm!(
+        "syscall",
+        inlateout("rax") n => ret,
+        in("rdi") a1,
+        in("rsi") a2,
+        in("rdx") a3,
+        in("r10") a4,
+        lateout("rcx") _,
+        lateout("r11") _,
+        options(nostack),
+    );
+    ret
+}
+
+#[inline]
+pub unsafe fn raw_syscall5(
+    n: usize,
+    a1: usize,
+    a2: usize,
+    a3: usize,
+    a4: usize,
+    a5: usize,
+) -> isize {
+    let ret: isize;
+    asm!(
+        "syscall",
+        inlateout("rax") n => ret,
+        in("rdi") a1,
+        in("rsi") a2,
+        in("rdx") a3,
+        in("r10") a4,
+        in("r8") a5,
+        lateout("rcx") _,
+        lateout("r11") _,
+        options(nostack),
+    );
+    ret
+}
+
+#[inline]
+pub unsafe fn raw_syscall6(
+    n: usize,
+    a1: usize,
+    a2: usize,
+    a3: usize,
+    a4: usize,
+    a5: usize,
+    a6: usize,
+) -> isize {
+    let ret: isize;
+    asm!(
+        "syscall",
+        inlateout("rax") n => ret,
+        in("rdi") a1,
+        in("rsi") a2,
+        in("rdx") a3,
+        in("r10") a4,
+        in("r8") a5,
+        in("r9") a6,
+        lateout("rcx") _,
+        lateout("r11") _,
+        options(nostack),
+    );
+    ret
+}
+
+// --- Thin typed wrappers over the raw layer (still libc-free) ---
+
+#[inline]
+pub unsafe fn sys_write(fd: i32, buf: *const u8, len: usize) -> isize {
+    raw_syscall3(nr::WRITE, fd as usize, buf as usize, len)
+}
+
+#[inline]
+pub unsafe fn sys_read(fd: i32, buf: *mut u8, len: usize) -> isize {
+    raw_syscall3(nr::READ, fd as usize, buf as usize, len)
+}
+
+#[inline]
+pub unsafe fn sys_openat(dirfd: isize, path: *const u8, flags: usize, mode: usize) -> isize {
+    raw_syscall4(nr::OPENAT, dirfd as usize, path as usize, flags, mode)
+}
+
+#[inline]
+pub unsafe fn sys_close(fd: i32) -> isize {
+    raw_syscall1(nr::CLOSE, fd as usize)
+}
+
+#[inline]
+pub unsafe fn sys_mmap(
+    addr: usize,
+    len: usize,
+    prot: usize,
+    flags: usize,
+    fd: isize,
+    off: usize,
+) -> isize {
+    raw_syscall6(nr::MMAP, addr, len, prot, flags, fd as usize, off)
+}
+
+#[inline]
+pub unsafe fn sys_munmap(addr: usize, len: usize) -> isize {
+    raw_syscall2(nr::MUNMAP, addr, len)
+}
+
+#[inline]
+pub unsafe fn sys_futex(uaddr: *const u32, op: usize, val: u32) -> isize {
+    raw_syscall6(nr::FUTEX, uaddr as usize, op, val as usize, 0, 0, 0)
+}
+
+#[inline]
+pub unsafe fn sys_getpid() -> isize {
+    raw_syscall0(nr::GETPID)
+}
+
+/// Terminate the whole process without unwinding (used by the panic handler).
+#[inline]
+pub unsafe fn sys_exit_group(code: i32) -> ! {
+    raw_syscall1(nr::EXIT_GROUP, code as usize);
+    // Should never return; loop as a safety net for the `!` contract.
+    loop {
+        raw_syscall1(nr::EXIT, code as usize);
+    }
+}
