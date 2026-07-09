@@ -954,6 +954,7 @@ async fn e2e_complete_rest_m19_agent_harbor_executor_returns_startup_session() -
     let temp = tempfile::tempdir()?;
     let workspace = create_workspace(temp.path(), "agent-harbor-workspace")?;
     let result_path = temp.path().join("agent-harbor-loop-driver-result.json");
+    let release_path = temp.path().join("agent-harbor-loop-driver-release");
     let script_path = temp.path().join("agent-harbor-loop-driver.cjs");
     fs::write(
         &script_path,
@@ -967,14 +968,29 @@ const result = {
   hasSdkBaseUrl: Boolean(process.env.AH_SDK_BASE_URL),
 };
 
-setTimeout(() => {
+const releasePath = process.env.M19_LOOP_DRIVER_RELEASE;
+const maxHoldMs = Number(process.env.M19_LOOP_DRIVER_MAX_HOLD_MS ?? '30000');
+const startedAt = Date.now();
+
+function finish() {
   fs.writeFileSync(process.env.M19_LOOP_DRIVER_RESULT, JSON.stringify(result, null, 2));
-}, Number(process.env.M19_LOOP_DRIVER_HOLD_MS ?? '750'));
+}
+
+function waitForRelease() {
+  if (!releasePath || fs.existsSync(releasePath) || Date.now() - startedAt >= maxHoldMs) {
+    finish();
+    return;
+  }
+  setTimeout(waitForRelease, 50);
+}
+
+waitForRelease();
 "#,
     )?;
     let _script_guard = EnvGuard::set("AH_LOOP_DRIVER_SCRIPT", script_path.to_string_lossy());
     let _result_guard = EnvGuard::set("M19_LOOP_DRIVER_RESULT", result_path.to_string_lossy());
-    let _hold_guard = EnvGuard::set("M19_LOOP_DRIVER_HOLD_MS", "1500");
+    let _release_guard = EnvGuard::set("M19_LOOP_DRIVER_RELEASE", release_path.to_string_lossy());
+    let _max_hold_guard = EnvGuard::set("M19_LOOP_DRIVER_MAX_HOLD_MS", "30000");
 
     let server = create_m19_server(temp.path(), true).await?;
     let client = RestClient::from_url(&server.base_url, AuthConfig::default())?;
@@ -1071,6 +1087,7 @@ setTimeout(() => {
         "agent-harbor startup anchor must not have launch params that a queued executor can run"
     );
 
+    fs::write(&release_path, "release")?;
     let result = wait_for_json_file(&result_path, Duration::from_secs(15)).await?;
     log.record(serde_json::to_string_pretty(&result)?);
     wait_for_session_status(
