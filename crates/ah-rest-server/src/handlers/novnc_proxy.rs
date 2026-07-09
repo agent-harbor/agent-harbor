@@ -172,41 +172,6 @@ fn host_from_authority(authority: &str) -> &str {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::is_local_authority;
-
-    #[test]
-    fn accepts_loopback_and_unspecified_authorities() {
-        assert!(is_local_authority("127.0.0.1:6080"));
-        assert!(is_local_authority("127.1.2.3:6080"));
-        assert!(is_local_authority("0.0.0.0:6080"));
-        assert!(is_local_authority("localhost:6080"));
-        assert!(is_local_authority("LOCALHOST"));
-        assert!(is_local_authority("[::1]:6080"));
-        assert!(is_local_authority("[::]:6080"));
-        assert!(is_local_authority("::1"));
-        assert!(is_local_authority("::"));
-    }
-
-    #[test]
-    fn rejects_non_loopback_authorities() {
-        // Public IPs.
-        assert!(!is_local_authority("1.2.3.4:80"));
-        assert!(!is_local_authority("8.8.8.8:80"));
-        // AWS metadata endpoint — the canonical SSRF target.
-        assert!(!is_local_authority("169.254.169.254:80"));
-        // Documentation range (TEST-NET-3).
-        assert!(!is_local_authority("203.0.113.1:80"));
-        // Arbitrary hostnames.
-        assert!(!is_local_authority("example.com:80"));
-        assert!(!is_local_authority("attacker.local:6080"));
-        // Empty / malformed.
-        assert!(!is_local_authority(""));
-        assert!(!is_local_authority("   "));
-    }
-}
-
 /// Shared entry point: dispatch to the WebSocket relay or the HTTP proxy.
 ///
 /// `path` is the already-prefix-stripped upstream path (no leading slash);
@@ -529,4 +494,39 @@ fn service_unavailable() -> Response {
 /// `502` returned when the upstream noVNC server is unreachable or misbehaves.
 fn bad_gateway() -> Response {
     (StatusCode::BAD_GATEWAY, "noVNC upstream unavailable").into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_local_authority;
+
+    #[test]
+    fn accepts_loopback_and_unspecified_authorities() {
+        assert!(is_local_authority("127.0.0.1:6080"));
+        assert!(is_local_authority("127.1.2.3:6080"));
+        assert!(is_local_authority("0.0.0.0:6080"));
+        assert!(is_local_authority("localhost:6080"));
+        assert!(is_local_authority("LOCALHOST"));
+        assert!(is_local_authority("[::1]:6080"));
+        assert!(is_local_authority("[::]:6080"));
+        assert!(is_local_authority("::1"));
+        assert!(is_local_authority("::"));
+    }
+
+    #[test]
+    fn rejects_non_loopback_authorities() {
+        // Public IPs.
+        assert!(!is_local_authority("1.2.3.4:80"));
+        assert!(!is_local_authority("8.8.8.8:80"));
+        // AWS metadata endpoint - the canonical SSRF target.
+        assert!(!is_local_authority("169.254.169.254:80"));
+        // Documentation range (TEST-NET-3).
+        assert!(!is_local_authority("203.0.113.1:80"));
+        // Arbitrary hostnames.
+        assert!(!is_local_authority("example.com:80"));
+        assert!(!is_local_authority("attacker.local:6080"));
+        // Empty / malformed.
+        assert!(!is_local_authority(""));
+        assert!(!is_local_authority("   "));
+    }
 }

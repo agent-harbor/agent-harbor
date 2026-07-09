@@ -604,6 +604,12 @@ test-rust-single *args: clean-ci-skipped-tests build-rust-test-binaries
 test-rust-package pkg *args: clean-ci-skipped-tests build-rust-test-binaries
     "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/rust-test-binary-env.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run -p {{pkg}} --profile single {{args}}'
 
+# Run focused tests for a single package without pre-building the global
+# helper-binary set. Use this only for tests that do not spawn repo helper
+# binaries from target/debug; use test-rust-package when in doubt.
+test-rust-package-focused pkg *args: clean-ci-skipped-tests
+    "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/rust-test-binary-env.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run -p {{pkg}} --profile single {{args}}'
+
 # ============================================================================
 # Test-In-VM — guest-isolated test execution
 # ============================================================================

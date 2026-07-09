@@ -68,6 +68,7 @@ const SECURITY_SUITE_REVIEWERS: &[&str] = &[
 const FILE_LIST_PROMPT_LIMIT: usize = 20_000;
 const REVIEWER_PROCESS_TERM_GRACE_SECONDS: u64 = 5;
 const REVIEW_RECORDING_DAEMON_PUBLICATION_GRACE: Duration = Duration::from_secs(2);
+const REVIEW_RECORDING_DAEMON_TERM_GRACE: Duration = Duration::from_secs(5);
 const REVIEW_RECORDING_AH_BIN_ENV: &str = "AH_BIN";
 #[cfg(windows)]
 const REVIEW_RECORDING_AH_BINARY_NAME: &str = "ah.exe";
@@ -1743,7 +1744,7 @@ impl Drop for ReviewRecordingDaemonGuard {
         let current_pid = std::process::id();
         match review_recording_daemon_pid_for_shutdown(&self.pid_file_path, current_pid) {
             Ok(Some(pid)) => {
-                if let Err(error) = terminate_review_recording_daemon_process(pid) {
+                if let Err(error) = terminate_review_recording_daemon_process_for_cleanup(pid) {
                     tracing::warn!(
                         pid,
                         pid_file = %self.pid_file_path.display(),
@@ -1888,6 +1889,35 @@ fn terminate_review_recording_daemon_process(pid: u32) -> anyhow::Result<()> {
         anyhow::bail!(
             "restarting incompatible review recording daemons is not supported on this platform"
         )
+    }
+}
+
+fn terminate_review_recording_daemon_process_for_cleanup(pid: u32) -> anyhow::Result<()> {
+    terminate_review_recording_daemon_process(pid)?;
+    wait_for_review_recording_daemon_to_exit_blocking(pid, REVIEW_RECORDING_DAEMON_TERM_GRACE);
+
+    #[cfg(unix)]
+    if crate::daemon::is_pid_alive(pid) {
+        let rc = unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
+        if rc != 0 {
+            let error = std::io::Error::last_os_error();
+            if !matches!(error.raw_os_error(), Some(libc::ESRCH)) {
+                return Err(error).context("kill(SIGKILL) failed");
+            }
+        }
+        wait_for_review_recording_daemon_to_exit_blocking(pid, REVIEW_RECORDING_DAEMON_TERM_GRACE);
+    }
+
+    Ok(())
+}
+
+fn wait_for_review_recording_daemon_to_exit_blocking(pid: u32, timeout: Duration) {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if !crate::daemon::is_pid_alive(pid) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(50));
     }
 }
 
@@ -7330,6 +7360,70 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn review_recording_daemon_cleanup_escalates_when_sigterm_is_ignored() {
+        use std::os::unix::process::ExitStatusExt as _;
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let ready_file = dir.path().join("daemon-ready");
+        let log_file = write_test_log(
+            "review-recording-daemon-sigkill-escalation",
+            "verifies private review daemon cleanup escalates when the daemon ignores SIGTERM\n",
+        );
+        let mut child = std::process::Command::new("sh")
+            .args([
+                "-c",
+                "trap '' TERM; printf ready > \"$1\"; while :; do sleep 1; done",
+                "review-daemon-fixture",
+            ])
+            .arg(&ready_file)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap_or_else(|err| {
+                panic!(
+                    "spawn SIGTERM-ignoring daemon fixture: {err}; {}",
+                    log_failure_hint(&log_file)
+                )
+            });
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !ready_file.exists() {
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!(
+                    "daemon fixture did not signal readiness; {}",
+                    log_failure_hint(&log_file)
+                );
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        terminate_review_recording_daemon_process_for_cleanup(child.id()).unwrap_or_else(|err| {
+            let _ = child.kill();
+            panic!(
+                "cleanup should escalate to SIGKILL: {err:#}; {}",
+                log_failure_hint(&log_file)
+            )
+        });
+        let status = child.wait().unwrap_or_else(|err| {
+            panic!(
+                "wait for killed daemon fixture: {err}; {}",
+                log_failure_hint(&log_file)
+            )
+        });
+
+        assert_eq!(
+            status.signal(),
+            Some(libc::SIGKILL),
+            "SIGTERM-ignoring private daemon must be killed; status={status:?}; {}",
+            log_failure_hint(&log_file)
+        );
+    }
+
     #[tokio::test]
     async fn reviewer_process_env_points_at_review_recording_daemon() {
         let temp = tempfile::tempdir().expect("temp dir");
@@ -8217,6 +8311,18 @@ mod tests {
             fragment.contains("Use the repository's\n  `just` targets")
                 || fragment.contains("Use the repository's `just` targets"),
             "project review fragment must require repository just targets"
+        );
+        assert!(
+            fragment.contains("test-rust-package-focused")
+                && fragment.contains("do not spawn Agent Harbor helper binaries"),
+            "project review fragment must steer pure crate reviews to the focused \
+             package target that does not cold-build the helper-binary set"
+        );
+        assert!(
+            fragment.contains("Use `just test-rust-package <crate> ...`")
+                && fragment.contains("prebuilt helper binaries"),
+            "project review fragment must reserve the heavier package target for \
+             tests that need prebuilt helper binaries"
         );
     }
 
@@ -9365,6 +9471,64 @@ mod tests {
             "finished",
             "remote output collection launcher must not be killed before it can finish; {}",
             log_failure_hint(&log_file)
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial(review_process_sigint)]
+    async fn reviewer_process_sigint_cleans_up_child_process_tree() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let child_pid_file = dir.path().join("sigint-reviewer-child.pid");
+        let log_file = dir.path().join(format!(
+            "reviewer-process-sigint-cleanup-{}.log",
+            uuid::Uuid::new_v4()
+        ));
+        fs::write(&log_file, "starting SIGINT reviewer cleanup regression\n").expect("write log");
+
+        let script = format!(
+            "sleep 30 & child=$!; printf '%s\\n' \"$child\" > {}; kill -INT {}; wait \"$child\"",
+            shell_escape(&child_pid_file.display().to_string()),
+            std::process::id()
+        );
+        let mut command = Command::new("sh");
+        command
+            .args(["-c", &script])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+
+        let err = run_reviewer_process(&mut command, "process-tree-sigint", &[])
+            .await
+            .expect_err("SIGINT should interrupt the reviewer process");
+        assert!(
+            err.to_string().contains("interrupted by SIGINT"),
+            "unexpected interrupt error: {err:#}"
+        );
+
+        let child_pid_text = fs::read_to_string(&child_pid_file).unwrap_or_else(|err| {
+            let size = fs::metadata(&log_file).map(|m| m.len()).unwrap_or(0);
+            panic!(
+                "child pid file was not written: {err}. full log: {} ({} bytes)",
+                log_file.display(),
+                size
+            );
+        });
+        let child_pid: libc::pid_t = child_pid_text.trim().parse().expect("child pid should parse");
+
+        for _ in 0..50 {
+            if !process_is_live(child_pid) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+
+        let _ = unsafe { libc::kill(child_pid, libc::SIGKILL) };
+        let size = fs::metadata(&log_file).map(|m| m.len()).unwrap_or(0);
+        panic!(
+            "SIGINT-interrupted reviewer child process {child_pid} survived cleanup. full log: {} ({} bytes)",
+            log_file.display(),
+            size
         );
     }
 

@@ -123,16 +123,19 @@ fn read_justfile(workspace_root: &Path) -> anyhow::Result<String> {
 ///
 /// Returns the trimmed first non-comment indented line that follows the
 /// recipe header (the actual command). Returns `None` if the recipe is not
-/// declared. The matcher is intentionally minimal — it only looks for a
-/// line starting with `<name>:` or `<name> *args:` (followed by optional
-/// whitespace and end-of-line), which is what every catalog recipe uses.
+/// declared. The matcher is intentionally minimal — it only looks for an
+/// unindented line starting with `<name>` followed by `:` or a recipe argument
+/// list ending in `:` (possibly with prerequisites after the colon).
 fn recipe_body(justfile: &str, recipe_name: &str) -> Option<String> {
     let mut lines = justfile.lines();
-    let header_prefixes = [format!("{recipe_name}:"), format!("{recipe_name} *args:")];
 
     while let Some(line) = lines.next() {
         let trimmed = line.trim_end();
-        if header_prefixes.iter().any(|p| trimmed == p) {
+        let is_recipe_header = !line.starts_with([' ', '\t'])
+            && trimmed
+                .strip_prefix(recipe_name)
+                .is_some_and(|rest| rest == ":" || (rest.starts_with(' ') && rest.contains(':')));
+        if is_recipe_header {
             // Found the recipe header. Walk forward to the first indented
             // non-blank, non-comment line — that is the recipe body.
             for body_line in lines.by_ref() {
@@ -159,6 +162,66 @@ fn recipe_body(justfile: &str, recipe_name: &str) -> Option<String> {
 /// integration test in the binary's crate.
 fn cargo_test_catalog_bin() -> &'static str {
     env!("CARGO_BIN_EXE_cargo-test-catalog")
+}
+
+/// Verifies that `just test-rust-package-focused` keeps the repo's test
+/// wrapper while avoiding the heavyweight global helper-binary pre-build.
+#[test]
+fn just_test_rust_package_focused_omits_global_helper_pre_build() -> anyhow::Result<()> {
+    let tmp = TempDir::new()?;
+    let log = unique_log(&tmp, "just-test-rust-package-focused");
+
+    append_to_log(&log, "Testing test-rust-package-focused recipe shape...")?;
+
+    let workspace_root = match find_workspace_root() {
+        Ok(root) => root,
+        Err(e) => {
+            append_to_log(&log, &format!("ERROR: Could not find workspace root: {e}"))?;
+            panic_with_log("workspace root is required for this test", &log);
+        }
+    };
+    let justfile = read_justfile(&workspace_root)?;
+    let header = "test-rust-package-focused pkg *args: clean-ci-skipped-tests";
+    assert!(
+        justfile.contains(header),
+        "focused package test recipe must clean skip state without depending on \
+         build-rust-test-binaries; expected header `{header}`; log={} ({} bytes)",
+        log.display(),
+        fs::metadata(&log).map(|m| m.len()).unwrap_or(0)
+    );
+
+    let body = recipe_body(&justfile, "test-rust-package-focused").unwrap_or_else(|| {
+        let _ = append_to_log(
+            &log,
+            "ERROR: test-rust-package-focused recipe not found in Justfile",
+        );
+        panic_with_log(
+            "test-rust-package-focused recipe not found in Justfile",
+            &log,
+        );
+    });
+    append_to_log(&log, &format!("recipe body: {body}"))?;
+
+    assert!(
+        body.contains("scripts/run-test-suite.sh")
+            && body.contains("scripts/rust-test-binary-env.sh")
+            && body.contains("cargo nextest run -p {{pkg}}")
+            && body.contains("--profile single"),
+        "focused package test recipe must preserve the standard resource/logging \
+         wrapper while running a package-scoped nextest command; got: {body}; \
+         log={} ({} bytes)",
+        log.display(),
+        fs::metadata(&log).map(|m| m.len()).unwrap_or(0)
+    );
+    assert!(
+        !body.contains("build-rust-test-binaries"),
+        "focused package test recipe must not cold-build the global helper-binary \
+         set; got: {body}; log={} ({} bytes)",
+        log.display(),
+        fs::metadata(&log).map(|m| m.len()).unwrap_or(0)
+    );
+
+    Ok(())
 }
 
 /// Verifies that the integration-test binary wrapper points spawned helpers at

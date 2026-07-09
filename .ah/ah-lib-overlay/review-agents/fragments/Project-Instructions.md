@@ -8,12 +8,14 @@
   `just` targets so the configured Nix environment, logging, and timeouts are
   applied consistently. If a required `just` target is missing or broken, report
   that as an infrastructure issue instead of bypassing it.
-- For workspace-wide Rust verification, use `just test-rust`. Narrow follow-up
-  checks should use `just test-rust-package <crate> <test_name> [<test_name>...]`
+- For workspace-wide Rust verification, use `just test-rust`. For narrow pure
+  crate tests that do not spawn Agent Harbor helper binaries from `target/debug`,
+  use `just test-rust-package-focused <crate> <test_name> [<test_name>...]`
   with the narrowest useful filters, for example
-  `just test-rust-package ah-cli reviewer_process_success_cleans_up_child_process_tree`.
-  Reserve `just test-in-vm` for validating the VM isolation harness or
-  reproducing VM-specific behavior.
+  `just test-rust-package-focused ah-cli reviewer_process_success_cleans_up_child_process_tree`.
+  Use `just test-rust-package <crate> ...` when the selected tests may need the
+  repository's prebuilt helper binaries. Reserve `just test-in-vm` for validating
+  the VM isolation harness or reproducing VM-specific behavior.
   Avoid `-E` unless you have checked the quoting carefully: the `Justfile`
   injects extra recipe args into `bash -c`, so unquoted nextest expressions
   containing `test(...)` or `|` are parsed by the shell before nextest sees them.
