@@ -1305,18 +1305,30 @@
       status: blocked
       file: crates/ah-cli/tests/remote_agent_matrix.rs
 
-** RA-OpenCode: real OpenCode consent round-trip (or evidenced host blocker)
+** RA-OpenCode: real OpenCode consent round-trip
    :PROPERTIES:
-   :status: blocked
+   :status: planned
    :depends_on: M13
    :END:
-   opencode-local 1.17.9 SIGILLs on this host (=--version= crashes; probable AVX2
-   requirement) — a genuine, evidenced HOST blocker, not a faked pass. Current
-   builds dropped the =question= tool (M13), so the surface is the approval gate.
-   Record the SIGILL blocker; run on an AVX2 host to complete.
+   CORRECTION (2026-07-09): the earlier "needs AVX2 hardware" verdict was WRONG —
+   an AVX2-free build runs on THIS host. First-hand root cause: the default
+   opencode build is a Bun-compiled single-file executable whose Bun RUNTIME uses
+   a BMI2 instruction (=shlx=, Haswell-generation like AVX2, inside V8/JSC native
+   code — verified via coredump: faulting RIP mapped to =shlx= at offset
+   0x4743e00, symbol =v8::Boolean::New=). This CPU (Xeon E5-2650, Sandy Bridge) has
+   AVX but NOT AVX2/BMI2. OpenCode ships an OFFICIAL BASELINE (non-AVX2) release
+   artifact (=opencode-linux-x64-baseline.tar.gz=; its own installer switches to it
+   when =/proc/cpuinfo= lacks avx2), which was DOWNLOADED + run here first-hand:
+   =ld-linux … ./opencode --version → 1.14.31 EXIT=0= (and =--help= runs the full
+   startup). The nixpkgs opencode builds the DEFAULT avx2 target (hence the
+   SIGILL); the fix is a nix override fetching the baseline artifact +
+   =autoPatchelfHook= (mirrors upstream's installer). So RA-OpenCode is ACHIEVABLE
+   here once the baseline binary is on PATH; current builds dropped the =question=
+   tool (M13) so the surface is the approval gate — build the native consent
+   round-trip against the mock proxy.
 *** Verification
     - test_name: e2e_opencode_consent_round_trip
-      description: Real OpenCode consent round-trip, LLM-only mocked. Currently a tracked SIGILL host blocker (needs AVX2); not faked.
+      description: Real OpenCode (baseline non-AVX2 build) consent round-trip, LLM-only mocked. Baseline build confirmed runnable on this host first-hand; harness to be built.
       status: pending
 
 ** RA-Goose: real Goose elicitation round-trip
@@ -1363,29 +1375,36 @@
 
 ** RA-Copilot: real Copilot approval-gate consent round-trip
    :PROPERTIES:
-   :status: blocked
+   :status: planned
    :depends_on: M13
    :END:
    github-copilot-cli 1.0.40 has no captured structured question tool (M13
-   ApprovalPromptOnly). EVIDENCED EXTERNAL BLOCKER (not an AH bug; genuine
-   hermetic pass impossible), verified against the real 1.0.40 binary and
-   documented in =crates/ah-cli/tests/remote_agent_matrix.rs=
-   (=remote_agent_matrix_copilot_real_agent_over_ssh=, =#[ignore]=): copilot's ACP
-   =session/new= gate validates a REAL GitHub-issued Copilot credential OVER THE
-   NETWORK (strace shows a =connect()= to GitHub Inc.'s netblock
-   =140.82.121.5:443= with a =GH_TOKEN= set, then rejects a fake token;
-   =COPILOT_OFFLINE=true= skips the call but fails closed with the same
-   "Authentication required"; BYOK =COPILOT_PROVIDER_*= only configures the LLM
-   backend, NOT the session-auth gate). The only satisfying path is an interactive
-   =copilot login= device-flow against live GitHub, which a hermetic loopback
-   matrix cannot/must not perform. AH's side is READY: the ACP =authenticate=
-   handshake is implemented (=crates/ah-agents/src/acp_session.rs=) and copilot's
-   sole =copilot-login= method is answered. Un-gate only if a future copilot build
-   honors a headless BYOK/offline credential for its session-auth gate.
+   ApprovalPromptOnly). CORRECTION (2026-07-09): the earlier "evidenced external
+   blocker — requires a network-validated GitHub credential" verdict was WRONG. It
+   holds ONLY for copilot's =--acp= path (=session/new= auth gate), which is what
+   the =remote_agent_matrix_copilot_real_agent_over_ssh= =#[ignore]= cell drives.
+   A NATIVE (non-ACP) copilot run with BYOK reaches a custom OpenAI-compatible
+   endpoint and completes a genuine agentic turn with ZERO GitHub auth — proven
+   first-hand. Evidence: (a) =copilot help providers= (v1.0.40): "Set the
+   =COPILOT_PROVIDER_BASE_URL= environment variable to activate BYOK mode. GitHub
+   authentication is not required when using a custom provider." (b) Current GitHub
+   docs (2026-04-07 changelog + docs.github.com Copilot CLI auth/BYOK pages):
+   "When using your own model provider, GitHub authentication is not required." (c)
+   MITM CAPTURE from a CREDENTIAL-FREE HOME (no =~/.copilot=, no
+   GH_TOKEN/GITHUB_TOKEN): copilot issued EXACTLY ONE request — =POST
+   http://<mock>/v1/chat/completions= with the BYOK Bearer key — and ZERO contact
+   with any =github.com= / =*.githubcopilot.com= host; the body was a real agentic
+   turn (Copilot system prompt + user msg + 18 tools + =stream:true=).
+   RECIPE (RA-Copilot buildable against the mock LLM proxy): =COPILOT_PROVIDER_BASE_URL=http://localhost:<proxy>/v1=,
+   =COPILOT_PROVIDER_API_KEY=test=, =COPILOT_MODEL=<model>=,
+   =COPILOT_PROVIDER_WIRE_API=completions= (or =responses=), optional
+   =COPILOT_OFFLINE=true= for hard isolation; drive under the native-TUI recorder
+   for the approval-gate consent round-trip (interactive, so it prompts and AH
+   answers) — the mock must stream SSE + support tool/function calling.
 *** Verification
     - test_name: e2e_copilot_consent_round_trip
-      description: Real Copilot hits its consent surface, AH answers, Copilot continues; LLM-only mocked. EVIDENCED-BLOCKED — copilot's ACP session/new requires a network-validated GitHub credential (no headless path); see remote_agent_matrix_copilot_real_agent_over_ssh. AH ACP handshake ready.
-      status: blocked
+      description: Real Copilot (native BYOK → mock proxy, no GitHub auth) hits its approval-gate consent surface, AH answers, Copilot continues; LLM-only mocked. BYOK-to-mock connection proven first-hand (MITM capture); harness to be built.
+      status: pending
 
 ** RA-Cursor: real Cursor CLI approval-gate consent round-trip
    :PROPERTIES:
