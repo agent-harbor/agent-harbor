@@ -32,6 +32,7 @@ pub mod safety_action_store;
 pub mod scheduled_tasks;
 pub mod schema;
 pub mod session_events;
+pub mod session_fence;
 pub mod shard_coordinator;
 pub mod shards;
 pub mod starting_point_selection;
@@ -215,6 +216,20 @@ pub use shard_coordinator::{
 /// the executor's durable, per-`(cell_id, shard_id)` highest-accepted epoch
 /// used to reject stale-owner RPCs across process restarts.
 pub use executor_epoch::{EpochCheck, ExecutorEpochError, ExecutorEpochResult, ExecutorEpochStore};
+
+/// Agent liveness + session execution-epoch fencing + split-brain-safe restart
+/// (Task-Resource-Management M8 §8): the agent-level twin of the shard-epoch
+/// machinery. [`SessionEpochFence`] is the in-memory authoritative-sink fence
+/// (reject any effect below the highest granted epoch), [`SessionEpochStore`] its
+/// durable per-`session_id` high-water store, [`classify_liveness`] the §8.1
+/// unreachable-≠-dead policy, and [`RestartCoordinator`] the §8.3/§8.4/§8.6
+/// `bump → STONITH → confirm-gone → launch` state machine over an injectable
+/// [`SubstrateController`].
+pub use session_fence::{
+    EffectKind, FenceDecision, HealthSignal, LivenessVerdict, RestartCoordinator, RestartError,
+    RestartPhase, ResumePlan, ResumeSource, SessionEpoch, SessionEpochFence, SessionEpochStore,
+    SessionEpochStoreError, SessionEpochStoreResult, SubstrateController, classify_liveness,
+};
 
 /// Executor-gateway ownership coordinator (Durable-Execution-State-and-HA M5
 /// §4, axis 2): leaderless claim + DB-time lease over the `executor_gateways`

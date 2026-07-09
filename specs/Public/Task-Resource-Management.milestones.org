@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M3 + M4 + M6 + M7 are COMPLETED; M5 is PARTIALLY COMPLETED. M7 landed the crash-injection acceptance gate: ~crates/ah-fs-snapshots/tests/crash_injection_acceptance.rs~ turns the §3 failure-mode catalog into an automated fault-injection suite that composes the REAL M1 ledger, M3 reconciler, M4 re-establishment pass, and the durable ~QuarantineStore~ against a controllable in-memory fake substrate. All five failure modes (agent/holder OOM-kill mid-branch, crash after substrate-create before R2 write-back, simulated reboot, forced out-of-order teardown, DB drop/PITR restore) are exercised end to end, each asserting the three invariants (no orphan undiscoverable, reaper reclaims when appropriate, no live/intent-backed branch wrongly deleted). Five tests pass (~e2e_no_leak_on_agent_oom_kill_midbranch~, ~e2e_no_leak_on_crash_after_substrate_create~, ~e2e_db_restore_quarantine_no_autodelete~, ~e2e_reboot_reestablishes_durable_branch_and_reaps_missing_data~, ~e2e_force_teardown_destroys_children_before_parents_no_leak~); no M1–M5 gap was exposed — every invariant held with no weakening. M5's one honest gap remains: the long-running privileged daemon's periodic reconcile loop does not yet CALL the level-triggered publish each pass (it needs a ~NotificationRouter~ + recipient/tenant/notification-store location constructed inside the daemon — a product-wiring decision, not a missing primitive). Next: M8 — agent liveness and split-brain-safe restart (per-session execution epoch fencing + safe-restart STONITH sequence).
+  :next_steps: M3 + M4 + M6 + M7 are COMPLETED; M5 + M8 are PARTIALLY COMPLETED. M8 landed the §8 agent-level split-brain-safe-restart DECISION LOGIC as a new unit-tested module ~crates/ah-local-db/src/session_fence.rs~ (placed beside the §4 fencing primitives it reuses): the per-session execution epoch (~SessionEpoch~), the authoritative-sink fence ~SessionEpochFence~ (bump/admit; reject any effect below the highest granted epoch) plus its DURABLE twin ~SessionEpochStore~ over the new ~session_execution_epochs~ table (the agent-level analogue of the §4 ~executor_accepted_epochs~ store), the §8.1 ~classify_liveness~ decision (Live | Suspect — no Dead variant; no restart on unreachability alone), and the §8.3/§8.4/§8.6 ~RestartCoordinator~ state machine (bump → idempotent STONITH → confirm-gone → launch, with the never-a-naked-replacement invariant and always resume-from-fenced-snapshot). Four verification tests pass in ~crates/ah-local-db/tests/task_resource_management_m8.rs~ (~e2e_no_split_brain_on_unreachable_agent_restart~, ~test_session_epoch_fences_stale_output~, ~e2e_resume_from_fenced_snapshot_discards_zombie_writes~, ~e2e_vm_recreated_and_agent_resumed_after_stonith~) + 8 in-module unit tests, composing the REAL ~OperationsStore~ (idempotent STONITH/recreate ops) + durable ~SessionEpochStore~ with a fake substrate confined to the §8.3 "substrate control plane" boundary. M8's honest gap: the decision logic is not yet threaded into the LIVE server sinks / health loop / ~VmSessionLauncher~ (a product-wiring step needing the running daemon's session surfaces, like M5's daemon-publish gap) and a live multi-node / real-VM split-brain gate is out of single-host scope. M5's gap (daemon periodic reconcile not yet CALLing the level-triggered publish) also remains. Next: M9 — non-cooperative server-crash recovery (lease-expiry takeover + epoch fencing of a revived owner + salvage-window re-adoption, building on §8 and Durable §4/§6).
   :last_updated: 2026-07-09
-  :current_milestone: M8
+  :current_milestone: M9
   :executive_summary: Planning campaign to generalize crash-tight resource lifecycle (R1–R3 + reaper) to all local providers; FSKit prevention + reboot-free reset already landed as code/scripts.
   :END:
 
@@ -1256,7 +1256,7 @@
 
 ** M8: Agent liveness and split-brain-safe restart
    :PROPERTIES:
-   :status: planned
+   :status: partially_completed
    :depends_on: M2 M3
    :complexity: large
    :END:
@@ -1268,34 +1268,160 @@
     Task-Resource-Management.md §8.
 
 *** Deliverables
-    - [ ] Per-session monotonic execution epoch (fencing token); authoritative
-      side-effect sinks (result/commit publish, branch snapshot, canonical git
-      push, durable session outputs) reject effects carrying a stale epoch —
-      reusing the executor-side epoch validation.
-    - [ ] Health checks use the canonical executor-liveness policy; a missed
-      heartbeat is "suspect", never "dead" — no restart is authorized on
-      unreachability alone.
-    - [ ] Safe-restart sequence: bump epoch → idempotent STONITH of the
-      substrate (terminate/stop VM or kill local sandbox via the operations
-      ledger) → confirm gone → launch replacement.
-    - [ ] Resume from the last fenced snapshot + persisted session state; a
-      zombie's post-fence writes are discarded, not merged.
-    - [ ] VM recreation runs through the R1–R3 lease/intent machinery and resumes
-      the agent under the bumped epoch.
+    - [x] Per-session monotonic execution epoch (fencing token). ~SessionEpoch~
+      + the in-memory authoritative-sink fence ~SessionEpochFence~ (bump / admit;
+      rejects any effect carrying an epoch BELOW the highest granted for the
+      session) + the DURABLE ~SessionEpochStore~ — the structural twin of the §4
+      ~executor_accepted_epochs~ store keyed by ~session_id~ (new migration
+      ~session_execution_epochs~), so the fence survives a server process
+      restart. This REUSES the executor-side epoch-validation pattern applied to
+      session outputs (~EffectKind~: result/commit publish, branch snapshot,
+      canonical git push, durable session outputs). *Deferred:* threading the
+      fence call into each live production sink handler (see Outstanding).
+    - [-] Health-check semantics: unreachable ≠ dead. ~classify_liveness~ is a
+      pure decision that can ONLY return ~Live~ or ~Suspect~ — never "dead" — and
+      consumes the one canonical ~reattach_window~ (the same knob the production
+      ~PresenceLiveness~/reconciler use); ~RestartCoordinator::fence~ refuses to
+      restart a ~Live~ session, so no restart is authorized on unreachability
+      alone. *Deferred:* binding ~classify_liveness~ to a live
+      ~ExecutorPresenceRegistry~ read in the server health loop.
+    - [-] Safe-restart sequence: bump epoch → idempotent STONITH → confirm gone →
+      launch replacement, modelled as the pure ordered state machine
+      ~RestartCoordinator~ (phases Idle→Fenced→StonithIssued→ConfirmedGone→
+      ReplacementLaunched) over an injectable ~SubstrateController~. STONITH
+      integrates with the REAL idempotent operations ledger in the e2e test (a
+      durable ~delete~ op with a stable idempotency token; a duplicate delivery
+      is a ledger no-op). *Deferred:* the production ~SubstrateController~ adapter
+      that drives a live VM launcher / operations-worker teardown.
+    - [-] Resume from the last fenced snapshot + persisted session state; a
+      zombie's post-fence writes are discarded, not merged. The coordinator's
+      ~ResumePlan~ ALWAYS resumes from ~ResumeSource::FencedSnapshot~ under the
+      bumped epoch; the e2e test shows post-fence zombie writes rejected at the
+      sink and absent from the resumed branch. *Deferred:* composing with the
+      real Session-Leadership-Migration snapshot store.
+    - [-] VM recreation runs through the R1–R3 lease/intent machinery and resumes
+      the agent under the bumped epoch. Demonstrated in the STONITH e2e via the
+      REAL ~OperationsStore~ (idempotent ~create~ op, stable provider idempotency
+      token → effectively-once) + the bumped durable ~SessionEpochStore~ epoch.
+      *Deferred:* triggering this path from the live reconciler health loop /
+      ~VmSessionLauncher~.
 
 *** Verification
     - test_name: e2e_no_split_brain_on_unreachable_agent_restart
-      description: A partitioned but live agent and its replacement never both mutate the branch; the old instance's outputs are fenced
-      status: pending
+      description: A partitioned but live agent and its replacement never both mutate the branch; the old instance's outputs are fenced (rejected at the sink by the stale epoch) after the restart bumps the epoch, and the coordinator refuses to restart while Live
+      status: passing
+      file: crates/ah-local-db/tests/task_resource_management_m8.rs
     - test_name: test_session_epoch_fences_stale_output
-      description: An authoritative side effect carrying an epoch below the highest accepted for the session is rejected at the sink
-      status: pending
+      description: An authoritative side effect carrying an epoch below the highest accepted for the session is rejected at the sink — asserted against both the in-memory SessionEpochFence and the durable SessionEpochStore (survives a fresh store handle / process restart)
+      status: passing
+      file: crates/ah-local-db/tests/task_resource_management_m8.rs
     - test_name: e2e_resume_from_fenced_snapshot_discards_zombie_writes
-      description: Resume uses the fenced snapshot so a zombie agent's post-fence writes do not corrupt the branch
-      status: pending
+      description: Resume uses the fenced snapshot (ResumeSource::FencedSnapshot) so a zombie agent's post-fence writes are rejected at the sink and never land in the resumed branch
+      status: passing
+      file: crates/ah-local-db/tests/task_resource_management_m8.rs
     - test_name: e2e_vm_recreated_and_agent_resumed_after_stonith
-      description: An unhealthy VM is STONITHed and recreated, and the agent resumes under a bumped epoch with no duplicate side effects
-      status: pending
+      description: An unhealthy VM is STONITHed (idempotent delete op through the real operations ledger) and recreated (idempotent create op), and the agent resumes under a bumped durable epoch with no duplicate side effects
+      status: passing
+      file: crates/ah-local-db/tests/task_resource_management_m8.rs
+
+*** Implementation Details
+    M8 implements the *pure decision logic* of §8 as a new, unit-tested module,
+    ~crates/ah-local-db/src/session_fence.rs~, placed in ~ah-local-db~ because
+    that crate is already the home of the fencing/epoch/ledger primitives §8
+    reuses (~executor_epoch~ = the §4 shard-epoch executor-side validation,
+    ~shards~ = the leaderless epoch bump/CAS, ~operations~ = the idempotent
+    STONITH-delivery outbox). The session execution epoch is the agent-level twin
+    of the shard epoch, so it belongs beside them.
+
+    *Survey — what M8 integrates with (already real) vs. what it adds.* The
+    Durable-Execution-State-and-HA campaign (M1–M11, all complete) already ships
+    the machinery §8 builds on: ~ExecutorEpochStore~ (reject any RPC below the
+    highest accepted per ~(cell_id, shard_id)~), ~ShardStore~ (leaderless claim +
+    monotonic epoch + CAS bump), ~OperationsStore~ (durable at-least-once /
+    effectively-once outbox with stable per-op idempotency tokens, claim-fencing,
+    and the ~uncertain~ adopt-by-tag path), the ~SessionLiveness~/
+    ~PresenceLiveness~ policy + the presence FSM (Available→Degraded→Lost→Reaped)
+    with the canonical ~reattach_window~, the reconciler's ~salvage_window~
+    (clamped ≥ ~reattach_window~), and the ~VmSessionLauncher~ trait +
+    Tart/CloudInit launchers with idempotent teardown. What did NOT exist — and is
+    what M8 adds — is the *session-level* (agent-level) analogue: a per-session
+    execution epoch, a per-session output sink fence, the "suspect-not-dead"
+    restart-authorization decision, the ordered fence→STONITH→confirm→launch
+    state machine, and the never-a-naked-replacement invariant.
+
+    *The module.* ~SessionEpoch~ (monotonic ~i64~ newtype), ~SessionEpochFence~
+    (in-memory highest-granted-per-session map; ~bump~ is the sole authority that
+    advances the mark, ~admit~ is a compare-only sink check so a replay cannot
+    self-promote), and the DURABLE ~SessionEpochStore~ over the new
+    ~session_execution_epochs~ table (~bump~ = atomic insert-or-increment,
+    ~admit~ = compare-only) give §8.2. ~classify_liveness~ + ~LivenessVerdict~
+    ({Live, Suspect} — *there is deliberately no Dead variant*) give §8.1.
+    ~RestartCoordinator~ gives §8.3/§8.4/§8.6: ~fence~ refuses a ~Live~ session
+    and bumps the epoch; ~stonith~ requires Fenced and issues the idempotent
+    terminate through the injected ~SubstrateController~; ~confirm_gone~ polls the
+    substrate arbiter; ~launch_replacement~ enforces the hard rule — refuse a
+    second instance unless (a) the substrate confirmed the first gone OR (b) the
+    epoch is bumped AND the resume is from a fenced snapshot — and always returns
+    a ~ResumePlan~ resuming from ~ResumeSource::FencedSnapshot~ under the bumped
+    epoch (§8.4: post-fence zombie writes discarded, not merged).
+
+    *Tests use fakes for the substrate/VM/sink, like M3–M7, but compose the REAL
+    stores where §8 reuses them.* The four verification tests in
+    ~crates/ah-local-db/tests/task_resource_management_m8.rs~ model the shared
+    mutable branch as a ~Branch~ guarded by the ~SessionEpochFence~ sink (so "two
+    instances must never both mutate the branch" is a concrete assertion), and a
+    ~FakeSubstrate~ confined to the exact boundary §8.3 names "the substrate
+    control plane". ~e2e_vm_recreated_and_agent_resumed_after_stonith~ drives the
+    STONITH terminate AND the R1–R3 VM recreation through the REAL
+    ~OperationsStore~ (idempotent ~delete~/~create~ ops; a duplicate enqueue of
+    the same ~operation_id~ is a ledger no-op) and the REAL durable
+    ~SessionEpochStore~ (one bump), so the "no duplicate side effects" property is
+    demonstrated against the actual ledger, not a reimplementation. Eight in-module
+    unit tests additionally cover the pure fence / liveness / state-machine edges
+    (out-of-order steps, STONITH failure, naked-replacement refusal, durable
+    round-trip). All pass:
+    ~scripts/run-test-suite.sh cargo nextest run -p ah-local-db -E 'binary(task_resource_management_m8)'~
+    → 4 passed; ~... -E 'test(session_fence)'~ → 8 passed. ~cargo check --workspace~
+    clean; ~cargo clippy -p ah-local-db --tests~ warning-free.
+
+*** Key Source Files
+    - ~crates/ah-local-db/src/session_fence.rs~ — the M8 module: ~SessionEpoch~,
+      ~SessionEpochFence~ (§8.2 in-memory sink fence), ~SessionEpochStore~ (§8.2
+      durable per-session epoch, twin of ~executor_epoch~), ~classify_liveness~ /
+      ~LivenessVerdict~ (§8.1 suspect≠dead), ~RestartCoordinator~ +
+      ~SubstrateController~ + ~ResumePlan~ (§8.3/§8.4/§8.6 safe-restart state
+      machine + never-naked-replacement invariant).
+    - ~crates/ah-local-db/migrations/20260709000002_add_session_execution_epochs.up.sql~
+      (+ ~.down.sql~ and the parallel ~migrations/postgres/~ copies) — the durable
+      ~session_execution_epochs~ table.
+    - ~crates/ah-local-db/tests/task_resource_management_m8.rs~ — the four §8
+      verification tests, composing the real ~OperationsStore~ + ~SessionEpochStore~
+      with fakes for the substrate/VM.
+    - ~crates/ah-local-db/src/lib.rs~ — re-exports the M8 surface.
+    - Reused (already real): ~crates/ah-local-db/src/executor_epoch.rs~ (the §4
+      pattern the session fence mirrors), ~crates/ah-local-db/src/operations.rs~
+      (idempotent STONITH/recreate delivery), ~crates/ah-local-db/src/shards.rs~
+      (shard-epoch bump), ~crates/ah-cli/src/agent/reconciler.rs~
+      (~SessionLiveness~/~PresenceLiveness~ + ~reattach_window~/~salvage_window~).
+
+*** Outstanding Tasks (live HA integration — deferred)
+    The §8 *decision logic* is implemented and tested end-to-end against the real
+    epoch store + operations ledger. The remaining work is *live server wiring*,
+    which needs the running daemon's session/health surfaces (a product-wiring
+    step, like M5's daemon publish gap), not any missing primitive:
+    - Thread ~SessionEpochFence~/~SessionEpochStore::admit~ into each real
+      authoritative sink handler (result/commit publish, branch snapshot,
+      canonical git push, durable session outputs) so a stale agent's live output
+      is rejected in production, not only in the harness.
+    - Bind ~classify_liveness~ to a live ~ExecutorPresenceRegistry~ read in the
+      server health loop, and trigger ~RestartCoordinator~ from that loop.
+    - Provide the production ~SubstrateController~ adapter that drives the real
+      ~VmSessionLauncher~ teardown + the operations-worker ~delete~/~create~ ops
+      (and the reconciler inventory ~confirm_gone~).
+    - Compose the ~ResumePlan~ with the real Session-Leadership-Migration fenced-
+      snapshot store.
+    A live multi-node / real-VM split-brain gate (the true HA integration test)
+    is out of single-host scope and tracked for the hosted-cell harness.
 
 ** M9: Non-cooperative server-crash recovery
    :PROPERTIES:
