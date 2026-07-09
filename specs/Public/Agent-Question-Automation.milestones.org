@@ -1299,6 +1299,25 @@
    surfacing (e.g. a launch mode that routes =ask_user_question= to the client, or
    AH-side handling of grok's question tool-call over ACP) — a focused
    ACP-transport investigation.
+   LEAD (2026-07-09, follow-up investigation — UNVERIFIED end-to-end, documented as
+   the concrete completion path, NOT committed): grok appears to surface its
+   =ask_user_question= over ACP as a CUSTOM JSON-RPC request =_x.ai/ask_user_question=
+   (its own =_x.ai/*= namespace — e.g. =_x.ai/mcp_initialized=, =_x.ai/sessions/changed=
+   are observed in grok's ACP traffic), NOT as =session/request_permission=; it
+   BLOCKS on the client's response and (per the follow-up) fails the tool with
+   "Client returned an invalid response to user question" without one — i.e.
+   =--always-approve= auto-approves tool EXECUTION but does not self-answer
+   questions. The candidate client answer shape is
+   ={ outcome: "accepted", answers: { "<question>": ["<label>"] } }=. COMPLETION
+   PATH: (1) launch grok in the RA-Grok cell WITHOUT =--always-approve= (a
+   test-only variant, not the production default), (2) have AH's ACP client answer
+   the inbound =_x.ai/ask_user_question= request. A prototype AH answer-handler was
+   drafted but NOT verified end-to-end (the e2e still launched grok with
+   =--always-approve=, so the handler was never reached — the =auq_probe.log= stayed
+   empty) and was REVERTED to keep the tree clean rather than commit unverified
+   code. This lead should be confirmed first-hand (capture grok emitting the
+   =_x.ai/ask_user_question= request + AH's accepted answer + grok continuing)
+   before it is built + scored.
 *** Verification
     - test_name: e2e_grok_question_round_trip
       description: Real Grok raises its scripted ask_user_question over the ACP transport (question-raising proven; capability answer-leg proven), but the answer round-trip does not complete under grok's --always-approve ACP launch (post-answer marker empty) — HONEST evidenced blocker, tracked skip with observed evidence. LLM-only mocked.
