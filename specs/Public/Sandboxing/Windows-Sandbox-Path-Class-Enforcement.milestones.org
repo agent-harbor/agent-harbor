@@ -32,15 +32,23 @@
 
   - =drive_wide_default_deny_blocks_writes_outside_workspace= — a
     `bash -c "touch C:/Users/…/escaped.txt"` inside the sandbox
-    reports `WRITE_OK`. The shim's `NtCreateFile` hook consults
-    `classify_path`, which correctly returns `ReadOnlyPassthrough`
-    for the outside-workspace target, but the WinFsp branch-side
-    open path completes the write regardless.
+    reports `WRITE_OK`. Per the M1 audit
+    (`docs/contributors/sandbox-path-class-audit-2026-07.md` §3):
+    the shim's `NtCreateFile` hook uses `workspace_absolute` as a
+    two-state filter, so any path outside the workspace falls
+    through to the real ntdll/kernel32 unmediated by AgentFS at
+    all — no `classify_path` decision is possible today. Closing
+    this cell therefore requires a mechanism outside the shim's
+    path-forwarding surface (per-process DOS device map or a
+    WinFsp-mode shim), see M5.
   - =blacklisted_path_denies_read_and_does_not_leak_contents= —
     reads of a blacklisted path report `READ_OK` and the payload
-    leaks. `classify_path` returns `Blacklisted`, but the read
-    entry point that services this call in the WinFsp mode doesn't
-    consult the classifier.
+    leaks. Per the audit §3: every `classify_path` call site in
+    `vfs.rs` is inside an interpose-mode-gated code path (or an
+    interpose-only fn); the WinFsp adapter
+    (`crates/agentfs-winfsp-host/src/main.rs`) has zero
+    `classify_path` calls. In WinFsp mode the branch policy is
+    stored but never consulted.
   - =readonly_passthrough_reads_succeed_writes_denied= — writes to
     a `--overlay` path succeed when they should be denied at the
     top layer and materialized into the session upper only.
