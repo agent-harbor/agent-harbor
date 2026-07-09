@@ -2,16 +2,16 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: CAMPAIGN COMPLETE (all milestones M0–M9 landed). M0–M4, M6, M7 are COMPLETED; M5, M8, M9 are PARTIALLY COMPLETED (decision logic + real-store integration done and tested; only LIVE multi-replica/daemon wiring deferred — no missing primitive). M9 (the final milestone) landed the §9 non-cooperative-server-crash DECISION LOGIC as a new unit-tested module ~crates/ah-local-db/src/crash_recovery.rs~ (placed beside the §4 fencing/lease/ledger primitives it composes): ~take_over_crashed_shard~ (composes the REAL ~ShardStore~ leaderless claim + atomic epoch bump on lease expiry), ~classify_handoff~/~HandoffKind~ (cooperative-vs-crash + effective salvage window from the REAL ~SalvageWindowStore~ — no extension ⇒ non-cooperative crash at the DEFAULT window), ~shard_owner_lease_expired~ (the DB-time expiry check), and ~classify_salvage~/~SalvageDisposition~ (Salvage-vs-Recover). Three verification tests pass: ~e2e_noncoop_crash_shard_takeover_fences_revived_owner~ + ~test_inflight_creating_op_resolved_via_uncertain_path~ in ~crates/ah-local-db/tests/task_resource_management_m9.rs~ (compose the REAL ~ShardStore~ + ~ExecutorEpochStore~ + M8 ~SessionEpochStore~ to fence a revived owner at BOTH sinks, and the REAL ~OperationsStore~ ~uncertain~/expired-claim-reclaim/stable-idempotency-token machinery so an in-flight create is adopted-by-tag, never re-created), and ~e2e_noncoop_crash_salvages_reconnecting_agents~ in ~crates/ah-cli/tests/noncoop_crash_recovery_m9.rs~ (drives the takeover + the REAL production ~Reconciler~/~PresenceLiveness~ at the default salvage window: reconnecting agent salvaged/renewed, still-silent agent recovered/reaped) + 3 in-module unit tests. Fakes are confined to the substrate/executor transport (like M3–M8). M9's honest gap (mirrors M5/M8): ~take_over_crashed_shard~ is not yet called from the live daemon lease-renewal/failover loop, the Recover branch's §8 restart is not yet triggered from the live health loop, and a live two-replica split-brain gate is out of single-host scope (tracked for the hosted-cell harness). Remaining across the campaign: M5's daemon periodic-reconcile → level-triggered-publish wiring; M8's live-sink/health-loop/~VmSessionLauncher~ wiring; M9's live failover-loop/health-loop wiring — all product-integration steps needing the running multi-replica daemon, no missing primitives.
+  :next_steps: CAMPAIGN COMPLETE (all milestones M0–M9 landed). M0–M4, M6, M7 are COMPLETED; M5, M8, M9 are PARTIALLY COMPLETED (decision logic + real-store integration done and tested; only LIVE multi-replica/daemon wiring deferred — no missing primitive). M9 (the final milestone) landed the §9 non-cooperative-server-crash DECISION LOGIC as a new unit-tested module ~crates/ah-local-db/src/crash_recovery.rs~ (placed beside the §4 fencing/lease/ledger primitives it composes): ~take_over_crashed_shard~ (composes the REAL ~ShardStore~ leaderless claim + atomic epoch bump on lease expiry), ~classify_handoff~/~HandoffKind~ (cooperative-vs-crash + effective salvage window from the REAL ~SalvageWindowStore~ — no extension ⇒ non-cooperative crash at the DEFAULT window), ~shard_owner_lease_expired~ (the DB-time expiry check), and ~classify_salvage~/~SalvageDisposition~ (Salvage-vs-Recover). Three verification tests pass: ~e2e_noncoop_crash_shard_takeover_fences_revived_owner~ + ~test_inflight_creating_op_resolved_via_uncertain_path~ in ~crates/ah-local-db/tests/task_resource_management_m9.rs~ (compose the REAL ~ShardStore~ + ~ExecutorEpochStore~ + M8 ~SessionEpochStore~ to fence a revived owner at BOTH sinks, and the REAL ~OperationsStore~ ~uncertain~/expired-claim-reclaim/stable-idempotency-token machinery so an in-flight create is adopted-by-tag, never re-created), and ~e2e_noncoop_crash_salvages_reconnecting_agents~ in ~crates/ah-cli/tests/noncoop_crash_recovery_m9.rs~ (drives the takeover + the REAL production ~Reconciler~/~PresenceLiveness~ at the default salvage window: reconnecting agent salvaged/renewed, still-silent agent recovered/reaped) + 3 in-module unit tests. Fakes are confined to the substrate/executor transport (like M3–M8). M9's honest gap (mirrors M5/M8): ~take_over_crashed_shard~ is not yet called from the live daemon lease-renewal/failover loop, the Recover branch's §8 restart is not yet triggered from the live health loop, and a live two-replica split-brain gate is out of single-host scope (tracked for the hosted-cell harness). Remaining across the campaign: M5's daemon periodic-reconcile → level-triggered-publish wiring; M8's live-sink/health-loop/~VmSessionLauncher~ wiring; M9's live failover-loop/health-loop wiring — all product-integration steps needing the running multi-replica daemon, no missing primitives. FOLLOW-UP PHASE (M10–M12) turns those deferred wirings into high-assurance gates against the existing simulation harness — M10 wires M5's daemon publish + inbox-response consumer and gates it multi-process against the real notification store (no cloud); M11 wires M8's live sink fence + STONITH ~SubstrateController~ and gates it against ~tests/mock-cloud~ (Moto/wiremock) + container agents; M12 wires M9's failover-loop takeover and gates the two-replica split-brain scenario in the Durable-§9 Incus cell. Each raises its parent (M5/M8/M9) to COMPLETED. Next: implement M10 (the locally-runnable one).
   :last_updated: 2026-07-09
-  :current_milestone: M9
+  :current_milestone: M10
   :executive_summary: Planning campaign to generalize crash-tight resource lifecycle (R1–R3 + reaper) to all local providers; FSKit prevention + reboot-free reset already landed as code/scripts.
   :END:
 
 * Introduction
   :PROPERTIES:
   :initiative_goals: Implement the substrate-independent task/branch resource-lifecycle model — persist-intent-before-allocation, self-describing resources for substrate-native discovery, a local reconciler/reaper, and branch persistence + abandonment handling — for every local resource provider (AgentFS-FSKit, ZFS/Btrfs, AgentFS-FUSE, devcontainers), and complete macOS FSKit resource management, so no branch resource leaks across agent/daemon/host crashes and abandoned branches are surfaced to the user.
-  :related_specs: [[file:Task-Resource-Management.md][Task-Resource-Management.md]], [[file:AgentFS/FsKit-Resource-Management.md][FsKit-Resource-Management.md]], [[file:Durable-Execution-State-and-HA.md][Durable-Execution-State-and-HA.md]], [[file:AgentFS/AgentFS-Backing-Storage-Lifecycle.md][AgentFS-Backing-Storage-Lifecycle.md]], [[file:FS-Snapshots/FS-Snapshots-Overview.md][FS-Snapshots-Overview.md]], [[file:Notification-Routing.md][Notification-Routing.md]]
+  :related_specs: [[file:Task-Resource-Management.md][Task-Resource-Management.md]], [[file:AgentFS/FsKit-Resource-Management.md][FsKit-Resource-Management.md]], [[file:Durable-Execution-State-and-HA.md][Durable-Execution-State-and-HA.md]], [[file:AgentFS/AgentFS-Backing-Storage-Lifecycle.md][AgentFS-Backing-Storage-Lifecycle.md]], [[file:FS-Snapshots/FS-Snapshots-Overview.md][FS-Snapshots-Overview.md]], [[file:Notification-Routing.md][Notification-Routing.md]], [[file:../Research/Cloud-VM-Public-Cloud-Mocks.md][Cloud-VM-Public-Cloud-Mocks.md]], [[file:../Research/Cloud-VM-Incus-Test-Harness.md][Cloud-VM-Incus-Test-Harness.md]]
   :END:
 
   This campaign takes the model defined in [[file:Task-Resource-Management.md][Task-Resource-Management.md]]
@@ -1566,9 +1566,111 @@
       fence→STONITH→resume (the M8 ~RestartCoordinator~) from the live health
       loop for agents unreachable past the window.
     - A live multi-node / two-replica split-brain gate (revive a genuinely
-      crashed replica against a real peer that took over) is out of single-host
-      scope and tracked for the hosted-cell harness; on one host it is
+      crashed replica against a real peer that took over) is tracked for the
+      hosted-cell harness — **implemented and gated in M12**; on one host it is
       demonstrated against the real DB stores with a fake executor transport.
+
+** M10: Cleanup-notification live loop (multi-process, local)
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M5
+   :complexity: medium
+   :external_prereqs: Notification-Routing.md
+   :END:
+
+*** Goal
+    Close M5's two deferred wiring gaps and verify the level-triggered cleanup
+    inbox end-to-end with REAL processes (no cloud needed): the privileged
+    daemon emits candidates each reconcile pass, and a live inbox-response
+    consumer executes multi-select cleanup. Raises M5 to `completed`.
+
+*** Deliverables
+    - [ ] The daemon's periodic reconcile loop calls
+      ~collect_cleanup_candidates~ → ~publish_cleanup_level_triggered~ each pass,
+      with a resolved ~NotificationRouter~ (notification-store location +
+      recipient/tenant for the local single-user daemon).
+    - [ ] A live inbox-response handler binds a received ~ResourceCleanupSuggested~
+      response → ~parse_cleanup_selection~ → ~run_cleanup_on_candidates~ →
+      republish-remainder, WITHOUT marking the level-triggered item ~Completed~.
+    - [ ] A multi-process e2e: a real daemon process + a real ~WebUiInbox~
+      consumer against the real notification store (SQLite/Postgres) — no fakes
+      at the delivery boundary.
+    - [ ] M5 flipped to `completed` once both gaps are wired and gated.
+
+*** Verification
+    - test_name: e2e_daemon_publishes_cleanup_candidates_to_live_inbox
+      description: A running daemon surfaces cleanup candidates as one level-triggered inbox item that updates in place and auto-retracts, observed via the real notification store
+      status: pending
+    - test_name: e2e_inbox_response_executes_multiselect_cleanup_live
+      description: A multi-select response delivered through the real inbox reaps exactly the selected resources and the item persists mirroring the remainder
+      status: pending
+
+** M11: Session-fence + STONITH e2e (mock-cloud + containers)
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M8
+   :complexity: large
+   :external_prereqs: Cloud-VM-Public-Cloud-Mocks.md Cloud-VM-Incus-Test-Harness.md
+   :END:
+
+*** Goal
+    Close M8's live-wiring gaps and verify split-brain-safe restart end-to-end
+    against the existing cloud-substrate mocks and container-hosted agents,
+    raising assurance far above the single-process fake. Raises M8 to
+    `completed`.
+
+*** Deliverables
+    - [ ] Thread the ~SessionEpochFence~ into the real authoritative side-effect
+      sinks (result publish / canonical git push / snapshot commit) so a
+      stale-epoch effect is rejected in production, not just in unit tests.
+    - [ ] Bind ~classify_liveness~ to the live ~ExecutorPresenceRegistry~ health
+      loop (suspect≠dead) and a production ~SubstrateController~ over the real
+      ~VmSessionLauncher~ (STONITH = real terminate via the operations ledger).
+    - [ ] Compose ~ResumePlan~ with the real snapshot store.
+    - [ ] E2E scenarios against ~tests/mock-cloud~ (terminate → ~list~ no longer
+      shows the instance → only then launch the replacement) and against
+      container-hosted agents for partition injection.
+
+*** Verification
+    - test_name: e2e_session_fence_rejects_partitioned_agent_writes_multiprocess
+      description: Two real agent processes on a shared DB; after the epoch bump the partitioned instance's authoritative writes are rejected at the live sink while the replacement's are admitted
+      status: pending
+    - test_name: e2e_stonith_terminates_vm_before_replacement_launch_mockcloud
+      description: Against the mock cloud, the unhealthy VM is terminated and confirmed absent from list before the replacement is launched; no duplicate side effects
+      status: pending
+
+** M12: Non-cooperative crash in the multi-replica cell
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M9
+   :complexity: large
+   :external_prereqs: Durable-Execution-State-and-HA.md Cloud-VM-Incus-Test-Harness.md
+   :END:
+
+*** Goal
+    Close M9's live-wiring gap and run the two-replica split-brain gate in the
+    real Durable-§9 Incus cell (N replicas + HA Postgres + cloud mocks), proving
+    non-cooperative server-crash recovery under a genuine SIGKILL. Raises M9 to
+    `completed`.
+
+*** Deliverables
+    - [ ] Call ~take_over_crashed_shard~ from the running daemon's lease-renewal
+      / failover loop, running the startup reconcile/salvage pass under the
+      returned window; trigger the §8 ~RestartCoordinator~ from the live health
+      loop for agents unreachable past the salvage window.
+    - [ ] A two-replica gate in the Incus cell: SIGKILL the shard owner; a peer
+      takes over on lease expiry, bumps the epoch, and the revived owner's ops
+      are rejected at the executor + session epoch stores (no split-brain).
+    - [ ] Reconnecting agents within the salvage window are re-adopted; those
+      past it are recovered via the M8 restart path — verified live.
+
+*** Verification
+    - test_name: e2e_noncoop_crash_two_replica_takeover_and_fence_cell
+      description: In the Incus cell, SIGKILLing the shard owner leads a peer to take over on lease expiry and the revived owner's operations are rejected as stale
+      status: pending
+    - test_name: e2e_noncoop_crash_salvages_reconnecting_agents_live_cell
+      description: In the live cell, agents re-heartbeating within the salvage window are re-adopted rather than reaped
+      status: pending
 
 * References
   - [[file:Task-Resource-Management.md][Task-Resource-Management.md]] — the abstract model this plan implements.
