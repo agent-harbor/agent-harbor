@@ -58,6 +58,8 @@ Every Manager Agent session follows this reconstruction sequence:
 ┌──────────────────────────────────────────────────────────────────┐
 │  1. CONTEXT RECONSTRUCTION (first ~10% of context window)         │
 │     ├─ Load user profile and preferences (from Agent Memory)      │
+│     ├─ Load org-context summary (.ah/org/ — people, roles,        │
+│     │  escalation chains; see Organizational-Context.md)          │
 │     ├─ Load workspace project summaries                              │
 │     ├─ Load relevant memory files from .ah/memory/   │
 │     └─ Load pending feedback requests                             │
@@ -336,6 +338,11 @@ documentation of the knob — its values, the mapping to `ConsentBoundary`, its 
 The **autonomy curve** above is the orthogonal timing refinement: `--auto-answer` decides
 _whether_ a category may be auto-answered; the curve may still defer an enabled category early.
 
+When an [organizational context](Organizational-Context.md) is configured, a third input joins
+the intersection: instructions arriving from a specific person are honored only for the request
+categories that person's role grants. An under-granted instruction is recorded as a suggestion
+and routed to the responsible role rather than executed or dropped.
+
 ### Research-backed recommendations
 
 The Manager can be configured to **recommend** an answer for an open user-feedback question,
@@ -458,5 +465,6 @@ See [Semantic Index](Semantic-Index.md) and [Repository Layout](Repository-Layou
 - [Communication Channels](Communication-Channels.md) — the multi-channel notification and interaction system
 - [Voice Channel](Voice-Channel.md) — voice-specific communication channel
 - [Long-Horizon Task Execution](Long-Horizon-Task-Execution.md) — the execution framework; Manager Agent subsumes the Start-Up Agent role
+- [Organizational Context](Organizational-Context.md) — who is who in the org, per-person request authority, and escalation chains; refines the consent boundary and autonomy curve per requester when configured
 - [Workspaces](Workspaces.md) — workspace model that scopes the Manager Agent
 - [Repository Layout](Repository-Layout.md) — crate placement within the workspace
