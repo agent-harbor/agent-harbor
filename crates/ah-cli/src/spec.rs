@@ -1165,13 +1165,13 @@ fn lint_design_as_planned_voice(original: &str, updated: &str) -> Result<()> {
     for added_line in added_lines(original, updated) {
         let lowered = added_line.to_lowercase();
         for banned in [
-        "previously",
-        "changed from",
-        "fixed",
-        "updated",
-        "addresses issue",
-        "review found",
-        "changelog",
+            "previously",
+            "changed from",
+            "fixed",
+            "updated",
+            "addresses issue",
+            "review found",
+            "changelog",
         ] {
             if lowered.contains(banned) {
                 anyhow::bail!(
@@ -1476,7 +1476,10 @@ mod tests {
             std::fs::read_to_string(project_dir.join("Architecture.md")).unwrap(),
             "# Architecture\n\n## Reliability\n\n- Keep the first release simple.\n"
         );
-        assert_eq!(git_output(&project_dir, &["rev-parse", "HEAD"]), initial_head);
+        assert_eq!(
+            git_output(&project_dir, &["rev-parse", "HEAD"]),
+            initial_head
+        );
         let ledger = std::fs::read_to_string(&ledger_path).unwrap();
         assert!(!ledger.contains("- commit: "));
     }
