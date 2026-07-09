@@ -1446,9 +1446,36 @@
    elicitation-raising MCP extension into the Goose launch, and resolve the
    orchestrator hang. Tracked as an evidenced blocker with the answer leg + code
    ready.
+
+   REASSESSMENT (2026-07-09, in light of the RA-Grok custom-method pattern; two of
+   the four blockers above are DEBUNKED first-hand):
+   - Blocker #1 (capability advertisement) is NOT an SDK/schema wall: AH advertises
+     =client_capabilities= as FREE-FORM JSON, not a typed struct
+     (=acp_session.rs:879= — =serde_json::json!({...})=). Adding
+     ="elicitation": {"form": true}= is a one-line change; the vendored-schema
+     ="no elicitation field"= framing does not apply to a free-form JSON advertisement.
+   - Blocker #2 (SDK =decode_request= method_not_found) is DEBUNKED by the grok fix:
+     AH dispatches inbound JSON-RPC on the RAW method string BEFORE any SDK
+     =decode_request= (=acp_session.rs:2638=, =if method == "_x.ai/ask_user_question"=;
+     unhandled methods fall through to the =-32601= reply at =:2914=/=HANDLED_METHODS=).
+     A =session/request_elicitation= branch here (build ={action:"accept",content}=,
+     reply on =original_request_id=, add to =HANDLED_METHODS=) works IDENTICALLY —
+     the non-=_=-prefix is irrelevant at this raw-dispatch layer. Grok proves it.
+   So the client-side ELICITATION ANSWER machinery (advertise + handle) is
+   straightforwardly buildable via the proven grok pattern — it is NOT the wall.
+   The REAL remaining gaps are #3 and #4: does goose EMIT the elicitation without an
+   external MCP-extension =create_elicitation= trigger (blocker #3), and the
+   orchestrator hang (blocker #4, sidestepped by the SSH path that already lands a
+   basic goose marker). Verifying #3 first-hand needs either the goose source clone
+   (NOT present in this worktree — =third-party/goose= absent) or a live
+   capability-advertised goose run (token/CI heavy); that live verification is the
+   only remaining step, deferred here by the account weekly API limit (resets
+   2026-07-14). NET: Goose is closer than the "4 infrastructure blockers" framing
+   implied — 2 are debunked, and only the "what makes goose emit" trigger (#3) plus
+   the hang (#4, SSH-avoidable) remain, both resolvable without an ACP-SDK rewrite.
 *** Verification
     - test_name: e2e_goose_elicitation_round_trip
-      description: Real Goose raises an elicitation, AH answers via the structured MCP/elicitation payload, Goose continues; LLM-only mocked. ANSWER LEG (classify + build_answer accept payload) proven against production code; real-agent leg is an evidenced tracked skip (ACP-SDK elicitation gap — 4 cited blockers).
+      description: Real Goose raises an elicitation, AH answers via the structured MCP/elicitation payload, Goose continues; LLM-only mocked. ANSWER LEG (classify + build_answer accept payload) proven against production code. Client-side advertise+handle machinery now shown buildable via the grok raw-method pattern (blockers #1/#2 debunked first-hand at acp_session.rs:879/2638); remaining = goose's own emit trigger (#3, needs a live capability-advertised run) + orchestrator hang (#4, SSH-path-avoidable). Real-agent leg still a tracked skip pending that live run (weekly-limit-deferred).
       status: partial
       file: tests/e2e-tests/acp-client-runs-scenario/tests/goose_elicitation_round_trip_e2e.rs
 
