@@ -1035,29 +1035,55 @@ orchestration (how the research/plan/implement/deploy phases are sequenced and
 supervised) **and** to the Level 2 `ah implement` outer loop (how milestones and
 their review rounds are sequenced and supervised).
 
-### Axis B — Inner Per-Milestone Strategy (within `ah implement`)
+### Axis B — Inner Per-Milestone Loop (within `ah implement`)
 
 Independently of Axis A, each individual milestone inside an `ah implement` run
-can be implemented in one of three ways. `ah implement` exposes this as
-`--milestone-strategy single|backlog|auto` (default `auto`; see [CLI.md](CLI.md)):
+is itself driven by an inner loop that sits on the **same rigid↔dynamic spectrum**
+(Axis A applies at this level too — see the "both levels" note above). The inner
+loop is selected by `--milestone-strategy` on the CLI and the equivalent field on
+the REST task-launch API (see [CLI.md](CLI.md)). The available inner loops:
 
-- **single-shot** — one implementer session drives the whole milestone, then
-  hands off to review.
-- **curated-backlog loop** — the ralph-like learning loop (the
-  [CUSTOM LOOP Strategy](#custom-loop-strategy) / "Curated Backlog Loop" engine)
-  run on a **single milestone**, iterating with sub-agents so the milestone is
-  more complete _before_ review. **Key insight: the milestone file IS the
-  backlog.** The Curated Backlog loop body is unchanged; only its INIT differs. At
-  init, the driver decides whether the "backlog" parameter injected into the
-  prompt template is a generated `.ah/backlog.md` or the milestone file/ID itself
-  (e.g. inject `"milestone <ID> from <file-path>"` as the backlog reference). This
-  works for both the single-file-many-milestones layout and the
-  [milestone-wiki layout](Milestones-Files.md#milestone-wiki-structure).
-- **auto** — the system picks single-shot vs. curated-backlog from the milestone's
-  optional `:complexity:` property (see
-  [Milestones-Files.md](Milestones-Files.md#milestone-properties)): `large` (or
-  otherwise complex) → curated-backlog loop; `small` → single-shot. When
-  `:complexity:` is absent, the driver defaults to single-shot.
+- **agentic curated-backlog loop (default)** — the milestone is handed to an
+  **agent** whose standing instruction is: _repeatedly launch sub-agents to drive
+  this milestone's deliverables to completion, using the milestone file as your
+  backlog_. The agent curates outstanding work, dispatches **implementer**
+  sub-agents each round, inspects the result via `ah session`/`git`, and records
+  progress and remaining tasks **in the milestone file itself** (checking off
+  deliverables as they land), until it judges the milestone's deliverables
+  complete. **Key insight: the milestone file IS the backlog.** This is the
+  default because a single milestone is rarely completed in one shot; the agentic
+  loop keeps working until it is genuinely done rather than handing a rough first
+  pass upward. **Review is not the inner loop's job** — it drives implementation
+  only. When the inner loop reports the milestone done, the **Axis-A outer loop**
+  reviews it (coordinator + reviewers) and runs the `ah milestone complete` gate,
+  which is what actually flips `:status:` to `completed`; a failed review sends the
+  milestone back to the inner loop with the findings.
+- **rigid curated-backlog loop** — the same "milestone file is the backlog" engine
+  (the ralph-like [CUSTOM LOOP Strategy](#custom-loop-strategy) / "Curated Backlog
+  Loop"), but driven by the fixed loop driver rather than an agent. Iterates with
+  sub-agents so the milestone is more complete _before_ review; deterministic and
+  cheaper, no live judgment about when to stop beyond the gate.
+- **single-shot** — one implementer session drives the whole milestone, then hands
+  off to review. The cheapest inner loop; appropriate for trivial milestones.
+
+`--milestone-strategy auto` selects among these from the milestone's optional
+`:complexity:` property (see
+[Milestones-Files.md](Milestones-Files.md#milestone-properties)): trivial/small →
+single-shot; otherwise → the agentic curated-backlog loop. Both the CLI flag and
+the REST field let the operator pin the inner loop explicitly, overriding `auto`.
+
+Both the "backlog is the milestone file" mechanic and the loop work for the
+single-file-many-milestones layout and the
+[milestone-wiki layout](Milestones-Files.md#milestone-wiki-structure): the driver
+injects `"milestone <ID> from <file-path>"` as the backlog reference rather than a
+generated `.ah/backlog.md`.
+
+Nesting note: when the Axis-A outer loop is itself `agentic`, an agentic
+supervisor spawns these agentic inner loops — agentic loops nest. Each inner
+`ah implement` writes its own process-scoped driver prompt (see the agentic
+launch in `crates/ah-cli/src/implement.rs`), so nested agentic loops never share
+or clobber a prompt file, and an outer supervisor never mistakes an inner loop's
+prompt for a recursion of its own campaign.
 
 ### The Enforced Boundary Gate: `ah milestone complete`
 

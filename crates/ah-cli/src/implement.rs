@@ -445,7 +445,17 @@ impl ImplementArgs {
 
         // The driver prompt is large; pass it via --prompt-file rather than as a
         // command-line positional (which risks argv length limits / quoting).
-        let prompt_path = workspace.join(".ah/agentic-driver.prompt.md");
+        //
+        // Use a PROCESS-SCOPED filename, not a fixed `.ah/agentic-driver.prompt.md`.
+        // Agentic loops nest: an agentic supervisor spawns per-milestone loops that
+        // may themselves be agentic (curated-backlog), and each writes its own
+        // driver prompt in the same in-place workspace. A shared path would let
+        // them clobber each other and would let a supervisor mistake a stray
+        // fixed-name file for an inner spawn's prompt (misreading it as recursion).
+        let prompt_path = workspace.join(format!(
+            ".ah/agentic-driver.{}.prompt.md",
+            std::process::id()
+        ));
         if let Some(parent) = prompt_path.parent() {
             std::fs::create_dir_all(parent).ok();
         }

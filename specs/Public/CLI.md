@@ -3299,16 +3299,26 @@ OPTIONS
                                     which then runs (Transparent-Mode authoring)
                         (default: rigid)
   --milestone-strategy <MODE>
-                        Inner per-milestone strategy (Axis B):
-                          single  - one implementer session per milestone
-                          backlog - run the curated-backlog sub-agent loop on the
-                                    single milestone (the milestone file IS the
-                                    backlog) so it is driven closer to completion
-                                    before review
-                          auto    - pick single vs. backlog from the milestone's
-                                    :complexity: property (large -> backlog,
-                                    small -> single; absent -> single)
-                        (default: auto)
+                        Inner per-milestone loop (Axis B). Review is NOT part of
+                        the inner loop — the Axis-A outer loop reviews and runs the
+                        `ah milestone complete` gate once the inner loop reports the
+                        milestone done. Also settable via the REST task-launch API.
+                          agentic-backlog - (default) an AGENT drives the milestone:
+                                    it repeatedly launches implementer sub-agents to
+                                    complete the deliverables, using the milestone
+                                    file as its backlog (tracking progress /
+                                    outstanding tasks there), until the milestone is
+                                    done. The milestone file IS the backlog.
+                          backlog - the same "milestone file is the backlog" engine
+                                    driven by the fixed loop driver instead of an
+                                    agent (deterministic, cheaper, no live stop
+                                    judgment beyond the gate)
+                          single  - one implementer session per milestone (cheapest;
+                                    for trivial milestones)
+                          auto    - pick from the milestone's :complexity: property
+                                    (trivial/small -> single; otherwise ->
+                                    agentic-backlog)
+                        (default: agentic-backlog)
   --task-executor <ENGINE>  native | agent-harbor (ah) | manager-harness (mh).
                         Default: agent-harbor.
   --auto-answer <CATEGORIES>  Categories AH may answer automatically (see `ah task`
@@ -3329,7 +3339,7 @@ CONFIGURATION
   max-retries = 3
   parallel = false
   loop = "rigid"                  # rigid | smart | agentic | program (Axis A)
-  milestone-strategy = "auto"     # single | backlog | auto (Axis B)
+  milestone-strategy = "agentic-backlog"  # agentic-backlog | backlog | single | auto (Axis B)
 ```
 
 `ah implement` executes a **single milestone campaign** (all milestones in the

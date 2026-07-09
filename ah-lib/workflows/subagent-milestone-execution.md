@@ -75,13 +75,18 @@ campaign the `ah` CLI IS that sub-agent tool. Every sub-agent skill you have
 transfers directly — you just express it through `ah` commands instead of a
 native spawn API. The mapping is:
 
-- `ah implement <file> <milestone> "<guidance>"`  ≈  spawning ONE implementer
-  sub-agent with a brief. `<file>` is `${milestone_file_path}`, `<milestone>` is
-  the milestone id (e.g. `M4`), and the trailing `"<guidance>"` is the brief you
-  hand it — the extra steer beyond what the milestone file already says. This
-  launches an implementer that works the single named milestone in-place.
-  ALWAYS launch implementers this way; do NOT spawn sub-sub-agents directly and
-  do NOT edit the working copy yourself while an implementer is running.
+- `ah implement <file> <milestone> --milestone-strategy backlog "<guidance>"`  ≈
+  spawning ONE implementer for a single milestone. `<file>` is
+  `${milestone_file_path}`, `<milestone>` is the milestone id (e.g. `M4`), and the
+  trailing `"<guidance>"` is the brief you hand it — the extra steer beyond what
+  the milestone file already says. **Use `--milestone-strategy backlog`**: the
+  milestone's deliverables ARE the implementer's curated backlog, so it iterates
+  with sub-agents toward completeness before review instead of one single-shot
+  session (which `--milestone-strategy auto` would pick for a non-`large`
+  milestone). This inner curated-backlog loop is itself agent-driven; it is NOT a
+  recursion of THIS campaign — do not stop it on that basis. ALWAYS launch
+  implementers this way; do NOT spawn sub-sub-agents directly and do NOT edit the
+  working copy yourself while an implementer is running.
 - `ah session prompt <id> --message "…"`  ≈  sending follow-up guidance to a
   running sub-agent mid-flight (course-correct, answer a question, add a
   constraint).
@@ -128,7 +133,7 @@ that a Claude Code session has when managing sub-agents.
    milestone whose `:depends_on:` are all satisfied. Respect the ordering.
 
 2. Implement it by LAUNCHING AN IMPLEMENTER, not by editing the code yourself:
-   `ah implement ${milestone_file_path} <milestone> "<your brief>"`. In the brief,
+   `ah implement ${milestone_file_path} <milestone> --milestone-strategy backlog "<your brief>"`. In the brief,
    restate the milestone's real goal and any specific constraints (e.g. "the gate
    must live in one place; add a regression test"). For a large/complex milestone,
    iterate: watch it with `ah session logs/tail/diff <id>`, steer with
