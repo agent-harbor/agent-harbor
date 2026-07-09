@@ -38,7 +38,7 @@ table-stakes features the user expects but didn't mention.
 
 **Recognize:** Significant new capability needing architectural decisions.
 **Cues:** "design", "architect", "spec out", API design, data models.
-**Execute:** `ah spec --deep` → `ah plan` → `ah implement`
+**Execute:** `ah spec new --deep` → `ah plan` → `ah implement`
 
 ### ITERATIVE LOOP — Repeat until done (Ralph Loop pattern)
 
@@ -67,9 +67,10 @@ done
 
 Feature discovery. Runs iteratively. `--iterations N` controls depth.
 
-### ah spec "description" [--from-features DIR] [--quick|--deep]
+### ah spec new "description" [--from-features DIR] [--quick|--deep]
 
-Spec generation. `--deep` produces individual PRD/Architecture/API docs.
+Spec generation. `ah spec "description"` remains a shortcut to this command.
+`--deep` generates the suite then hands off to `ah spec refine`.
 
 ### ah plan [--from-spec DIR] [--from-features DIR] [--parallel-tracks]
 

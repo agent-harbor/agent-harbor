@@ -93,18 +93,18 @@
    :END:
 
 *** Deliverables
-    - [ ] `ah spec new <description>` with `--quick` / `--deep`, subsuming the bare `ah spec <description>` form
-    - [ ] Retire the crude single, un-applied coherence pass in deep mode; `--deep` hands off to `ah spec refine` after generation
-    - [ ] Generation remains a rigid pipeline (resolve doc set → template-generate each via parallel providers → write), with the document taxonomy unchanged
-    - [ ] `/quickspec` and `/deepspec` workflow commands map onto `ah spec new`
+    - [x] `ah spec new <description>` with `--quick` / `--deep`, subsuming the bare `ah spec <description>` form
+    - [x] Retire the crude single, un-applied coherence pass in deep mode; `--deep` hands off to `ah spec refine` after generation
+    - [x] Generation remains a rigid pipeline (resolve doc set → template-generate each via parallel providers → write), with the document taxonomy unchanged
+    - [x] `/quickspec` and `/deepspec` workflow commands map onto `ah spec new`
 
 *** Verification
     - test_name: test_spec_new_quick_generates_core_suite
       description: "Higher-layer, mock LLM only. Script per-document generation responses via the proxy/mock-agent; `ah spec new --quick` writes the core Tier-1/2 doc set to the project dir. Assert the files exist with the expected template sections; the generation pipeline, file writes, and index all run for real, only the model text is scripted."
-      status: pending
+      status: done
     - test_name: test_spec_new_deep_hands_off_to_refine
       description: "Higher-layer, mock LLM only. `ah spec new --deep` generates the suite then invokes refinement. Assert (a) the generated suite exists and (b) a refinement campaign started — the real .spec-refinement/<project>.milestones.org ledger is created / `ah spec refine` is entered — rather than a single un-applied Coherence-Review artifact being written."
-      status: pending
+      status: done
 
 ** M2: `ah spec refine` — the mechanical spine (single round, rigid)
    :PROPERTIES:

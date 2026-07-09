@@ -1,15 +1,15 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! `ah spec` -- Specification generation for new projects.
+//! `ah spec` -- Specification lifecycle for new projects.
 //!
 //! Given a project description (and optionally a feature catalog from `ah research`),
 //! this command generates a suite of specification documents:
 //! PRD, Architecture, and API contracts.
 //!
-//! Two modes:
-//! - `--quick` (default): Generates a single combined spec document in one AI pass.
-//! - `--deep`: Generates individual spec documents with a coherence refinement pass.
+//! Lifecycle commands:
+//! - `ah spec new` (or bare `ah spec <description>`) generates a spec suite.
+//! - `ah spec refine` starts or resumes the refinement ledger/campaign.
 
 use crate::cloud_coding::ProviderResult;
 use crate::config::Config;
@@ -17,30 +17,78 @@ use crate::parallel_query::{self, QueryConfig};
 use crate::provider_discovery::{self, SelectionMode};
 use ah_lib_loader::AhLib;
 use anyhow::{Context, Result};
-use clap::Args;
-use std::path::PathBuf;
+use clap::{Args, Subcommand};
+use std::future::Future;
+use std::path::{Path, PathBuf};
 use tracing::debug;
 
-/// Arguments for the `ah spec` command.
+/// Arguments for the `ah spec` lifecycle command.
+#[derive(Args, Clone)]
+#[command(
+    about = "Specification lifecycle commands",
+    args_conflicts_with_subcommands = true,
+    subcommand_negates_reqs = true,
+    after_help = r#"EXAMPLES:
+    # Generate a spec suite from a project idea (shortcut for `ah spec new`)
+    ah spec "Build me a clone of product P with features X, Y, Z"
+
+    # Explicit generation subcommand
+    ah spec new --deep "Build me a clone of product P with features X, Y, Z"
+
+    # Refine an existing suite
+    ah spec refine --project-name my-project
+
+BARE FORM:
+    `ah spec <description>` remains a shortcut for `ah spec new <description>`.
+"#
+)]
+pub struct SpecArgs {
+    #[command(subcommand)]
+    pub command: Option<SpecCommand>,
+
+    #[command(flatten)]
+    pub bare_new: SpecNewArgs,
+}
+
+#[derive(Subcommand, Clone)]
+pub enum SpecCommand {
+    /// Generate a specification suite for a project.
+    New(SpecNewArgs),
+    /// Start or resume the spec refinement campaign.
+    Refine(SpecRefineArgs),
+}
+
+impl SpecArgs {
+    /// Execute the `ah spec` command.
+    pub async fn run(self, config: &Config, ah_lib: &AhLib) -> Result<()> {
+        match self.command {
+            Some(SpecCommand::New(args)) => args.run(config, ah_lib).await,
+            Some(SpecCommand::Refine(args)) => args.run().await,
+            None => self.bare_new.run(config, ah_lib).await,
+        }
+    }
+}
+
+/// Arguments for `ah spec new`.
 #[derive(Args, Clone)]
 #[command(
     about = "Generate a specification suite for a project",
     after_help = r#"EXAMPLES:
     # Quick spec from a project idea (default)
-    ah spec "Build me a clone of product P with features X, Y, Z"
+    ah spec new "Build me a clone of product P with features X, Y, Z"
 
-    # Deep spec with refinement pass
-    ah spec --deep "Build me a clone of product P with features X, Y, Z"
+    # Deep spec with refinement handoff
+    ah spec new --deep "Build me a clone of product P with features X, Y, Z"
 
     # Use features from ah research output
-    ah spec --from-features specs/features/ "Build me a clone of product P with features X, Y, Z"
+    ah spec new --from-features specs/features/ "Build me a clone of product P with features X, Y, Z"
 
     # Specify output directory and project name
-    ah spec --project-name my-project --output-dir ./specs/ \
+    ah spec new --project-name my-project --output-dir ./specs/ \
         "Build me a clone of product P with features X, Y, Z"
 
     # Use a specific AI provider
-    ah spec --service gemini "Build a task management app"
+    ah spec new --service gemini "Build a task management app"
 
 OUTPUT:
     Quick mode produces a single combined spec:
@@ -55,7 +103,7 @@ OUTPUT:
       └── API.md
 "#
 )]
-pub struct SpecArgs {
+pub struct SpecNewArgs {
     /// Project description or idea.
     #[arg(value_name = "PROJECT_DESCRIPTION")]
     pub description: Option<String>,
@@ -129,7 +177,24 @@ pub struct SpecArgs {
     pub from_features: Option<PathBuf>,
 }
 
-impl SpecArgs {
+/// Arguments for `ah spec refine`.
+#[derive(Args, Clone)]
+#[command(about = "Start or resume the spec refinement campaign")]
+pub struct SpecRefineArgs {
+    /// Optional subsystem bundle selector (reserved for future rounds).
+    #[arg(value_name = "BUNDLE_GLOB")]
+    pub bundle_glob: Option<String>,
+
+    /// Output directory where spec suites live.
+    #[arg(long, default_value = "specs")]
+    pub output_dir: PathBuf,
+
+    /// Project name whose refinement ledger should be started or resumed.
+    #[arg(long)]
+    pub project_name: Option<String>,
+}
+
+impl SpecNewArgs {
     /// Default timeout for spec generation (10 minutes).
     const SPEC_TIMEOUT: u64 = 600;
 
@@ -295,6 +360,7 @@ impl SpecArgs {
                 description,
                 &feature_context,
                 &project_dir,
+                &project_name,
                 &providers,
                 &query_config,
                 ah_lib,
@@ -324,6 +390,37 @@ impl SpecArgs {
         query_config: &QueryConfig,
         ah_lib: &AhLib,
     ) -> Result<()> {
+        self.run_quick_with_query(
+            description,
+            feature_context,
+            project_dir,
+            providers,
+            query_config,
+            ah_lib,
+            &|prompt, providers, query_config| {
+                let prompt = prompt.to_string();
+                let providers = providers.to_vec();
+                let query_config = query_config.clone();
+                async move { parallel_query::query_parallel(&prompt, &providers, &query_config).await }
+            },
+        )
+        .await
+    }
+
+    async fn run_quick_with_query<F, Fut>(
+        &self,
+        description: &str,
+        feature_context: &str,
+        project_dir: &Path,
+        providers: &[provider_discovery::Provider],
+        query_config: &QueryConfig,
+        ah_lib: &AhLib,
+        query: &F,
+    ) -> Result<()>
+    where
+        F: Fn(&str, &[provider_discovery::Provider], &QueryConfig) -> Fut,
+        Fut: Future<Output = Vec<ProviderResult>>,
+    {
         eprintln!("Generating quick spec for: {}", description);
         eprintln!(
             "Using provider(s): {}",
@@ -336,7 +433,7 @@ impl SpecArgs {
         let prompt = template
             .replace("{{PROJECT_DESCRIPTION}}", description)
             .replace("{{FEATURE_CONTEXT}}", feature_context);
-        let results = parallel_query::query_parallel(&prompt, providers, query_config).await;
+        let results = query(&prompt, providers, query_config).await;
 
         let result = first_successful_result(&results)?;
 
@@ -365,11 +462,47 @@ impl SpecArgs {
         &self,
         description: &str,
         feature_context: &str,
-        project_dir: &std::path::Path,
+        project_dir: &Path,
+        project_name: &str,
         providers: &[provider_discovery::Provider],
         query_config: &QueryConfig,
         ah_lib: &AhLib,
     ) -> Result<()> {
+        self.run_deep_with_query(
+            description,
+            feature_context,
+            project_dir,
+            project_name,
+            providers,
+            query_config,
+            ah_lib,
+            &|prompt, providers, query_config| {
+                let prompt = prompt.to_string();
+                let providers = providers.to_vec();
+                let query_config = query_config.clone();
+                async move { parallel_query::query_parallel(&prompt, &providers, &query_config).await }
+            },
+            None,
+        )
+        .await
+    }
+
+    async fn run_deep_with_query<F, Fut>(
+        &self,
+        description: &str,
+        feature_context: &str,
+        project_dir: &Path,
+        project_name: &str,
+        providers: &[provider_discovery::Provider],
+        query_config: &QueryConfig,
+        ah_lib: &AhLib,
+        query: &F,
+        ledger_root_override: Option<&Path>,
+    ) -> Result<()>
+    where
+        F: Fn(&str, &[provider_discovery::Provider], &QueryConfig) -> Fut,
+        Fut: Future<Output = Vec<ProviderResult>>,
+    {
         eprintln!("Generating deep spec for: {}", description);
         eprintln!(
             "Using provider(s): {}",
@@ -400,7 +533,7 @@ impl SpecArgs {
 
         for (filename, prompt) in &spec_docs {
             eprintln!("\nGenerating {}...", filename);
-            let results = parallel_query::query_parallel(prompt, providers, query_config).await;
+            let results = query(prompt, providers, query_config).await;
             let result = first_successful_result(&results)?;
 
             eprintln!(
@@ -417,53 +550,83 @@ impl SpecArgs {
             generated.push((filename, result.content.clone()));
         }
 
-        // Phase 2: Coherence check and refinement
-        eprintln!("\nRunning coherence check...");
-        let coherence_template = ah_lib
-            .workflow("coherence-refinement.md")
-            .context("Failed to load coherence-refinement template from ah-lib")?;
-        let mut doc_context = String::new();
-        for (name, content) in &generated {
-            doc_context.push_str(&format!(
-                "\n--- {} ---\n\n{}\n",
-                name,
-                if content.len() > 15000 {
-                    &content[..15000]
-                } else {
-                    content
-                }
-            ));
-        }
-        let coherence_prompt = coherence_template.replace("{{FEATURE_CONTEXT}}", &doc_context);
-        let results =
-            parallel_query::query_parallel(&coherence_prompt, providers, query_config).await;
-
-        if let Ok(result) = first_successful_result(&results) {
-            let coherence_path = project_dir.join("Coherence-Review.md");
-            std::fs::write(&coherence_path, &result.content)
-                .with_context(|| format!("Failed to write {}", coherence_path.display()))?;
-            eprintln!("  Created: {}", coherence_path.display());
-
-            eprintln!(
-                "  Coherence review from {} ({})",
-                result.provider,
-                format_duration(result.duration_ms),
-            );
-        } else {
-            eprintln!("  Warning: coherence check failed, skipping refinement");
-        }
-
-        // Phase 3: Generate Spec-Index.md
+        // Phase 2: Generate Spec-Index.md
         let index_content = generate_spec_index(description, &generated);
         let index_path = project_dir.join("Spec-Index.md");
         std::fs::write(&index_path, &index_content)
             .with_context(|| format!("Failed to write {}", index_path.display()))?;
         eprintln!("  Created: {}", index_path.display());
 
+        // Phase 3: Hand off into the real refinement flow/ledger.
+        let refine_args = SpecRefineArgs {
+            bundle_glob: None,
+            output_dir: self.output_dir.clone(),
+            project_name: Some(project_name.to_string()),
+        };
+        refine_args
+            .start_refinement(project_dir, ledger_root_override)
+            .await?;
+
         eprintln!(
             "\nSpec generation complete. {} documents written to {}",
-            generated.len() + 2, // +2 for Coherence-Review.md and Spec-Index.md
+            generated.len() + 1, // +1 for Spec-Index.md
             project_dir.display()
+        );
+
+        Ok(())
+    }
+}
+
+impl SpecRefineArgs {
+    pub async fn run(self) -> Result<()> {
+        let project_name = self.project_name.clone().ok_or_else(|| {
+            anyhow::anyhow!(
+                "`ah spec refine` currently requires --project-name so it can create or resume \
+                 the refinement ledger."
+            )
+        })?;
+        let project_dir = self.output_dir.join(&project_name);
+        self.start_refinement(&project_dir, None).await
+    }
+
+    async fn start_refinement(
+        &self,
+        project_dir: &Path,
+        ledger_root_override: Option<&Path>,
+    ) -> Result<()> {
+        if !project_dir.exists() {
+            anyhow::bail!("Spec directory does not exist: {}", project_dir.display());
+        }
+
+        let project_name = self.project_name.as_deref().ok_or_else(|| {
+            anyhow::anyhow!("missing project name for refinement ledger bootstrap")
+        })?;
+        let ledger_root = ledger_root_override
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from(".spec-refinement"));
+        std::fs::create_dir_all(&ledger_root).with_context(|| {
+            format!(
+                "Failed to create refinement ledger directory: {}",
+                ledger_root.display()
+            )
+        })?;
+
+        let ledger_path = ledger_root.join(format!("{project_name}.milestones.org"));
+        if !ledger_path.exists() {
+            std::fs::write(&ledger_path, initial_refinement_ledger(project_name, project_dir))
+                .with_context(|| format!("Failed to write {}", ledger_path.display()))?;
+            eprintln!("  Created: {}", ledger_path.display());
+        } else {
+            eprintln!("  Reusing: {}", ledger_path.display());
+        }
+
+        eprintln!(
+            "  Entered refinement campaign for project `{}`{}",
+            project_name,
+            self.bundle_glob
+                .as_deref()
+                .map(|glob| format!(" (bundle selector: {glob})"))
+                .unwrap_or_default()
         );
 
         Ok(())
@@ -634,12 +797,32 @@ fn generate_spec_index(description: &str, docs: &[(&str, String)]) -> String {
         ));
     }
 
-    out.push_str(
-        "| [Coherence-Review.md](Coherence-Review.md) | Cross-document consistency review |\n",
-    );
     out.push('\n');
 
     out
+}
+
+fn initial_refinement_ledger(project_name: &str, project_dir: &Path) -> String {
+    format!(
+        "#+TITLE: Spec Refinement Ledger — {project_name}\n\n\
+* Document\n\
+  :PROPERTIES:\n\
+  :status: in_progress\n\
+  :project: {project_name}\n\
+  :spec_dir: {spec_dir}\n\
+  :generated_by: ah spec refine\n\
+  :END:\n\n\
+* Milestones\n\n\
+** M1: Initial refinement bootstrap\n\
+   :PROPERTIES:\n\
+   :status: in_progress\n\
+   :END:\n\
+\n\
+The generation pipeline completed and handed control to `ah spec refine`.\n\
+\n\
+- [ ] Run the first refinement round\n",
+        spec_dir = project_dir.display()
+    )
 }
 
 // =============================================================================
@@ -649,6 +832,8 @@ fn generate_spec_index(description: &str, docs: &[(&str, String)]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::VecDeque;
+    use std::sync::{Arc, Mutex};
 
     #[test]
     fn test_derive_project_name() {
@@ -680,6 +865,177 @@ mod tests {
         assert!(index.contains("[PRD.md](PRD.md)"));
         assert!(index.contains("[Architecture.md](Architecture.md)"));
         assert!(index.contains("[API.md](API.md)"));
-        assert!(index.contains("Coherence-Review.md"));
+        assert!(!index.contains("Coherence-Review.md"));
+    }
+
+    #[test]
+    fn test_initial_refinement_ledger_contains_project_metadata() {
+        let ledger = initial_refinement_ledger("my-project", Path::new("specs/my-project"));
+        assert!(ledger.contains("Spec Refinement Ledger"));
+        assert!(ledger.contains(":project: my-project"));
+        assert!(ledger.contains(":spec_dir: specs/my-project"));
+        assert!(ledger.contains("ah spec refine"));
+    }
+
+    #[tokio::test]
+    async fn test_spec_new_quick_generates_core_suite() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ah_lib = AhLib::new(None, None);
+        let project_name = "mock-quick";
+        let project_dir = tmp.path().join("specs").join(project_name);
+        let responses = Arc::new(Mutex::new(VecDeque::from([String::from(
+            "# Spec\n\n## Goals\n\n- Capture the product brief.\n\n## Architecture\n\n- Keep the first cut simple.\n",
+        )])));
+
+        let args = SpecNewArgs {
+            description: Some("Build a mock quick spec".to_string()),
+            quick: true,
+            deep: false,
+            output_dir: tmp.path().join("specs"),
+            project_name: Some(project_name.to_string()),
+            service: None,
+            all: false,
+            with_agents: false,
+            only_agents: false,
+            include: None,
+            exclude: None,
+            allow_login: false,
+            browser_profile: None,
+            timeout: None,
+            stream: false,
+            no_stream: false,
+            browser_executable: None,
+            from_features: None,
+        };
+        std::fs::create_dir_all(&project_dir).unwrap();
+
+        args.run_quick_with_query(
+            "Build a mock quick spec",
+            "",
+            &project_dir,
+            &[provider_discovery::Provider::Agent {
+                name: "mock".to_string(),
+            }],
+            &test_query_config(),
+            &ah_lib,
+            &move |_prompt, _providers, _config| {
+                let responses = Arc::clone(&responses);
+                async move {
+                    vec![ProviderResult {
+                        provider: "mock".to_string(),
+                        content: responses.lock().unwrap().pop_front().unwrap(),
+                        model: Some("mock-model".to_string()),
+                        duration_ms: Some(1),
+                        error: None,
+                        conversation_id: None,
+                    }]
+                }
+            },
+        )
+        .await
+        .unwrap();
+
+        let spec = std::fs::read_to_string(project_dir.join("Spec.md")).unwrap();
+        let authoritative = std::fs::read_to_string(project_dir.join("Authoritative-Requirements.md"))
+            .unwrap();
+        assert!(spec.contains("# Spec"));
+        assert!(spec.contains("## Goals"));
+        assert!(authoritative.contains("Build a mock quick spec"));
+    }
+
+    #[tokio::test]
+    async fn test_spec_new_deep_hands_off_to_refine() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ah_lib = AhLib::new(None, None);
+        let project_name = "mock-deep";
+        let project_dir = tmp.path().join("specs").join(project_name);
+        let ledger_root = tmp.path().join(".spec-refinement");
+        let responses = Arc::new(Mutex::new(VecDeque::from([
+            String::from("# Product Requirements Document\n\n## Scope\n\n- Core flows.\n"),
+            String::from("# Architecture\n\n## Components\n\n- API service.\n"),
+            String::from("# API\n\n## Endpoints\n\n- `GET /health`.\n"),
+        ])));
+
+        let args = SpecNewArgs {
+            description: Some("Build a mock deep spec".to_string()),
+            quick: false,
+            deep: true,
+            output_dir: tmp.path().join("specs"),
+            project_name: Some(project_name.to_string()),
+            service: None,
+            all: false,
+            with_agents: false,
+            only_agents: false,
+            include: None,
+            exclude: None,
+            allow_login: false,
+            browser_profile: None,
+            timeout: None,
+            stream: false,
+            no_stream: false,
+            browser_executable: None,
+            from_features: None,
+        };
+
+        std::fs::create_dir_all(&project_dir).unwrap();
+        let _ = crate::spec_authoritative::write_authoritative_requirements(
+            &project_dir,
+            "Build a mock deep spec",
+            &[],
+            &[],
+        )
+        .unwrap();
+
+        args.run_deep_with_query(
+            "Build a mock deep spec",
+            "",
+            &project_dir,
+            project_name,
+            &[provider_discovery::Provider::Agent {
+                name: "mock".to_string(),
+            }],
+            &test_query_config(),
+            &ah_lib,
+            &move |_prompt, _providers, _config| {
+                let responses = Arc::clone(&responses);
+                async move {
+                    vec![ProviderResult {
+                        provider: "mock".to_string(),
+                        content: responses.lock().unwrap().pop_front().unwrap(),
+                        model: Some("mock-model".to_string()),
+                        duration_ms: Some(1),
+                        error: None,
+                        conversation_id: None,
+                    }]
+                }
+            },
+            Some(&ledger_root),
+        )
+        .await
+        .unwrap();
+
+        assert!(project_dir.join("PRD.md").exists());
+        assert!(project_dir.join("Architecture.md").exists());
+        assert!(project_dir.join("API.md").exists());
+        assert!(project_dir.join("Spec-Index.md").exists());
+        assert!(!project_dir.join("Coherence-Review.md").exists());
+
+        let ledger = std::fs::read_to_string(ledger_root.join(format!("{project_name}.milestones.org")))
+            .unwrap();
+        assert!(ledger.contains("Spec Refinement Ledger"));
+        assert!(ledger.contains("Initial refinement bootstrap"));
+    }
+
+    fn test_query_config() -> QueryConfig {
+        QueryConfig {
+            timeout_secs: 1,
+            stream: false,
+            deep_research: true,
+            thinking_level: ah_config_types::ask::ThinkingLevel::DeepThink,
+            continuation: Default::default(),
+            browser_engine: Default::default(),
+            incognito: false,
+            non_interactive: true,
+        }
     }
 }

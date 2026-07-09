@@ -77,7 +77,7 @@ spec would lead to rework.
 **Execute:**
 
 ```
-ah spec --deep "real-time collaboration engine with CRDTs"
+ah spec new --deep "real-time collaboration engine with CRDTs"
 ah plan --from-spec specs/collaboration-engine/
 ah implement
 ```
@@ -138,12 +138,13 @@ Discovers features for a new project. Produces org-mode feature files
 in specs/features/. Runs iteratively (2+ passes). Use `--iterations N`
 to control depth. Auto-halts when no new features are discovered.
 
-### ah spec "description" [--from-features DIR] [--quick|--deep]
+### ah spec new "description" [--from-features DIR] [--quick|--deep]
 
-Generates specification documents. `--quick` (default) produces a single
-combined spec. `--deep` produces PRD, Architecture, API specs with a
-coherence review pass. Always pass `--from-features` when a feature
-catalog exists.
+Generates specification documents. `ah spec "description"` remains the
+shortcut to this command. `--quick` (default) produces a single combined
+spec. `--deep` produces PRD, Architecture, and API specs, then hands off
+to `ah spec refine`. Always pass `--from-features` when a feature catalog
+exists.
 
 ### ah plan [--from-spec DIR] [--from-features DIR] [--parallel-tracks]
 
