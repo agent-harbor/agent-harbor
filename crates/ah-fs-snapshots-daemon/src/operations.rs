@@ -13,7 +13,7 @@ use libc::geteuid;
 use std::process::{Output, Stdio};
 use std::sync::Arc;
 use tokio::process::Command;
-use tracing::{debug, error, info, warn};
+use tracing::{debug, error, warn};
 
 fn sanitize_mount_dir_component(value: &str) -> String {
     let mut out = String::with_capacity(value.len());

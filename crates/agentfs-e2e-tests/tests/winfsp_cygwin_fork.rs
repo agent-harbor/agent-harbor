@@ -244,10 +244,7 @@ fn msys_dll_rebased() -> Option<bool> {
         .find(|d| d.join("scripts").join("winfsp-rebase-check.sh").is_file())
         .map(|d| d.join("scripts").join("winfsp-rebase-check.sh"))?;
     let bash = which_bash()?;
-    let output = Command::new(&bash)
-        .arg(script.to_string_lossy().as_ref())
-        .output()
-        .ok()?;
+    let output = Command::new(&bash).arg(script.to_string_lossy().as_ref()).output().ok()?;
     match output.status.code() {
         Some(0) => Some(true),
         Some(1) => Some(false),

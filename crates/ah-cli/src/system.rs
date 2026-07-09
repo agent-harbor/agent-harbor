@@ -184,14 +184,16 @@ impl SystemCommands {
 /// (Task-Resource-Management M0). Prints the daemon's status message; a refusal
 /// (e.g. a live `AgentHarborFS` mount) or transport failure is surfaced as an
 /// error.
+#[cfg(target_os = "macos")]
 async fn reset_fskitd(force: bool) -> Result<()> {
     use ah_fs_snapshots_daemon::client::DaemonClient;
 
     let client = DaemonClient::new();
     // The client I/O is blocking; run it off the async runtime.
-    let outcome = tokio::task::spawn_blocking(move || client.reset_fskitd(force))
-        .await
-        .map_err(|e| anyhow::anyhow!("fskitd reset task failed to join: {e}"))?;
+    let outcome: std::result::Result<String, ah_fs_snapshots_daemon::client::DaemonError> =
+        tokio::task::spawn_blocking(move || client.reset_fskitd(force))
+            .await
+            .map_err(|e| anyhow::anyhow!("fskitd reset task failed to join: {e}"))?;
 
     match outcome {
         Ok(message) => {
@@ -202,6 +204,11 @@ async fn reset_fskitd(force: bool) -> Result<()> {
             anyhow::bail!("fskitd reset failed: {err}");
         }
     }
+}
+
+#[cfg(not(target_os = "macos"))]
+async fn reset_fskitd(_force: bool) -> Result<()> {
+    anyhow::bail!("ah system reset-fskitd is only supported on macOS");
 }
 
 /// Result of one prerequisite check.  `ok` is true when the check passed
@@ -807,4 +814,42 @@ async fn run_umount(mount_point: &std::path::Path) -> bool {
         .await
         .map(|o| o.status.success())
         .unwrap_or(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn write_test_log(test_name: &str, body: &str) -> PathBuf {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock before UNIX_EPOCH")
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "ah-test-system-{test_name}-{}-{now}.log",
+            std::process::id()
+        ));
+        std::fs::write(&path, body).expect("write test log");
+        path
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[tokio::test]
+    async fn reset_fskitd_reports_unsupported_platform() {
+        let _log_path = write_test_log(
+            "reset-fskitd-unsupported-platform",
+            "verifies reset-fskitd does not require the macOS daemon client on non-macOS builds\n",
+        );
+
+        let error = reset_fskitd(false)
+            .await
+            .expect_err("non-macOS reset-fskitd should report unsupported platform");
+
+        assert!(
+            error.to_string().contains("only supported on macOS"),
+            "unsupported-platform error should be explicit: {error}"
+        );
+    }
 }

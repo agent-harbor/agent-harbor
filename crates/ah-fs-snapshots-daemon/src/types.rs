@@ -76,6 +76,12 @@ pub enum Request {
     /// Lives at the end of the union to preserve byte-stable selectors for
     /// earlier variants.
     ResetFskit(ResetFskitRequest),
+    /// Validate that the daemon policy allows privileged operations on the
+    /// supplied ZFS dataset, without creating or destroying any ZFS state.
+    ///
+    /// Added for ZFS provider auto-detection. Lives at the end of the union to
+    /// preserve byte-stable selectors for earlier variants.
+    ValidateZfsDataset(Vec<u8>),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
@@ -482,12 +488,16 @@ impl Request {
     pub fn zfs_list_snapshot(snapshot_id: String) -> Self {
         Self::ZfsListSnapshot(snapshot_id.into_bytes())
     }
-
     /// Create a request for the reboot-free `fskitd` reset (Task-Resource-
     /// Management M0). `force` bypasses the warranted-gate; the live-mount
     /// safety gate still applies.
     pub fn reset_fskit(force: bool) -> Self {
         Self::ResetFskit(ResetFskitRequest { force })
+    }
+
+    /// Create a request to validate that ZFS dataset operations are allowed.
+    pub fn validate_zfs_dataset(dataset: String) -> Self {
+        Self::ValidateZfsDataset(dataset.into_bytes())
     }
 }
 

@@ -446,6 +446,25 @@ impl DaemonClient {
         }
     }
 
+    /// Validate that the daemon policy allows privileged ZFS operations on a dataset.
+    ///
+    /// This request is intentionally non-mutating. Providers use it during
+    /// capability detection so Auto mode does not select ZFS when the daemon is
+    /// reachable but configured to reject the repository's dataset.
+    pub fn validate_zfs_dataset(&self, dataset: &str) -> Result<(), DaemonError> {
+        let response = self.send_request(Request::validate_zfs_dataset(dataset.to_string()))?;
+
+        match response {
+            Response::Success(_) => Ok(()),
+            Response::Error(msg) => Err(DaemonError::DaemonError(
+                String::from_utf8_lossy(&msg).to_string(),
+            )),
+            _ => Err(DaemonError::ProtocolError(
+                "Unexpected response to validate_zfs_dataset".to_string(),
+            )),
+        }
+    }
+
     pub fn mount_agentfs_fuse(
         &self,
         request: AgentfsFuseMountRequest,
@@ -743,5 +762,8 @@ mod tests {
 
         let delete_req = Request::delete_zfs("target".to_string());
         assert!(matches!(delete_req, Request::DeleteZfs(_)));
+
+        let validate_req = Request::validate_zfs_dataset("pool/work".to_string());
+        assert!(matches!(validate_req, Request::ValidateZfsDataset(_)));
     }
 }

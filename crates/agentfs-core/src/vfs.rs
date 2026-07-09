@@ -7202,8 +7202,11 @@ impl FsCore {
                             } else {
                                 // Read-only intent: prefer session upper if
                                 // present, else fall through to host.
-                                let read_path =
-                                    if upper_exists { upper_path } else { path.to_path_buf() };
+                                let read_path = if upper_exists {
+                                    upper_path
+                                } else {
+                                    path.to_path_buf()
+                                };
                                 match std::fs::File::open(&read_path) {
                                     Ok(file) => {
                                         use std::os::unix::io::IntoRawFd;
@@ -8336,9 +8339,7 @@ impl FsCore {
                     let upper_path = if backstore.root_path().as_os_str().is_empty() {
                         path.to_path_buf()
                     } else {
-                        let rel = path
-                            .strip_prefix(std::path::MAIN_SEPARATOR_STR)
-                            .unwrap_or(path);
+                        let rel = path.strip_prefix(std::path::MAIN_SEPARATOR_STR).unwrap_or(path);
                         backstore.root_path().join(rel)
                     };
                     return match std::fs::create_dir_all(&upper_path) {
@@ -8719,9 +8720,7 @@ impl FsCore {
                     let upper_path = if backstore.root_path().as_os_str().is_empty() {
                         path.to_path_buf()
                     } else {
-                        let rel = path
-                            .strip_prefix(std::path::MAIN_SEPARATOR_STR)
-                            .unwrap_or(path);
+                        let rel = path.strip_prefix(std::path::MAIN_SEPARATOR_STR).unwrap_or(path);
                         backstore.root_path().join(rel)
                     };
                     return match std::fs::remove_dir(&upper_path) {
@@ -10044,9 +10043,7 @@ impl FsCore {
                     let upper_path = if backstore.root_path().as_os_str().is_empty() {
                         path.to_path_buf()
                     } else {
-                        let rel = path
-                            .strip_prefix(std::path::MAIN_SEPARATOR_STR)
-                            .unwrap_or(path);
+                        let rel = path.strip_prefix(std::path::MAIN_SEPARATOR_STR).unwrap_or(path);
                         backstore.root_path().join(rel)
                     };
                     if let Ok(meta) = std::fs::symlink_metadata(&upper_path) {
@@ -10582,9 +10579,8 @@ impl FsCore {
                     // otherwise fall through to the host cache entry.
                     if let Some(bs) = &self.backstore {
                         if !bs.root_path().as_os_str().is_empty() {
-                            let rel = path
-                                .strip_prefix(std::path::MAIN_SEPARATOR_STR)
-                                .unwrap_or(path);
+                            let rel =
+                                path.strip_prefix(std::path::MAIN_SEPARATOR_STR).unwrap_or(path);
                             let up = bs.root_path().join(rel);
                             if up.symlink_metadata().is_ok() {
                                 return self.stat_from_host_filesystem(&up, true);
@@ -10821,9 +10817,8 @@ impl FsCore {
                     // otherwise fall through to the host cache entry.
                     if let Some(bs) = &self.backstore {
                         if !bs.root_path().as_os_str().is_empty() {
-                            let rel = path
-                                .strip_prefix(std::path::MAIN_SEPARATOR_STR)
-                                .unwrap_or(path);
+                            let rel =
+                                path.strip_prefix(std::path::MAIN_SEPARATOR_STR).unwrap_or(path);
                             let up = bs.root_path().join(rel);
                             if up.symlink_metadata().is_ok() {
                                 return self.stat_from_host_filesystem(&up, false);

@@ -8234,7 +8234,7 @@ timeline:
     /// rejected with "missing finish_reason for choice 0" when the id changed.
     #[test]
     fn openai_chat_streaming_tool_call_uses_stable_id() {
-        let mut session = make_session(None);
+        let session = make_session(None);
         let mut args = std::collections::HashMap::new();
         args.insert(
             "command".to_string(),
@@ -8277,7 +8277,10 @@ timeline:
             }
         }
 
-        assert!(saw_tool_call, "tool-call stream must emit tool_calls deltas");
+        assert!(
+            saw_tool_call,
+            "tool-call stream must emit tool_calls deltas"
+        );
         assert_eq!(
             ids.len(),
             1,
@@ -8289,7 +8292,8 @@ timeline:
             "a completion with tool calls must finish with tool_calls"
         );
         assert_eq!(
-            finish_id, ids.into_iter().next(),
+            finish_id,
+            ids.into_iter().next(),
             "finish_reason chunk id must equal the shared completion id"
         );
     }
