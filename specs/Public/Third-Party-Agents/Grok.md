@@ -62,7 +62,11 @@ Downstream functionality that is consequently **unavailable on grok-native**
 - **Sudo-broker absolute-path interception** — the `LD_PRELOAD` hardening fallback
   that catches an agent exec'ing `/usr/bin/sudo` directly is not armed for grok.
 
-**Resolution:** a **dynamically-linked grok build** (into which the shims can be
-preloaded) would restore all of the above. **Mitigation:** the **ACP path** does
-not rely on interposing grok's own process — Agent Harbor executes the tool calls
-itself — so grok-ACP is green and is the supported remote-session path today.
+**Resolution (planned, Linux):** rather than requiring a dynamically-linked grok
+build, inject the command-trace shim via a **ptrace suspended-start bootstrap** so
+it becomes resident inside static-pie grok and the existing exec-rewrite routes
+grok's shell tool. See
+[Static-Binary-Command-Interception.md](../Static-Binary-Command-Interception.md).
+**Mitigation today:** the **ACP path** does not rely on interposing grok's own
+process — Agent Harbor executes the tool calls itself — so grok-ACP is green and is
+the supported remote-session path.
