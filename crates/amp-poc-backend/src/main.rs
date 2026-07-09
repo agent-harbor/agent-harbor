@@ -1,3 +1,6 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Amp POC backend.
 //!
 //! A minimal, standalone server that speaks just enough of the amp
@@ -23,7 +26,7 @@ use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use clap::Parser;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::io::Write as _;
 use std::sync::Mutex;
@@ -57,14 +60,9 @@ struct AppState {
 fn logframe(state: &AppState, dir: &str, kind: &str, v: &Value) {
     // Structured stderr line + optional jsonl.
     tracing::info!(target: "amp_poc", dir, kind, "%{}", v);
-    eprintln!("FRAME {dir} {kind} {}", v);
     if let Ok(mut g) = state.framelog.lock() {
         if let Some(f) = g.as_mut() {
-            let _ = writeln!(
-                f,
-                "{}",
-                json!({"dir": dir, "kind": kind, "frame": v})
-            );
+            let _ = writeln!(f, "{}", json!({"dir": dir, "kind": kind, "frame": v}));
             let _ = f.flush();
         }
     }
@@ -72,7 +70,6 @@ fn logframe(state: &AppState, dir: &str, kind: &str, v: &Value) {
 
 fn logtext(state: &AppState, dir: &str, kind: &str, s: &str) {
     tracing::info!(target: "amp_poc", dir, kind, text = %s, "text-frame");
-    eprintln!("FRAME {dir} {kind} TEXT {s}");
     if let Ok(mut g) = state.framelog.lock() {
         if let Some(f) = g.as_mut() {
             let _ = writeln!(f, "{}", json!({"dir": dir, "kind": kind, "text": s}));
@@ -115,10 +112,7 @@ async fn main() {
         .route("/api/user-actor-credentials", post(user_actor_credentials))
         // RivetKit engine base at /actors
         .route("/actors/metadata", get(actors_metadata))
-        .route(
-            "/actors/gateway/threadActor/websocket/",
-            get(gateway_ws),
-        )
+        .route("/actors/gateway/threadActor/websocket/", get(gateway_ws))
         // tolerate trailing-less path just in case
         .route("/actors/gateway/threadActor/websocket", get(gateway_ws))
         // userActor uses RivetKit engine .connect() (BARE-framed)
@@ -128,16 +122,12 @@ async fn main() {
         .with_state(state);
 
     tracing::info!("amp-poc-backend listening on http://{addr}");
-    eprintln!("amp-poc-backend listening on http://{addr}");
     let listener = tokio::net::TcpListener::bind(addr).await.unwrap();
     axum::serve(listener, app).await.unwrap();
 }
 
 fn capture_origin(state: &AppState, headers: &HeaderMap) {
-    let host = headers
-        .get("host")
-        .and_then(|h| h.to_str().ok())
-        .map(|s| s.to_string());
+    let host = headers.get("host").and_then(|h| h.to_str().ok()).map(|s| s.to_string());
     if let Some(host) = host {
         let mut g = state.self_origin.lock().unwrap();
         if g.is_none() {
@@ -147,7 +137,6 @@ fn capture_origin(state: &AppState, headers: &HeaderMap) {
 }
 
 async fn fallback(method: axum::http::Method, uri: axum::http::Uri) -> impl IntoResponse {
-    eprintln!("FALLBACK {method} {uri}");
     tracing::warn!(%method, %uri, "unhandled request");
     (axum::http::StatusCode::NOT_FOUND, "not found")
 }
@@ -161,12 +150,7 @@ async fn api_internal(
 ) -> impl IntoResponse {
     capture_origin(&state, &headers);
     // The method is the (only) query key with an empty value, e.g. ?getUserInfo
-    let method = q
-        .keys()
-        .next()
-        .cloned()
-        .unwrap_or_else(|| "<none>".into());
-    eprintln!("HTTP POST /api/internal?{method} body={body}");
+    let method = q.keys().next().cloned().unwrap_or_else(|| "<none>".into());
     tracing::info!(%method, %body, "api_internal");
 
     let tid = state.thread_id.as_str();
@@ -203,7 +187,6 @@ async fn thread_actors(
     body: String,
 ) -> impl IntoResponse {
     capture_origin(&state, &headers);
-    eprintln!("HTTP POST /api/thread-actors body={body}");
     tracing::info!(%body, "thread_actors create");
     let thread_id = state.thread_id.as_str().to_string();
     Json(json!({
@@ -226,7 +209,6 @@ async fn user_actor_credentials(
     body: String,
 ) -> impl IntoResponse {
     capture_origin(&state, &headers);
-    eprintln!("HTTP POST /api/user-actor-credentials body={body}");
     tracing::info!(%body, "user_actor_credentials");
     Json(json!({
         "userId": "auth-bypass-user",
@@ -251,7 +233,6 @@ async fn actors_metadata(
         .clone()
         .unwrap_or_else(|| "http://127.0.0.1:8790".into());
     let client_endpoint = format!("{origin}/actors");
-    eprintln!("HTTP GET /actors/metadata q={q:?} -> clientEndpoint={client_endpoint}");
     tracing::info!(?q, %client_endpoint, "actors_metadata");
     Json(json!({
         "clientEndpoint": client_endpoint,
@@ -271,7 +252,6 @@ async fn gateway_ws(
         .and_then(|h| h.to_str().ok())
         .unwrap_or("")
         .to_string();
-    eprintln!("WS UPGRADE gateway q={q:?} subprotocols=[{subproto}]");
     tracing::info!(?q, %subproto, "gateway_ws upgrade");
 
     // amp requests subprotocols: rivetkit, rivet_encoding.bare,
@@ -308,7 +288,6 @@ async fn user_connect_ws(
         .and_then(|h| h.to_str().ok())
         .unwrap_or("")
         .to_string();
-    eprintln!("WS UPGRADE userActor/connect q={q:?} subprotocols=[{subproto}]");
     tracing::info!(?q, %subproto, "user_connect_ws upgrade");
     let selected = subproto
         .split(',')
@@ -331,7 +310,6 @@ async fn user_connect_ws(
 async fn handle_user_connect_socket(state: AppState, socket: WebSocket, user_key: String) {
     use futures_util::sink::SinkExt;
     use futures_util::stream::StreamExt;
-    eprintln!("WS OPEN userActor connect key={user_key}");
     tracing::info!(%user_key, "userActor engine connected");
 
     let (mut sink, mut stream) = socket.split();
@@ -340,7 +318,7 @@ async fn handle_user_connect_socket(state: AppState, socket: WebSocket, user_key
     let actor_id = format!("UA-{user_key}");
     let conn_id = format!("C-{}", uuid::Uuid::new_v4());
     let init = bare::encode_init(&actor_id, &conn_id, "poc-conn-token");
-    eprintln!("WS s2c userActor Init actorId={actor_id} connId={conn_id} ({} bytes)", init.len());
+    tracing::info!(%actor_id, %conn_id, bytes = init.len(), "userActor init sent");
     logframe(
         &state,
         "s2c",
@@ -363,13 +341,13 @@ async fn handle_user_connect_socket(state: AppState, socket: WebSocket, user_key
             _ => continue,
         };
         match bare::decode_to_server(&bytes) {
-            Some(bare::ToServer::ActionRequest { id, name, .. }) => {
-                eprintln!("WS c2s userActor ActionRequest id={id} name={name}");
+            Some(bare::ToServer::ActionRequest { id, name, args }) => {
+                tracing::info!(id, %name, args_len = args.len(), "userActor action request");
                 logframe(
                     &state,
                     "c2s",
                     "engine-action",
-                    &json!({"id": id, "name": name}),
+                    &json!({"id": id, "name": name, "argsBytes": args.len()}),
                 );
                 // Reply with an empty result so amp proceeds.
                 let output = match name.as_str() {
@@ -389,8 +367,11 @@ async fn handle_user_connect_socket(state: AppState, socket: WebSocket, user_key
                     break;
                 }
             }
-            Some(bare::ToServer::SubscriptionRequest { event_name, subscribe }) => {
-                eprintln!("WS c2s userActor SubscriptionRequest event={event_name} subscribe={subscribe}");
+            Some(bare::ToServer::SubscriptionRequest {
+                event_name,
+                subscribe,
+            }) => {
+                tracing::info!(%event_name, subscribe, "userActor subscription request");
                 logframe(
                     &state,
                     "c2s",
@@ -400,20 +381,27 @@ async fn handle_user_connect_socket(state: AppState, socket: WebSocket, user_key
                 // Subscriptions need no immediate reply.
             }
             Some(bare::ToServer::Unknown(tag)) => {
-                eprintln!("WS c2s userActor UNKNOWN tag={tag} bytes={}", bytes.len());
-                logframe(&state, "c2s", "engine-unknown", &json!({"tag": tag, "len": bytes.len()}));
+                logframe(
+                    &state,
+                    "c2s",
+                    "engine-unknown",
+                    &json!({"tag": tag, "len": bytes.len()}),
+                );
             }
             None => {
-                eprintln!("WS c2s userActor UNDECODABLE {} bytes: {:02x?}", bytes.len(), &bytes[..bytes.len().min(32)]);
-                logframe(&state, "c2s", "engine-undecodable", &json!({"len": bytes.len()}));
+                logframe(
+                    &state,
+                    "c2s",
+                    "engine-undecodable",
+                    &json!({"len": bytes.len()}),
+                );
             }
         }
     }
-    eprintln!("WS CLOSED userActor key={user_key}");
+    tracing::info!(%user_key, "userActor engine closed");
 }
 
 async fn handle_gateway_socket(state: AppState, socket: WebSocket, thread_id: String) {
-    eprintln!("WS OPEN thread={thread_id}");
     tracing::info!(%thread_id, "gateway ws connected");
 
     let (mut sink, mut stream) = {
@@ -434,7 +422,7 @@ async fn handle_gateway_socket(state: AppState, socket: WebSocket, thread_id: St
         }
     });
 
-    let driver = Driver::new(state.clone(), tx.clone(), thread_id.clone());
+    let driver = Driver::new(state.clone(), tx.clone());
 
     use futures_util::stream::StreamExt;
     while let Some(Ok(msg)) = stream.next().await {
@@ -466,7 +454,7 @@ async fn handle_gateway_socket(state: AppState, socket: WebSocket, thread_id: St
                 }
             }
             Message::Close(c) => {
-                eprintln!("WS CLOSE {c:?}");
+                tracing::info!(close = ?c, "gateway ws close");
                 break;
             }
             Message::Ping(p) => {
@@ -477,19 +465,18 @@ async fn handle_gateway_socket(state: AppState, socket: WebSocket, thread_id: St
     }
     drop(tx);
     let _ = send_task.await;
-    eprintln!("WS CLOSED thread={thread_id}");
+    tracing::info!(%thread_id, "gateway ws closed");
 }
 
 /// Drives the amp thread-actor conversation state machine.
 struct Driver {
     state: AppState,
     tx: mpsc::UnboundedSender<Message>,
-    thread_id: String,
 }
 
 impl Driver {
-    fn new(state: AppState, tx: mpsc::UnboundedSender<Message>, thread_id: String) -> Self {
-        Self { state, tx, thread_id }
+    fn new(state: AppState, tx: mpsc::UnboundedSender<Message>) -> Self {
+        Self { state, tx }
     }
 
     fn send(&self, v: Value) {
@@ -505,7 +492,7 @@ impl Driver {
             .unwrap_or("");
         // If it's a JSON-RPC request (has id + method), we may need to answer.
         let rpc_id = v.get("id").cloned();
-        eprintln!("DRIVER c2s type={ty} id={rpc_id:?}");
+        tracing::debug!(ty, rpc_id = ?rpc_id, "driver client message");
 
         match ty {
             "executor_connect" => {
@@ -552,7 +539,7 @@ impl Driver {
                     .and_then(|s| s.as_str())
                     .unwrap_or("tc-1")
                     .to_string();
-                eprintln!("DRIVER approval accepted={accepted} toolCallId={tool_call_id}");
+                tracing::info!(accepted, %tool_call_id, "driver approval response");
                 if let Some(id) = &rpc_id {
                     self.rpc_ok(id, json!({}));
                 }
@@ -622,7 +609,7 @@ impl Driver {
             if let Ok(mut f) = std::fs::File::create(marker) {
                 let _ = writeln!(f, "approved");
             }
-            eprintln!("DRIVER touched marker {}", marker.display());
+            tracing::info!(marker = %marker.display(), "driver touched marker");
         }
         // Report result + a final assistant message so amp shows progress.
         self.send(json!({

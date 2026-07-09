@@ -1,3 +1,6 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Minimal RivetKit engine ("/connect") BARE wire codec + userActor driver.
 //!
 //! Reconstructed first-hand from the amp SEA binary JS. The engine frames are
@@ -123,8 +126,15 @@ pub fn encode_event(name: &str, args: &[u8]) -> Vec<u8> {
 
 #[derive(Debug)]
 pub enum ToServer {
-    ActionRequest { id: u64, name: String, args: Vec<u8> },
-    SubscriptionRequest { event_name: String, subscribe: bool },
+    ActionRequest {
+        id: u64,
+        name: String,
+        args: Vec<u8>,
+    },
+    SubscriptionRequest {
+        event_name: String,
+        subscribe: bool,
+    },
     Unknown(u8),
 }
 
@@ -146,7 +156,10 @@ pub fn decode_to_server(buf: &[u8]) -> Option<ToServer> {
         1 => {
             let event_name = read_string(buf, &mut pos)?;
             let subscribe = *buf.get(pos)? != 0;
-            Some(ToServer::SubscriptionRequest { event_name, subscribe })
+            Some(ToServer::SubscriptionRequest {
+                event_name,
+                subscribe,
+            })
         }
         other => Some(ToServer::Unknown(other)),
     }
