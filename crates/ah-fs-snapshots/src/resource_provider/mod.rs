@@ -194,6 +194,64 @@ pub enum RecoverOutcome {
     Recovered(String),
 }
 
+// ---------------------------------------------------------------------------
+// Reboot re-establishment (Task-Resource-Management M4, §6/§7)
+// ---------------------------------------------------------------------------
+
+/// A branch's resource, projected into the shape the daemon-startup
+/// re-establishment pass needs (built from its M1 intent row): the durable
+/// name/path chosen at R1 and the ephemeral identity recorded at R2 (if any).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReestablishTarget {
+    /// The owning branch id (ownership root).
+    pub branch_id: String,
+    /// The AH deployment id (`ah-owner`) whose resources to inventory.
+    pub deployment_id: String,
+    /// The recorded ephemeral substrate identity (R2 write-back), if any — the
+    /// device/mount/container that a reboot wipes.
+    pub identity: Option<String>,
+    /// The planned durable name/path (R1) — the backing image/dataset/dir/
+    /// volume that a reboot **preserves**.
+    pub planned_name: String,
+    /// The substrate resource kind.
+    pub resource_kind: String,
+}
+
+/// The durability + liveness state of a branch's resource, probed on daemon
+/// startup. A reboot wipes ephemeral handles (`handle_established`) but not the
+/// durable on-disk data (`durable_data_present`); the two together drive the
+/// pure re-establish-vs-reap decision.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HandleState {
+    /// Whether the branch's durable on-disk data (backing image file, ZFS
+    /// dataset, FUSE backing dir, named container volume) still exists.
+    pub durable_data_present: bool,
+    /// Whether the ephemeral handle (FSKit mount+attachment, FUSE mount, running
+    /// container) is currently established.
+    pub handle_established: bool,
+}
+
+/// The outcome of a [`ResourceProvider::reestablish`] call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReestablishOutcome {
+    /// The ephemeral handle was (re-)created — re-mounted / re-attached.
+    Reestablished(String),
+    /// The handle was already up; nothing to do (idempotent).
+    AlreadyEstablished,
+    /// This provider has no separate ephemeral handle to rebuild — the durable
+    /// data is directly usable once present (e.g. an auto-mounted ZFS dataset).
+    NoHandleNeeded,
+}
+
+/// Whether a durable name/path still exists on disk. Pure: a name that is an
+/// existing absolute filesystem path is "present"; anything else (a ZFS dataset
+/// name, a container-volume label, a non-existent path) is not — providers whose
+/// durable identity is not a plain path override
+/// [`ResourceProvider::durable_data_present`].
+pub fn durable_path_present(name: &str) -> bool {
+    name.starts_with('/') && std::path::Path::new(name).exists()
+}
+
 /// Order a set of resources for teardown: **children before parents**, by
 /// [`DiscoveredResource::teardown_rank`] (ascending, stable so equal ranks keep
 /// their relative order).
@@ -317,6 +375,28 @@ pub trait ResourceProvider: Send + Sync {
         Ok(RecoverOutcome::NotSupported)
     }
 
+    /// **M4 (§6).** Whether the branch's durable on-disk data still exists — the
+    /// data a reboot preserves (backing image file, ZFS dataset, FUSE backing
+    /// dir, named container volume), independent of whether the ephemeral handle
+    /// is up. The daemon-startup re-establishment pass uses this to decide
+    /// whether to re-mount/re-attach (data present) or reap the intent (data
+    /// gone). Defaults to a plain filesystem-path existence check on the planned
+    /// durable name; providers whose durable identity is not a path (ZFS,
+    /// devcontainer) override this.
+    async fn durable_data_present(&self, target: &ReestablishTarget) -> Result<bool> {
+        Ok(durable_path_present(&target.planned_name))
+    }
+
+    /// **M4 (§6/§7).** Re-establish the ephemeral handle (re-mount FSKit /
+    /// re-attach device / re-mount FUSE / re-create container) for a branch
+    /// whose durable data is present but whose handle a reboot wiped.
+    /// **Idempotent.** Defaults to [`ReestablishOutcome::NoHandleNeeded`] for
+    /// substrates that expose the durable data directly (e.g. an auto-mounted
+    /// dataset); providers with a separate ephemeral handle override this.
+    async fn reestablish(&self, _target: &ReestablishTarget) -> Result<ReestablishOutcome> {
+        Ok(ReestablishOutcome::NoHandleNeeded)
+    }
+
     /// Destroy a whole resource closure **children before parents**, idempotent
     /// throughout. Orders by [`DiscoveredResource::teardown_rank`] and destroys
     /// in that order, returning each resource's identity and outcome.
@@ -362,6 +442,46 @@ pub fn validate_embeddable_branch_id(branch_id: &str) -> Result<()> {
         )));
     }
     Ok(())
+}
+
+/// Construct the local resource providers for this host's daemon reconciler /
+/// re-establishment pass (M3/M4 wiring). The set is deployment-configurable so
+/// a daemon never shells out to a substrate that is not in use:
+///
+/// - **AgentFS-FSKit** — macOS only (the FSKit control plane).
+/// - **AgentFS-FUSE** — all Unix hosts (mount-table inventory is cheap and
+///   non-destructive on a host with no AH FUSE mounts).
+/// - **ZFS** — only when `AH_ZFS_BASE_DATASET` names the AH base dataset.
+/// - **devcontainer** — only when `AH_ENABLE_DEVCONTAINER_RECLAIM` is set (the
+///   Docker reclaim path is opt-in).
+///
+/// Every provider inventories gracefully (an empty list) when its substrate
+/// tooling is absent, so an over-broad set is safe — this factory only trims
+/// needless process spawns.
+pub fn local_resource_providers() -> Vec<Box<dyn ResourceProvider>> {
+    let mut providers: Vec<Box<dyn ResourceProvider>> = Vec::new();
+
+    #[cfg(target_os = "macos")]
+    {
+        providers.push(Box::new(FskitResourceProvider::new()));
+    }
+
+    #[cfg(unix)]
+    {
+        providers.push(Box::new(FuseResourceProvider::new()));
+    }
+
+    if let Ok(base) = std::env::var("AH_ZFS_BASE_DATASET") {
+        if !base.trim().is_empty() {
+            providers.push(Box::new(ZfsResourceProvider::new(base)));
+        }
+    }
+
+    if std::env::var_os("AH_ENABLE_DEVCONTAINER_RECLAIM").is_some() {
+        providers.push(Box::new(DevcontainerResourceProvider::new()));
+    }
+
+    providers
 }
 
 #[cfg(test)]
@@ -423,6 +543,20 @@ mod tests {
         assert!(validate_embeddable_branch_id("").is_err());
         assert!(validate_embeddable_branch_id("bad/slash").is_err());
         assert!(validate_embeddable_branch_id("bad space").is_err());
+    }
+
+    #[test]
+    fn durable_path_present_is_absolute_path_existence() {
+        // A real absolute path that exists.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = dir.path().join("backing.img");
+        std::fs::write(&file, b"x").expect("write");
+        assert!(durable_path_present(&file.to_string_lossy()));
+        // A non-existent absolute path.
+        assert!(!durable_path_present("/no/such/agent-harbor/backing.img"));
+        // A non-path durable identity (ZFS dataset / container volume label).
+        assert!(!durable_path_present("tank/ah-branch_b1"));
+        assert!(!durable_path_present("ah-vol-b1"));
     }
 
     #[test]

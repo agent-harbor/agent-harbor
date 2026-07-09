@@ -405,6 +405,74 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
     let rest_auth_configured = env_jwt_secret.is_some() || env_api_key.is_some();
     let mut recording_index_pool: Option<ah_local_db::AnyPool> = None;
 
+    // Task-Resource-Management M3/M4: the LOCAL resource reconciler + reboot
+    // re-establishment. This is the concrete daemon-lifecycle wiring the M3
+    // pass primitive (`Reconciler::reconcile_once`) and the M4 re-establishment
+    // pass (`Reconciler::reestablish_once`) were factored to accept: it runs the
+    // startup re-establishment pass (re-mount/re-attach durable branches, reap
+    // intents whose on-disk data is gone) AND the startup reconcile pass BEFORE
+    // any work-serving surface is spawned — before the REST server binds/serves,
+    // before any socket is bound, and before the accept loop starts — i.e. the
+    // startup passes are AWAITED before the daemon serves new work. Only then is
+    // the periodic reconcile spawned on a timer. The engine + providers live in
+    // `ah-fs-snapshots` (the crate that can see both the M2 provider contract and
+    // the M1 ledger; the daemon crate cannot, because
+    // `ah-fs-snapshots -> ah-fs-snapshots-daemon` already exists), and this
+    // ah-cli entry point links them. All passes are best-effort: a substrate/DB
+    // error is logged and never blocks daemon startup. Opt out via
+    // `AH_FS_RECONCILE_ENABLED=0`.
+    {
+        let fs_reconcile_enabled = std::env::var("AH_FS_RECONCILE_ENABLED")
+            .ok()
+            .map(|v| !matches!(v.trim(), "0" | "false" | "no" | "off"))
+            .unwrap_or(true);
+        if !fs_reconcile_enabled {
+            info!(
+                "Task-Resource-Management: local resource reconciler disabled via \
+                 AH_FS_RECONCILE_ENABLED"
+            );
+        } else {
+            let fs_db_path = ah_daemon::recorder::default_daemon_db_path();
+            if let Some(parent) = fs_db_path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let fs_db_url = format!("sqlite:{}", fs_db_path.to_string_lossy());
+            match ah_local_db::Database::open(&fs_db_url, &Default::default()).await {
+                Ok(db) => {
+                    let deployment_id = std::env::var("AH_DEPLOYMENT_ID")
+                        .unwrap_or_else(|_| "ah-local".to_string());
+                    let interval_secs = std::env::var("AH_FS_RECONCILE_INTERVAL_SECS")
+                        .ok()
+                        .and_then(|s| s.parse::<u64>().ok())
+                        .unwrap_or(300);
+                    let config = ah_fs_snapshots::reconciler::ReconcileConfig::new(deployment_id);
+                    // The cloned pool is an Arc-backed handle that keeps the
+                    // file-backed connections alive after `db` drops — same
+                    // pattern the M3/M4/M5 HA workers above use.
+                    let pool = db.pool().clone();
+                    let _periodic = ah_fs_snapshots::reestablish::spawn_local_reconciler(
+                        pool,
+                        config,
+                        Duration::from_secs(interval_secs.max(1)),
+                    )
+                    .await;
+                    info!(
+                        interval_secs,
+                        "Task-Resource-Management M3/M4: startup re-establishment + reconcile \
+                         complete (before serving new work); periodic reaper running"
+                    );
+                }
+                Err(err) => {
+                    warn!(
+                        error = %err,
+                        "Task-Resource-Management: could not open the daemon DB; local resource \
+                         reconciler not started"
+                    );
+                }
+            }
+        }
+    }
+
     // Probe a free REST port (drop the probe listener, then let the REST
     // server re-bind it). The brief window between probe-drop and rebind
     // is the same race the legacy `ah webui` had; not worse.

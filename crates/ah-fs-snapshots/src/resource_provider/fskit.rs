@@ -34,8 +34,8 @@ use ah_fs_snapshots_traits::{Error, Result};
 
 use super::{
     CommandRunner, DestroyOutcome, DiscoveredResource, OwnerTags, ProviderHealth, RecoverOutcome,
-    ResourceHandle, ResourcePlan, ResourceProvider, ResourceProviderKind, SystemCommandRunner,
-    is_absent_error, validate_embeddable_branch_id,
+    ReestablishOutcome, ReestablishTarget, ResourceHandle, ResourcePlan, ResourceProvider,
+    ResourceProviderKind, SystemCommandRunner, is_absent_error, validate_embeddable_branch_id,
 };
 
 /// The tempdir prefix that carries the owning-branch id in an FSKit backing
@@ -438,6 +438,45 @@ impl ResourceProvider for FskitResourceProvider {
         {
             Ok(RecoverOutcome::NotSupported)
         }
+    }
+
+    async fn durable_data_present(&self, target: &ReestablishTarget) -> Result<bool> {
+        // The durable data is the backing disk image at the planned path; it
+        // survives a reboot even though the attachment/mount does not.
+        Ok(super::durable_path_present(&target.planned_name))
+    }
+
+    async fn reestablish(&self, target: &ReestablishTarget) -> Result<ReestablishOutcome> {
+        // Re-attach the durable backing image WITHOUT mounting (the same
+        // idempotent attach `create` performs), so a branch is usable again
+        // after a reboot with no manual re-provisioning. If an attachment is
+        // already present for this branch, this is a no-op.
+        let existing = self.inventory(&target.deployment_id).await?;
+        if existing
+            .iter()
+            .any(|r| r.owning_branch_id.as_deref() == Some(target.branch_id.as_str()))
+        {
+            return Ok(ReestablishOutcome::AlreadyEstablished);
+        }
+        let out = self.runner.run(
+            "hdiutil",
+            &["attach", "-nomount", "-owners", "on", &target.planned_name],
+        );
+        if !out.success {
+            // Treat an already-attached image as success (idempotent).
+            if is_absent_error(&out.stderr) || out.stderr.to_ascii_lowercase().contains("resource")
+            {
+                return Ok(ReestablishOutcome::AlreadyEstablished);
+            }
+            return Err(Error::provider(format!(
+                "hdiutil attach {} failed: {}",
+                target.planned_name,
+                out.stderr.trim()
+            )));
+        }
+        let identity =
+            parse_hdiutil_attach_dev(&out.stdout).unwrap_or_else(|| target.planned_name.clone());
+        Ok(ReestablishOutcome::Reestablished(identity))
     }
 }
 

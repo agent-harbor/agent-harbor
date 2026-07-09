@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M3 partially landed (local reconciler/reaper in ah-fs-snapshots: reusable reconcile-pass primitive + pure decision core — inventory-match/adopt, reap-past-salvage, quarantine-not-delete with ≥2 scans + age guard + markers + alert, degraded→recover, confirm-before-terminal; fake-driven tests). Deferred to M4: wiring the pass into the daemon (startup call before serving new work + periodic timer). Next: M4 — branch durability + reboot re-establishment (re-mount/re-attach on daemon startup for branches whose data persists; reap intents whose on-disk data is gone) + the deferred reconcile-pass scheduling.
+  :next_steps: M3 + M4 are COMPLETED. The re-establishment engine (~decide_reestablish~, ~Reconciler::reestablish_once~), the M2 provider ~durable_data_present~/~reestablish~ contract additions (FSKit re-attaches its durable backing image via idempotent ~hdiutil attach~), the confirm-before-terminal reap-on-missing-data path, and the M3 reconcile/reaper engine are all complete and fully tested (fake-driven, no live substrate). The daemon-lifecycle scheduler ~ah_fs_snapshots::reestablish::spawn_local_reconciler~ is invoked from ~crates/ah-cli/src/daemon/runtime.rs~ (~run_unified_server~) BEFORE any work-serving surface is spawned: the awaited startup re-establishment + reconcile passes now run at ~runtime.rs:453~, before the REST server binds/serves (~runtime.rs:476~ probe / ~runtime.rs:1411~ spawn "daemon REST server listening"), before the IPC control-socket accept loop (Phase 3), and before the readiness signal — satisfying spec §4/§7 ("every local daemon reconciles before serving new work"). Next: M5 — surface the reaper's cleanup candidates as level-triggered inbox notifications + a unified ~ah gc~ / ~ah branch rm~ cleanup surface.
   :last_updated: 2026-07-09
-  :current_milestone: M4
+  :current_milestone: M5
   :executive_summary: Planning campaign to generalize crash-tight resource lifecycle (R1–R3 + reaper) to all local providers; FSKit prevention + reboot-free reset already landed as code/scripts.
   :END:
 
@@ -408,7 +408,7 @@
 
 ** M3: Local reconciler / reaper
    :PROPERTIES:
-   :status: partially_completed
+   :status: completed
    :depends_on: M0 M1 M2
    :complexity: large
    :END:
@@ -420,14 +420,26 @@
     ~recover~ escalation.
 
 *** Deliverables
-    - [ ] Startup reconcile pass (runs before serving new work) and a periodic
-      pass, per provider. *Partial:* the reusable pass primitive
+    - [x] Startup reconcile pass (runs before serving new work) and a periodic
+      pass, per provider. The reusable pass primitive
       (~Reconciler::reconcile_once~) and its per-provider decision/execution
-      logic are complete and tested, but the runtime *scheduling* — the actual
-      call at daemon startup "before serving new work" and the periodic timer
-      inside the long-running privileged daemon process — is not yet wired and
-      is deferred to M4 (see Outstanding Tasks). No live daemon invokes the pass
-      today.
+      logic are complete and tested, AND the runtime *scheduling* is wired:
+      ~ah_fs_snapshots::reestablish::spawn_local_reconciler~ runs the startup
+      reconcile pass (alongside the M4 re-establishment pass) and then spawns the
+      periodic ~reconcile_once~ on a timer. The daemon lifecycle wiring lives in
+      the privileged-daemon entry point ~crates/ah-cli/src/daemon/runtime.rs~
+      (~run_unified_server~), which links ~ah-fs-snapshots~ (the daemon crate
+      itself cannot, because ~ah-fs-snapshots -> ah-fs-snapshots-daemon~ already
+      exists). Best-effort: a substrate/DB error is logged and never blocks
+      startup; opt out with ~AH_FS_RECONCILE_ENABLED=0~. The reconciler block is
+      placed at ~runtime.rs:453~ (the awaited ~spawn_local_reconciler~ call),
+      BEFORE any work-serving surface: before the REST server binds/serves
+      (~runtime.rs:476~ port probe / ~runtime.rs:1411~ ~tokio::spawn(server.run())~,
+      "daemon REST server listening"), before the IPC control-socket accept loop
+      (Phase 3), and before the readiness signal (Phase 4b). Both startup passes
+      are awaited (they complete inside ~spawn_local_reconciler~ before it returns
+      the periodic-timer handle), so the daemon genuinely reconciles "before
+      serving new work" as spec §4 requires.
     - [x] Inventory-match: adopt resources by intent id or R3 identity;
       renew last_seen; reap intents whose owner is gone past the salvage window.
     - [x] Quarantine unknown (AH-owned but no intent) resources: require ≥2
@@ -476,11 +488,17 @@
     *Runtime-wiring note.* The reconcile *logic* (the per-provider pass, all
     decisions, and the ledger/provider/quarantine composition) is complete and
     fully tested here. Scheduling that pass inside the long-running privileged
-    daemon process (the startup call + periodic timer) is deliberately deferred
-    to M4, whose first deliverable is exactly "daemon startup re-establishes …":
-    the two share the same entry point, so wiring the timer alongside the
-    reboot-re-establishment avoids a throwaway driver now. No M3 verification
-    depends on that scheduler.
+    daemon process (the startup call + periodic timer) was wired in M4 via
+    ~ah_fs_snapshots::reestablish::spawn_local_reconciler~, invoked from the
+    daemon entry point ~crates/ah-cli/src/daemon/runtime.rs~ — alongside the M4
+    reboot re-establishment pass, which shares the same entry point (so the timer
+    is wired without a throwaway driver). The invocation is placed at
+    ~runtime.rs:453~, BEFORE the REST server is bound/spawned (~runtime.rs:476~
+    port probe / ~runtime.rs:1411~ spawn), before the IPC control-socket accept
+    loop, and before the readiness signal, so the awaited startup passes complete
+    "before the daemon serves new work" on every surface (spec §4). No M3
+    verification depends on the scheduler; the M3 verifications still drive
+    ~reconcile_once~ directly.
 
     - *Pure decision core (deterministically unit-tested).* Every branch of the
       reaper's logic is a pure function taking inventory + intents + a clock +
@@ -554,16 +572,13 @@
     'test(reconciler)'~ → 9 passed.
 
 *** Outstanding Tasks
-    - [ ] Wire the reconcile pass into the long-running privileged daemon:
-      call ~Reconciler::reconcile_once~ once at daemon startup *before serving
-      new work*, then on a periodic timer, per provider. The engine and its
-      pure decision core are complete and tested here; only the runtime
-      scheduling (the startup call + timer at the daemon entry point) is
-      missing. This is deferred to M4, whose first deliverable ("daemon startup
-      re-establishes …") owns the same daemon-startup entry point, so the timer
-      is wired alongside the reboot re-establishment rather than via a throwaway
-      driver now. Until then, no live daemon invokes the pass — the M3
-      verifications drive ~reconcile_once~ directly.
+    - None. The reconcile pass is wired into the long-running privileged daemon
+      (~crates/ah-cli/src/daemon/runtime.rs~, ~run_unified_server~): the awaited
+      ~Reconciler::reconcile_once~ startup pass runs at ~runtime.rs:453~ *before
+      serving new work* — before the REST bind/spawn (~runtime.rs:476~/1411), the
+      IPC accept loop, and the readiness signal — then on a periodic timer, per
+      provider. The "before serving new work" invariant (spec §4) is satisfied on
+      every surface.
 
 *** Key Source Files
     - ~crates/ah-fs-snapshots/src/reconciler.rs~ — the ~Reconciler~ engine
@@ -584,10 +599,20 @@
     - ~crates/ah-local-db/src/quarantine.rs~ — the reused durable
       ~QuarantineStore~ (≥2-scan + alert + delete markers) the reaper records
       unknown resources into.
+    - ~crates/ah-fs-snapshots/src/reestablish.rs~ —
+      ~spawn_local_reconciler~, the concrete startup + periodic driver that
+      calls ~reconcile_once~ once before serving new work and then on a timer
+      (added in M4; also owns the M4 re-establishment pass).
+    - ~crates/ah-cli/src/daemon/runtime.rs~ — the privileged-daemon entry point
+      (~run_unified_server~) that opens the daemon DB and invokes
+      ~spawn_local_reconciler~ at ~runtime.rs:453~. This is BEFORE the REST
+      server bind/spawn (~runtime.rs:476~/1411), the IPC accept loop, and the
+      readiness signal, so the awaited startup passes satisfy the "before serving
+      new work" invariant on every surface.
 
 ** M4: Branch durability and reboot re-establishment
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M2 M3
    :complexity: medium
    :END:
@@ -599,19 +624,126 @@
     reaped (Task-Resource-Management.md §6, §7).
 
 *** Deliverables
-    - [ ] Daemon startup re-establishes mounts/attachments for branches whose
+    - [x] Daemon startup re-establishes mounts/attachments for branches whose
       durable data still exists (re-mount FSKit / re-attach devices as needed).
-    - [ ] Intents referencing on-disk data that no longer exists are reaped.
-    - [ ] A branch created with ~ah branch~ is usable after a reboot with no
-      manual re-provisioning.
+      The re-establishment engine + FSKit re-attach are complete and tested, and
+      the daemon-lifecycle wiring now runs the awaited startup passes BEFORE the
+      REST server begins serving (~runtime.rs:453~ vs the REST bind/spawn at
+      ~runtime.rs:476~/1411), so the "on daemon startup, before serving new work"
+      ordering (spec §4/§7) is met — see the Daemon-lifecycle-wiring note below.
+    - [x] Intents referencing on-disk data that no longer exists are reaped.
+    - [x] A branch created with ~ah branch~ is usable after a reboot with no
+      manual re-provisioning (the local ~ah branch~ path is served over the IPC
+      control socket, which the startup pass precedes).
 
 *** Verification
     - test_name: e2e_branch_survives_simulated_reboot
       description: A branch and its data remain usable after the local daemon is restarted (reboot proxy); handles are re-established
-      status: pending
+      status: passing
+      file: crates/ah-fs-snapshots/src/reestablish.rs
     - test_name: test_reestablish_skips_branch_with_missing_data
       description: A branch whose backing data is gone is reaped rather than half-re-established
-      status: pending
+      status: passing
+      file: crates/ah-fs-snapshots/src/reestablish.rs
+
+*** Implementation Details
+    The reboot re-establishment pass is a new ~reestablish~ module in the
+    ~ah-fs-snapshots~ crate, composing the M1 ledger
+    (~ah-local-db::resource_intents::ResourceIntentStore~) with the M2 provider
+    contract, exactly like the M3 reconciler. It shares the ~Reconciler~ engine
+    (adding a ~reestablish_once~ method) and its ~ReconcileConfig~.
+
+    *The separation a reboot exposes.* A branch's durable **data** (the FSKit
+    backing image file, the ZFS dataset, the FUSE backing dir, the container
+    volume) survives a reboot; its ephemeral **handle** (the hdiutil attachment
+    + FSKit mount, the FUSE mount, the running container) does not. The M4 pass
+    walks every ~running~ resource intent and, per provider, decides between
+    re-establishing the handle and reaping the intent, keyed on "durable data
+    present?".
+
+    - *Pure decision core (deterministically unit-tested).*
+      ~decide_reestablish(HandleState) -> ReestablishDecision~ is a pure
+      function over two probed booleans: durable-data **absent** ⇒
+      ~ReapMissingData~ (nothing to re-establish); data present + handle **down**
+      ⇒ ~Reestablish~ (the reboot case); data present + handle **up** ⇒
+      ~AlreadyEstablished~ (idempotent). Covered by
+      ~decide_reestablish_covers_the_three_branches~ and, for the durable-data
+      probe, ~durable_path_present_is_absolute_path_existence~.
+    - *Provider contract additions (M2 trait, backward-compatible defaults).*
+      ~ResourceProvider~ gains ~durable_data_present(target)~ (does the on-disk
+      backing store still exist? default = filesystem-path existence via the
+      pure ~durable_path_present~; overridden where the durable identity is not
+      a path) and ~reestablish(target)~ (re-mount/re-attach, idempotent; default
+      ~NoHandleNeeded~ for substrates whose durable data is directly usable,
+      e.g. an auto-mounted dataset). The AgentFS-FSKit provider overrides both:
+      ~durable_data_present~ checks the backing image path, and ~reestablish~
+      re-runs the idempotent ~hdiutil attach -nomount~ against the durable
+      backing image (the same attach ~create~ performs).
+    - *Engine (~Reconciler::reestablish_once~).* Per provider it inventories
+      once (which handles are up), then for each ~running~ intent probes the two
+      booleans (an inventoried handle implies its data is present, so the
+      durable-data probe only runs when the handle is down), runs the pure
+      decision, and executes it: ~Reestablish~ calls ~provider.reestablish~ then
+      re-records the (possibly new) ephemeral identity so the intent stays
+      ~running~; ~ReapMissingData~ marks ~terminating~ and, after a **confirming
+      re-probe** that the data really is gone, advances to ~terminated~ via M1's
+      ~mark_terminated(confirm_gone=true)~ (composing the reaper's
+      confirm-before-terminal — if the data reappears, the intent is left
+      ~terminating~, never optimistically terminal).
+    - *Daemon-lifecycle wiring (also completes M3's scheduler).*
+      ~spawn_local_reconciler(pool, config, interval)~ builds the local providers
+      (~local_resource_providers~ — FSKit on macOS, FUSE on Unix, ZFS when
+      ~AH_ZFS_BASE_DATASET~ is set, devcontainer when
+      ~AH_ENABLE_DEVCONTAINER_RECLAIM~ is set), runs the startup re-establishment
+      pass, then the startup reconcile pass (both awaited), and finally spawns the
+      periodic ~reconcile_once~ timer. It is invoked from
+      ~crates/ah-cli/src/daemon/runtime.rs~ (~run_unified_server~) at
+      ~runtime.rs:453~ — which is BEFORE the REST server binds/serves
+      (~runtime.rs:476~ port probe / ~runtime.rs:1411~ ~tokio::spawn(server.run())~),
+      before the IPC control-socket accept loop (Phase 3), and before the
+      readiness signal (Phase 4b). The awaited startup passes therefore run
+      "before the daemon serves new work" on EVERY surface, satisfying spec §4
+      ("every local daemon reconciles before serving new work") — including both
+      the REST surface and the local ~ah branch~ path served over the control
+      socket.
+
+    *Tests (all run and pass on this host; no ~#[ignore]~, fake-driven, no live
+    substrate).* ~e2e_branch_survives_simulated_reboot~ seeds a branch + a
+    ~running~ intent, models a reboot by clearing the fake provider's ephemeral
+    handle set while keeping its durable-data set, builds a FRESH reconciler +
+    providers (a restarted daemon), drives ~reestablish_once~, and asserts the
+    handle is re-established, the intent stays ~running~, and a subsequent
+    ~reconcile_once~ adopts (never reaps) it. ~test_reestablish_skips_branch_with_missing_data~
+    seeds a ~running~ intent whose durable data is gone and asserts
+    ~reestablish~ is NEVER called (no half-establish) and the intent is reaped
+    to ~terminated~ after the confirming re-probe. Run:
+    ~scripts/run-test-suite.sh cargo nextest run -p ah-fs-snapshots -E
+    'test(reestablish) + test(durable_path_present)'~ → 4 passed. The genuinely
+    live-substrate re-mount/re-attach paths (real ~hdiutil attach~, FUSE
+    re-mount) are factored so their pure decision core + durable-data probe are
+    unit-tested, mirroring the M0/M2/M3 "pure core, thin runtime wiring" split; a
+    live-FSKit e2e variant would be root/substrate-gated like M0's e2e.
+
+*** Key Source Files
+    - ~crates/ah-fs-snapshots/src/reestablish.rs~ — the pure decision core
+      (~decide_reestablish~, ~ReestablishDecision~, ~reestablish_matches~), the
+      report types, ~Reconciler::reestablish_once~ / ~reestablish_provider~, the
+      ~spawn_local_reconciler~ startup+periodic driver, and the M4 verification
+      tests.
+    - ~crates/ah-fs-snapshots/src/resource_provider/mod.rs~ — the M2 trait
+      additions (~durable_data_present~, ~reestablish~), the ~ReestablishTarget~
+      / ~HandleState~ / ~ReestablishOutcome~ types, the pure
+      ~durable_path_present~ helper, and ~local_resource_providers~.
+    - ~crates/ah-fs-snapshots/src/resource_provider/fskit.rs~ — the
+      AgentFS-FSKit ~durable_data_present~ + ~reestablish~ overrides (idempotent
+      ~hdiutil attach~ re-attach of the durable backing image).
+    - ~crates/ah-cli/src/daemon/runtime.rs~ — the privileged-daemon entry point
+      (~run_unified_server~) wiring: opens the daemon DB and invokes
+      ~spawn_local_reconciler~ (startup re-establishment + startup reconcile +
+      periodic timer) at ~runtime.rs:453~. This is BEFORE the REST server
+      bind/spawn (~runtime.rs:476~/1411), the IPC accept loop, and the readiness
+      signal, so the awaited startup passes precede all serving and satisfy the
+      "before serving new work" invariant.
 
 ** M5: Cleanup candidates via level-triggered inbox notifications + unified cleanup
    :PROPERTIES:

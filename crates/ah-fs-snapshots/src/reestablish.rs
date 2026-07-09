@@ -1,0 +1,693 @@
+// Copyright 2025 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Branch durability + reboot re-establishment — Task-Resource-Management M4
+//! (§6, §7).
+//!
+//! A branch survives host reboots and process death until it is explicitly
+//! removed: its **durable data** persists on disk (the FSKit backing image, the
+//! ZFS dataset, the FUSE backing dir, the container volume), but its
+//! **ephemeral handles** (mounts, attachments, running containers) are wiped by
+//! a reboot. On daemon startup — **before the daemon serves new work** — this
+//! pass walks every `running` resource intent (the M1 ledger) and, per M2
+//! provider:
+//!
+//! 1. **Re-establishes** the ephemeral handle (re-mount FSKit / re-attach
+//!    device / re-mount FUSE / re-create container) for a branch whose durable
+//!    data still exists, so a branch created with `ah branch` is usable after a
+//!    reboot with **no manual re-provisioning**.
+//! 2. **Reaps** an intent whose on-disk durable data is *gone* (the backing
+//!    image/dataset/dir/volume no longer exists) rather than half-re-establishing
+//!    it — composing with the reaper's **confirm-before-terminal** (M1's
+//!    `mark_terminated(confirm_gone)`).
+//!
+//! # Pure decision core
+//!
+//! The whole re-establish-vs-reap choice is a single pure function,
+//! [`decide_reestablish`], keyed on "durable data present?" + "handle already
+//! up?". It is deterministically unit-tested with fakes (mirroring M0–M3); the
+//! async engine ([`Reconciler::reestablish_once`]) merely probes the real
+//! provider for those two booleans and executes the returned decision against
+//! the real providers and ledger.
+
+use std::time::{Duration, SystemTime};
+
+use ah_local_db::AnyPool;
+use ah_local_db::resource_intents::{ResourceIntentState, ResourceIntentStore};
+
+use crate::reconciler::{ReconcileConfig, Reconciler, ledger_provider};
+use crate::resource_provider::{
+    DiscoveredResource, HandleState, ReestablishOutcome, ReestablishTarget, ResourceProvider,
+    ResourceProviderKind, local_resource_providers,
+};
+
+// ---------------------------------------------------------------------------
+// Pure decision core
+// ---------------------------------------------------------------------------
+
+/// What the daemon-startup pass should do about one branch's resource, keyed on
+/// "durable data present?" and "handle already up?".
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReestablishDecision {
+    /// The ephemeral handle is already up (idempotent no-op) — the branch is
+    /// usable as-is.
+    AlreadyEstablished,
+    /// Durable data present but the handle is missing (the reboot case) —
+    /// re-mount / re-attach.
+    Reestablish,
+    /// The durable on-disk data is gone — there is nothing to re-establish, so
+    /// reap the intent (confirm-before-terminal) rather than leaving a
+    /// half-established branch.
+    ReapMissingData,
+}
+
+/// Decide whether a branch's resource should be re-established or reaped (§6).
+/// Pure — the two inputs are probed from the provider by the engine.
+///
+/// - Durable data **absent** ⇒ [`ReestablishDecision::ReapMissingData`] (the
+///   backing store is gone; a re-mount would fail or resurrect nothing).
+/// - Durable data present + handle **up** ⇒
+///   [`ReestablishDecision::AlreadyEstablished`] (idempotent).
+/// - Durable data present + handle **down** ⇒
+///   [`ReestablishDecision::Reestablish`] (the reboot case).
+pub fn decide_reestablish(state: &HandleState) -> ReestablishDecision {
+    if !state.durable_data_present {
+        return ReestablishDecision::ReapMissingData;
+    }
+    if state.handle_established {
+        ReestablishDecision::AlreadyEstablished
+    } else {
+        ReestablishDecision::Reestablish
+    }
+}
+
+/// Whether `res` is the substrate realization of `target`: it matches by
+/// recorded ephemeral identity, by planned durable name, or by the R3
+/// owning-branch id recovered from the substrate. Pure.
+pub fn reestablish_matches(target: &ReestablishTarget, res: &DiscoveredResource) -> bool {
+    if let Some(id) = &target.identity {
+        if id == &res.identity {
+            return true;
+        }
+    }
+    if target.planned_name == res.identity {
+        return true;
+    }
+    if let Some(branch) = &res.owning_branch_id {
+        if branch == &target.branch_id {
+            return true;
+        }
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Report
+// ---------------------------------------------------------------------------
+
+/// One branch's ephemeral handle re-established this pass.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReestablishedBranch {
+    /// The re-established intent's id.
+    pub intent_id: String,
+    /// The owning branch id.
+    pub branch_id: String,
+    /// The provider's re-establishment outcome.
+    pub outcome: ReestablishOutcome,
+}
+
+/// Per-provider re-establishment outcome.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProviderReestablishReport {
+    /// Which provider this report is for.
+    pub kind: ResourceProviderKind,
+    /// Intents whose handle was already up (renewed, nothing to do).
+    pub already_established: Vec<String>,
+    /// Branches whose ephemeral handle was re-established this pass.
+    pub reestablished: Vec<ReestablishedBranch>,
+    /// Intents reaped because their durable data was gone (confirmed
+    /// terminated).
+    pub reaped_missing_data: Vec<String>,
+    /// Intents whose reap was deferred because the durable data reappeared
+    /// before the confirming re-probe (left `terminating`, never optimistically
+    /// terminal).
+    pub reap_deferred: Vec<String>,
+}
+
+impl ProviderReestablishReport {
+    fn new(kind: ResourceProviderKind) -> Self {
+        Self {
+            kind,
+            already_established: Vec::new(),
+            reestablished: Vec::new(),
+            reaped_missing_data: Vec::new(),
+            reap_deferred: Vec::new(),
+        }
+    }
+}
+
+/// One re-establishment pass's full report, across all providers.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ReestablishReport {
+    /// One entry per provider.
+    pub providers: Vec<ProviderReestablishReport>,
+}
+
+// ---------------------------------------------------------------------------
+// Engine (drives the pure core against real providers + the ledger)
+// ---------------------------------------------------------------------------
+
+impl Reconciler {
+    /// Run one daemon-startup re-establishment pass over every provider (§6/§7).
+    /// The caller invokes this **once at startup, before serving new work**; the
+    /// ongoing drift is then handled by the periodic [`reconcile_once`](Self::reconcile_once).
+    pub async fn reestablish_once(
+        &self,
+        pool: &AnyPool,
+        providers: &[Box<dyn ResourceProvider>],
+        _now: SystemTime,
+    ) -> anyhow::Result<ReestablishReport> {
+        let mut report = ReestablishReport::default();
+        for provider in providers {
+            let pr = self.reestablish_provider(pool, provider.as_ref()).await?;
+            report.providers.push(pr);
+        }
+        Ok(report)
+    }
+
+    async fn reestablish_provider(
+        &self,
+        pool: &AnyPool,
+        provider: &dyn ResourceProvider,
+    ) -> anyhow::Result<ProviderReestablishReport> {
+        let kind = provider.kind();
+        let mut report = ProviderReestablishReport::new(kind);
+        let deployment_id = &self.config().deployment_id;
+
+        let store = ResourceIntentStore::new(pool);
+        let ledger = ledger_provider(kind);
+        let raw = store.list_active(ledger).await?;
+
+        // Inventory once: which ephemeral handles are currently up.
+        let discovered = provider
+            .inventory(deployment_id)
+            .await
+            .map_err(|e| anyhow::anyhow!("provider {} inventory failed: {e}", kind.as_tag()))?;
+
+        for r in &raw {
+            // Only established branches (a completed create with durable data)
+            // are re-established here; `creating`/`terminating` intents are left
+            // to the reconciler's own logic.
+            if r.state != ResourceIntentState::Running {
+                continue;
+            }
+
+            let target = ReestablishTarget {
+                branch_id: r.branch_id.clone(),
+                deployment_id: deployment_id.clone(),
+                identity: r.resource_identity.clone(),
+                planned_name: r.planned_name.clone(),
+                resource_kind: r.resource_kind.clone(),
+            };
+
+            // Probe the two booleans the pure decision needs. An inventoried
+            // handle implies its durable data is present, so we only fall back
+            // to the (possibly slower) durable-data probe when the handle is
+            // down.
+            let handle_established = discovered.iter().any(|d| reestablish_matches(&target, d));
+            let durable_data_present = handle_established
+                || provider.durable_data_present(&target).await.map_err(|e| {
+                    anyhow::anyhow!(
+                        "provider {} durable_data_present({}) failed: {e}",
+                        kind.as_tag(),
+                        target.branch_id
+                    )
+                })?;
+            let state = HandleState {
+                durable_data_present,
+                handle_established,
+            };
+
+            match decide_reestablish(&state) {
+                ReestablishDecision::AlreadyEstablished => {
+                    store.renew_last_seen(&r.id).await?;
+                    report.already_established.push(r.id.clone());
+                }
+                ReestablishDecision::Reestablish => {
+                    let outcome = provider.reestablish(&target).await.map_err(|e| {
+                        anyhow::anyhow!(
+                            "provider {} reestablish({}) failed: {e}",
+                            kind.as_tag(),
+                            target.branch_id
+                        )
+                    })?;
+                    // Record the (possibly new) ephemeral identity so future
+                    // passes match by id; else just renew last_seen. Either way
+                    // the intent stays `running`.
+                    let post = provider.inventory(deployment_id).await.map_err(|e| {
+                        anyhow::anyhow!(
+                            "provider {} post-reestablish inventory failed: {e}",
+                            kind.as_tag()
+                        )
+                    })?;
+                    match post.iter().find(|d| reestablish_matches(&target, d)) {
+                        Some(d) if r.resource_identity.as_deref() != Some(d.identity.as_str()) => {
+                            store.record_identity(&r.id, &d.identity).await?;
+                        }
+                        _ => {
+                            store.renew_last_seen(&r.id).await?;
+                        }
+                    }
+                    tracing::info!(
+                        provider = kind.as_tag(),
+                        branch = %target.branch_id,
+                        "re-established ephemeral handle for a durable branch after restart"
+                    );
+                    report.reestablished.push(ReestablishedBranch {
+                        intent_id: r.id.clone(),
+                        branch_id: r.branch_id.clone(),
+                        outcome,
+                    });
+                }
+                ReestablishDecision::ReapMissingData => {
+                    // The durable data is gone: reap rather than half-establish.
+                    store.mark_terminating(&r.id).await?;
+                    // Confirm-before-terminal: re-probe that the data really is
+                    // gone (and no handle materialized) before the terminal
+                    // write. If it reappeared, leave the intent `terminating`.
+                    let reappeared = provider
+                        .inventory(deployment_id)
+                        .await
+                        .map_err(|e| {
+                            anyhow::anyhow!(
+                                "provider {} confirm inventory failed: {e}",
+                                kind.as_tag()
+                            )
+                        })?
+                        .iter()
+                        .any(|d| reestablish_matches(&target, d))
+                        || provider.durable_data_present(&target).await.unwrap_or(false);
+                    if reappeared {
+                        tracing::warn!(
+                            provider = kind.as_tag(),
+                            branch = %target.branch_id,
+                            "durable data reappeared during reap; leaving intent terminating"
+                        );
+                        report.reap_deferred.push(r.id.clone());
+                    } else {
+                        store.mark_terminated(&r.id, true).await?;
+                        tracing::warn!(
+                            provider = kind.as_tag(),
+                            branch = %target.branch_id,
+                            "reaped intent whose durable on-disk data no longer exists"
+                        );
+                        report.reaped_missing_data.push(r.id.clone());
+                    }
+                }
+            }
+        }
+
+        Ok(report)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Startup + periodic driver (the daemon-lifecycle wiring)
+// ---------------------------------------------------------------------------
+
+/// Wire the local resource reconciler into a long-running privileged daemon:
+/// run the **startup re-establishment pass** (M4) and the **startup reconcile
+/// pass** (M3) — both **before the daemon serves new work** — then spawn the
+/// **periodic reconcile** loop on `interval`.
+///
+/// This is the concrete driver the M3 pass primitive was factored to accept:
+/// the daemon entry point (which links this crate, e.g. via `ah-cli`) opens the
+/// pool, chooses a [`ReconcileConfig`], and calls this once. All passes are
+/// best-effort — a substrate/inventory error is logged and never blocks daemon
+/// startup. Returns the periodic task's [`JoinHandle`](tokio::task::JoinHandle).
+pub async fn spawn_local_reconciler(
+    pool: AnyPool,
+    config: ReconcileConfig,
+    interval: Duration,
+) -> tokio::task::JoinHandle<()> {
+    let providers = local_resource_providers();
+    let reconciler = Reconciler::new(config);
+    let now = SystemTime::now();
+
+    // M4: startup re-establishment — re-mount/re-attach durable branches, reap
+    // intents whose on-disk data is gone. Runs BEFORE serving new work.
+    match reconciler.reestablish_once(&pool, &providers, now).await {
+        Ok(report) => {
+            let (reestablished, reaped): (usize, usize) =
+                report.providers.iter().fold((0, 0), |(re, rp), p| {
+                    (re + p.reestablished.len(), rp + p.reaped_missing_data.len())
+                });
+            tracing::info!(
+                providers = providers.len(),
+                reestablished,
+                reaped_missing_data = reaped,
+                "M4: startup re-establishment pass complete (before serving new work)"
+            );
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "M4: startup re-establishment pass failed; continuing");
+        }
+    }
+
+    // M3: startup reconcile — adopt/renew, reap past salvage, quarantine
+    // unknowns, degraded→recover. Runs BEFORE serving new work.
+    match reconciler.reconcile_once(&pool, &providers, SystemTime::now()).await {
+        Ok(_) => {
+            tracing::info!("M3: startup reconcile pass complete (before serving new work)");
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "M3: startup reconcile pass failed; continuing");
+        }
+    }
+
+    // M3: periodic reconcile on a timer.
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(interval);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        // The first `interval` tick fires immediately; consume it so the first
+        // *periodic* pass runs one interval AFTER the startup pass above.
+        tick.tick().await;
+        loop {
+            tick.tick().await;
+            if let Err(e) = reconciler.reconcile_once(&pool, &providers, SystemTime::now()).await {
+                tracing::warn!(error = %e, "M3: periodic reconcile pass failed; continuing");
+            }
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::resource_provider::{
+        DestroyOutcome, OwnerTags, ProviderHealth, RecoverOutcome, ResourceHandle, ResourcePlan,
+    };
+    use ah_fs_snapshots_traits::Result as ProviderResult;
+    use ah_local_db::Database;
+    use ah_local_db::resource_intents::{
+        ResourceIntentPlan, ResourceIntentStore, ResourceProvider as LedgerProvider,
+    };
+    use std::collections::HashSet;
+    use std::sync::{Arc, Mutex};
+
+    // ------------------------------------------------------------------
+    // Pure-decision unit tests
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn decide_reestablish_covers_the_three_branches() {
+        // Durable data gone -> reap (regardless of handle state).
+        assert_eq!(
+            decide_reestablish(&HandleState {
+                durable_data_present: false,
+                handle_established: false,
+            }),
+            ReestablishDecision::ReapMissingData
+        );
+        assert_eq!(
+            decide_reestablish(&HandleState {
+                durable_data_present: false,
+                handle_established: true,
+            }),
+            ReestablishDecision::ReapMissingData
+        );
+        // Data present + handle down (the reboot case) -> re-establish.
+        assert_eq!(
+            decide_reestablish(&HandleState {
+                durable_data_present: true,
+                handle_established: false,
+            }),
+            ReestablishDecision::Reestablish
+        );
+        // Data present + handle up -> already established (idempotent).
+        assert_eq!(
+            decide_reestablish(&HandleState {
+                durable_data_present: true,
+                handle_established: true,
+            }),
+            ReestablishDecision::AlreadyEstablished
+        );
+    }
+
+    // ------------------------------------------------------------------
+    // Fake provider modelling durable data vs. ephemeral handles across a
+    // simulated reboot.
+    // ------------------------------------------------------------------
+
+    /// Shared, cloneable state for a [`FakeReestablishProvider`]: durable data
+    /// (survives reboot) and established handles (wiped by reboot) are separate
+    /// sets keyed by branch id, so a test can model a reboot by clearing the
+    /// handles while keeping the data.
+    #[derive(Clone)]
+    struct FakeState {
+        /// Branch ids whose durable on-disk data exists.
+        durable_data: Arc<Mutex<HashSet<String>>>,
+        /// Branch ids whose ephemeral handle is currently up.
+        established: Arc<Mutex<HashSet<String>>>,
+        /// Branch ids that had `reestablish()` called on them this run.
+        reestablish_calls: Arc<Mutex<Vec<String>>>,
+        /// Substrate identities that had `destroy()` called on them.
+        destroy_calls: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl FakeState {
+        fn new(durable: &[&str], established: &[&str]) -> Self {
+            Self {
+                durable_data: Arc::new(Mutex::new(durable.iter().map(|s| s.to_string()).collect())),
+                established: Arc::new(Mutex::new(
+                    established.iter().map(|s| s.to_string()).collect(),
+                )),
+                reestablish_calls: Arc::new(Mutex::new(Vec::new())),
+                destroy_calls: Arc::new(Mutex::new(Vec::new())),
+            }
+        }
+        /// Model a reboot: every ephemeral handle is wiped; durable data stays.
+        fn reboot(&self) {
+            self.established.lock().unwrap().clear();
+        }
+        fn reestablished(&self) -> Vec<String> {
+            self.reestablish_calls.lock().unwrap().clone()
+        }
+        fn is_established(&self, branch: &str) -> bool {
+            self.established.lock().unwrap().contains(branch)
+        }
+    }
+
+    /// A fake provider whose `inventory` lists exactly the branches with an
+    /// established handle (identity `disk-<branch>`, R3 owning-branch id
+    /// `<branch>`), whose `durable_data_present` consults the durable set, and
+    /// whose `reestablish` brings a durable branch's handle back up.
+    struct FakeReestablishProvider {
+        state: FakeState,
+    }
+
+    impl FakeReestablishProvider {
+        fn new(state: FakeState) -> Self {
+            Self { state }
+        }
+        fn disc(branch: &str) -> DiscoveredResource {
+            DiscoveredResource {
+                kind: ResourceProviderKind::AgentfsFskit,
+                resource_kind: "attachment".to_string(),
+                identity: format!("disk-{branch}"),
+                owning_branch_id: Some(branch.to_string()),
+                deployment_id: None,
+                creation_time: None,
+                teardown_rank: 1,
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ResourceProvider for FakeReestablishProvider {
+        fn kind(&self) -> ResourceProviderKind {
+            ResourceProviderKind::AgentfsFskit
+        }
+        fn plan(&self, branch_id: &str) -> ResourcePlan {
+            ResourcePlan {
+                branch_id: branch_id.to_string(),
+                kind: ResourceProviderKind::AgentfsFskit,
+                resource_kind: "attachment".to_string(),
+                planned_name: format!("/data/agentfs-fskit-{branch_id}/backing.img"),
+                idempotency_token: format!("fskit:{branch_id}"),
+            }
+        }
+        async fn create(
+            &self,
+            plan: &ResourcePlan,
+            owner: &OwnerTags,
+        ) -> ProviderResult<ResourceHandle> {
+            Ok(ResourceHandle {
+                kind: ResourceProviderKind::AgentfsFskit,
+                resource_kind: "attachment".to_string(),
+                identity: format!("disk-{}", plan.branch_id),
+                token: plan.idempotency_token.clone(),
+                owning_branch_id: owner.branch_id.clone(),
+                deployment_id: owner.deployment_id.clone(),
+            })
+        }
+        async fn inventory(&self, _deployment_id: &str) -> ProviderResult<Vec<DiscoveredResource>> {
+            Ok(self.state.established.lock().unwrap().iter().map(|b| Self::disc(b)).collect())
+        }
+        async fn destroy(&self, target: &DiscoveredResource) -> ProviderResult<DestroyOutcome> {
+            self.state.destroy_calls.lock().unwrap().push(target.identity.clone());
+            if let Some(b) = &target.owning_branch_id {
+                self.state.established.lock().unwrap().remove(b);
+                self.state.durable_data.lock().unwrap().remove(b);
+            }
+            Ok(DestroyOutcome::Destroyed)
+        }
+        async fn health(&self) -> ProviderHealth {
+            ProviderHealth::Ok
+        }
+        async fn recover(&self) -> ProviderResult<RecoverOutcome> {
+            Ok(RecoverOutcome::NotSupported)
+        }
+        async fn durable_data_present(&self, target: &ReestablishTarget) -> ProviderResult<bool> {
+            Ok(self.state.durable_data.lock().unwrap().contains(&target.branch_id))
+        }
+        async fn reestablish(
+            &self,
+            target: &ReestablishTarget,
+        ) -> ProviderResult<ReestablishOutcome> {
+            self.state.reestablish_calls.lock().unwrap().push(target.branch_id.clone());
+            // Durable data present -> bring the ephemeral handle back up.
+            if self.state.durable_data.lock().unwrap().contains(&target.branch_id) {
+                self.state.established.lock().unwrap().insert(target.branch_id.clone());
+                Ok(ReestablishOutcome::Reestablished(format!(
+                    "disk-{}",
+                    target.branch_id
+                )))
+            } else {
+                Ok(ReestablishOutcome::NoHandleNeeded)
+            }
+        }
+    }
+
+    /// Seed a branch + a `running` intent whose recorded identity is
+    /// `disk-<branch>` (the shape [`FakeReestablishProvider`] inventories).
+    async fn seed_running_intent(store: &ResourceIntentStore<'_>, branch: &str) -> String {
+        store.ensure_branch(branch).await.expect("ensure branch");
+        let plan = ResourceIntentPlan {
+            branch_id: branch.to_string(),
+            provider: LedgerProvider::AgentfsFskit,
+            resource_kind: "attachment".to_string(),
+            planned_name: format!("/data/agentfs-fskit-{branch}/backing.img"),
+            idempotency_token: format!("fskit:{branch}"),
+        };
+        let identity = format!("disk-{branch}");
+        let intent = store
+            .provision(&plan, move |_i| {
+                let identity = identity.clone();
+                async move { Ok(identity) }
+            })
+            .await
+            .expect("provision");
+        intent.id
+    }
+
+    fn cfg() -> ReconcileConfig {
+        ReconcileConfig::new("dep-m4")
+    }
+
+    /// M4 verification: a branch and its durable data remain usable after the
+    /// local daemon is restarted (reboot proxy). The handle is wiped by the
+    /// reboot; the startup re-establishment pass re-mounts it, the intent stays
+    /// `running`, and a subsequent reconcile adopts (never reaps) it.
+    #[tokio::test]
+    async fn e2e_branch_survives_simulated_reboot() {
+        let db = Database::open_in_memory().await.expect("open db");
+        let store = ResourceIntentStore::new(db.pool());
+        let intent_id = seed_running_intent(&store, "b-durable").await;
+
+        // Durable data exists for the branch; before the reboot the handle is up.
+        let fstate = FakeState::new(&["b-durable"], &["b-durable"]);
+
+        // --- Reboot: process death wipes the ephemeral handle; data persists.
+        fstate.reboot();
+        assert!(
+            !fstate.is_established("b-durable"),
+            "the reboot must wipe the ephemeral handle"
+        );
+
+        // Reboot proxy: build a FRESH reconciler + providers (a restarted
+        // daemon process) and drive the startup path directly.
+        let providers: [Box<dyn ResourceProvider>; 1] =
+            [Box::new(FakeReestablishProvider::new(fstate.clone()))];
+        let reconciler = Reconciler::new(cfg());
+
+        let now = SystemTime::now();
+        let report = reconciler
+            .reestablish_once(db.pool(), &providers, now)
+            .await
+            .expect("reestablish");
+
+        // The handle was re-established for the durable branch.
+        assert_eq!(fstate.reestablished(), vec!["b-durable".to_string()]);
+        assert!(
+            fstate.is_established("b-durable"),
+            "the branch's ephemeral handle is usable again after restart"
+        );
+        assert_eq!(report.providers[0].reestablished.len(), 1);
+        assert!(report.providers[0].reaped_missing_data.is_empty());
+
+        // The intent is still `running` — the branch was NOT reaped.
+        let intent = store.get(&intent_id).await.expect("get").expect("intent present");
+        assert_eq!(intent.state, ResourceIntentState::Running);
+
+        // A subsequent reconcile pass adopts (renews) the re-established branch
+        // rather than reaping it — proof the branch is fully usable post-reboot.
+        reconciler.reconcile_once(db.pool(), &providers, now).await.expect("reconcile");
+        let intent = store.get(&intent_id).await.expect("get").expect("intent present");
+        assert_eq!(
+            intent.state,
+            ResourceIntentState::Running,
+            "the branch stays running (adopted, never reaped) after re-establishment"
+        );
+    }
+
+    /// M4 verification: a branch whose backing durable data is gone is reaped
+    /// (intent -> terminated after confirm), NOT half-re-established.
+    #[tokio::test]
+    async fn test_reestablish_skips_branch_with_missing_data() {
+        let db = Database::open_in_memory().await.expect("open db");
+        let store = ResourceIntentStore::new(db.pool());
+        let intent_id = seed_running_intent(&store, "b-lost").await;
+
+        // The reboot wiped the handle AND the durable data is gone (empty
+        // durable set): there is nothing to re-establish.
+        let fstate = FakeState::new(&[], &[]);
+        let providers: [Box<dyn ResourceProvider>; 1] =
+            [Box::new(FakeReestablishProvider::new(fstate.clone()))];
+        let reconciler = Reconciler::new(cfg());
+
+        let report = reconciler
+            .reestablish_once(db.pool(), &providers, SystemTime::now())
+            .await
+            .expect("reestablish");
+
+        // The branch was NOT re-established (its data is gone) — it was reaped.
+        assert!(
+            fstate.reestablished().is_empty(),
+            "a branch with missing data must NOT be half-re-established"
+        );
+        assert_eq!(
+            report.providers[0].reaped_missing_data,
+            vec![intent_id.clone()]
+        );
+        assert!(report.providers[0].reestablished.is_empty());
+
+        // Confirm-before-terminal: the intent reached `terminated`.
+        let intent = store.get(&intent_id).await.expect("get").expect("intent present");
+        assert_eq!(
+            intent.state,
+            ResourceIntentState::Terminated,
+            "an intent whose durable data is gone is reaped to terminated"
+        );
+    }
+}

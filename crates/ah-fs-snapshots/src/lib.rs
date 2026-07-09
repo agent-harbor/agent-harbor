@@ -21,6 +21,12 @@ pub mod resource_provider;
 /// observed state, with quarantine-not-delete and provider `recover` escalation.
 pub mod reconciler;
 
+/// Branch durability + reboot re-establishment (Task-Resource-Management M4,
+/// §6/§7): on daemon startup, re-establish ephemeral handles for branches whose
+/// durable data persists, and reap intents whose on-disk data is gone. Also the
+/// startup + periodic reconcile driver ([`reestablish::spawn_local_reconciler`]).
+pub mod reestablish;
+
 mod agentfs;
 
 #[cfg(target_os = "windows")]

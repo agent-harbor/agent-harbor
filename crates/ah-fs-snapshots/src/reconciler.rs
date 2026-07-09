@@ -365,7 +365,7 @@ pub fn confirm_absent(identity: &str, post_inventory: &[DiscoveredResource]) -> 
 /// Map a provider kind to its ledger provider tag. ZFS and Btrfs share the
 /// ledger's `Zfs` tag (the ledger enum documents it as "ZFS / Btrfs snapshots
 /// and clones").
-fn ledger_provider(kind: ResourceProviderKind) -> LedgerProvider {
+pub(crate) fn ledger_provider(kind: ResourceProviderKind) -> LedgerProvider {
     match kind {
         ResourceProviderKind::AgentfsFskit => LedgerProvider::AgentfsFskit,
         ResourceProviderKind::Zfs | ResourceProviderKind::Btrfs => LedgerProvider::Zfs,
