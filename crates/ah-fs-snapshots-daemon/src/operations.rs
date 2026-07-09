@@ -13,6 +13,8 @@ use libc::geteuid;
 use std::process::{Output, Stdio};
 use std::sync::Arc;
 use tokio::process::Command;
+#[cfg(target_os = "macos")]
+use tracing::info;
 use tracing::{debug, error, warn};
 
 fn sanitize_mount_dir_component(value: &str) -> String {
