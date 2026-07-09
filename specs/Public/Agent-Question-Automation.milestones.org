@@ -986,13 +986,33 @@
     self-approval, so no surface is actually recognized/driven today; only the generic
     =recognize_approval_prompt= fallback exists. A genuine on-screen (or ACP) surface
     is reachable but a large build (see RA-Cursor).
-  - UNSUPPORTED IN NATIVE-TUI (surface is architecturally OFF-SCREEN): GROK (question
-    arrives as ACP custom JSON-RPC =_x.ai/ask_user_question=, nothing on screen —
-    =recognize()= correctly returns None; ANSWERED over ACP, a GENUINE PASS), GOOSE
-    (schema-form elicitation, not a list — =recognize()= None; answered over ACP),
-    AMP (native "Approval Required" dialog IS screen-shaped but only fires AFTER a
-    server-side RivetKit thread-actor pushes =tool_approval_queue=, and =--execute=
-    auto-rejects; a full RivetKit mock is required — POC in progress).
+  - OFF-TUI ONLY IN THE TRANSPORT AH USED (not architecturally screen-less): GROK
+    (AH drives it over ACP; the question arrives as ACP custom JSON-RPC
+    =_x.ai/ask_user_question=, so nothing is on the scraped screen and =recognize()=
+    correctly returns None; ANSWERED over ACP, a GENUINE PASS), AMP (native "Approval
+    Required" dialog IS screen-shaped but only fires AFTER a server-side RivetKit
+    thread-actor pushes =tool_approval_queue=, and =--execute= auto-rejects; a full
+    RivetKit mock is required — POC in progress).
+  - GOOSE — CORRECTION (2026-07-09, source-backed against goose v1.28.0 checkout;
+    the earlier "off-TUI by design" framing was WRONG): Goose's structured question is
+    an ELICITATION, and its INTERACTIVE CLI renders it ON ITS OWN TERMINAL —
+    =crates/goose-cli/src/session/elicitation.rs::collect_elicitation_input= does
+    =println!(style(message).cyan())= + =cliclack::confirm(label).interact()= +
+    =print!=/=read_line()= for enum/text fields. So it is scrape-able/driveable in
+    principle; native-TUI is the MORE viable path for goose, NOT screen-less. The
+    "off-TUI" behavior only appears in ACP-SERVER mode (=goose-acp=), a deliberate
+    client-server split (like LSP: the agent asks, the CLIENT renders) —
+    =crates/goose-acp/src/server.rs:680= sends a =RequestPermissionRequest= to the
+    client. AND =goose-acp= does NOT bridge elicitation at all (=grep elicit
+    crates/goose-acp/src/= → none; it forwards only tool PERMISSION), which is the
+    REAL reason the ACP elicitation round-trip stalled. TRANSPORT-INDEPENDENT gate:
+    goose raises an elicitation ONLY when a downstream MCP EXTENSION calls
+    =create_elicitation= (=crates/goose/src/agents/mcp_client.rs:302=) — no built-in
+    tool elicits in EITHER frontend, so without an eliciting MCP extension goose asks
+    nothing. Net: goose is native-TUI-DRIVEABLE via its CLI cliclack elicitation,
+    gated only by wiring an eliciting MCP extension; =recognize()= returns None today
+    because no goose elicitation golden/recognizer exists yet (addable), not because
+    the surface is architecturally off-screen.
   - RECORDER PTY CAVEAT (first-hand): Ink/React TUIs (Copilot, etc.) paint terminal
     capability queries (=^[[?1049h= alt-screen, =^[]11;?=/=^[]10;?= color, DA/DSR,
     mouse, bracketed-paste) and BLOCK waiting for responses before rendering content.
@@ -1009,9 +1029,12 @@
   approval gate), which the matrix already encodes; Copilot now has a real per-agent
   recognizer (not just the generic fallback) + a passing BYOK round-trip; Cursor's
   ApprovalPromptOnly is aspirational-only until the self-approve config is dropped.
-  NET: 4 fully-supported (Codex/Claude/Gemini/Qwen), 2 working approval-only
-  (Copilot/OpenCode), 1 reachable-but-unexercised (Cursor), 3 off-TUI-by-design
-  (Grok=ACP pass, Goose=elicitation, Amp=server-side).
+  NET: 4 fully-supported on-TUI (Codex/Claude/Gemini/Qwen), 2 working approval-only
+  (Copilot/OpenCode), 1 reachable-but-unexercised (Cursor), 1 genuinely off-TUI in the
+  transport AH used (Grok=ACP pass), 1 architecturally server-side (Amp), and GOOSE =
+  native-TUI-DRIVEABLE via its own CLI cliclack elicitation (source-corrected — NOT
+  off-TUI), gated only by wiring an eliciting MCP extension. The earlier
+  "3 off-TUI-by-design" tally over-counted goose.
 
 * Per-Agent Real Integration Verification (RA milestones)
   :PROPERTIES:
