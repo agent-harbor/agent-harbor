@@ -2,7 +2,7 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M3 + M4 + M6 + M7 are COMPLETED; M5 + M8 are PARTIALLY COMPLETED. M8 landed the §8 agent-level split-brain-safe-restart DECISION LOGIC as a new unit-tested module ~crates/ah-local-db/src/session_fence.rs~ (placed beside the §4 fencing primitives it reuses): the per-session execution epoch (~SessionEpoch~), the authoritative-sink fence ~SessionEpochFence~ (bump/admit; reject any effect below the highest granted epoch) plus its DURABLE twin ~SessionEpochStore~ over the new ~session_execution_epochs~ table (the agent-level analogue of the §4 ~executor_accepted_epochs~ store), the §8.1 ~classify_liveness~ decision (Live | Suspect — no Dead variant; no restart on unreachability alone), and the §8.3/§8.4/§8.6 ~RestartCoordinator~ state machine (bump → idempotent STONITH → confirm-gone → launch, with the never-a-naked-replacement invariant and always resume-from-fenced-snapshot). Four verification tests pass in ~crates/ah-local-db/tests/task_resource_management_m8.rs~ (~e2e_no_split_brain_on_unreachable_agent_restart~, ~test_session_epoch_fences_stale_output~, ~e2e_resume_from_fenced_snapshot_discards_zombie_writes~, ~e2e_vm_recreated_and_agent_resumed_after_stonith~) + 8 in-module unit tests, composing the REAL ~OperationsStore~ (idempotent STONITH/recreate ops) + durable ~SessionEpochStore~ with a fake substrate confined to the §8.3 "substrate control plane" boundary. M8's honest gap: the decision logic is not yet threaded into the LIVE server sinks / health loop / ~VmSessionLauncher~ (a product-wiring step needing the running daemon's session surfaces, like M5's daemon-publish gap) and a live multi-node / real-VM split-brain gate is out of single-host scope. M5's gap (daemon periodic reconcile not yet CALLing the level-triggered publish) also remains. Next: M9 — non-cooperative server-crash recovery (lease-expiry takeover + epoch fencing of a revived owner + salvage-window re-adoption, building on §8 and Durable §4/§6).
+  :next_steps: CAMPAIGN COMPLETE (all milestones M0–M9 landed). M0–M4, M6, M7 are COMPLETED; M5, M8, M9 are PARTIALLY COMPLETED (decision logic + real-store integration done and tested; only LIVE multi-replica/daemon wiring deferred — no missing primitive). M9 (the final milestone) landed the §9 non-cooperative-server-crash DECISION LOGIC as a new unit-tested module ~crates/ah-local-db/src/crash_recovery.rs~ (placed beside the §4 fencing/lease/ledger primitives it composes): ~take_over_crashed_shard~ (composes the REAL ~ShardStore~ leaderless claim + atomic epoch bump on lease expiry), ~classify_handoff~/~HandoffKind~ (cooperative-vs-crash + effective salvage window from the REAL ~SalvageWindowStore~ — no extension ⇒ non-cooperative crash at the DEFAULT window), ~shard_owner_lease_expired~ (the DB-time expiry check), and ~classify_salvage~/~SalvageDisposition~ (Salvage-vs-Recover). Three verification tests pass: ~e2e_noncoop_crash_shard_takeover_fences_revived_owner~ + ~test_inflight_creating_op_resolved_via_uncertain_path~ in ~crates/ah-local-db/tests/task_resource_management_m9.rs~ (compose the REAL ~ShardStore~ + ~ExecutorEpochStore~ + M8 ~SessionEpochStore~ to fence a revived owner at BOTH sinks, and the REAL ~OperationsStore~ ~uncertain~/expired-claim-reclaim/stable-idempotency-token machinery so an in-flight create is adopted-by-tag, never re-created), and ~e2e_noncoop_crash_salvages_reconnecting_agents~ in ~crates/ah-cli/tests/noncoop_crash_recovery_m9.rs~ (drives the takeover + the REAL production ~Reconciler~/~PresenceLiveness~ at the default salvage window: reconnecting agent salvaged/renewed, still-silent agent recovered/reaped) + 3 in-module unit tests. Fakes are confined to the substrate/executor transport (like M3–M8). M9's honest gap (mirrors M5/M8): ~take_over_crashed_shard~ is not yet called from the live daemon lease-renewal/failover loop, the Recover branch's §8 restart is not yet triggered from the live health loop, and a live two-replica split-brain gate is out of single-host scope (tracked for the hosted-cell harness). Remaining across the campaign: M5's daemon periodic-reconcile → level-triggered-publish wiring; M8's live-sink/health-loop/~VmSessionLauncher~ wiring; M9's live failover-loop/health-loop wiring — all product-integration steps needing the running multi-replica daemon, no missing primitives.
   :last_updated: 2026-07-09
   :current_milestone: M9
   :executive_summary: Planning campaign to generalize crash-tight resource lifecycle (R1–R3 + reaper) to all local providers; FSKit prevention + reboot-free reset already landed as code/scripts.
@@ -1425,7 +1425,7 @@
 
 ** M9: Non-cooperative server-crash recovery
    :PROPERTIES:
-   :status: planned
+   :status: partially_completed
    :depends_on: M8
    :complexity: large
    :external_prereqs: Durable-Execution-State-and-HA.md
@@ -1439,26 +1439,136 @@
     extends the HA machinery in Durable-Execution-State-and-HA.md §4/§6.
 
 *** Deliverables
-    - [ ] Lease-expiry takeover: a peer claims the crashed owner's shard on
+    - [x] Lease-expiry takeover: a peer claims the crashed owner's shard on
       DB-time deadline expiry, bumps the epoch, and runs the startup
-      reconcile/salvage pass — with no pre-published successor.
-    - [ ] The revived crashed server is fenced by executor-side + session-sink
-      epoch validation (no server-level split-brain).
-    - [ ] In-flight `creating` operations are resolved via the operations
+      reconcile/salvage pass — with no pre-published successor. Implemented as
+      ~take_over_crashed_shard~ composing the REAL ~ShardStore~ leaderless
+      claim (`FOR UPDATE SKIP LOCKED` / portable conditional `UPDATE`, which
+      wins ONLY on unowned/expired-in-DB-time and atomically bumps the epoch)
+      with the salvage-window decision from ~classify_handoff~ over the REAL
+      ~SalvageWindowStore~ — no active coordinated extension ⇒ non-cooperative
+      crash ⇒ the DEFAULT salvage window (the exact rule the reconciler's
+      ~effective_salvage_window~ applies). *Deferred:* calling it from the live
+      daemon lease-renewal/failover loop.
+    - [x] The revived crashed server is fenced by executor-side + session-sink
+      epoch validation (no server-level split-brain). Demonstrated against the
+      REAL ~ExecutorEpochStore~ (rejects a stale-epoch RPC per ~(cell_id,
+      shard_id)~) AND the REAL M8 ~SessionEpochStore~ (rejects a stale
+      per-session execution-epoch output) after the takeover bumped both. The
+      module carries no fence of its own — it drives the real stores.
+    - [x] In-flight `creating` operations are resolved via the operations
       ledger's `uncertain` path (adopt-by-tag, never blind re-create).
-    - [ ] Session agents that re-heartbeat within the salvage window are
+      Demonstrated against the REAL ~OperationsStore~: an ambiguous-timeout
+      create is left ~uncertain~ and resolved by adopting the existing resource
+      keyed off the SAME stable ~provider_idempotency_key~ (a second create is
+      never enqueued; a duplicate enqueue of the same ~operation_id~ is a ledger
+      no-op), and a crashed worker's `running` op (claim expired in DB time) is
+      reclaimed to `queued` and re-run under that same stable token.
+    - [x] Session agents that re-heartbeat within the salvage window are
       re-adopted; those still unreachable past it are recovered via M8.
+      Demonstrated by driving the takeover + the REAL production ~Reconciler~
+      backed by ~PresenceLiveness~ over the real ~ExecutorPresenceRegistry~ at
+      the default salvage window: the reconnecting agent is renewed (salvaged),
+      the still-silent one is reaped (recovered via the §8 path).
+      ~classify_salvage~ is the pure Salvage-vs-Recover decision. *Deferred:*
+      triggering the recover branch's §8 restart from the live health loop.
 
 *** Verification
     - test_name: e2e_noncoop_crash_shard_takeover_fences_revived_owner
-      description: After an uncoordinated crash, a peer takes over on lease expiry and a revived old owner's operations are rejected as stale
-      status: pending
+      description: After an uncoordinated crash, a peer takes over on lease expiry (epoch bumped via the real ShardStore) and a revived old owner's RPCs/outputs are rejected as stale by BOTH the real ExecutorEpochStore and the real SessionEpochStore — no server-level split-brain
+      status: passing
+      file: crates/ah-local-db/tests/task_resource_management_m9.rs
     - test_name: e2e_noncoop_crash_salvages_reconnecting_agents
-      description: Agents that re-heartbeat within the salvage window are re-adopted rather than reaped
-      status: pending
+      description: After a non-cooperative crash takeover (real ShardStore claim + bump, NonCooperative handoff at the default salvage window), an agent that re-heartbeats within the window is re-adopted (renewed) by the real Reconciler/PresenceLiveness while one still unreachable past it is recovered (reaped)
+      status: passing
+      file: crates/ah-cli/tests/noncoop_crash_recovery_m9.rs
     - test_name: test_inflight_creating_op_resolved_via_uncertain_path
-      description: An in-flight create left by the crash is resolved by inventory adoption, not a second provider create
-      status: pending
+      description: An in-flight create left by the crash is resolved via the real OperationsStore uncertain path — adopted by the stable idempotency token, never a second provider create; the expired-claim reclaim re-runs under the same stable token
+      status: passing
+      file: crates/ah-local-db/tests/task_resource_management_m9.rs
+
+*** Implementation Details
+    M9 implements the *pure decision logic* of §9 as a new, unit-tested module,
+    ~crates/ah-local-db/src/crash_recovery.rs~, placed in ~ah-local-db~ beside
+    the fencing/lease/ledger primitives §9 composes (~shards~ = the leaderless
+    claim + monotonic epoch, ~executor_epoch~ = the §4 executor-side epoch
+    validation, ~session_fence~ = the M8 session-sink twin, ~operations~ = the
+    idempotent outbox with the ~uncertain~ adopt-by-tag path). The module adds
+    NO new table and reimplements NONE of these — it is a thin decision layer
+    that drives the real stores.
+
+    *Survey — what M9 integrates with (already real) vs. what it adds.* Every
+    substrate M9 needs already exists: ~ShardStore::claim~ (leaderless
+    `FOR UPDATE SKIP LOCKED`-equivalent claim that wins only on unowned/expired
+    -in-DB-time and bumps ~epoch~ atomically) + ~set_deadline_for_test~ (models
+    an expired lease without sleeping) + ~SalvageWindowStore~ (the durable
+    coordinated-upgrade extension, DB-time deadline); ~ExecutorEpochStore~
+    (~check_and_record~: reject any RPC below the highest accepted per
+    ~(cell_id, shard_id)~, durable across restarts); the M8 ~SessionEpochStore~
+    (the per-session execution-epoch twin) + ~classify_liveness~/
+    ~RestartCoordinator~ (the §8 fence→STONITH→resume path); ~OperationsStore~
+    (~intend_lease_and_enqueue~ = R1 persist-before-allocate, ~mark_uncertain~ +
+    ~list_uncertain~ + ~create_idempotency_key_for_lease~ = adopt-by-tag,
+    ~reclaim_expired_claims~ = a crashed worker's op re-run under the stable
+    ~provider_idempotency_key~); and the production ~Reconciler~ +
+    ~PresenceLiveness~ over ~ExecutorPresenceRegistry~ with the
+    ~salvage_window~ (clamped ≥ ~reattach_window~) + ~effective_salvage_window~.
+    What did NOT exist — and is what M9 adds — is the *non-cooperative-crash
+    decision* that ties these together: the takeover composition
+    (~take_over_crashed_shard~), the cooperative-vs-crash + effective-window
+    classifier (~classify_handoff~ / ~HandoffKind~), the DB-time expiry check
+    (~shard_owner_lease_expired~), and the Salvage-vs-Recover classifier
+    (~classify_salvage~ / ~SalvageDisposition~).
+
+    *The module.* ~take_over_crashed_shard~ runs the REAL ~ShardStore::claim~
+    (wins only on expiry, bumps the epoch) then ~classify_handoff~ over the REAL
+    ~SalvageWindowStore~ (active extension ⇒ ~Cooperative~ at the widened
+    window; none ⇒ ~NonCooperative~ at the default) and returns a
+    ~TakeoverOutcome~ carrying ~took_over~, the bumped ~epoch~, the ~owner_node~,
+    the ~HandoffKind~, and the effective ~salvage_window~. The bumped epoch is
+    what the executor-side and session-sink fences then reject the revived owner
+    at — the module fences nothing itself. ~classify_salvage~ decides, per agent,
+    ~Salvage~ (re-heartbeat within the window ⇒ re-adopt) vs ~Recover~ (still
+    silent past it ⇒ the §8 path).
+
+    *Tests use fakes for the substrate/executor transport (like M3–M8) but
+    compose the REAL stores.* Two verification tests live in
+    ~crates/ah-local-db/tests/task_resource_management_m9.rs~
+    (~e2e_noncoop_crash_shard_takeover_fences_revived_owner~ composes
+    ~ShardStore~ + ~ExecutorEpochStore~ + ~SessionEpochStore~;
+    ~test_inflight_creating_op_resolved_via_uncertain_path~ composes
+    ~OperationsStore~), plus a sanity test that a still-active salvage extension
+    is treated as the *cooperative* path, not a crash. The third,
+    ~e2e_noncoop_crash_salvages_reconnecting_agents~, lives in
+    ~crates/ah-cli/tests/noncoop_crash_recovery_m9.rs~ because it drives the
+    REAL production ~Reconciler~/~PresenceLiveness~ (the same pieces the M6
+    cooperative-upgrade test uses) through the non-cooperative takeover path with
+    a mock cloud confined to the substrate boundary. Three in-module unit tests
+    cover the takeover/handoff/salvage edges. All pass:
+    ~scripts/run-test-suite.sh cargo nextest run -p ah-local-db -E 'binary(task_resource_management_m9)'~
+    → 3 passed; ~... -E 'test(crash_recovery)'~ → 3 passed;
+    ~... cargo nextest run -p ah-cli -E 'binary(noncoop_crash_recovery_m9)'~ → 1
+    passed. The pre-existing ~shards~/~operations~/~executor_epoch~/
+    ~session_fence~ + M8 tests still pass (26 run together). ~cargo check
+    --workspace~ clean; ~cargo clippy -p ah-local-db --tests~ and
+    ~-p ah-cli --tests~ warning-free.
+
+*** Outstanding Tasks (live multi-replica wiring — deferred)
+    The §9 *decision logic* is implemented and tested end-to-end against the
+    real shard/epoch/operations/salvage stores + the real reconciler. The
+    remaining work is *live server wiring*, which needs a running multi-replica
+    fleet (like M5's daemon-publish gap and M8's live-sink gap), not any missing
+    primitive:
+    - Call ~take_over_crashed_shard~ from the live daemon's lease-renewal /
+      failover loop when a peer's shard lease is observed expired, and run the
+      startup reconcile/salvage pass under the returned window.
+    - Trigger the ~SalvageDisposition::Recover~ branch's §8
+      fence→STONITH→resume (the M8 ~RestartCoordinator~) from the live health
+      loop for agents unreachable past the window.
+    - A live multi-node / two-replica split-brain gate (revive a genuinely
+      crashed replica against a real peer that took over) is out of single-host
+      scope and tracked for the hosted-cell harness; on one host it is
+      demonstrated against the real DB stores with a fake executor transport.
 
 * References
   - [[file:Task-Resource-Management.md][Task-Resource-Management.md]] — the abstract model this plan implements.

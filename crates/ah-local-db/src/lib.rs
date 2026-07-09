@@ -10,6 +10,7 @@ pub mod admission;
 pub mod command_journal;
 pub mod commands;
 pub mod connection;
+pub mod crash_recovery;
 pub mod db_time;
 pub mod delegated_agents;
 pub mod dialect;
@@ -229,6 +230,19 @@ pub use session_fence::{
     EffectKind, FenceDecision, HealthSignal, LivenessVerdict, RestartCoordinator, RestartError,
     RestartPhase, ResumePlan, ResumeSource, SessionEpoch, SessionEpochFence, SessionEpochStore,
     SessionEpochStoreError, SessionEpochStoreResult, SubstrateController, classify_liveness,
+};
+
+/// Non-cooperative server-crash recovery (Task-Resource-Management M9 §9): the
+/// uncooperative counterpart of the cooperative hot-upgrade handoff.
+/// [`take_over_crashed_shard`] composes the REAL [`ShardStore`] leaderless
+/// claim + epoch bump on lease expiry; [`classify_handoff`] decides
+/// cooperative-vs-crash (and the effective salvage window) from the durable
+/// [`SalvageWindowStore`]; [`classify_salvage`] decides, per agent, salvage
+/// (re-adopt within the window) vs recover (the §8 fence → STONITH → resume
+/// path); [`shard_owner_lease_expired`] is the DB-time expiry check.
+pub use crash_recovery::{
+    HandoffKind, SalvageDisposition, TakeoverOutcome, classify_handoff, classify_salvage,
+    shard_owner_lease_expired, take_over_crashed_shard,
 };
 
 /// Executor-gateway ownership coordinator (Durable-Execution-State-and-HA M5
