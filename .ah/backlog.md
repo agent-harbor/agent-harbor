@@ -1784,39 +1784,110 @@ STATUS: Preserve unrelated user or generated working-tree changes.
      - `git diff --check -- crates/ah-rest-server/tests/matrix_m1.rs` passed.
    - New issues uncovered: none.
 
+1.126 completed - Fresh post-32fc5d3ba Rust baseline:
+   - Commit SHA(s): none; baseline/evidence update only.
+   - The outer supervising agent fast-forwarded the campaign worktree to
+     `32fc5d3ba` and ran `AH_DEV_MODE=1 just test-rust`.
+   - Nextest summary: 18,923 tests run; 18,920 passed; 3 failed; 90
+     nextest-skipped; 27 slow. The skip collector reported 202 skipped tests.
+   - Archived JUnit:
+     `.ah/issue-fixing-campaign/20260709T030546Z/baselines/junit-2026-07-09-0305-post-32fc5d3ba.xml`.
+   - Derived artifacts:
+     - `.ah/issue-fixing-campaign/20260709T030546Z/artifacts/test-results-2026-07-09-0305-post-32fc5d3ba.txt`
+     - `.ah/issue-fixing-campaign/20260709T030546Z/artifacts/failed-tests-2026-07-09-0305-post-32fc5d3ba.txt`
+     - `.ah/issue-fixing-campaign/20260709T030546Z/artifacts/test-results-failures-2026-07-09-0305-post-32fc5d3ba.txt`
+     - `.ah/issue-fixing-campaign/20260709T030546Z/artifacts/rerun-filter-2026-07-09-0305-post-32fc5d3ba.txt`
+   - Open-item reset: `# Open Items` now lists the three current failure
+     clusters from this baseline. Older July 6/8 open items are historical
+     unless they reproduce against the current artifacts.
+
+1.127 completed - REST startup-session visibility race:
+   - Commit SHA(s): pending.
+   - Closed: open item 1,
+     `ah-rest-server::complete_rest_m19_sdk::e2e_complete_rest_m19_agent_harbor_executor_returns_startup_session`.
+   - Root cause: the fake loop-driver process wrote its completion result on a
+     fixed timer, so the startup session could already be `completed` by the
+     first REST `/tasks/{id}/sessions` assertion even though the test was meant
+     to inspect the initial running projection.
+   - Fix: the test loop-driver now waits for an explicit release file before
+     writing the result, with a bounded max hold to avoid leaving a hung child
+     behind if the test fails earlier.
+   - Before/after counts: expected unresolved drops from 8 to 7
+     failed/timed-out JUnit entries before a fresh `just test-rust`.
+   - Tests run:
+     - `AH_DEV_MODE=1 just test-rust-package ah-rest-server e2e_complete_rest_m19_agent_harbor_executor_returns_startup_session` passed: 1 run, 1 passed, 1354 skipped.
+   - New issues uncovered: none.
+
+1.128 completed - RunOnce catch-up dispatch accounting race:
+   - Commit SHA(s): pending.
+   - Closed: open item 2,
+     `ah-scheduled-tasks-runtime::policy_integration::misfire_runonce_one_catchup`.
+   - Root cause: the scheduler marks the catch-up run `Running` before invoking
+     `StubFireDispatcher::dispatch`, so the test could observe the expected
+     skipped/catch-up rows before the stub dispatch counter was incremented.
+   - Fix: the wait predicate now requires both the database state transition
+     and at least one observed dispatcher call before asserting the final
+     dispatch count.
+   - Before/after counts: expected unresolved drops from 7 to 6
+     failed/timed-out JUnit entries before a fresh `just test-rust`.
+   - Tests run:
+     - `AH_DEV_MODE=1 just test-rust-package ah-scheduled-tasks-runtime misfire_runonce_one_catchup` passed before the patch in a focused rerun: 1 run, 1 passed, 43 skipped.
+     - Same command after the patch passed: 1 run, 1 passed, 43 skipped.
+   - New issues uncovered: none.
+
+1.129 completed - Remote marker probe diagnostics:
+   - Commit SHA(s): pending.
+   - Closed: none. Open item 3 remains unresolved.
+   - Root cause: several native/ACP remote-FS assertions used local retry
+     loops with `expect("probe remote disk")`, so SSH/probe timeouts hid the
+     target remote marker path and attempt count needed to debug Cursor native
+     routing failures.
+   - Fix: the repeated loops now share `probe_remote_marker_bytes` helpers that
+     attach marker path and attempt context to timeout errors while preserving
+     the existing remote-disk assertions.
+   - Before/after counts: expected unresolved remains 6 failed/timed-out JUnit
+     entries before a fresh `just test-rust`; the Cursor native focused failure
+     now reports the marker path and probe attempt.
+   - Tests run:
+     - `AH_DEV_MODE=1 just test-rust-package ah-cli remote_marker_probe` passed: 2 runs, 2 passed, 2498 skipped.
+     - `AH_DEV_MODE=1 just test-rust-package ah-cli remote_agent_matrix_cursor_native_tui_lands_on_real_remote_fs` still failed after 73.349s with a contextual remote marker probe timeout.
+   - New issues uncovered: none.
+
 # Active Passes
 
-- No active focused pass is claimed at launch. The next inner loop pass should
-  start from the July 6 archived JUnit and choose one high-leverage cluster
+- No active focused pass is claimed after the 2026-07-09T05:43Z baseline
+  refresh. The next inner loop pass should choose one high-leverage cluster
   below.
 
 # Test Status
 
-- Baseline command: `just test-rust`
-- Last accepted baseline timestamp: 2026-07-06T07:33:17+03:00 from the current
-  dirty in-place working copy.
-- Last accepted parsed JUnit summary: 18,425 total including setup scripts;
-  18,402 passed; 23 failed; 0 errors; 0 skipped; 17036.50s.
-- Last accepted nextest console summary: 18,423 tests run; 18,400 passed; 13
-  failed; 10 timed out; 94 nextest-skipped; 28 slow; skip collector reported
-  186 skipped tests.
-- Current failed tests: 23 failed JUnit entries from the July 6 archived JUnit.
-- Expected unresolved tests after completed passes: 17 failed JUnit entries
-  before a fresh `just test-rust`.
+- Baseline command: `AH_DEV_MODE=1 just test-rust`
+- Last accepted baseline timestamp: 2026-07-09T05:43:23Z from commit
+  `f83c1d78d`.
+- Last accepted parsed JUnit summary: 18,935 total including setup scripts;
+  18,927 passed; 8 failed; 0 errors; 0 skipped; 14321.69s.
+- Last accepted nextest console summary: 18,933 tests run; 18,925 passed; 5
+  failed; 3 timed out; 89 nextest-skipped; 25 slow; skip collector reported
+  205 skipped tests.
+- Current failed tests: 8 failed/timed-out JUnit entries from the
+  2026-07-09T05:43Z archived JUnit.
+- Expected unresolved tests after completed passes: 6 failed/timed-out JUnit
+  entries.
 - Fixed from this baseline:
-  - `ah-mutagen-sync::local_sync_tests::test_mutagen_sync_to_container`
-  - `ah-rest-server::models::tests::database_store_preserves_from_snapshot_as_starting_point_base`
-  - `ah-rest-server::sse_event_filtering_tests::test_sse_status_event_field_validation`
-  - `ah-rest-server::session_input_route_delivery::e2e_input_route_dispatches_through_session_live`
-  - `ah-rest-server::voice::vmc6_manager_thinking_reports_and_interventions_are_linked_to_call`
-  - `ah-rest-server::matrix_m1::matrix_m1_since_token_persisted`
+  - `ah-rest-server::complete_rest_m19_sdk::e2e_complete_rest_m19_agent_harbor_executor_returns_startup_session`
+  - `ah-scheduled-tasks-runtime::policy_integration::misfire_runonce_one_catchup`
 - Last accepted baseline source JUnit:
-  `target/issue-fixing-campaign/baselines/junit-2026-07-06-0733-baseline.xml`.
+  `.ah/issue-fixing-campaign/20260709T054323Z/baselines/junit-2026-07-09-0543-post-f83c1d78d.xml`.
+- Derived artifacts:
+  - `.ah/issue-fixing-campaign/20260709T054323Z/artifacts/test-results-2026-07-09-0543-post-f83c1d78d.txt`
+  - `.ah/issue-fixing-campaign/20260709T054323Z/artifacts/failed-tests-2026-07-09-0543-post-f83c1d78d.txt`
+  - `.ah/issue-fixing-campaign/20260709T054323Z/artifacts/test-results-failures-2026-07-09-0543-post-f83c1d78d.txt`
+  - `.ah/issue-fixing-campaign/20260709T054323Z/artifacts/rerun-filter-2026-07-09-0543-post-f83c1d78d.txt`
 - Do not rely on auto-detected parser results after focused `just test-*` runs:
   those runs may overwrite `target/nextest/default/junit.xml` or the newest
   JUnit with a narrow passing subset.
 - Inspect the current baseline with:
-  `python3 scripts/parse-test-results.py --junit-path target/issue-fixing-campaign/baselines/junit-2026-07-06-0733-baseline.xml ...`
+  `python3 scripts/parse-test-results.py --junit-path .ah/issue-fixing-campaign/20260709T054323Z/baselines/junit-2026-07-09-0543-post-f83c1d78d.xml ...`
 
 # Working Tree Notes
 
@@ -1824,64 +1895,40 @@ STATUS: Preserve unrelated user or generated working-tree changes.
   copy. Run `git status --short` before editing and preserve unrelated user or
   generated changes.
 - Current generated evidence files:
-  - `target/issue-fixing-campaign/baselines/junit-2026-07-06-0733-baseline.xml`
+  - `.ah/issue-fixing-campaign/20260709T054323Z/baselines/junit-2026-07-09-0543-post-f83c1d78d.xml`
+  - `.ah/issue-fixing-campaign/20260709T054323Z/artifacts/test-results-2026-07-09-0543-post-f83c1d78d.txt`
+  - `.ah/issue-fixing-campaign/20260709T054323Z/artifacts/failed-tests-2026-07-09-0543-post-f83c1d78d.txt`
+  - `.ah/issue-fixing-campaign/20260709T054323Z/artifacts/test-results-failures-2026-07-09-0543-post-f83c1d78d.txt`
+  - `.ah/issue-fixing-campaign/20260709T054323Z/artifacts/rerun-filter-2026-07-09-0543-post-f83c1d78d.txt`
   - `.ci-skipped-tests/report.txt`
-- Historical generated evidence files:
-  - `target/issue-fixing-campaign/baselines/junit-2026-07-05-2207-post-0c217c502.xml`
-  - `.ah/test-rust-2026-07-05-2135-post-0c217c502.console.log`
-  - `.ah/test-results-2026-07-05-2207-post-0c217c502.txt`
-  - `.ah/failed-tests-2026-07-05-2207-post-0c217c502.txt`
-  - `.ah/test-results-failures-2026-07-05-2207-post-0c217c502.txt`
-  - `.ah/rerun-filter-2026-07-05-2207-post-0c217c502.txt`
-  - `.ah/test-results-2026-07-05-2103-post-2e6b2270b.txt`
-  - `.ah/failed-tests-2026-07-05-2103-post-2e6b2270b.txt`
-  - `.ah/test-results-failures-2026-07-05-2103-post-2e6b2270b.txt`
-  - `.ah/rerun-filter-2026-07-05-2103-post-2e6b2270b.txt`
-  - `target/issue-fixing-campaign/baselines/junit-2026-07-05-2103-post-2e6b2270b.xml`
-  - `.ah/test-results-2026-07-05-1853-post-7f4ec5545.txt`
-  - `.ah/failed-tests-2026-07-05-1853-post-7f4ec5545.txt`
-  - `.ah/test-results-failures-2026-07-05-1853-post-7f4ec5545.txt`
-  - `.ah/rerun-filter-2026-07-05-1853-post-7f4ec5545.txt`
-  - `target/issue-fixing-campaign/baselines/junit-2026-07-05-1853-post-7f4ec5545.xml`
-  - `.ah/test-results-2026-07-05-1818-post-7f4ec5545.txt`
-  - `.ah/failed-tests-2026-07-05-1818-post-7f4ec5545.txt`
-  - `.ah/test-results-failures-2026-07-05-1818-post-7f4ec5545.txt`
-  - `.ah/rerun-filter-2026-07-05-1818-post-7f4ec5545.txt`
-  - `.ah/test-results-2026-07-05-1705-post-3cfec694c.txt`
-  - `.ah/failed-tests-2026-07-05-1705-post-3cfec694c.txt`
-  - `.ah/test-results-failures-2026-07-05-1705-post-3cfec694c.txt`
-  - `.ah/rerun-filter-2026-07-05-1705-post-3cfec694c.txt`
-  - `target/issue-fixing-campaign/baselines/junit-2026-07-05-1705-post-3cfec694c.xml`
 
 # Open Items
 
-1. high - REST/task/session/control-plane cluster from the July 6 baseline:
-   - `ah-cli::repo_init_integration::repo_init_runs_agent_session_with_mock_provider`
-   - `unified-e2e::complete_rest_m16_final_gate::e2e_complete_rest_task_details_full_surface`
-   - `unified-e2e::ultimate_e2e::test_ultimate_e2e`
-2. high - TUI snapshot indicator rendering/timeouts from the July 6 baseline:
-   - `ah-tui::snapshot_indicator_integration::snapshot_indicator_copilot`
-   - `ah-tui::snapshot_indicator_integration::snapshot_indicator_cursor`
-   - `ah-tui::snapshot_indicator_integration::snapshot_indicator_cursor_agent_start_transparent_request_capture`
-   - `ah-tui::snapshot_indicator_integration::snapshot_indicator_cursor_transparent_request_capture`
+1. high - Cursor native-TUI remote disk probe timeout:
+   - `ah-cli::remote_agent_matrix::remote_agent_matrix_cursor_native_tui_lands_on_real_remote_fs`
+   - Baseline symptom: the Cursor native-TUI remote-disk probe times out while
+     waiting for `/tmp/ah-m12-native-real-cursor-cli-*/m12_marker.txt`; after
+     item 1.129 the failure includes the marker path and retry attempt.
+2. high - Cursor snapshot startup and transparent capture stability:
    - `ah-tui::snapshot_indicator_integration::snapshot_indicator_cursor_tui`
-   - `ah-tui::snapshot_indicator_integration::snapshot_indicator_gemini_tui`
-   - `ah-tui::snapshot_indicator_integration::snapshot_indicator_goose_tui`
-   - `ah-tui::snapshot_indicator_integration::snapshot_indicator_gutter_line_correspondence`
-3. medium - Sandbox/REST matrix and command-trace timeout cluster:
-   - `acp-client-runs-scenario::rest_api_sandbox_matrix::test_rest_api_configuration_matrix`
-   - `acp-client-runs-scenario::rest_api_sandbox_matrix::test_real_agents_via_rest_api`
-   - `acp-client-runs-scenario::sandboxed_matrix_fs_isolation::test_cleanup_verification_via_rest_api`
-   - `acp-client-runs-scenario::sandboxed_matrix_fs_isolation::test_full_matrix_fs_and_sandbox_via_rest_api`
-   - `cargo-test-catalog::nextest_resource_config_tests::e2e_pty_terminal_nextest_group_semantics_resolve_command_trace_passthrough_recorder`
-4. medium - IDE Vim9 daemon task-history convergence:
-   - `ide-e2e-vim::vim9_fallback::scenario_vim9_single_task`
+   - `ah-tui::snapshot_indicator_integration::snapshot_indicator_cursor_transparent_request_capture`
+   - Baseline symptoms: Cursor TUI never renders visible content within 45s
+     and records an empty AHR; Cursor transparent exits before structural
+     validation, leaving zero snapshots and only command-trace output.
+3. high - Grok transparent/headless and REST matrix timeout cleanup:
+   - `ah-tui::snapshot_indicator_integration::snapshot_indicator_grok_agent_start_transparent_request_capture`
+   - `ah-tui::snapshot_indicator_integration::test_grok_monitoring_capability_full`
+   - `acp-client-runs-scenario::sandboxed_matrix_fs_isolation::test_grok_write_isolation_via_rest_api`
+   - Baseline symptoms: the two TUI Grok structural-validation tests time out
+     at nextest's 240s budget even though their local validation budget is
+     longer; the REST Grok write-isolation matrix reports a PASS summary but
+     nextest still times out, indicating teardown or lingering background work.
 
 # Campaign Conventions
 
 - Start each pass from the failure artifacts listed in `# Test Status`.
 - Inspect the campaign baseline with
-  `python3 scripts/parse-test-results.py --junit-path target/issue-fixing-campaign/baselines/junit-2026-07-06-0733-baseline.xml ...`
+  `python3 scripts/parse-test-results.py --junit-path .ah/issue-fixing-campaign/20260709T054323Z/baselines/junit-2026-07-09-0543-post-f83c1d78d.xml ...`
   unless intentionally creating a fresh full `just test-rust` baseline.
 - Use the narrowest documented `just test-*` target that reproduces the selected issue.
 - Do not disable, skip, ignore, delete, or weaken tests or assertions.

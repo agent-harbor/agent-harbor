@@ -410,7 +410,7 @@ async fn misfire_runonce_one_catchup() {
             .iter()
             .filter(|r| r.state == RunState::Succeeded || r.state == RunState::Running)
             .count();
-        skipped >= 1 && dispatched_catchup >= 1
+        skipped >= 1 && dispatched_catchup >= 1 && dispatcher.count() >= 1
     })
     .await;
 

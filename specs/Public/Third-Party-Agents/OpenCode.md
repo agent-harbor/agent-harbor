@@ -1,7 +1,7 @@
 ---
 title: OpenCode — Tool Definitions and Session Format
 status: Draft
-last_updated: 2026-04-28
+last_updated: 2026-07-09
 ---
 
 # OpenCode
@@ -107,3 +107,19 @@ OpenCode natively supports ACP (Agent Control Protocol). When running in ACP mod
 - **No thinking blocks**: OpenCode does not capture model reasoning in session files.
 - **Sequential ordering**: Messages are ordered by `created_at` timestamp. No parent-child linking.
 - **Tool name mapping**: `shell` maps to `Bash`, `read_file` to `Read`, `write_file` to `Write`, `edit_file` to `Edit`.
+
+## Remote Sessions (SSH)
+
+**Status: BLOCKED on the test host's CPU baseline — not an Agent Harbor routing
+issue.**
+
+OpenCode is ACP-capable, so its remote-session routing would follow the same ACP
+tool-call path as the other ACP agents (Claude Code, Goose, Qwen). However, on the
+current test host the local `opencode` binary **SIGILLs** because the host CPU lacks
+the instruction-set baseline (AVX2) the shipped build requires. The agent therefore
+cannot start locally to be driven at all.
+
+This is a **host/hardware constraint**: it needs a machine (or an `opencode` build)
+matching the required CPU features. There is no Agent-Harbor-side fix — the remote
+command-routing machinery is unaffected. See
+[SSH-Remote-Sessions](../SSH-Remote-Sessions.md).

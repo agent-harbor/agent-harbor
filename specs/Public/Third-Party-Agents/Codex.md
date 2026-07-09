@@ -1,7 +1,7 @@
 ---
 title: Codex CLI — Tool Definitions and Session Format
 status: Draft
-last_updated: 2026-04-28
+last_updated: 2026-07-09
 ---
 
 # Codex CLI
@@ -78,3 +78,30 @@ There is no equivalent of Claude Code's `PreToolUse` blocking hooks.
 - **Sandbox metadata**: The sandbox policy and approval mode are not stored per-entry. They must be inferred from session-level metadata.
 - **No UUID threading**: Entries are ordered sequentially by timestamp. There is no parent-child linking like Claude Code's `parentUuid`.
 - **Exit code semantics**: `local_shell_call` always includes `exit_code`. Non-zero exit codes do not necessarily indicate failure (e.g., `grep` returning 1 means no matches).
+
+## Remote Sessions (SSH)
+
+**Status: GREEN (native TUI, proxy-driven allowlist).**
+
+Codex routes to the remote host via the M20 proxy-driven per-command allowlist. The
+LLM-API MITM proxy extracts codex's declared shell command from the model response
+(Responses `function_call`, including streaming `function_call_arguments.delta`
+fragments) and inserts it into the server-owned allowlist before the response
+reaches the agent; the `LD_PRELOAD` command-trace shim routes only that command to
+the remote command-exec daemon, and codex's launch-internal execs run locally. The
+real-remote-FS edit is produced deterministically (test
+`remote_agent_matrix_codex_native_exec_lands_on_real_remote_fs`).
+
+See [SSH-Remote-Sessions](../SSH-Remote-Sessions.md) and
+[Proxy-Driven-Command-Routing](../Proxy-Driven-Command-Routing.md) for the
+mechanisms.
+
+### Limitation — empty command signature in recordings
+
+The `function_call` shell command *routes and executes* correctly, but codex
+0.12.0 surfaces only `assistant` events in its recording — the verbatim tool
+command never reaches Agent Harbor's translation layer. As a result the recorded
+**command-action signature is empty**, so a matrix cell that additionally asserts a
+non-empty `command_signature` cannot pass with codex. This is a
+recording/observability gap, **not** a command-routing failure (the marker still
+lands on the real remote filesystem).

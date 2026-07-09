@@ -1021,7 +1021,8 @@ async fn run_cell(agent: AgentType, mode: RemoteMode) -> CellResult {
                     Duration::from_secs(15),
                 )
                 .await
-                .expect("probe remote disk");
+                .with_context(|| format!("probe remote disk for marker absence at {marker}"))
+                .expect("probe remote disk absence");
             let remote_real_disk_absent = probe_out.stdout_trimmed() == "ABSENT";
             let local_real_disk_absent = !Path::new(&marker).exists();
             let command_io_remote_local =
@@ -2153,6 +2154,14 @@ async fn probe_remote_marker_bytes(
     probe: &dyn RemoteExecutor,
     remote_path: &str,
 ) -> anyhow::Result<String> {
+    probe_remote_marker_bytes_containing(probe, remote_path, "edit+command marker").await
+}
+
+async fn probe_remote_marker_bytes_containing(
+    probe: &dyn RemoteExecutor,
+    remote_path: &str,
+    expected_content: &str,
+) -> anyhow::Result<String> {
     let command = remote_marker_probe_command(remote_path);
     for attempt in 1..=REMOTE_MARKER_PROBE_ATTEMPTS {
         let out = probe.exec(&command, REMOTE_MARKER_PROBE_TIMEOUT).await.with_context(|| {
@@ -2161,7 +2170,7 @@ async fn probe_remote_marker_bytes(
                      {attempt}/{REMOTE_MARKER_PROBE_ATTEMPTS}"
             )
         })?;
-        if out.stdout.contains("edit+command marker") {
+        if out.stdout.contains(expected_content) {
             return Ok(out.stdout);
         }
         tokio::time::sleep(REMOTE_MARKER_PROBE_SLEEP).await;
@@ -3073,21 +3082,9 @@ async fn remote_agent_matrix_acp_terminal_command_lands_on_real_remote_fs() {
 
     // === Independent probe of the REAL remote disk ===
     let remote_path = format!("{workdir}/{marker_rel}");
-    let mut remote_bytes = String::new();
-    for _ in 0..40 {
-        let out = probe
-            .exec(
-                &format!("cat '{remote_path}' 2>/dev/null || true"),
-                Duration::from_secs(15),
-            )
-            .await
-            .expect("probe remote disk");
-        if out.stdout.contains("edit+command marker") {
-            remote_bytes = out.stdout;
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(150)).await;
-    }
+    let remote_bytes = probe_remote_marker_bytes(&probe, &remote_path)
+        .await
+        .expect("probe remote marker");
     assert!(
         remote_bytes.contains("edit+command marker"),
         "the agent's ACP terminal/create command must execute on the real remote FS under \
@@ -3245,21 +3242,9 @@ async fn remote_agent_matrix_acp_fs_write_lands_on_real_remote_fs() {
 
     // === Independent probe of the REAL remote disk ===
     let remote_path = format!("{workdir}/{marker_rel}");
-    let mut remote_bytes = String::new();
-    for _ in 0..40 {
-        let out = probe
-            .exec(
-                &format!("cat '{remote_path}' 2>/dev/null || true"),
-                Duration::from_secs(15),
-            )
-            .await
-            .expect("probe remote disk");
-        if out.stdout.contains(marker_content) {
-            remote_bytes = out.stdout;
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(150)).await;
-    }
+    let remote_bytes = probe_remote_marker_bytes_containing(&probe, &remote_path, marker_content)
+        .await
+        .expect("probe remote marker");
     assert!(
         remote_bytes.contains(marker_content),
         "the agent's ACP fs/write_text_file must persist on the real remote FS under \
@@ -3720,21 +3705,7 @@ async fn run_native_tui_cell_inner(expect_routing: bool) -> anyhow::Result<Nativ
 
     // === Independent probe of the REAL remote disk ===
     let remote_path = format!("{workdir}/{marker_basename}");
-    let mut remote_marker_bytes = String::new();
-    for _ in 0..40 {
-        let out = probe
-            .exec(
-                &format!("cat '{remote_path}' 2>/dev/null || true"),
-                Duration::from_secs(15),
-            )
-            .await
-            .expect("probe remote disk");
-        if out.stdout.contains("edit+command marker") {
-            remote_marker_bytes = out.stdout;
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(150)).await;
-    }
+    let remote_marker_bytes = probe_remote_marker_bytes(&probe, &remote_path).await?;
 
     session.close().await.expect("close in-place session");
 
@@ -4259,21 +4230,7 @@ async fn run_native_real_agent_cell_inner(
 
     // === Independent probe of the REAL remote disk ===
     let remote_path = format!("{workdir}/{marker_basename}");
-    let mut remote_marker_bytes = String::new();
-    for _ in 0..40 {
-        let out = probe
-            .exec(
-                &format!("cat '{remote_path}' 2>/dev/null || true"),
-                Duration::from_secs(15),
-            )
-            .await
-            .expect("probe remote disk");
-        if out.stdout.contains("edit+command marker") {
-            remote_marker_bytes = out.stdout;
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(150)).await;
-    }
+    let remote_marker_bytes = probe_remote_marker_bytes(&probe, &remote_path).await?;
 
     session.close().await.expect("close in-place session");
 

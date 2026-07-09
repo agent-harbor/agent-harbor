@@ -1,7 +1,7 @@
 ---
 title: Claude Code — Tool Definitions and Session Format
 status: Draft
-last_updated: 2026-04-28
+last_updated: 2026-07-09
 ---
 
 # Claude Code
@@ -106,3 +106,20 @@ Claude Code uses the `Task` tool to spawn sub-agents. The sub-agent runs within 
 - **Request IDs**: Optional; not all entries have them. Safe to omit on conversion.
 - **Sidechain entries**: Entries with `isSidechain: true` represent branched conversation paths. These can be filtered out for linear replay.
 - **Tool result correlation**: Tool results reference their `tool_use` by `tool_use_id`. This ID must match exactly.
+
+## Remote Sessions (SSH)
+
+**Status: GREEN over ACP.**
+
+Claude Code runs as an ACP server. It is a **self-exec agent** — a single process
+tree issues many execs (its Node runtime, `git`, `ripgrep`, the persistent shell,
+and finally the declared tool command). Agent Harbor therefore drives it with a
+**per-command allowlist** plus a Claude-specific `PreToolUse` Bash hook: only the
+declared tool command matches the allowlist, so the command-trace shim routes just
+that command to the remote command-exec daemon while every earlier bootstrap exec
+runs locally. (Because the marker that gates shim evaluation must survive across all
+of those execs, it is not consumed per-exec — see
+[Proxy-Driven-Command-Routing](../Proxy-Driven-Command-Routing.md).) The marker
+lands on the real remote filesystem
+(`remote_agent_matrix_claude_real_agent_over_ssh`). No known remote-routing
+limitation. See [SSH-Remote-Sessions](../SSH-Remote-Sessions.md).
