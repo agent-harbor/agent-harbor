@@ -54,7 +54,7 @@ Work through deliverables in order. After completing one, check it [x] in the mi
 
 ## 1.1
 
-- commits: pending in this session
+- commits: `e80c8d6`
 - closed: bounded slice for `5.1`/`5.2`/`5.3`/`5.4` implemented in `crates/ah-cli/src/spec.rs`; milestone `M2` left unchecked pending verification
 - tests: before `0` targeted `ah spec refine` regressions in `crates/ah-cli/src/spec.rs`; after `2` targeted regressions added (`test_refine_single_round_bundles_reviews_applies_commits`, `test_refine_apply_rejects_history_voice`), repo-mandated `just test-rust-package ah-cli` still compiling/running at handoff
 - notes: touched `crates/ah-cli/src/spec.rs`; `ah spec refine` now parses `--loop rigid`, bootstraps the ledger, runs bundle → review → triage → apply → git checkpoint via injectable seams, records round artifacts under `.spec-refinement/{bundles,reviews,triage}/`, and rejects history/changelog voice in applied docs
