@@ -552,8 +552,16 @@ fn match_and_consume_rpc(socket: &CStr, cmd_string: &str) -> bool {
 
     match attempt() {
         Ok(route) => route,
-        Err(_) => {
-            passthrough_debug_log("allowlist-rpc-failed-local", None);
+        Err(error) => {
+            passthrough_debug_log(
+                "allowlist-rpc-failed-local",
+                Some(&format!(
+                    "\"socket\":\"{}\",\"error\":\"{}\",\"cmd\":\"{}\"",
+                    json_escape(&truncate_for_log(path, 500)),
+                    json_escape(&error.to_string()),
+                    json_escape(&truncate_for_log(cmd_string, 500))
+                )),
+            );
             false
         }
     }

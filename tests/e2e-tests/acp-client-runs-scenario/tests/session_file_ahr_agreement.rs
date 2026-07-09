@@ -1726,14 +1726,17 @@ struct AgreementTestConfig {
 impl AgreementTestConfig {
     fn sse_terminal_timeout(&self) -> Duration {
         match self.software {
-            // Grok, Codex, and OpenCode can require one extra completion/terminal-status
-            // turn after the scripted tool sequence. Under the workspace-wide
-            // suite that pushed the real-agent process just beyond the generic
-            // 120s agreement budget even though the proxy had already served
-            // the end of the scenario.
-            AgentSoftware::Grok | AgentSoftware::Codex | AgentSoftware::Opencode => {
-                Duration::from_secs(240)
-            }
+            // Grok can spend several minutes draining the real-agent tool
+            // sequence and publishing terminal status under full-suite load;
+            // the AHR/session-file agreement must wait for that terminal
+            // evidence rather than accepting a prefix of the run.
+            AgentSoftware::Grok => Duration::from_secs(360),
+            // Codex and OpenCode can require one extra
+            // completion/terminal-status turn after the scripted tool
+            // sequence. Under the workspace-wide suite that pushed the
+            // real-agent process beyond the generic 120s agreement budget even
+            // though the proxy had already served the end of the scenario.
+            AgentSoftware::Codex | AgentSoftware::Opencode => Duration::from_secs(240),
             _ => Duration::from_secs(120),
         }
     }
@@ -3217,7 +3220,7 @@ fn slow_agreement_agents_use_extended_terminal_timeout() {
         proxy_agent_type: AgentType::OpenCode,
     };
 
-    assert_eq!(grok.sse_terminal_timeout(), Duration::from_secs(240));
+    assert_eq!(grok.sse_terminal_timeout(), Duration::from_secs(360));
     assert_eq!(codex.sse_terminal_timeout(), Duration::from_secs(240));
     assert_eq!(opencode.sse_terminal_timeout(), Duration::from_secs(240));
 }

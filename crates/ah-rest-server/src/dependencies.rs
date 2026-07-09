@@ -2032,7 +2032,10 @@ mod tests {
             serde_json::to_vec(&SessionEvent::status(SessionStatus::Completed, 1))?,
         )))?;
         writer.finalize()?;
-        std::fs::write(recordings_dir.join(".ah-test-backfill-delay-ms"), "5000")?;
+        // Keep the injected backfill delay comfortably above the construction
+        // timeout. This preserves the "does not wait for backfill" signal while
+        // allowing full-workspace SQLite/migration contention during setup.
+        std::fs::write(recordings_dir.join(".ah-test-backfill-delay-ms"), "15000")?;
 
         let config = ServerConfig {
             database_path: tmp.path().join("daemon.sqlite").to_string_lossy().to_string(),
@@ -2041,7 +2044,7 @@ mod tests {
         };
 
         let deps = tokio::time::timeout(
-            std::time::Duration::from_secs(2),
+            std::time::Duration::from_secs(10),
             DefaultServerDependencies::new(config),
         )
         .await
@@ -2049,7 +2052,7 @@ mod tests {
         let (state, abort_handles) = deps.into_state_with_abort_handles();
         let store = RecordingsIndexStore::new(state.db.pool());
 
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(25);
         let row = loop {
             if let Some(row) = store.get(session_id).await? {
                 if row.finalized {

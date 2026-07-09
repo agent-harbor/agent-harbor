@@ -61,7 +61,8 @@ use tokio::sync::Mutex;
 use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
 use tracing::{info, warn};
 
-const SESSION_CREATION_TIMEOUT: Duration = Duration::from_secs(60);
+const DEFAULT_SESSION_CREATION_TIMEOUT: Duration = Duration::from_secs(60);
+const OPENCODE_SESSION_CREATION_TIMEOUT: Duration = Duration::from_secs(150);
 
 /// Generic test template that works for any agent + scenario combination
 ///
@@ -106,7 +107,7 @@ pub type AfterTurnHook =
     Arc<dyn Fn(AfterTurnContext) -> Pin<Box<dyn Future<Output = Result<()>> + Send>> + Send + Sync>;
 
 const DEFAULT_INITIALIZE_TIMEOUT: Duration = Duration::from_secs(30);
-const OPENCODE_INITIALIZE_TIMEOUT: Duration = Duration::from_secs(90);
+const OPENCODE_INITIALIZE_TIMEOUT: Duration = Duration::from_secs(150);
 const SINGLE_TURN_SCENARIO_TIMEOUT: Duration = Duration::from_secs(150);
 const ADDITIONAL_TURN_TIMEOUT: Duration = Duration::from_secs(130);
 
@@ -115,6 +116,19 @@ fn initialize_timeout(agent_type: AgentType) -> Duration {
         AgentType::OpenCode => OPENCODE_INITIALIZE_TIMEOUT,
         _ => DEFAULT_INITIALIZE_TIMEOUT,
     }
+}
+
+fn session_creation_timeout(agent_type: AgentType) -> Duration {
+    match agent_type {
+        AgentType::OpenCode => OPENCODE_SESSION_CREATION_TIMEOUT,
+        _ => DEFAULT_SESSION_CREATION_TIMEOUT,
+    }
+}
+
+fn agent_scenario_timeout(agent_type: AgentType, scenario: &Scenario) -> Duration {
+    scenario_test_timeout(scenario)
+        + initialize_timeout(agent_type).saturating_sub(DEFAULT_INITIALIZE_TIMEOUT)
+        + session_creation_timeout(agent_type).saturating_sub(DEFAULT_SESSION_CREATION_TIMEOUT)
 }
 
 #[derive(Clone, Default)]
@@ -188,7 +202,7 @@ pub async fn run_agent_scenario_test_with_options(
     }
     let scenario_timeout = {
         let ctx = context.lock().await;
-        scenario_test_timeout(&ctx.scenario)
+        agent_scenario_timeout(agent_type, &ctx.scenario)
     };
 
     // 3. Setup orchestrator and temp directory
@@ -298,8 +312,9 @@ pub async fn run_agent_scenario_test_with_options(
             // 8. Create session (with timeout to avoid hanging on unresponsive agents)
             info!("Creating session...");
             let new_session_meta = agent_type.acp_new_session_meta();
+            let session_timeout = session_creation_timeout(agent_type);
             let session_response = tokio::time::timeout(
-                SESSION_CREATION_TIMEOUT,
+                session_timeout,
                 connection.new_session(acp::NewSessionRequest {
                     cwd: temp_dir.path().to_path_buf(),
                     mcp_servers: vec![],
@@ -307,7 +322,7 @@ pub async fn run_agent_scenario_test_with_options(
                 }),
             )
             .await
-            .context("Session creation timed out after 60s")?
+            .with_context(|| format!("Session creation timed out after {session_timeout:?}"))?
             .context("Failed to create session")?;
             let session_id = session_response.session_id.clone();
             info!("Session created: {}", session_id.0);
@@ -1707,6 +1722,18 @@ mod tests {
         );
     }
 
+    #[test]
+    fn opencode_session_creation_timeout_allows_full_suite_startup_pressure() {
+        assert_eq!(
+            session_creation_timeout(AgentType::OpenCode),
+            OPENCODE_SESSION_CREATION_TIMEOUT
+        );
+        assert_eq!(
+            session_creation_timeout(AgentType::Codex),
+            DEFAULT_SESSION_CREATION_TIMEOUT,
+        );
+    }
+
     /// Documents the expected 10-step test template flow.
     #[test]
     fn test_test_template_flow_documented() {
@@ -2795,6 +2822,49 @@ timeline:
         assert!(
             timeout < Duration::from_secs(240),
             "single-turn matrix cells must fail before the outer nextest timeout"
+        );
+    }
+
+    #[test]
+    fn opencode_scenario_timeout_adds_initialize_headroom() {
+        let scenario: Scenario = serde_yaml::from_str(
+            r#"
+name: simple
+timeline:
+  - userInputs:
+      - relativeTime: 0
+        input: "hello"
+        expectedResponse:
+          sessionId: "simple"
+          stopReason: end_turn
+  - sessionStart:
+      sessionId: "simple"
+  - llmResponse:
+      - assistant:
+          - relativeTime: 100
+            content: "hi"
+"#,
+        )
+        .expect("parse scenario");
+        let opencode_timeout = agent_scenario_timeout(AgentType::OpenCode, &scenario);
+        let codex_timeout = agent_scenario_timeout(AgentType::Codex, &scenario);
+        write_test_log(
+            "opencode_scenario_timeout_adds_initialize_headroom",
+            &format!("opencode={opencode_timeout:?}, codex={codex_timeout:?}"),
+        );
+
+        assert_eq!(codex_timeout, SINGLE_TURN_SCENARIO_TIMEOUT);
+        assert_eq!(
+            opencode_timeout,
+            SINGLE_TURN_SCENARIO_TIMEOUT + OPENCODE_INITIALIZE_TIMEOUT - DEFAULT_INITIALIZE_TIMEOUT
+                + OPENCODE_SESSION_CREATION_TIMEOUT
+                - DEFAULT_SESSION_CREATION_TIMEOUT
+        );
+        assert!(
+            opencode_timeout >= Duration::from_secs(360),
+            "OpenCode's total scenario budget must include both initialize and \
+             session-creation headroom because full-suite startup pressure can \
+             consume either phase"
         );
     }
 

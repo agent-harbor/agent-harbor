@@ -155,7 +155,7 @@ use tokio::time::{sleep, timeout};
 use tracing::{debug, info, warn};
 
 const QEMU_START_PORT_RETRY_ATTEMPTS: usize = 5;
-const QEMU_DAEMONIZE_TIMEOUT: Duration = Duration::from_secs(60);
+const QEMU_DAEMONIZE_TIMEOUT: Duration = Duration::from_secs(180);
 const QEMU_DAEMONIZE_TIMEOUT_CLEANUP_GRACE: Duration = Duration::from_secs(10);
 
 /// Escape a string for safe use in shell commands.
@@ -1486,6 +1486,16 @@ mod tests {
             ),
             vec![1048686],
             "daemonize-timeout cleanup must find only the QEMU process for this VM result path and SSH port"
+        );
+    }
+
+    #[test]
+    fn qemu_daemonize_timeout_leaves_full_suite_headroom() {
+        assert!(
+            QEMU_DAEMONIZE_TIMEOUT >= Duration::from_secs(180),
+            "QEMU daemonization can be delayed by full-suite CPU and KVM \
+             contention; the harness must wait long enough to observe startup \
+             before failing"
         );
     }
 

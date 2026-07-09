@@ -475,8 +475,7 @@ mod tests {
     /// Test that the instance is_available method matches static method
     #[test]
     fn test_instance_availability_consistency() {
-        if TilixMultiplexer::is_available() {
-            let mux = TilixMultiplexer::new().expect("Failed to create TilixMultiplexer");
+        if let Ok(mux) = TilixMultiplexer::new() {
             assert_eq!(mux.is_available(), TilixMultiplexer::is_available());
         }
     }

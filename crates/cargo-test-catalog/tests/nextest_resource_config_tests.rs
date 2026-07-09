@@ -18,11 +18,16 @@ use std::time::Duration;
 use cargo_test_catalog::yaml::parse_timeout_duration;
 
 const PTY_GROUP: &str = "pty-terminal-sessions";
+const NESTED_CARGO_GROUP: &str = "nested-cargo";
 const UNIFIED_E2E_ORCHESTRATOR_GROUP: &str = "unified-e2e-orchestrator";
 const DELEGATED_AGENT_LIFECYCLE_GROUP: &str = "delegated-agent-lifecycle";
 const AGENTFS_INTERPOSE_GROUP: &str = "agentfs-interpose-singleton";
 const BROWSER_PROFILE_COOKIE_GROUP: &str = "browser-profile-cookie-checks";
 const SCHEDULED_TASKS_TOOLS_GROUP: &str = "scheduled-tasks-tools";
+const IDE_EDITOR_E2E_GROUP: &str = "ide-editor-e2e";
+const ACTIVATION_STORE_GROUP: &str = "activation-store-e2e";
+const DAEMON_SPAWN_HEAVY_GROUP: &str = "daemon-spawn-heavy";
+const REST_CHAT_NOTIFICATION_GROUP: &str = "rest-chat-notification-e2e";
 const COMMAND_TRACE_PASSTHROUGH_SELECTOR: &str =
     "package(ah-command-trace-e2e-tests) & binary(passthrough_recorder)";
 const DELEGATED_AGENT_LIFECYCLE_SELECTOR: &str =
@@ -34,6 +39,9 @@ const BROWSER_PROFILE_COOKIE_SELECTOR: &str =
     "package(agent-browser-profiles-utils) & test(/cookie_check::tests::/)";
 const SCHEDULED_TASKS_TOOLS_SELECTOR: &str =
     "package(ah-scheduled-tasks-tools) & binary(/^(tools_integration|manager_shim_integration)$/)";
+const SNAPSHOT_INDICATOR_GROUP: &str = "snapshot-indicator-heavy";
+const SNAPSHOT_INDICATOR_SELECTOR: &str =
+    "package(ah-tui) & binary(snapshot_indicator_integration)";
 const GROK_SANDBOX_PROFILE_MATRIX_SELECTOR: &str = "package(acp-client-runs-scenario) & binary(sandboxed_matrix_sandbox_properties) & test(test_grok_sandbox_profile_matrix_cell)";
 const BROAD_SANDBOXED_MATRIX_SELECTOR: &str =
     "package(acp-client-runs-scenario) & binary(/sandboxed_matrix/)";
@@ -44,6 +52,13 @@ const REPO_INIT_BINARY_SELECTOR: &str = "package(ah-cli) & binary(repo_init_inte
 const IDE_E2E_HARNESS_EDITOR_SELECTOR: &str = "package(ide-e2e-harness) & binary(/^(cli_provisioning|page_object_.*|emacs_cold_start_bench|neovim_cold_start_bench|scenarios_)/)";
 const IDE_E2E_SATURATION_MATRIX_SELECTOR: &str =
     "package(ide-e2e-harness) & binary(scenarios_saturation_matrix)";
+const IDE_E2E_VIM_FALLBACK_PTY_SELECTOR: &str = "package(ide-e2e-vim) & binary(vim9_fallback)";
+const ACTIVATION_STORE_SELECTOR: &str = "package(ah-activation-store)";
+const DAEMON_SPAWN_HEAVY_SELECTOR_FRAGMENT: &str = "m13c_tray_feed";
+const REST_CHAT_NOTIFICATION_SELECTOR_FRAGMENT: &str = "irc_m1|irc_m2|irc_m3|matrix_m1|matrix_m2|matrix_m3|chat_matrix_flow_b|manager_decision_delivery|notification_chat_session_sink|notification_email_sink|notification_inbox|notification_response_state_machine|notification_routes_crud";
+const GROK_SESSION_FILE_AGREEMENT_SELECTOR: &str = "package(acp-client-runs-scenario) & binary(session_file_ahr_agreement) & test(session_file_agreement_grok)";
+const BROAD_ACP_SPAWN_SESSION_FILE_BINARY_FRAGMENT: &str =
+    "session_file_ahr_agreement|session_recording_e2e";
 const AH_AGENTS_SANDBOX_TERMINAL_TESTS_FILTER: &str = concat!(
     "binary(sandbox_integration_tests) & test(/^(",
     "test_backward_compatibility_no_sandbox|",
@@ -96,6 +111,7 @@ const ACP_SPAWN_HEAVY_FILTER_FRAGMENTS: &[&str] = &[
     "package(launcher-commands-e2e)",
     "package(acp-client-runs-scenario)",
     "binary(/sandboxed_matrix/)",
+    "binary(m66_live_session_monitoring)",
     "binary(/^(acp_harness_tests|agent_resume_integration|codetracer_contract_m0|live_api_styles|live_translation|live_translation_matrix|opencode_integration|real_agent_integration|rest_harness_real_agent|rest_task_harness_tests|rest_task_tool_execution|session_completeness_e2e|session_resume_verification)$/)",
     "binary(/^(agent_session_capture_matrix|cross_client_resume|deployed_version_real_adapter_activation|event_capture|interrupted_subagent_resume|rest_api_sandbox_matrix|resume_from_ahr_matrix|session_file_ahr_agreement|session_recording_e2e|session_resume_from_ahr)$/)",
     "test(/^matrix_/)",
@@ -726,12 +742,281 @@ fn acp_spawn_heavy_group_caps_concurrency_and_has_required_selectors() {
                 .and_then(toml::Value::as_integer)
                 .expect("acp-spawn-heavy slow-timeout terminate-after missing");
             assert!(
-                period.as_secs().saturating_mul(terminate_after as u64) >= 360,
-                "profile.{profile} acp-spawn-heavy needs at least a 360s \
+                period.as_secs().saturating_mul(terminate_after as u64) >= 480,
+                "profile.{profile} acp-spawn-heavy needs at least a 480s \
                  slow-timeout budget under full-suite load"
             );
         }
     }
+}
+
+#[test]
+fn daemon_spawn_heavy_group_covers_m13c_tray_feed_with_budget() {
+    let root = workspace_root();
+    let config = read_nextest_config(&root);
+
+    let max_threads = config
+        .get("test-groups")
+        .and_then(toml::Value::as_table)
+        .and_then(|groups| groups.get(DAEMON_SPAWN_HEAVY_GROUP))
+        .and_then(toml::Value::as_table)
+        .and_then(|group| group.get("max-threads"))
+        .and_then(toml::Value::as_integer)
+        .expect("daemon-spawn-heavy group must declare max-threads");
+    assert_eq!(
+        max_threads, 1,
+        "daemon-spawn-heavy must stay serialized because these tests boot real \
+         daemon processes and wait on PID/control/task-manager sockets"
+    );
+
+    let overrides = overrides_for_group(&config, "default", DAEMON_SPAWN_HEAVY_GROUP);
+    let override_table = overrides
+        .iter()
+        .find(|override_table| {
+            override_table
+                .get("filter")
+                .and_then(toml::Value::as_str)
+                .is_some_and(|filter| filter.contains(DAEMON_SPAWN_HEAVY_SELECTOR_FRAGMENT))
+        })
+        .expect("m13c_tray_feed must use daemon-spawn-heavy scheduling");
+    let slow_timeout = override_table
+        .get("slow-timeout")
+        .and_then(toml::Value::as_table)
+        .expect("daemon-spawn-heavy override must set slow-timeout");
+    let period = slow_timeout
+        .get("period")
+        .and_then(toml::Value::as_str)
+        .and_then(|value| parse_timeout_duration(value).ok())
+        .expect("daemon-spawn-heavy slow-timeout period must parse");
+    let terminate_after = slow_timeout
+        .get("terminate-after")
+        .and_then(toml::Value::as_integer)
+        .expect("daemon-spawn-heavy slow-timeout terminate-after missing");
+    assert!(
+        period.as_secs().saturating_mul(terminate_after as u64) >= 450,
+        "m13c tray-feed daemon startup needs at least a 450s default-profile \
+         budget under full-suite load"
+    );
+}
+
+#[test]
+fn rest_chat_notification_group_serializes_fixture_heavy_binaries() {
+    let root = workspace_root();
+    let config = read_nextest_config(&root);
+
+    let max_threads = config
+        .get("test-groups")
+        .and_then(toml::Value::as_table)
+        .and_then(|groups| groups.get(REST_CHAT_NOTIFICATION_GROUP))
+        .and_then(toml::Value::as_table)
+        .and_then(|group| group.get("max-threads"))
+        .and_then(toml::Value::as_integer)
+        .unwrap_or_else(|| panic!("{REST_CHAT_NOTIFICATION_GROUP} group must declare max-threads"));
+    assert_eq!(
+        max_threads, 1,
+        "REST chat/notification tests boot local IRC/Matrix/mail fixtures and \
+         must stay serialized under full-suite load"
+    );
+
+    for profile in ["default", "single"] {
+        let overrides = overrides_for_group(&config, profile, REST_CHAT_NOTIFICATION_GROUP);
+        let override_table = overrides
+            .iter()
+            .find(|override_table| {
+                override_table
+                    .get("filter")
+                    .and_then(toml::Value::as_str)
+                    .is_some_and(|filter| filter.contains(REST_CHAT_NOTIFICATION_SELECTOR_FRAGMENT))
+            })
+            .unwrap_or_else(|| {
+                panic!(
+                    "profile.{profile} must assign REST chat/notification binaries to \
+                     {REST_CHAT_NOTIFICATION_GROUP}"
+                )
+            });
+        let slow_timeout = override_table
+            .get("slow-timeout")
+            .and_then(toml::Value::as_table)
+            .unwrap_or_else(|| {
+                panic!("profile.{profile} REST chat/notification override must set slow-timeout")
+            });
+        let period = slow_timeout
+            .get("period")
+            .and_then(toml::Value::as_str)
+            .and_then(|value| parse_timeout_duration(value).ok())
+            .expect("REST chat/notification slow-timeout period must parse");
+        let terminate_after = slow_timeout
+            .get("terminate-after")
+            .and_then(toml::Value::as_integer)
+            .expect("REST chat/notification slow-timeout terminate-after missing");
+        assert!(
+            period.as_secs().saturating_mul(terminate_after as u64) >= 300,
+            "profile.{profile} REST chat/notification tests need at least a \
+             300s budget so service-fixture startup can report diagnostics"
+        );
+    }
+}
+
+#[test]
+fn nested_cargo_group_has_lock_tolerant_budget_for_runtime_cargo_callers() {
+    let root = workspace_root();
+    let config = read_nextest_config(&root);
+
+    for profile in ["default", "single"] {
+        let overrides = overrides_for_group(&config, profile, NESTED_CARGO_GROUP);
+        let joined_filters = overrides
+            .iter()
+            .filter_map(|override_table| override_table.get("filter").and_then(toml::Value::as_str))
+            .collect::<Vec<_>>()
+            .join("\n");
+        for fragment in [
+            "package(tui-testing) & test(test_cli_client_help)",
+            "package(cargo-test-catalog) & test(/^e2e_/)",
+        ] {
+            assert!(
+                joined_filters.contains(fragment),
+                "profile.{profile} nested-cargo filter must include {fragment}; filters:\n{joined_filters}"
+            );
+        }
+
+        for override_table in overrides {
+            let Some(slow_timeout) =
+                override_table.get("slow-timeout").and_then(toml::Value::as_table)
+            else {
+                continue;
+            };
+            let period = slow_timeout
+                .get("period")
+                .and_then(toml::Value::as_str)
+                .and_then(|value| parse_timeout_duration(value).ok())
+                .expect("nested-cargo slow-timeout period must parse");
+            let terminate_after = slow_timeout
+                .get("terminate-after")
+                .and_then(toml::Value::as_integer)
+                .expect("nested-cargo slow-timeout terminate-after missing");
+            assert!(
+                period.as_secs().saturating_mul(terminate_after as u64) >= 600,
+                "profile.{profile} nested-cargo callers need at least a 600s \
+                 budget because runtime cargo/nextest helpers can queue behind \
+                 workspace build locks under the full suite"
+            );
+        }
+    }
+}
+
+#[test]
+fn activation_store_package_is_serialized_under_full_suite_load() {
+    let root = workspace_root();
+    let config = read_nextest_config(&root);
+
+    let max_threads = config
+        .get("test-groups")
+        .and_then(toml::Value::as_table)
+        .and_then(|groups| groups.get(ACTIVATION_STORE_GROUP))
+        .and_then(toml::Value::as_table)
+        .and_then(|group| group.get("max-threads"))
+        .and_then(toml::Value::as_integer)
+        .unwrap_or_else(|| panic!("{ACTIVATION_STORE_GROUP} group must declare max-threads"));
+    assert_eq!(
+        max_threads, 1,
+        "activation-store hot-upgrade contract tests must be queued before \
+         process start so full-suite package-root setup does not starve them"
+    );
+
+    for profile in ["default", "single"] {
+        let overrides = profile_overrides(&config, profile);
+        let override_table = overrides
+            .iter()
+            .find(|override_table| {
+                override_table.get("filter").and_then(toml::Value::as_str)
+                    == Some(ACTIVATION_STORE_SELECTOR)
+            })
+            .unwrap_or_else(|| {
+                panic!("profile.{profile} must override {ACTIVATION_STORE_SELECTOR}")
+            });
+        assert_eq!(
+            override_table.get("test-group").and_then(toml::Value::as_str),
+            Some(ACTIVATION_STORE_GROUP),
+            "profile.{profile} activation-store tests must use the serialized group"
+        );
+
+        if profile == "default" {
+            let slow_timeout = override_table
+                .get("slow-timeout")
+                .and_then(toml::Value::as_table)
+                .expect("default activation-store override must set slow-timeout");
+            let period = slow_timeout
+                .get("period")
+                .and_then(toml::Value::as_str)
+                .and_then(|value| parse_timeout_duration(value).ok())
+                .expect("activation-store slow-timeout period must parse");
+            let terminate_after = slow_timeout
+                .get("terminate-after")
+                .and_then(toml::Value::as_integer)
+                .expect("activation-store slow-timeout terminate-after missing");
+            assert!(
+                period.as_secs().saturating_mul(terminate_after as u64) >= 240,
+                "activation-store tests need at least a 240s slow-timeout budget \
+                 under full-suite package/setup contention"
+            );
+        }
+    }
+}
+
+#[test]
+fn grok_session_file_agreement_has_first_match_acp_budget() {
+    let root = workspace_root();
+    let config = read_nextest_config(&root);
+    let overrides = profile_overrides(&config, "default");
+
+    let grok_index = overrides
+        .iter()
+        .position(|override_table| {
+            override_table.get("filter").and_then(toml::Value::as_str)
+                == Some(GROK_SESSION_FILE_AGREEMENT_SELECTOR)
+        })
+        .expect("Grok session-file agreement must have a dedicated override");
+    let broad_spawn_index = overrides
+        .iter()
+        .position(|override_table| {
+            override_table
+                .get("filter")
+                .and_then(toml::Value::as_str)
+                .is_some_and(|filter| filter.contains(BROAD_ACP_SPAWN_SESSION_FILE_BINARY_FRAGMENT))
+        })
+        .expect("broad acp-spawn-heavy override must include session_file_ahr_agreement");
+
+    assert!(
+        grok_index < broad_spawn_index,
+        "Grok session-file agreement override must appear before the broad \
+         acp-spawn-heavy binary override because nextest applies the first \
+         matching slow-timeout"
+    );
+
+    let override_table = overrides[grok_index];
+    assert_eq!(
+        override_table.get("test-group").and_then(toml::Value::as_str),
+        Some("acp-spawn-heavy"),
+        "Grok session-file agreement must use acp-spawn-heavy scheduling"
+    );
+    let slow_timeout = override_table
+        .get("slow-timeout")
+        .and_then(toml::Value::as_table)
+        .expect("Grok session-file agreement override must set slow-timeout");
+    let period = slow_timeout
+        .get("period")
+        .and_then(toml::Value::as_str)
+        .and_then(|value| parse_timeout_duration(value).ok())
+        .expect("Grok session-file agreement slow-timeout period must parse");
+    let terminate_after = slow_timeout
+        .get("terminate-after")
+        .and_then(toml::Value::as_integer)
+        .expect("Grok session-file agreement slow-timeout terminate-after missing");
+    assert!(
+        period.as_secs().saturating_mul(terminate_after as u64) >= 480,
+        "Grok session-file agreement needs at least a 480s nextest budget so \
+         its internal terminal-status wait can report the real failure"
+    );
 }
 
 #[test]
@@ -904,6 +1189,159 @@ fn scheduled_task_tool_file_serial_tests_are_queued_before_process_start() {
             "profile.{profile} scheduled task tool tests need at least a 300s \
              slow-timeout budget so a saturated SQLite startup can consume its \
              240s migration acquire timeout and still leave room for assertions"
+        );
+    }
+}
+
+#[test]
+fn snapshot_indicator_has_first_match_timeout_budget() {
+    let root = workspace_root();
+    let config = read_nextest_config(&root);
+
+    for profile in ["default", "single"] {
+        let overrides = profile_overrides(&config, profile);
+        let snapshot_index = overrides
+            .iter()
+            .position(|override_table| {
+                override_table.get("filter").and_then(toml::Value::as_str)
+                    == Some(SNAPSHOT_INDICATOR_SELECTOR)
+            })
+            .unwrap_or_else(|| {
+                panic!(
+                    "profile.{profile} snapshot_indicator_integration must have a \
+                     dedicated nextest override"
+                )
+            });
+        let broad_pty_index = overrides
+            .iter()
+            .position(|override_table| {
+                override_table.get("test-group").and_then(toml::Value::as_str) == Some(PTY_GROUP)
+                    && override_table
+                        .get("filter")
+                        .and_then(toml::Value::as_str)
+                        .is_some_and(|filter| filter.contains("snapshot_indicator_integration"))
+            })
+            .unwrap_or_else(|| {
+                panic!(
+                    "profile.{profile} broad PTY override must continue covering \
+                     snapshot_indicator_integration"
+                )
+            });
+
+        assert!(
+            snapshot_index < broad_pty_index,
+            "profile.{profile} snapshot indicator override must appear before \
+             the broad PTY override because nextest applies the first matching \
+             slow-timeout"
+        );
+
+        let override_table = overrides[snapshot_index];
+        assert_eq!(
+            override_table.get("test-group").and_then(toml::Value::as_str),
+            Some(SNAPSHOT_INDICATOR_GROUP),
+            "profile.{profile} snapshot indicator tests must use \
+             {SNAPSHOT_INDICATOR_GROUP} scheduling"
+        );
+        let slow_timeout = override_table
+            .get("slow-timeout")
+            .and_then(toml::Value::as_table)
+            .unwrap_or_else(|| {
+                panic!("profile.{profile} snapshot indicator override must set slow-timeout")
+            });
+        let period = slow_timeout
+            .get("period")
+            .and_then(toml::Value::as_str)
+            .and_then(|value| parse_timeout_duration(value).ok())
+            .unwrap_or_else(|| {
+                panic!("profile.{profile} snapshot indicator timeout period must parse")
+            });
+        let terminate_after = slow_timeout
+            .get("terminate-after")
+            .and_then(toml::Value::as_integer)
+            .unwrap_or_else(|| {
+                panic!("profile.{profile} snapshot indicator timeout terminate-after missing")
+            });
+        assert!(
+            period.as_secs().saturating_mul(terminate_after as u64) >= 600,
+            "profile.{profile} snapshot indicator scenarios need at least a \
+             600s slow-timeout budget so the 540s structural-validation timeout \
+             can report diagnostics before nextest terminates the process"
+        );
+    }
+}
+
+#[test]
+fn editor_e2e_has_first_match_timeout_budget_before_broad_pty() {
+    let root = workspace_root();
+    let config = read_nextest_config(&root);
+
+    for profile in ["default", "single"] {
+        let overrides = profile_overrides(&config, profile);
+        let editor_index = overrides
+            .iter()
+            .position(|override_table| {
+                override_table.get("test-group").and_then(toml::Value::as_str)
+                    == Some(IDE_EDITOR_E2E_GROUP)
+                    && override_table.get("filter").and_then(toml::Value::as_str).is_some_and(
+                        |filter| {
+                            filter.contains("package(ide-e2e-emacs)")
+                                && filter.contains("package(ide-e2e-vim)")
+                                && filter.contains(IDE_E2E_HARNESS_EDITOR_SELECTOR)
+                        },
+                    )
+            })
+            .unwrap_or_else(|| {
+                panic!(
+                    "profile.{profile} editor E2E tests must have a broad \
+                     {IDE_EDITOR_E2E_GROUP} override"
+                )
+            });
+        let broad_pty_index = overrides
+            .iter()
+            .position(|override_table| {
+                override_table.get("test-group").and_then(toml::Value::as_str) == Some(PTY_GROUP)
+                    && override_table
+                        .get("filter")
+                        .and_then(toml::Value::as_str)
+                        .is_some_and(|filter| filter.contains(IDE_E2E_VIM_FALLBACK_PTY_SELECTOR))
+            })
+            .unwrap_or_else(|| {
+                panic!(
+                    "profile.{profile} broad PTY override must continue covering \
+                     Vim 9 fallback tests"
+                )
+            });
+
+        assert!(
+            editor_index < broad_pty_index,
+            "profile.{profile} editor E2E override must appear before the broad \
+             PTY override because nextest applies the first matching resource \
+             group and slow-timeout"
+        );
+
+        let override_table = overrides[editor_index];
+        let slow_timeout = override_table
+            .get("slow-timeout")
+            .and_then(toml::Value::as_table)
+            .unwrap_or_else(|| {
+                panic!("profile.{profile} editor E2E override must set slow-timeout")
+            });
+        let period = slow_timeout
+            .get("period")
+            .and_then(toml::Value::as_str)
+            .and_then(|value| parse_timeout_duration(value).ok())
+            .unwrap_or_else(|| panic!("profile.{profile} editor E2E timeout period must parse"));
+        let terminate_after = slow_timeout
+            .get("terminate-after")
+            .and_then(toml::Value::as_integer)
+            .unwrap_or_else(|| {
+                panic!("profile.{profile} editor E2E timeout terminate-after missing")
+            });
+        assert!(
+            period.as_secs().saturating_mul(terminate_after as u64) >= 360,
+            "profile.{profile} editor E2E tests need at least a 360s \
+             slow-timeout budget so editor-side waits can report diagnostics \
+             before nextest terminates the process"
         );
     }
 }
@@ -1083,8 +1521,8 @@ fn complete_rest_orchestrators_have_serial_budget() {
         .expect("complete_rest_m16_final_gate slow-timeout terminate-after missing");
 
     assert!(
-        period.as_secs().saturating_mul(terminate_after as u64) >= 240,
-        "complete REST orchestrators need at least a 240s slow-timeout budget \
+        period.as_secs().saturating_mul(terminate_after as u64) >= 360,
+        "complete REST orchestrators need at least a 360s slow-timeout budget \
          for server readiness, WebUI/Playwright coverage, and CLI spot checks"
     );
 }

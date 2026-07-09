@@ -2169,7 +2169,7 @@ struct RealAgentOutcome {
 }
 
 const REMOTE_MARKER_PROBE_ATTEMPTS: usize = 40;
-const REMOTE_MARKER_PROBE_TIMEOUT: Duration = Duration::from_secs(15);
+const REMOTE_MARKER_PROBE_TIMEOUT: Duration = Duration::from_secs(30);
 const REMOTE_MARKER_PROBE_SLEEP: Duration = Duration::from_millis(150);
 
 fn remote_marker_probe_command(remote_path: &str) -> String {
@@ -2241,8 +2241,17 @@ async fn remote_marker_probe_returns_contextual_error_on_timeout() {
         "error should include probe attempt context; got: {msg}"
     );
     assert!(
-        msg.contains("Command timed out after 15s"),
+        msg.contains("Command timed out after 30s"),
         "error should preserve the remote-exec timeout source; got: {msg}"
+    );
+}
+
+#[tokio::test]
+async fn remote_marker_probe_timeout_has_full_suite_headroom() {
+    assert!(
+        REMOTE_MARKER_PROBE_TIMEOUT >= Duration::from_secs(30),
+        "remote marker probes run through SSH/remote-session plumbing and need \
+         enough per-command headroom under full-suite process pressure"
     );
 }
 

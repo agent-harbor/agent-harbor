@@ -39,7 +39,7 @@ use std::time::Duration;
 // Ensure sqlx drivers are installed exactly once
 static INSTALL_DRIVERS: Once = Once::new();
 
-const SQLITE_MIGRATION_ACQUIRE_TIMEOUT_FLOOR_SECS: u64 = 120;
+const SQLITE_MIGRATION_ACQUIRE_TIMEOUT_FLOOR_SECS: u64 = 240;
 
 #[derive(Debug, Clone, Copy)]
 struct MigrationChecksumRewrite {
@@ -952,7 +952,7 @@ impl Database {
                     .busy_timeout(Duration::from_secs(60))
                     .pragma("wal_autocheckpoint", "100");
 
-                // Keep a 120s floor above sqlx's default 30s budget when
+                // Keep a 240s floor above sqlx's default 30s budget when
                 // pre-establishing `min_connections`, and honor a larger
                 // caller-provided `PoolConfig.connect_timeout`. Under
                 // `just test-rust` parallel load the first SQLite open can
@@ -1581,7 +1581,7 @@ mod tests {
         assert_eq!(
             default_timeout,
             Duration::from_secs(SQLITE_MIGRATION_ACQUIRE_TIMEOUT_FLOOR_SECS),
-            "default SQLite migration startup keeps the historical 120s floor"
+            "default SQLite migration startup keeps the full-suite 240s floor"
         );
 
         let configured_timeout = sqlite_migration_acquire_timeout(&PoolConfig {

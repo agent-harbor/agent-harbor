@@ -57,6 +57,8 @@ use tokio::sync::Mutex;
 use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
 use tracing::{info, warn};
 
+const ACP_REQUEST_TIMEOUT: Duration = Duration::from_secs(150);
+
 /// Initialize logging for tests
 fn init_logging() {
     let _ = tracing_subscriber::fmt()
@@ -179,14 +181,17 @@ async fn e2e_live_openai_api_style() -> Result<()> {
             });
             // Initialize
             info!("Sending initialize request...");
-            let init_response = connection
-                .initialize(acp::InitializeRequest {
+            let init_response = tokio::time::timeout(
+                ACP_REQUEST_TIMEOUT,
+                connection.initialize(acp::InitializeRequest {
                     protocol_version: acp::VERSION,
                     client_capabilities: acp::ClientCapabilities::default(),
                     meta: None,
-                })
-                .await
-                .context("Initialize failed")?;
+                }),
+            )
+            .await
+            .context("Initialize timed out after 150s")?
+            .context("Initialize failed")?;
             info!(
                 "Initialize response received: protocol_version={}",
                 init_response.protocol_version
@@ -194,21 +199,25 @@ async fn e2e_live_openai_api_style() -> Result<()> {
 
             // Create session
             info!("Creating new session...");
-            let session_response = connection
-                .new_session(acp::NewSessionRequest {
+            let session_response = tokio::time::timeout(
+                ACP_REQUEST_TIMEOUT,
+                connection.new_session(acp::NewSessionRequest {
                     cwd: temp_dir.path().to_path_buf(),
                     mcp_servers: vec![],
                     meta: None,
-                })
-                .await
-                .context("Session new failed")?;
+                }),
+            )
+            .await
+            .context("Session new timed out after 150s")?
+            .context("Session new failed")?;
             let session_id = session_response.session_id.clone();
             info!("Session created: {}", session_id.0);
 
             // Send prompt
             info!("Sending prompt...");
-            let prompt_response = connection
-                .prompt(acp::PromptRequest {
+            let prompt_response = tokio::time::timeout(
+                ACP_REQUEST_TIMEOUT,
+                connection.prompt(acp::PromptRequest {
                     session_id: session_id.clone(),
                     prompt: vec![acp::ContentBlock::Text(acp::TextContent {
                         text: "Write a simple greeting".to_string(),
@@ -216,9 +225,11 @@ async fn e2e_live_openai_api_style() -> Result<()> {
                         meta: None,
                     })],
                     meta: None,
-                })
-                .await
-                .context("Session prompt failed")?;
+                }),
+            )
+            .await
+            .context("Session prompt timed out after 150s")?
+            .context("Session prompt failed")?;
 
             info!(
                 "Prompt response received: stop_reason={:?}",
@@ -343,14 +354,17 @@ async fn e2e_live_anthropic_api_style() -> Result<()> {
             });
             // Initialize
             info!("Sending initialize request...");
-            let init_response = connection
-                .initialize(acp::InitializeRequest {
+            let init_response = tokio::time::timeout(
+                ACP_REQUEST_TIMEOUT,
+                connection.initialize(acp::InitializeRequest {
                     protocol_version: acp::VERSION,
                     client_capabilities: acp::ClientCapabilities::default(),
                     meta: None,
-                })
-                .await
-                .context("Initialize failed")?;
+                }),
+            )
+            .await
+            .context("Initialize timed out after 150s")?
+            .context("Initialize failed")?;
             info!(
                 "Initialize response received: protocol_version={}",
                 init_response.protocol_version
@@ -358,21 +372,25 @@ async fn e2e_live_anthropic_api_style() -> Result<()> {
 
             // Create session
             info!("Creating new session...");
-            let session_response = connection
-                .new_session(acp::NewSessionRequest {
+            let session_response = tokio::time::timeout(
+                ACP_REQUEST_TIMEOUT,
+                connection.new_session(acp::NewSessionRequest {
                     cwd: temp_dir.path().to_path_buf(),
                     mcp_servers: vec![],
                     meta: None,
-                })
-                .await
-                .context("Session new failed")?;
+                }),
+            )
+            .await
+            .context("Session new timed out after 150s")?
+            .context("Session new failed")?;
             let session_id = session_response.session_id.clone();
             info!("Session created: {}", session_id.0);
 
             // Send prompt
             info!("Sending prompt...");
-            let prompt_response = connection
-                .prompt(acp::PromptRequest {
+            let prompt_response = tokio::time::timeout(
+                ACP_REQUEST_TIMEOUT,
+                connection.prompt(acp::PromptRequest {
                     session_id: session_id.clone(),
                     prompt: vec![acp::ContentBlock::Text(acp::TextContent {
                         text: "Think through solving 2+2 step by step".to_string(),
@@ -380,9 +398,11 @@ async fn e2e_live_anthropic_api_style() -> Result<()> {
                         meta: None,
                     })],
                     meta: None,
-                })
-                .await
-                .context("Session prompt failed")?;
+                }),
+            )
+            .await
+            .context("Session prompt timed out after 150s")?
+            .context("Session prompt failed")?;
 
             info!(
                 "Prompt response received: stop_reason={:?}",
@@ -538,24 +558,33 @@ async fn e2e_live_api_style_tool_translation_once() -> Result<()> {
                     }
                 });
 
-                let _init_response = connection
-                    .initialize(acp::InitializeRequest {
+                let _init_response = tokio::time::timeout(
+                    ACP_REQUEST_TIMEOUT,
+                    connection.initialize(acp::InitializeRequest {
                         protocol_version: acp::VERSION,
                         client_capabilities: acp::ClientCapabilities::default(),
                         meta: None,
-                    })
-                    .await?;
+                    }),
+                )
+                .await
+                .context("Initialize timed out after 150s")?
+                .context("Initialize failed")?;
 
-                let session_response = connection
-                    .new_session(acp::NewSessionRequest {
+                let session_response = tokio::time::timeout(
+                    ACP_REQUEST_TIMEOUT,
+                    connection.new_session(acp::NewSessionRequest {
                         cwd: temp_dir.path().to_path_buf(),
                         mcp_servers: vec![],
                         meta: None,
-                    })
-                    .await?;
+                    }),
+                )
+                .await
+                .context("Session new timed out after 150s")?
+                .context("Session new failed")?;
 
-                let prompt_response = connection
-                    .prompt(acp::PromptRequest {
+                let prompt_response = tokio::time::timeout(
+                    ACP_REQUEST_TIMEOUT,
+                    connection.prompt(acp::PromptRequest {
                         session_id: session_response.session_id.clone(),
                         prompt: vec![acp::ContentBlock::Text(acp::TextContent {
                             text: "Read the file data.txt".to_string(),
@@ -563,8 +592,11 @@ async fn e2e_live_api_style_tool_translation_once() -> Result<()> {
                             meta: None,
                         })],
                         meta: None,
-                    })
-                    .await?;
+                    }),
+                )
+                .await
+                .context("Session prompt timed out after 150s")?
+                .context("Session prompt failed")?;
 
                 assert_eq!(
                     prompt_response.stop_reason,
@@ -630,24 +662,33 @@ async fn e2e_live_api_style_tool_translation_once() -> Result<()> {
                     }
                 });
 
-                let _init_response = connection
-                    .initialize(acp::InitializeRequest {
+                let _init_response = tokio::time::timeout(
+                    ACP_REQUEST_TIMEOUT,
+                    connection.initialize(acp::InitializeRequest {
                         protocol_version: acp::VERSION,
                         client_capabilities: acp::ClientCapabilities::default(),
                         meta: None,
-                    })
-                    .await?;
+                    }),
+                )
+                .await
+                .context("Initialize timed out after 150s")?
+                .context("Initialize failed")?;
 
-                let session_response = connection
-                    .new_session(acp::NewSessionRequest {
+                let session_response = tokio::time::timeout(
+                    ACP_REQUEST_TIMEOUT,
+                    connection.new_session(acp::NewSessionRequest {
                         cwd: temp_dir.path().to_path_buf(),
                         mcp_servers: vec![],
                         meta: None,
-                    })
-                    .await?;
+                    }),
+                )
+                .await
+                .context("Session new timed out after 150s")?
+                .context("Session new failed")?;
 
-                let prompt_response = connection
-                    .prompt(acp::PromptRequest {
+                let prompt_response = tokio::time::timeout(
+                    ACP_REQUEST_TIMEOUT,
+                    connection.prompt(acp::PromptRequest {
                         session_id: session_response.session_id.clone(),
                         prompt: vec![acp::ContentBlock::Text(acp::TextContent {
                             text: "Read the file data.txt".to_string(),
@@ -655,8 +696,11 @@ async fn e2e_live_api_style_tool_translation_once() -> Result<()> {
                             meta: None,
                         })],
                         meta: None,
-                    })
-                    .await?;
+                    }),
+                )
+                .await
+                .context("Session prompt timed out after 150s")?
+                .context("Session prompt failed")?;
 
                 assert_eq!(
                     prompt_response.stop_reason,
@@ -814,14 +858,17 @@ async fn e2e_live_anthropic_thinking_blocks_once() -> Result<()> {
             });
             // Initialize
             info!("Sending initialize request...");
-            let init_response = connection
-                .initialize(acp::InitializeRequest {
+            let init_response = tokio::time::timeout(
+                ACP_REQUEST_TIMEOUT,
+                connection.initialize(acp::InitializeRequest {
                     protocol_version: acp::VERSION,
                     client_capabilities: acp::ClientCapabilities::default(),
                     meta: None,
-                })
-                .await
-                .context("Initialize failed")?;
+                }),
+            )
+            .await
+            .context("Initialize timed out after 150s")?
+            .context("Initialize failed")?;
             info!(
                 "Initialize response received: protocol_version={}",
                 init_response.protocol_version
@@ -829,21 +876,25 @@ async fn e2e_live_anthropic_thinking_blocks_once() -> Result<()> {
 
             // Create session
             info!("Creating new session...");
-            let session_response = connection
-                .new_session(acp::NewSessionRequest {
+            let session_response = tokio::time::timeout(
+                ACP_REQUEST_TIMEOUT,
+                connection.new_session(acp::NewSessionRequest {
                     cwd: temp_dir.path().to_path_buf(),
                     mcp_servers: vec![],
                     meta: None,
-                })
-                .await
-                .context("Session new failed")?;
+                }),
+            )
+            .await
+            .context("Session new timed out after 150s")?
+            .context("Session new failed")?;
             let session_id = session_response.session_id.clone();
             info!("Session created: {}", session_id.0);
 
             // Send prompt that should trigger thinking
             info!("Sending prompt...");
-            let prompt_response = connection
-                .prompt(acp::PromptRequest {
+            let prompt_response = tokio::time::timeout(
+                ACP_REQUEST_TIMEOUT,
+                connection.prompt(acp::PromptRequest {
                     session_id: session_id.clone(),
                     prompt: vec![acp::ContentBlock::Text(acp::TextContent {
                         text: "Think through solving 2+2 step by step".to_string(),
@@ -851,9 +902,11 @@ async fn e2e_live_anthropic_thinking_blocks_once() -> Result<()> {
                         meta: None,
                     })],
                     meta: None,
-                })
-                .await
-                .context("Session prompt failed")?;
+                }),
+            )
+            .await
+            .context("Session prompt timed out after 150s")?
+            .context("Session prompt failed")?;
 
             info!(
                 "Prompt response received: stop_reason={:?}",

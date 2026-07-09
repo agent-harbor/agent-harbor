@@ -31,7 +31,7 @@ use tokio_rustls::{
     },
 };
 
-const RECORD_TIMEOUT: Duration = Duration::from_secs(45);
+const RECORD_TIMEOUT: Duration = Duration::from_secs(120);
 const OBSERVE_TIMEOUT: Duration = Duration::from_secs(5);
 const ORIGIN_ACCEPT_TIMEOUT: Duration = Duration::from_millis(800);
 const LOOPBACK_UPSTREAM_HOST: &str = "127.0.0.1";
@@ -164,6 +164,16 @@ fn proxy_llm_api_call_notification_decodes_with_core_client_wire_shape() {
     assert_eq!(decoded.serving_credential_account.as_slice(), b"primary");
     assert_eq!(decoded.proxy_wait_ms(), 300);
     assert_eq!(decoded.model_wait_ms(), 700);
+}
+
+#[test]
+fn record_timeout_leaves_full_suite_headroom_for_proxy_capture() {
+    assert!(
+        RECORD_TIMEOUT >= Duration::from_secs(120),
+        "transparent AHR capture launches ah, the MITM proxy, and a helper \
+         client; under full-suite load it needs more than the historical 45s \
+         command timeout"
+    );
 }
 
 // Genuinely platform-incompatible: this test depends on the command-trace

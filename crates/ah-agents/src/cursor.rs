@@ -669,6 +669,14 @@ impl AgentExecutor for CursorAgent {
         if using_custom_home {
             cmd.env("HOME", &config.home_dir);
             cmd.env("XDG_CONFIG_HOME", config.home_dir.join(".config"));
+            // Cursor's shell executor inherits the launcher shell. In an
+            // isolated agent home, inheriting a user's interactive zsh setup can
+            // spend the whole tool timeout loading host dotfiles before the
+            // command runs, and it also leaks host shell side effects into the
+            // session. Use a predictable POSIX shell by default; explicit
+            // `--agent-flags` / config env still override this below.
+            cmd.env("SHELL", "/bin/sh");
+            cmd.env("ZDOTDIR", &config.home_dir);
         }
 
         // Set current directory
@@ -1310,6 +1318,11 @@ mod tests {
             envs.get("XDG_CONFIG_HOME").map(String::as_str),
             Some(temp_dir.path().join(".config").to_string_lossy().as_ref())
         );
+        assert_eq!(envs.get("SHELL").map(String::as_str), Some("/bin/sh"));
+        assert_eq!(
+            envs.get("ZDOTDIR").map(String::as_str),
+            Some(temp_dir.path().to_string_lossy().as_ref())
+        );
         assert!(
             temp_dir
                 .path()
@@ -1379,11 +1392,63 @@ mod tests {
             !envs.contains_key("HOME"),
             "host-home Cursor launch must not override HOME"
         );
+        assert!(
+            !envs.contains_key("SHELL"),
+            "host-home Cursor launch must not override SHELL"
+        );
+        assert!(
+            !envs.contains_key("ZDOTDIR"),
+            "host-home Cursor launch must not override ZDOTDIR"
+        );
         let xdg_config_home =
             PathBuf::from(envs.get("XDG_CONFIG_HOME").expect("transient XDG_CONFIG_HOME set"));
         assert_ne!(xdg_config_home, host_home.path().join(".config"));
         assert!(xdg_config_home.join("cursor/auth.json").exists());
         assert!(!host_home.path().join(".config/cursor/auth.json").exists());
+    }
+
+    /// Verifies explicit launch env can override the isolated-home shell defaults.
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn test_prepare_launch_cursor_shell_env_defaults_are_overridable() {
+        use crate::test_support::EnvVarGuard;
+        use tempfile::TempDir;
+
+        let temp_dir = TempDir::new().expect("temp dir");
+        let custom_zdotdir = temp_dir.path().join("custom-zdotdir");
+        let _auth_guard = EnvVarGuard::set("CURSOR_AUTH_TOKEN", "test-token");
+        let _api_guard = EnvVarGuard::remove("CURSOR_API_KEY");
+        let _node_options_guard = EnvVarGuard::remove("NODE_OPTIONS");
+
+        let agent = CursorAgent {
+            binary_path: "cursor-agent".to_string(),
+        };
+        let config = AgentLaunchConfig::new(temp_dir.path())
+            .copy_credentials(false)
+            .interactive(false)
+            .prompt("Say hi.")
+            .env("SHELL", "/custom/shell")
+            .env("ZDOTDIR", custom_zdotdir.to_string_lossy());
+        let cmd = agent.prepare_launch(config).await.expect("prepare launch");
+
+        let envs: std::collections::HashMap<String, String> = cmd
+            .as_std()
+            .get_envs()
+            .filter_map(|(key, value)| {
+                value.map(|value| {
+                    (
+                        key.to_string_lossy().to_string(),
+                        value.to_string_lossy().to_string(),
+                    )
+                })
+            })
+            .collect();
+
+        assert_eq!(envs.get("SHELL").map(String::as_str), Some("/custom/shell"));
+        assert_eq!(
+            envs.get("ZDOTDIR").map(String::as_str),
+            Some(custom_zdotdir.to_string_lossy().as_ref())
+        );
     }
 
     /// Verifies regular interactive TUI launches keep Cursor out of `--print`

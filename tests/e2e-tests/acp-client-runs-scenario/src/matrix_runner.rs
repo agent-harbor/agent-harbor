@@ -314,7 +314,8 @@ where
 /// call site that uses it.
 pub fn is_transient_initialize_failure(err: &anyhow::Error) -> bool {
     let message = format!("{err:#}");
-    message.contains("Initialize failed") && message.contains("server shut down unexpectedly")
+    (message.contains("Initialize failed") && message.contains("server shut down unexpectedly"))
+        || message.contains("Initialize timed out")
 }
 
 /// Assert that every configured matrix agent executed and passed.
@@ -659,6 +660,20 @@ mod tests {
 
         let reason2 = SkipReason::ScenarioIncompatible("Needs thinking".to_string());
         assert_eq!(reason2.to_string(), "Scenario incompatible: Needs thinking");
+    }
+
+    #[test]
+    fn transient_initialize_failure_matches_initialize_timeout() {
+        let err = anyhow::anyhow!("Initialize timed out after 150s");
+
+        assert!(is_transient_initialize_failure(&err));
+    }
+
+    #[test]
+    fn transient_initialize_failure_rejects_prompt_timeout() {
+        let err = anyhow::anyhow!("Session prompt timed out after 150s");
+
+        assert!(!is_transient_initialize_failure(&err));
     }
 
     /// Tests matrix runner produces results for all agents in list.

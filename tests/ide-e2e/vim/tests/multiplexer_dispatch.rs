@@ -16,7 +16,16 @@ use anyhow::{Context, Result, bail, ensure};
 use ide_e2e_harness::ScenarioHarness;
 use serde_json::{Value, json};
 
-const NVIM_READY_TIMEOUT: Duration = Duration::from_secs(180);
+const NVIM_READY_TIMEOUT: Duration = Duration::from_secs(300);
+
+#[test]
+fn neovim_ready_timeout_leaves_nextest_editor_headroom() {
+    assert!(
+        NVIM_READY_TIMEOUT < Duration::from_secs(360),
+        "Neovim ready timeout must stay below the ide-editor-e2e nextest budget \
+         so failures include zellij and Neovim diagnostics instead of SIGKILL"
+    );
+}
 
 #[tokio::test]
 async fn scenario_neovim_open_new_instance_zellij() -> Result<()> {

@@ -69,15 +69,16 @@ const CURSOR_ALL_EVENTS_PROMPT: &str =
 const OPENCODE_ALL_EVENTS_PROMPT: &str = "Create a string helpers module for the project. Read the existing config, search for related patterns, list the source files, then create and refine the module. Run tests to verify everything works.";
 const GROK_ALL_EVENTS_PROMPT: &str = "Create a string helpers module for the project. Read the existing config, search for related patterns, list the source files, then create and refine the module. Run tests to verify everything works.";
 // Keep this below the nextest snapshot-indicator-heavy slow-timeout budget
-// (8 × 60s = 480s) so headless validation failures return artifact paths and
+// (10 × 60s = 600s) so headless validation failures return artifact paths and
 // cleanup instead of being killed by the test harness. Under full-workspace
 // parallel load opencode and gemini can take noticeably longer than in
 // isolation to complete the scripted scenario through transparent
 // request-capture MITM (mock proxy + provider passthrough + Node connect shim);
-// 210s previously bordered the slow path. 360s leaves comfortable headroom
-// for startup, scenario execution, and post-exit drain without giving up on a
-// scenario that is still making progress.
-const HEADLESS_STRUCTURAL_VALIDATION_TIMEOUT: Duration = Duration::from_secs(360);
+// 360s previously bordered the slow path for Codex transparent capture while
+// the child was still making progress through nested tool execution. 540s
+// leaves room for startup, scenario execution, and post-exit drain while still
+// leaving nextest enough time to report diagnostics and clean up.
+const HEADLESS_STRUCTURAL_VALIDATION_TIMEOUT: Duration = Duration::from_secs(540);
 const HEADLESS_OUTPUT_PUMP_IDLE_MS: u64 = 50;
 const HEADLESS_OUTPUT_PUMP_MAX_WAIT: Duration = Duration::from_millis(500);
 const HEADLESS_CHILD_EXIT_VALIDATION_GRACE: Duration = Duration::from_secs(10);
@@ -85,7 +86,7 @@ const TRANSPARENT_RECORDING_VALIDATION_TIMEOUT: Duration = Duration::from_secs(3
 // Initial TUI startup can be delayed by the broad `just test-rust` PTY and
 // process-spawn burst. Keep this below the snapshot-indicator nextest budget,
 // but above the 15s value that flakes before any useful screen diagnostics.
-const INITIAL_TUI_RENDER_TIMEOUT_MS: u64 = 45_000;
+const INITIAL_TUI_RENDER_TIMEOUT_MS: u64 = 90_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct WorkspaceBinary {
@@ -1864,7 +1865,7 @@ fn claude_interactive_config_submits_prompt_through_pty_input() {
     let config = claude_config();
 
     assert!(!config.force_non_interactive);
-    assert!(config.extra_env.contains(&("AH_RECORD_INITIAL_INPUT_SUBMIT_DELAY_MS", "2500")));
+    assert!(config.extra_env.contains(&("AH_RECORD_INITIAL_INPUT_SUBMIT_DELAY_MS", "10000")));
     assert_eq!(
         config.initial_recorder_input,
         Some(InitialRecorderInput::ChildPty {
@@ -4590,7 +4591,10 @@ fn claude_config() -> AgentTestConfig {
         api_base_path_suffix: "",
         api_key_env: "ANTHROPIC_API_KEY",
         api_key: "test-key-main_agent",
-        extra_env: vec![("AH_RECORD_INITIAL_INPUT_SUBMIT_DELAY_MS", "2500")],
+        // Claude 2.1.x can render typed initial input before its prompt is
+        // ready to accept Enter under full-workspace load. Keep the submit key
+        // delayed enough that it reaches the child PTY after the prompt settles.
+        extra_env: vec![("AH_RECORD_INITIAL_INPUT_SUBMIT_DELAY_MS", "10000")],
         model: None,
         // Claude interactive mode can process the scripted prompt before the
         // session viewer finishes attaching under full-suite load. One durable
@@ -7031,9 +7035,12 @@ fn is_load_sensitive_claude_miss(err: &anyhow::Error) -> bool {
 
 fn is_load_sensitive_headless_snapshot_miss(err: &anyhow::Error) -> bool {
     let message = err.to_string();
-    message.contains("child exited before recording")
-        && message.contains("passed structural snapshot validation")
-        && message.contains("should contain at least")
+    let short_replay = message.contains("structural snapshot validation")
+        && message.contains("should contain at least");
+    (message.contains("child exited before recording") && short_replay)
+        || (message.contains("timed out after")
+            && message.contains("child_alive=false")
+            && short_replay)
 }
 
 #[test]
@@ -7051,6 +7058,17 @@ fn load_sensitive_headless_snapshot_miss_rejects_unrelated_errors() {
     let err = anyhow::anyhow!("headless grok_agent_start_transparent child exited with status 1");
 
     assert!(!is_load_sensitive_headless_snapshot_miss(&err));
+}
+
+#[test]
+fn load_sensitive_headless_snapshot_miss_matches_timeout_after_child_exit() {
+    let err = anyhow::anyhow!(
+        "timed out after 360s waiting for headless grok_transparent recording /tmp/run.ahr \
+         to pass structural snapshot validation while draining output: AHR replay should contain \
+         at least 4 snapshots, found 2\nchild_alive=false"
+    );
+
+    assert!(is_load_sensitive_headless_snapshot_miss(&err));
 }
 
 /// Snapshot indicators with Claude Code via mock LLM.

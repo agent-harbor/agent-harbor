@@ -173,9 +173,9 @@ pub fn encode_agent_write_command(command: &CursorWriteCommand) -> Vec<u8> {
 /// `agent.v1.ShellArgs` message on `ExecServerMessage.shell_args` (field 2).
 ///
 /// Reverse-engineered from `cursor-agent` (unstable-2026-04-08):
-/// `agent.v1.ShellArgs { 1: command, 4: tool_call_id, 8: parsing_result,
-/// 12: skip_approval }` and `agent.v1.ExecServerMessage { 1: id, 15: exec_id,
-/// 2: shell_args (oneof) }`.
+/// `agent.v1.ShellArgs { 1: command, 3: timeout, 4: tool_call_id,
+/// 5: simple_commands, 8: parsing_result, 12: skip_approval }` and
+/// `agent.v1.ExecServerMessage { 1: id, 15: exec_id, 2: shell_args (oneof) }`.
 ///
 /// `parsing_result` (field 8) is **mandatory**: `cursor-agent`'s
 /// `LocalShellExecutor.execute` short-circuits with a `spawnError` "Parsing
@@ -194,7 +194,9 @@ pub fn encode_agent_write_command(command: &CursorWriteCommand) -> Vec<u8> {
 pub fn encode_agent_shell_command(command: &CursorShellCommand) -> Vec<u8> {
     let mut shell_args = Vec::new();
     encode_string_field(&mut shell_args, 1, &command.command);
+    encode_varint_field(&mut shell_args, 3, 30_000);
     encode_string_field(&mut shell_args, 4, &command.tool_call_id);
+    encode_string_field(&mut shell_args, 5, &command.command);
     let parsing_result = encode_shell_parsing_result(&command.command);
     encode_len_field(&mut shell_args, 8, &parsing_result);
     encode_bool_field(&mut shell_args, 12, true);
@@ -221,29 +223,21 @@ pub fn encode_agent_shell_command(command: &CursorShellCommand) -> Vec<u8> {
 /// has_command_substitution(bool) }` and `ExecutableCommand { 1: name, 2: args
 /// (repeated ExecutableCommandArg), 3: full_text }`.
 ///
-/// The shell executor only requires this message to be *present*; under
-/// `skip_approval = true` its contents are not consulted for execution. We still
-/// fill the scalar flags and a single executable command carrying the full text
-/// so the parse looks faithful (and so the permission classifier, on the
-/// non-`skip_approval` path, sees a well-formed, non-failed parse).
+/// Cursor's own CLI JSON-output fallback builds a permissive parse with one
+/// executable command whose `name` and `full_text` are both the complete command
+/// string, empty `args`, and default scalar flags. Mirror that shape exactly:
+/// newer cursor-agent builds pass the parse through executor bookkeeping before
+/// spawning, and the over-eager synthetic `name = "sh"` / `has_redirects = true`
+/// parse was accepted by protobuf decoding but left the shell frame inert.
 fn encode_shell_parsing_result(command: &str) -> Vec<u8> {
     let mut out = Vec::new();
     // no:1 parsing_failed = false (omit — default).
 
     // no:2 executable_commands: one entry carrying the full command text.
     let mut executable_command = Vec::new();
-    encode_string_field(&mut executable_command, 1, "sh");
+    encode_string_field(&mut executable_command, 1, command);
     encode_string_field(&mut executable_command, 3, command);
     encode_len_field(&mut out, 2, &executable_command);
-
-    // no:3 has_redirects — the canonical marker command uses `>` output redirect.
-    if command.contains('>') || command.contains('<') {
-        encode_bool_field(&mut out, 3, true);
-    }
-    // no:4 has_command_substitution — `$(...)` or backticks.
-    if command.contains("$(") || command.contains('`') {
-        encode_bool_field(&mut out, 4, true);
-    }
     out
 }
 
@@ -1132,6 +1126,20 @@ mod tests {
             Some(command.command.as_str())
         );
         assert_eq!(string_field(shell_args, 4).as_deref(), Some("cursor-shell"));
+        assert_eq!(
+            parse_proto_fields(shell_args)
+                .expect("shell_args fields")
+                .iter()
+                .find_map(|f| match (f.number, f.value) {
+                    (3, ProtoValue::Varint(v)) => Some(v),
+                    _ => None,
+                }),
+            Some(30_000)
+        );
+        assert_eq!(
+            string_field(shell_args, 5).as_deref(),
+            Some(command.command.as_str())
+        );
 
         // parsing_result (field 8) is MANDATORY: cursor-agent's LocalShellExecutor
         // bails with "Parsing result is required" (before skip_approval) when it is
@@ -1141,19 +1149,17 @@ mod tests {
         let executable_command =
             length_field(parsing_result, 2).expect("executable_commands entry");
         assert_eq!(
+            string_field(executable_command, 1).as_deref(),
+            Some(command.command.as_str())
+        );
+        assert_eq!(
             string_field(executable_command, 3).as_deref(),
             Some(command.command.as_str())
         );
-        // The marker command uses `>` output redirect → has_redirects flag set.
-        assert_eq!(
-            parse_proto_fields(parsing_result)
-                .expect("parsing_result fields")
-                .iter()
-                .find_map(|f| match (f.number, f.value) {
-                    (3, ProtoValue::Varint(v)) => Some(v),
-                    _ => None,
-                }),
-            Some(1)
+        let parsing_fields = parse_proto_fields(parsing_result).expect("parsing_result fields");
+        assert!(
+            !parsing_fields.iter().any(|f| f.number == 3 || f.number == 4),
+            "match cursor-agent's own permissive parse: redirect/substitution flags stay default"
         );
 
         // skip_approval (field 12) still true so the non-interactive CLI runs it.
