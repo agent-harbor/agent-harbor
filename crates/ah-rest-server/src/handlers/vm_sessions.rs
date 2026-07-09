@@ -53,6 +53,10 @@ use ah_rest_api_contract::{
 
 /// How often the await-enrollment loop polls the presence registry.
 const ENROLLMENT_POLL_INTERVAL: Duration = Duration::from_millis(100);
+/// Short grace period for single-user parent recordings that are being
+/// registered by the local recorder while a VM launch starts.
+const PARENT_SESSION_LOCAL_MATERIAL_WAIT: Duration = Duration::from_secs(1);
+const PARENT_SESSION_LOCAL_MATERIAL_POLL_INTERVAL: Duration = Duration::from_millis(25);
 
 /// Default tenant id stamped onto a minted bootstrap token when the
 /// request body doesn't pin one.
@@ -1110,18 +1114,59 @@ async fn verify_parent_session_ownership(
         state.config.deployment_mode,
         crate::config::DeploymentMode::SingleUser
     );
+
+    if parent_session_ownership_visible(state, tenant_id, parent_id, allow_unscoped).await? {
+        return Ok(());
+    }
+
+    if allow_unscoped {
+        let started = Instant::now();
+        let deadline = started + PARENT_SESSION_LOCAL_MATERIAL_WAIT;
+        while Instant::now() < deadline {
+            tokio::time::sleep(PARENT_SESSION_LOCAL_MATERIAL_POLL_INTERVAL).await;
+            if parent_session_ownership_visible(state, tenant_id, parent_id, allow_unscoped).await?
+            {
+                debug!(
+                    parent_session_id = %parent_id,
+                    tenant_id = %tenant_id,
+                    waited_ms = started.elapsed().as_millis(),
+                    "vm-sessions/launch: accepted parent_session_id after local recording material became visible"
+                );
+                return Ok(());
+            }
+        }
+    }
+
+    warn!(
+        parent_session_id = %parent_id,
+        tenant_id = %tenant_id,
+        "vm-sessions/launch: refusing parent_session_id the authenticated tenant does not own"
+    );
+    Err(err(
+        StatusCode::FORBIDDEN,
+        "parent_session_forbidden",
+        "vm-sessions/launch parent_session_id must reference a session owned by the authenticated tenant",
+    ))
+}
+
+async fn parent_session_ownership_visible(
+    state: &AppState,
+    tenant_id: &str,
+    parent_id: &str,
+    allow_unscoped: bool,
+) -> Result<bool, axum::response::Response> {
     match state
         .session_store
         .get_session_for_tenant(parent_id, tenant_id, allow_unscoped)
         .await
     {
-        Ok(Some(_)) => Ok(()),
+        Ok(Some(_)) => Ok(true),
         Ok(None) => {
             if allow_unscoped {
                 if let Ok(tenant_uuid) = TenantId::new(tenant_id) {
                     let tenant_ctx = TenantContext::new(tenant_uuid);
                     match legacy_session_material_exists(state, &tenant_ctx, parent_id).await {
-                        Ok(true) => return Ok(()),
+                        Ok(true) => return Ok(true),
                         Ok(false) => {}
                         Err(error) => {
                             warn!(
@@ -1139,16 +1184,7 @@ async fn verify_parent_session_ownership(
                     }
                 }
             }
-            warn!(
-                parent_session_id = %parent_id,
-                tenant_id = %tenant_id,
-                "vm-sessions/launch: refusing parent_session_id the authenticated tenant does not own"
-            );
-            Err(err(
-                StatusCode::FORBIDDEN,
-                "parent_session_forbidden",
-                "vm-sessions/launch parent_session_id must reference a session owned by the authenticated tenant",
-            ))
+            Ok(false)
         }
         Err(error) => {
             warn!(
