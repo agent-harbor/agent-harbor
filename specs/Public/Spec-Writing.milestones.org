@@ -108,24 +108,24 @@
 
 ** M2: `ah spec refine` — the mechanical spine (single round, rigid)
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :complexity: large
    :depends_on: M0
    :END:
 
 *** Deliverables
-    - [ ] `ah spec refine [<subsystem-glob>]` running one deterministic round per subsystem: bundle → one review (`ah ask`) → triage → apply-in-design-as-planned-voice → commit
-    - [ ] The External Design Review Prompt wired as the review prompt; the un-primed triage prompt wired for dedup
-    - [ ] Apply step enforces design-as-planned voice (reject changelog/history markers in the diff)
-    - [ ] `--loop rigid` selects this deterministic path; a git commit checkpoints each round
+    - [x] `ah spec refine [<subsystem-glob>]` running one deterministic round per subsystem: bundle → one review (`ah ask`) → triage → apply-in-design-as-planned-voice → commit
+    - [x] The External Design Review Prompt wired as the review prompt; the un-primed triage prompt wired for dedup
+    - [x] Apply step enforces design-as-planned voice (reject changelog/history markers in the diff)
+    - [x] `--loop rigid` selects this deterministic path; a git commit checkpoints each round
 
 *** Verification
     - test_name: test_refine_single_round_bundles_reviews_applies_commits
       description: "Higher-layer, mock LLM only. Scenario scripts one reviewer response raising a concrete, genuinely-new design gap. One `--loop rigid` round over a temp spec repo runs the real bundle→review→triage→apply→commit chain. Assert: a bundle artifact was produced, the review was captured, the triaged set contains the scripted finding, the applied diff adds that point to the spec, and a checkpoint git commit exists for the round. Only the reviewer's words are fake."
-      status: pending
+      status: passed
     - test_name: test_refine_apply_rejects_history_voice
       description: "Unit (voice linter) + higher-layer. Script an apply that produces changelog/history-marker phrasing ('previously… now…'); assert the voice check returns Err at the unit layer and the round's apply step refuses the diff (non-zero / retry) at the CLI layer."
-      status: pending
+      status: passed
 
 ** M3: Reviewer diversity + isolation + on-topic verification
    :PROPERTIES:

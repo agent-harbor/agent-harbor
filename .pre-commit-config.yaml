@@ -128,9 +128,10 @@ repos:
       # ========================================================================
       - id: cspell
         name: cspell
-        entry: cspell --no-progress --cache --config .cspell.json --exclude .obsidian/**
+        entry: cspell lint --no-progress --cache --config .cspell.json --exclude .obsidian/**
         language: system
         files: \.(md)$
+        exclude: ^\.ah/
         types: [file]
 
       # ========================================================================

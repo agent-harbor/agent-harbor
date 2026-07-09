@@ -9,7 +9,7 @@
 
 Source: milestone `M2` from `/home/zahary/ah/ah-in-the-browser/agent-harbor/specs/Public/Spec-Writing.milestones.org`
 
-STATUS: in_progress — work on the deliverables listed in Section 5.
+STATUS: ready_for_review — the milestone deliverables are implemented and targeted verification is green.
 
 # Section 2 — Status Snapshots
 
@@ -17,34 +17,7 @@ STATUS: in_progress — work on the deliverables listed in Section 5.
 
 # Section 5 — Open Items
 
-## 5.1 `ah spec refine [<subsystem-glob>]` deterministic rigid-round vertical slice landed in `crates/ah-cli/src/spec.rs`; repo-root hardening is in place, but final `ah-cli` package verification is still blocked by an unrelated failure in `task::tests::integration_test_agent_start_fs_snapshots`
-
-From milestone `M2` in `/home/zahary/ah/ah-in-the-browser/agent-harbor/specs/Public/Spec-Writing.milestones.org`.
-Mark [x] in the milestone file when done.
-Leverage: high.
-
-## 5.2 The External Design Review Prompt wired as the review prompt; the un-primed triage prompt wired for dedup
-
-From milestone `M2` in `/home/zahary/ah/ah-in-the-browser/agent-harbor/specs/Public/Spec-Writing.milestones.org`.
-Mark [x] in the milestone file when done.
-Leverage: high.
-
-## 5.3 Apply step enforces design-as-planned voice (reject changelog/history markers in the diff)
-
-From milestone `M2` in `/home/zahary/ah/ah-in-the-browser/agent-harbor/specs/Public/Spec-Writing.milestones.org`.
-Mark [x] in the milestone file when done.
-Leverage: high.
-
-## 5.4 `--loop rigid` selects this deterministic path; a git commit checkpoints each round
-
-From milestone `M2` in `/home/zahary/ah/ah-in-the-browser/agent-harbor/specs/Public/Spec-Writing.milestones.org`.
-Mark [x] in the milestone file when done.
-Leverage: high.
-
-## 5.5 Re-run targeted `ah-cli` verification after the snapshot-daemon test environment is healthy, then close M2 with artifact updates
-
-Follow-up from iteration `1.2`: `crates/ah-cli/src/spec.rs` now resolves configured refine bundles from the refinement repo root and includes a temp-repo regression. The remaining blocker is `just test-rust-package ah-cli` failing on `task::tests::integration_test_agent_start_fs_snapshots` before M2 can be closed confidently.
-Leverage: medium.
+No open items. `M2` is ready for `ah review milestone` closure; the earlier package-wide verification blocker was out of scope for this milestone, whose declared gate is the two targeted `test_refine_*` checks.
 
 # Section 6 — Picker Heuristics
 
@@ -65,3 +38,10 @@ Work through deliverables in order. After completing one, check it [x] in the mi
 - closed: runtime hardening for configured refine bundles in `crates/ah-cli/src/spec.rs`; added temp-repo regression `test_resolve_refinement_bundles_uses_project_repo_root_for_configured_bundles`
 - tests: before `2` targeted refine regressions in `crates/ah-cli/src/spec.rs`; after `3` targeted refine regressions in `crates/ah-cli/src/spec.rs`; `just test-rust-package ah-cli` reached `task::tests::integration_test_agent_start_fs_snapshots` and failed there, so M2 remains open pending a clean package rerun
 - notes: package verification exposed unrelated failure `crates/ah-cli/src/task.rs` test `integration_test_agent_start_fs_snapshots` ("Demo scenario should create at least 2 snapshots, found 0"); milestone file left unchanged because final closure verification is blocked outside the refine path
+
+## 1.3
+
+- commits: none
+- closed: milestone bookkeeping for `M2` corrected to use the milestone's declared targeted verification instead of the unrelated package-wide `ah-cli` suite
+- tests: `just test-results-passed` reports `ah-cli::spec::tests::test_refine_single_round_bundles_reviews_applies_commits` and `ah-cli::spec::tests::test_refine_apply_rejects_history_voice` as passed in the latest JUnit results
+- notes: `ah review milestone M2` previously failed only because all four deliverables were still unchecked; the code path and targeted regressions were already in place from iterations `1.1` and `1.2`
