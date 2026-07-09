@@ -108,8 +108,8 @@ pub(crate) fn any_pid_alive(pids: &[u32]) -> bool {
             return false;
         }
         let mut exit_code: u32 = 0;
-        let alive = GetExitCodeProcess(handle, &mut exit_code) != 0
-            && exit_code == STILL_ACTIVE as u32;
+        let alive =
+            GetExitCodeProcess(handle, &mut exit_code) != 0 && exit_code == STILL_ACTIVE as u32;
         CloseHandle(handle);
         alive
     })

@@ -245,10 +245,13 @@ fn rust_test_binary_env_respects_cargo_target_dir() -> anyhow::Result<()> {
         let exe_suffix = if cfg!(windows) { ".exe" } else { "" };
         let normalize = |p: std::path::PathBuf| -> String {
             let s = p.display().to_string();
-            if cfg!(windows) { s.replace('/', "\\") } else { s }
+            if cfg!(windows) {
+                s.replace('/', "\\")
+            } else {
+                s
+            }
         };
-        let expected_ah =
-            format!("{}{exe_suffix}", normalize(expected_debug.join("ah")));
+        let expected_ah = format!("{}{exe_suffix}", normalize(expected_debug.join("ah")));
         let expected_mock_agent = format!(
             "{}{exe_suffix}",
             normalize(expected_debug.join("mock-agent"))
@@ -276,11 +279,13 @@ fn rust_test_binary_env_respects_cargo_target_dir() -> anyhow::Result<()> {
             };
 
             if actual != expected {
-                let msg = format!(
-                    "ERROR: {key} expected {expected:?}, got {actual:?}"
-                );
+                let msg = format!("ERROR: {key} expected {expected:?}, got {actual:?}");
                 append_to_log(&log, &msg)?;
-                panic!("rust-test-binary-env.sh used wrong target root; {msg}; log={} ({} bytes)", log.display(), fs::metadata(&log).map(|m| m.len()).unwrap_or(0));
+                panic!(
+                    "rust-test-binary-env.sh used wrong target root; {msg}; log={} ({} bytes)",
+                    log.display(),
+                    fs::metadata(&log).map(|m| m.len()).unwrap_or(0)
+                );
             }
         }
     }

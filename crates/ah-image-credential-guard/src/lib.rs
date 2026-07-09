@@ -487,7 +487,10 @@ fn check_identity_materials(
 // ---------------------------------------------------------------------------
 
 fn rel_to_root(root: &Path, path: &Path) -> PathBuf {
-    let rel = path.strip_prefix(root).map(Path::to_path_buf).unwrap_or_else(|_| path.to_path_buf());
+    let rel = path
+        .strip_prefix(root)
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|_| path.to_path_buf());
     // Reported paths describe a location *inside a Linux container image*
     // regardless of the host OS running the guard, so they must be reported
     // with POSIX separators. On Windows, `PathBuf` preserves whatever
