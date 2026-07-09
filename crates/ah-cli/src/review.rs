@@ -20,6 +20,7 @@ use std::fs;
 use std::future::Future;
 use std::hash::{Hash, Hasher};
 use std::io::Write as _;
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
 use std::time::{Duration, Instant};
@@ -1175,7 +1176,7 @@ impl ReviewInvocation {
                     run_dir,
                     reviewer,
                     Some(workspace.provider.as_str()),
-                );
+                )?;
             let command = build_review_shell_command(
                 &args,
                 self.common.agent,
@@ -2040,7 +2041,8 @@ fn review_recording_daemon_reviewer_env_for_reviewer_with_workspace_provider(
     run_dir: &Path,
     reviewer: &str,
     workspace_provider: Option<&str>,
-) -> Vec<(OsString, OsString)> {
+) -> anyhow::Result<Vec<(OsString, OsString)>> {
+    let paths = review_recording_daemon_paths(run_dir);
     let mut env = review_recording_daemon_reviewer_env(run_dir);
     env.push((
         OsString::from("AH_RECORD_TASK_PROMPT"),
@@ -2053,8 +2055,11 @@ fn review_recording_daemon_reviewer_env_for_reviewer_with_workspace_provider(
             OsString::from("AH_RECORD_WORKSPACE_PROVIDER"),
             OsString::from(workspace_provider),
         ));
+        if review_workspace_provider_requires_vm_launch_urls(workspace_provider) {
+            env.extend(review_recording_vm_launch_env(&paths.pid_file_path)?);
+        }
     }
-    env
+    Ok(env)
 }
 
 fn review_recording_daemon_reviewer_env_for_output_with_workspace_provider(
@@ -2068,13 +2073,92 @@ fn review_recording_daemon_reviewer_env_for_output_with_workspace_provider(
             output_file.display()
         )
     })?;
-    Ok(
-        review_recording_daemon_reviewer_env_for_reviewer_with_workspace_provider(
-            run_dir,
-            reviewer,
-            workspace_provider,
-        ),
+    review_recording_daemon_reviewer_env_for_reviewer_with_workspace_provider(
+        run_dir,
+        reviewer,
+        workspace_provider,
     )
+}
+
+fn review_workspace_provider_requires_vm_launch_urls(workspace_provider: &str) -> bool {
+    matches!(
+        workspace_provider.trim(),
+        "remote-vm" | "remote-devcontainer"
+    )
+}
+
+fn review_recording_vm_launch_env(
+    pid_file_path: &Path,
+) -> anyhow::Result<Vec<(OsString, OsString)>> {
+    let pid_file = crate::daemon::read_pid_file(pid_file_path).with_context(|| {
+        format!(
+            "reading review recording daemon PID file {}",
+            pid_file_path.display()
+        )
+    })?;
+    validate_review_recording_daemon_pid_file(&pid_file, pid_file_path)?;
+
+    let rest = pid_file.rest.as_ref().expect("validated review recording daemon REST endpoint");
+    let fleet = pid_file
+        .fleet
+        .as_ref()
+        .expect("validated review recording daemon fleet endpoint");
+
+    Ok(vec![
+        (
+            OsString::from("AH_VM_SESSION_LAUNCH_URL"),
+            OsString::from(local_review_endpoint_url("http", pid_file_path, rest)?),
+        ),
+        (
+            OsString::from("AH_FLEET_URL"),
+            OsString::from(local_review_endpoint_url("https", pid_file_path, fleet)?),
+        ),
+    ])
+}
+
+fn local_review_endpoint_url(
+    scheme: &str,
+    pid_file_path: &Path,
+    endpoint: &crate::daemon::RestEndpoint,
+) -> anyhow::Result<String> {
+    if endpoint.port == 0 {
+        anyhow::bail!(
+            "local daemon PID file {} advertises an invalid endpoint: host='{}' port={}",
+            pid_file_path.display(),
+            endpoint.host,
+            endpoint.port
+        );
+    }
+
+    let host = endpoint.host.as_str();
+    if host.trim() != host || host.is_empty() {
+        anyhow::bail!(
+            "local daemon PID file {} advertises an invalid endpoint host '{}'",
+            pid_file_path.display(),
+            endpoint.host
+        );
+    }
+
+    let ip: IpAddr = host.parse().map_err(|_| {
+        anyhow::anyhow!(
+            "local daemon PID file {} advertises an invalid endpoint host '{}'; expected an IP address",
+            pid_file_path.display(),
+            endpoint.host
+        )
+    })?;
+    if !(ip.is_loopback() || ip.is_unspecified()) {
+        anyhow::bail!(
+            "local daemon PID file {} advertises non-local endpoint host '{}'; expected a loopback or unspecified IP address",
+            pid_file_path.display(),
+            endpoint.host
+        );
+    }
+
+    let host_for_url = match ip {
+        IpAddr::V4(v4) => v4.to_string(),
+        IpAddr::V6(v6) => format!("[{v6}]"),
+    };
+    Ok(format!("{scheme}://{host_for_url}:{}", endpoint.port))
 }
 
 fn apply_review_recording_daemon_reviewer_env(
@@ -7310,7 +7394,13 @@ mod tests {
                 &run_dir,
                 "security-execution-boundaries",
                 None,
-            );
+            )
+            .unwrap_or_else(|err| {
+                panic!(
+                    "recording env should be built without remote daemon URLs: {err:#}; {}",
+                    log_failure_hint(&log)
+                )
+            });
         let task_prompt = recording_env
             .iter()
             .find(|(key, _)| key == OsStr::new("AH_RECORD_TASK_PROMPT"))
@@ -7344,13 +7434,21 @@ mod tests {
         let temp = tempfile::tempdir().expect("temp dir");
         let run_dir = temp.path().join("target/ah-review/run-123");
         fs::create_dir_all(&run_dir).expect("create run dir");
+        let paths = review_recording_daemon_paths(&run_dir);
+        write_review_recording_daemon_pid(&paths.pid_file_path, std::process::id());
 
         let recording_env =
             review_recording_daemon_reviewer_env_for_reviewer_with_workspace_provider(
                 &run_dir,
                 "security-execution-boundaries",
                 Some(" remote-vm "),
-            );
+            )
+            .unwrap_or_else(|err| {
+                panic!(
+                    "remote recording env should resolve private daemon URLs: {err:#}; {}",
+                    log_failure_hint(&log)
+                )
+            });
         let provider = recording_env
             .iter()
             .find(|(key, _)| key == OsStr::new("AH_RECORD_WORKSPACE_PROVIDER"))
@@ -7368,6 +7466,136 @@ mod tests {
             "workspace provider should be trimmed and forwarded to the recorder; {}",
             log_failure_hint(&log)
         );
+    }
+
+    #[test]
+    fn remote_review_recording_env_exports_vm_launch_urls() {
+        let log = write_test_log(
+            "remote-review-recording-vm-launch-env",
+            "verifies VM/devcontainer reviewers launch against the private review daemon\n",
+        );
+        let temp = tempfile::tempdir().expect("temp dir");
+        let run_dir = temp.path().join("target/ah-review/run-123");
+        let paths = review_recording_daemon_paths(&run_dir);
+        write_review_recording_daemon_pid(&paths.pid_file_path, std::process::id());
+
+        let recording_env =
+            review_recording_daemon_reviewer_env_for_reviewer_with_workspace_provider(
+                &run_dir,
+                "security-lifecycle",
+                Some("remote-vm"),
+            )
+            .unwrap_or_else(|err| {
+                panic!(
+                    "remote recording env should include VM launch URLs: {err:#}; {}",
+                    log_failure_hint(&log)
+                )
+            });
+
+        assert!(
+            recording_env.contains(&(
+                OsString::from("AH_VM_SESSION_LAUNCH_URL"),
+                OsString::from("http://127.0.0.1:3001")
+            )),
+            "remote review env must pin VM launch to the private review daemon REST endpoint; {}",
+            log_failure_hint(&log)
+        );
+        assert!(
+            recording_env.contains(&(
+                OsString::from("AH_FLEET_URL"),
+                OsString::from("https://127.0.0.1:3002")
+            )),
+            "remote review env must pin VM fleet callbacks to the private review daemon fleet endpoint; {}",
+            log_failure_hint(&log)
+        );
+
+        let prelude = review_shell_env_export_prelude(&recording_env);
+        assert!(
+            prelude.contains("export AH_VM_SESSION_LAUNCH_URL='http://127.0.0.1:3001'\n"),
+            "shell wrapper must export the VM launch URL override; {}",
+            log_failure_hint(&log)
+        );
+        assert!(
+            prelude.contains("export AH_FLEET_URL='https://127.0.0.1:3002'\n"),
+            "shell wrapper must export the fleet URL override; {}",
+            log_failure_hint(&log)
+        );
+    }
+
+    #[test]
+    fn remote_review_recording_env_requires_private_daemon_pid_file() {
+        let log = write_test_log(
+            "remote-review-recording-requires-daemon-pid",
+            "verifies remote reviewers fail early without the private recording daemon endpoint\n",
+        );
+        let temp = tempfile::tempdir().expect("temp dir");
+        let run_dir = temp.path().join("target/ah-review/run-123");
+        fs::create_dir_all(&run_dir).expect("create run dir");
+
+        let err = review_recording_daemon_reviewer_env_for_reviewer_with_workspace_provider(
+            &run_dir,
+            "security-lifecycle",
+            Some("remote-devcontainer"),
+        )
+        .expect_err("remote review env must require the private daemon PID file");
+
+        assert!(
+            format!("{err:#}").contains("reading review recording daemon PID file"),
+            "error should identify the missing private daemon endpoint handoff: {err:#}; {}",
+            log_failure_hint(&log)
+        );
+    }
+
+    #[test]
+    fn review_recording_vm_launch_url_rejects_non_local_pid_endpoints() {
+        let log = write_test_log(
+            "remote-review-recording-rejects-nonlocal-endpoints",
+            "verifies review PID-file endpoint URLs only accept local IP hints\n",
+        );
+        let pid_path = PathBuf::from("/tmp/test-server.pid");
+        let cases = [
+            (
+                "non-local IP",
+                crate::daemon::RestEndpoint {
+                    host: "192.0.2.10".to_string(),
+                    port: 3001,
+                },
+                "non-local endpoint host",
+            ),
+            (
+                "hostname",
+                crate::daemon::RestEndpoint {
+                    host: "localhost".to_string(),
+                    port: 3001,
+                },
+                "expected an IP address",
+            ),
+            (
+                "whitespace host",
+                crate::daemon::RestEndpoint {
+                    host: " 127.0.0.1".to_string(),
+                    port: 3001,
+                },
+                "invalid endpoint host",
+            ),
+            (
+                "zero port",
+                crate::daemon::RestEndpoint {
+                    host: "127.0.0.1".to_string(),
+                    port: 0,
+                },
+                "invalid endpoint",
+            ),
+        ];
+
+        for (label, endpoint, expected) in cases {
+            let err = local_review_endpoint_url("http", &pid_path, &endpoint).unwrap_err();
+            assert!(
+                format!("{err:#}").contains(expected),
+                "{label} should be rejected with {expected:?}: {err:#}; {}",
+                log_failure_hint(&log)
+            );
+        }
     }
 
     #[test]

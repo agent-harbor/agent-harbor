@@ -12169,9 +12169,16 @@ trust_level = "trusted"
                 orig
             })
             .collect();
-        let preserved_var = "AH_REQUEST_CAPTURE";
-        let preserved_original = std::env::var(preserved_var).ok();
-        std::env::set_var(preserved_var, sentinel);
+        let preserved_vars = [
+            "AH_REQUEST_CAPTURE",
+            "AH_VM_SESSION_LAUNCH_URL",
+            "AH_FLEET_URL",
+        ];
+        let preserved_originals: Vec<Option<String>> =
+            preserved_vars.iter().map(|var| std::env::var(var).ok()).collect();
+        for var in preserved_vars {
+            std::env::set_var(var, sentinel);
+        }
 
         // Call the PRODUCTION cleanup function (not a reimplementation).
         scrub_internal_env_vars();
@@ -12205,11 +12212,13 @@ trust_level = "trusted"
                 "INTERNAL_ENV_VARS must include {var}"
             );
         }
-        assert_eq!(
-            std::env::var(preserved_var).ok().as_deref(),
-            Some(sentinel),
-            "scrub_internal_env_vars must not blanket-remove every AH_* variable"
-        );
+        for var in preserved_vars {
+            assert_eq!(
+                std::env::var(var).ok().as_deref(),
+                Some(sentinel),
+                "scrub_internal_env_vars must preserve {var}"
+            );
+        }
 
         // Restore originals.
         for (var, orig) in INTERNAL_ENV_VARS.iter().zip(originals.iter()) {
@@ -12217,10 +12226,12 @@ trust_level = "trusted"
                 std::env::set_var(var, v);
             }
         }
-        if let Some(v) = preserved_original {
-            std::env::set_var(preserved_var, v);
-        } else {
-            std::env::remove_var(preserved_var);
+        for (var, original) in preserved_vars.iter().zip(preserved_originals.iter()) {
+            if let Some(v) = original {
+                std::env::set_var(var, v);
+            } else {
+                std::env::remove_var(var);
+            }
         }
     }
 
