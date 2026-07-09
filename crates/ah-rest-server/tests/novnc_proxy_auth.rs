@@ -82,15 +82,19 @@ impl Drop for EnvGuard {
 }
 
 fn write_fake_wayvnc_state(path: &std::path::Path) {
+    // Port 1 should be unreachable on developer and CI hosts, so an
+    // authenticated request reaches the proxy and fails downstream.
+    write_fake_wayvnc_state_with_url(path, "127.0.0.1:1");
+}
+
+fn write_fake_wayvnc_state_with_url(path: &std::path::Path, web_client_url: &str) {
     let live_pid = std::process::id();
     let config = RemoteViewConfig {
         provider: RemoteViewProvider::Wayvnc,
         server_endpoint: "127.0.0.1:5900".to_string(),
         host_id: "novnc-auth-test".to_string(),
         access_token: None,
-        // Port 1 should be unreachable on developer and CI hosts, so an
-        // authenticated request reaches the proxy and fails downstream.
-        web_client_url: Some("127.0.0.1:1".to_string()),
+        web_client_url: Some(web_client_url.to_string()),
     };
     let status = RemoteViewStatus {
         provider: RemoteViewProvider::Wayvnc,
@@ -199,6 +203,121 @@ async fn novnc_proxy_requires_auth_when_configured() {
     assert!(
         status.as_u16() == 502 || status.as_u16() == 503,
         "authenticated request should reach the proxy and surface upstream failure; got {status}"
+    );
+
+    handle.abort();
+}
+
+/// SSRF guard: if the persisted `web_client_url` is not a loopback bind, the
+/// proxy must refuse to forward the request instead of turning into an
+/// outbound HTTP client for authenticated (or, in a no-auth single-user
+/// deployment, unauthenticated) callers. Attackers who can plant or influence
+/// the state file — e.g., by winning the create race on the fixed
+/// `/tmp/ah-remote-view-state.json` path — could otherwise redirect the
+/// daemon to the cloud metadata endpoint or any other internal host.
+///
+/// The discriminator is 503 (rejected before any outbound attempt) vs 502
+/// (upstream connect attempted and failed).
+#[tokio::test]
+#[serial(remote_view_state)]
+async fn novnc_proxy_rejects_non_loopback_upstream() {
+    let mut log = TestLog::new("non-loopback");
+    let temp_dir = tempfile::tempdir().expect("temp dir for remote-view state");
+    let state_path = temp_dir.path().join("ah-remote-view-state.json");
+    // TEST-NET-3 (RFC 5737) documentation range. Never routes; also stands in
+    // for the AWS metadata endpoint (169.254.169.254) as an SSRF target
+    // without requiring network egress from the test host.
+    let ssrf_target = "203.0.113.1:80";
+    write_fake_wayvnc_state_with_url(&state_path, ssrf_target);
+    let _env_guard = EnvGuard::set("AH_REMOTE_VIEW_STATE_PATH", &state_path);
+    log.record(format!(
+        "planted state file with SSRF target {ssrf_target} at {}",
+        state_path.display()
+    ));
+
+    let (bind, handle) = spawn_server_with_api_key().await;
+    let client = Client::new();
+
+    let response = client
+        .get(format!("{}/novnc/vnc.html", bind))
+        .header("Authorization", format!("ApiKey {NOVNC_AUTH_API_KEY}"))
+        .send()
+        .await
+        .expect("authenticated novnc request");
+    let status = response.status();
+    let body = response.text().await.unwrap_or_default();
+    log.record(format!(
+        "status={status} body={:?}",
+        body.chars().take(200).collect::<String>()
+    ));
+
+    assert_eq!(
+        status.as_u16(),
+        503,
+        "noVNC proxy must refuse to forward to a non-loopback upstream (SSRF guard); \
+         a 502 or 200 here means an outbound connection was attempted. body: {body}"
+    );
+    assert!(
+        body.contains("no active remote-view"),
+        "503 body should come from the proxy's own service_unavailable() branch, \
+         not from an upstream bad_gateway(); got: {body}"
+    );
+
+    handle.abort();
+}
+
+/// Defense-in-depth: the server-side state loader must reject symlinks the
+/// same way the CLI writer does. Without this, a local attacker who wins the
+/// create race on the fixed state-file path can point the daemon at
+/// attacker-controlled JSON (and thereby control provider / `web_client_url`
+/// / liveness PIDs) despite the CLI's own writer refusing to overwrite the
+/// symlink.
+#[cfg(unix)]
+#[tokio::test]
+#[serial(remote_view_state)]
+async fn novnc_proxy_refuses_symlinked_state_file() {
+    let mut log = TestLog::new("symlinked-state");
+    let temp_dir = tempfile::tempdir().expect("temp dir for remote-view state");
+
+    // The "legitimate" state path the daemon will consult.
+    let state_path = temp_dir.path().join("ah-remote-view-state.json");
+    // The attacker's target: a regular file with a fully valid wayvnc state
+    // that would (without the fix) let the SSRF target through and any
+    // subsequent authenticated /novnc/* request would be proxied to it.
+    let attacker_target = temp_dir.path().join("attacker-state.json");
+    write_fake_wayvnc_state_with_url(&attacker_target, "127.0.0.1:1");
+    std::os::unix::fs::symlink(&attacker_target, &state_path).expect("plant symlink at state path");
+    let _env_guard = EnvGuard::set("AH_REMOTE_VIEW_STATE_PATH", &state_path);
+    log.record(format!(
+        "planted symlink at {} -> {}",
+        state_path.display(),
+        attacker_target.display()
+    ));
+
+    let (bind, handle) = spawn_server_with_api_key().await;
+    let client = Client::new();
+
+    let response = client
+        .get(format!("{}/novnc/vnc.html", bind))
+        .header("Authorization", format!("ApiKey {NOVNC_AUTH_API_KEY}"))
+        .send()
+        .await
+        .expect("authenticated novnc request");
+    let status = response.status();
+    let body = response.text().await.unwrap_or_default();
+    log.record(format!(
+        "status={status} body={:?}",
+        body.chars().take(200).collect::<String>()
+    ));
+
+    assert_eq!(
+        status.as_u16(),
+        503,
+        "load_state must refuse to follow a symlinked state file; got {status}. body: {body}"
+    );
+    assert!(
+        body.contains("no active remote-view"),
+        "503 body should come from the proxy's own service_unavailable() branch; got: {body}"
     );
 
     handle.abort();

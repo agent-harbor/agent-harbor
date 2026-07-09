@@ -33,6 +33,7 @@
 //! to upstream `/vnc.html` and `/novnc/websockify` to upstream `/websockify`. A
 //! bare `/novnc/` (or `/novnc`) maps to the upstream root.
 
+use std::net::IpAddr;
 use std::time::Duration;
 
 use ah_domain_types::remote_view::RemoteViewProvider;
@@ -105,7 +106,105 @@ fn upstream_authority() -> Option<String> {
     if !remote_view::any_pid_alive(&pids) {
         return None;
     }
-    config.web_client_url
+    let authority = config.web_client_url?;
+    // The upstream noVNC bind is started out-of-band by the CLI on the same
+    // host and reachable only via loopback. Refuse to forward to any other
+    // authority so a maliciously-planted or misconfigured state file cannot
+    // turn this same-origin proxy into an outbound SSRF gadget. The tenant
+    // middleware guards this route, but the state file is a filesystem-level
+    // trust boundary independent of REST auth, so the check has to happen
+    // here regardless of the caller's identity.
+    if !is_local_authority(&authority) {
+        warn!(
+            %authority,
+            "novnc proxy: refusing to forward to non-local upstream authority"
+        );
+        return None;
+    }
+    Some(authority)
+}
+
+/// Whether `authority` (a `host:port` or bare `host` string) resolves to a
+/// local bind that the noVNC proxy is allowed to reach.
+///
+/// Accepts:
+/// - `127.0.0.0/8` and `::1` (loopback per [`IpAddr::is_loopback`]).
+/// - `0.0.0.0` and `::` (unspecified) — Linux `connect(2)` maps these to
+///   loopback, and the CLI's default `web_client_url` for wayvnc is
+///   `"0.0.0.0:6080"` for exactly this reason.
+/// - Literal `"localhost"` hostname (case-insensitive).
+///
+/// Everything else — public IPs, link-local addresses like the cloud metadata
+/// endpoint (`169.254.169.254`), and arbitrary hostnames — is rejected.
+pub(crate) fn is_local_authority(authority: &str) -> bool {
+    let trimmed = authority.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    // Try the whole thing as a bare IPv6 first (`::1`, `::`) — otherwise
+    // `host_from_authority` would misparse it as `host:port`.
+    if let Ok(ip) = trimmed.parse::<IpAddr>() {
+        return ip.is_loopback() || ip.is_unspecified();
+    }
+    let host = host_from_authority(trimmed);
+    if host.is_empty() {
+        return false;
+    }
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return ip.is_loopback() || ip.is_unspecified();
+    }
+    host.eq_ignore_ascii_case("localhost")
+}
+
+/// Split a `host:port` (or bracketed `[ipv6]:port`) authority into its host
+/// component. Returns the trimmed host string, or an empty string if the input
+/// is malformed.
+fn host_from_authority(authority: &str) -> &str {
+    let s = authority.trim();
+    if let Some(rest) = s.strip_prefix('[') {
+        // IPv6 in URL form: `[::1]:6080` or `[::1]`.
+        return rest.split(']').next().unwrap_or("");
+    }
+    // `host:port` — take everything before the LAST colon.
+    match s.rsplit_once(':') {
+        Some((host, _port)) => host,
+        None => s,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_local_authority;
+
+    #[test]
+    fn accepts_loopback_and_unspecified_authorities() {
+        assert!(is_local_authority("127.0.0.1:6080"));
+        assert!(is_local_authority("127.1.2.3:6080"));
+        assert!(is_local_authority("0.0.0.0:6080"));
+        assert!(is_local_authority("localhost:6080"));
+        assert!(is_local_authority("LOCALHOST"));
+        assert!(is_local_authority("[::1]:6080"));
+        assert!(is_local_authority("[::]:6080"));
+        assert!(is_local_authority("::1"));
+        assert!(is_local_authority("::"));
+    }
+
+    #[test]
+    fn rejects_non_loopback_authorities() {
+        // Public IPs.
+        assert!(!is_local_authority("1.2.3.4:80"));
+        assert!(!is_local_authority("8.8.8.8:80"));
+        // AWS metadata endpoint — the canonical SSRF target.
+        assert!(!is_local_authority("169.254.169.254:80"));
+        // Documentation range (TEST-NET-3).
+        assert!(!is_local_authority("203.0.113.1:80"));
+        // Arbitrary hostnames.
+        assert!(!is_local_authority("example.com:80"));
+        assert!(!is_local_authority("attacker.local:6080"));
+        // Empty / malformed.
+        assert!(!is_local_authority(""));
+        assert!(!is_local_authority("   "));
+    }
 }
 
 /// Shared entry point: dispatch to the WebSocket relay or the HTTP proxy.

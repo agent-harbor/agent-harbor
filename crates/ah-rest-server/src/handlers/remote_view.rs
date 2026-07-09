@@ -125,10 +125,21 @@ pub(crate) fn any_pid_alive(_pids: &[u32]) -> bool {
 /// Deserialize the persisted `{status, config, pids}` triple from the state
 /// file. Returns `None` when the file is absent or malformed.
 ///
+/// Symlinks (and any non-regular file at the resolved path) are refused so a
+/// local attacker who lost the create race for the fixed state-file path
+/// cannot redirect the daemon to attacker-controlled JSON. The CLI's writer
+/// makes the same check; this keeps the reader on parity.
+///
 /// Shared at crate visibility so the noVNC reverse proxy can resolve the live
 /// upstream bind from the same persisted state this handler reports on.
 pub(crate) fn load_state() -> Option<(RemoteViewStatus, RemoteViewConfig, Vec<u32>)> {
-    let data = std::fs::read_to_string(state_path()).ok()?;
+    let path = state_path();
+    if let Ok(metadata) = std::fs::symlink_metadata(&path) {
+        if metadata.file_type().is_symlink() || !metadata.is_file() {
+            return None;
+        }
+    }
+    let data = std::fs::read_to_string(&path).ok()?;
     let val: serde_json::Value = serde_json::from_str(&data).ok()?;
     let status: RemoteViewStatus = serde_json::from_value(val["status"].clone()).ok()?;
     let config: RemoteViewConfig = serde_json::from_value(val["config"].clone()).ok()?;
