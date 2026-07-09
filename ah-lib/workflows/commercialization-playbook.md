@@ -10,7 +10,9 @@ via `ah session prompt` — you only ever see the current stage, and the
 next arrives after your deliverable lands. Each stage produces exactly
 ONE deliverable. Do not run ahead to later stages. Load the
 `commercialization-research` and `blind-persona-testing` skills before
-the stages that use them.
+the stages that use them. Stages declare a capability class
+([capability: ...]); which model/service/mode actually handles each
+stage is the user's configuration, never this playbook's choice.
 
 STAGE 1 — PRODUCT UNDERSTANDING (this turn)
 Read the product's specs, README, and any existing commercial/pricing
@@ -26,7 +28,7 @@ Deliverable: `Marketing/Offering-Map.md` — the offering set (existing
 
 --- STAGE ---
 
-STAGE 2 — COMPETITIVE RESEARCH
+STAGE 2 — COMPETITIVE RESEARCH [capability: deep-research]
 Using `ah-lib/workflows/market-research-competitive.md`, launch
 research agents for the product category (fill the competitor list
 yourself from Stage 1 — it is the coverage contract). Audit the
@@ -37,14 +39,29 @@ and observation dates.
 
 --- STAGE ---
 
-STAGE 3 — PRECEDENT RESEARCH
+STAGE 3 — PRECEDENT RESEARCH [capability: deep-research]
 Using `ah-lib/workflows/market-research-precedents.md`, research the
 proven economics of comparable business models, failure cases
 mandatory. Deliverable: `Research/Business-Model-Precedents.md`.
 
 --- STAGE ---
 
-STAGE 4 — COMMERCIALIZATION OPTIONS
+STAGE 3R — RESEARCH REVIEW AND EXPANSION [capability: frontier-reasoning]
+Agents don't get research right on the first try. Launch, in
+parallel: (a) an adversarial reviewer per
+`ah-lib/workflows/research-review.md` over both Research/ briefs
+(factual spot-checks against live sources, consistency with the
+product's own commercial specs, missing angles, inference quality);
+(b) an expansion agent hunting for monetization options and market
+angles the first pass missed, grounded in the product's full
+capability inventory. Apply the fixes to the Research/ briefs
+(corrections register for falsified claims) and record the expansion
+candidates for Stage 4. Deliverable: updated briefs + a review log
+appended to each.
+
+--- STAGE ---
+
+STAGE 4 — COMMERCIALIZATION OPTIONS [capability: frontier-reasoning]
 Write `Marketing/Commercialization-Options.md`: each option with
 market anchors, unit economics, the gate it monetizes
 (identity/compliance, scale/HA, hosting, dual license, support),
@@ -55,11 +72,15 @@ for tiny teams).
 
 --- STAGE ---
 
-STAGE 5 — PERSONAS
+STAGE 5 — PERSONAS [capability: frontier-reasoning]
 Write `Marketing/Personas.md`: self-contained blind-test bios (person,
 scars, tools, evaluation criteria — never the desired reaction, never
 the product), one primary persona per offering plus at least one
-hostile generalist for public-launch pages. Include the pairing table.
+hostile generalist for public-launch pages. Include the pairing table. Then launch one reviewer sub-agent to
+check the bios against the `blind-persona-testing` skill rules
+(self-containment, no product leakage, scars/tools/criteria present),
+offering coverage, realism, and discriminative power — and apply its
+fixes before this stage is complete.
 
 --- STAGE ---
 
