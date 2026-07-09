@@ -48,9 +48,26 @@ path = "../ah-fs-snapshots-traits"
 [dev-dependencies]
 ah-logging = { workspace = true, features = ["test-utils"] }
 ah-repo = { workspace = true }
+async-trait = "0.1"
 libc = "0.2"
 regex = "1.10"
 serial_test = { version = "3", features = ["file_locks"] }
+# Used by the M7 crash-injection acceptance harness to inject a stale
+# owning-branch heartbeat directly (modelling an OOM-killed holder whose last
+# heartbeat is older than the salvage window). Feature set mirrors
+# `ah-local-db` so the already-compiled artifact is reused.
+sqlx = { version = "0.8", default-features = false, features = [
+  "runtime-tokio",
+  "tls-rustls",
+  "sqlite",
+  "postgres",
+  "macros",
+  "chrono",
+  "uuid",
+  "json",
+  "any",
+  "migrate",
+] }
 
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dev-dependencies]
 fs-snapshots-test-harness = { workspace = true, features = [

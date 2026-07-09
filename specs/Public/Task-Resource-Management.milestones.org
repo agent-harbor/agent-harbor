@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M3 + M4 are COMPLETED; M6 is COMPLETED; M5 is PARTIALLY COMPLETED. M6 eliminated the fixed-path FSKit phantom-registration collision class (LiveFS 516): reusable test/dev mounts (~fskit_mount~, ~fskit_bump_mount~) now resolve to UNIQUE per-mount paths, discovered through a "current mount pointer" file, via a pure deterministically-testable resolver (~crates/ah-fs-snapshots/src/fskit_mount_paths.rs~: ~allocate_unique_mount_path~, ~write_pointer~/~read_pointer~, ~resolve_current_mount_point~) mirrored in ~scripts/test-filesystems-config.sh~; backward compatibility is preserved (env var → pointer → legacy fixed path); both verifications pass (~e2e_fskit_unique_paths_avoid_phantom_collision~, ~test_fskit_mount_point_discovery_resolves_current~) plus a shell resolver self-test. M5's one honest gap remains: the long-running privileged daemon's periodic reconcile loop does not yet CALL the level-triggered publish each pass (it needs a ~NotificationRouter~ + recipient/tenant/notification-store location constructed inside the daemon — a product-wiring decision, not a missing primitive). Next: M7 — the crash-injection acceptance harness that turns the failure-mode catalog into an automated fault-injection suite.
+  :next_steps: M3 + M4 + M6 + M7 are COMPLETED; M5 is PARTIALLY COMPLETED. M7 landed the crash-injection acceptance gate: ~crates/ah-fs-snapshots/tests/crash_injection_acceptance.rs~ turns the §3 failure-mode catalog into an automated fault-injection suite that composes the REAL M1 ledger, M3 reconciler, M4 re-establishment pass, and the durable ~QuarantineStore~ against a controllable in-memory fake substrate. All five failure modes (agent/holder OOM-kill mid-branch, crash after substrate-create before R2 write-back, simulated reboot, forced out-of-order teardown, DB drop/PITR restore) are exercised end to end, each asserting the three invariants (no orphan undiscoverable, reaper reclaims when appropriate, no live/intent-backed branch wrongly deleted). Five tests pass (~e2e_no_leak_on_agent_oom_kill_midbranch~, ~e2e_no_leak_on_crash_after_substrate_create~, ~e2e_db_restore_quarantine_no_autodelete~, ~e2e_reboot_reestablishes_durable_branch_and_reaps_missing_data~, ~e2e_force_teardown_destroys_children_before_parents_no_leak~); no M1–M5 gap was exposed — every invariant held with no weakening. M5's one honest gap remains: the long-running privileged daemon's periodic reconcile loop does not yet CALL the level-triggered publish each pass (it needs a ~NotificationRouter~ + recipient/tenant/notification-store location constructed inside the daemon — a product-wiring decision, not a missing primitive). Next: M8 — agent liveness and split-brain-safe restart (per-session execution epoch fencing + safe-restart STONITH sequence).
   :last_updated: 2026-07-09
-  :current_milestone: M7
+  :current_milestone: M8
   :executive_summary: Planning campaign to generalize crash-tight resource lifecycle (R1–R3 + reaper) to all local providers; FSKit prevention + reboot-free reset already landed as code/scripts.
   :END:
 
@@ -1076,7 +1076,7 @@
 
 ** M7: Crash-injection acceptance harness
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M0 M3 M4 M5
    :complexity: large
    :END:
@@ -1087,24 +1087,172 @@
     reaping under each failure, as the campaign's acceptance gate.
 
 *** Deliverables
-    - [ ] Fault-injection harness: kill the agent/holder mid-branch, force
+    - [x] Fault-injection harness: kill the agent/holder mid-branch, force
       teardown out of order, simulate reboot, drop the DB / restore to an earlier
-      point, and crash mid-create.
-    - [ ] Each scenario asserts: no orphaned resource remains undiscoverable, the
-      reaper reclaims it, and no live branch is wrongly deleted.
-    - [ ] The DB-restore scenario asserts quarantine-only behavior (no auto-delete
-      of resources newer than the restored horizon).
+      point, and crash mid-create. All five failure modes are exercised end to
+      end in ~crates/ah-fs-snapshots/tests/crash_injection_acceptance.rs~,
+      composing the *real* M1 ledger, the *real* M3 reconciler engine + M4
+      re-establishment pass, and the *real* durable ~QuarantineStore~ against a
+      controllable in-memory fake substrate (the same fake-provider pattern the
+      M3/M4 tests use). No ~#[ignore]~, no stubs, no trivialized assertions.
+    - [x] Each scenario asserts: no orphaned resource remains undiscoverable (the
+      M2 inventory / R3 identity always finds it), the reaper reclaims it *when
+      appropriate* (destroy + confirm-before-terminal), and no live / intent-
+      backed branch is wrongly deleted (a still-heartbeating or intent-survived
+      branch is adopted, never reaped).
+    - [x] The DB-restore scenario asserts quarantine-only behavior: a resource
+      newer than the restored horizon is NEVER auto-deleted — held under the
+      restore marker (operator-approval-gated) and, even after the marker clears,
+      under the age guard — while an intent that survived the restore is adopted.
 
 *** Verification
     - test_name: e2e_no_leak_on_agent_oom_kill_midbranch
-      description: Killing the agent mid-branch leaves resources that the reaper reclaims, with the branch record intact
-      status: pending
+      description: Killing the holder mid-branch (stale owning-branch heartbeat past the salvage window) leaves resources the reaper reclaims (destroy + confirm-before-terminal); the branch record persists and a co-resident still-heartbeating branch is adopted, never reaped
+      status: passing
+      file: crates/ah-fs-snapshots/tests/crash_injection_acceptance.rs
     - test_name: e2e_no_leak_on_crash_after_substrate_create
-      description: A crash after the substrate created a resource but before identity write-back is resolved by inventory adoption
-      status: pending
+      description: On-disk DB crash proxy (commit intent creating → substrate create → crash before R2 write-back → reopen); the first reconcile ADOPTS the resource by its R3 owning-branch tag into the pending intent — no blind second create, no leak
+      status: passing
+      file: crates/ah-fs-snapshots/tests/crash_injection_acceptance.rs
     - test_name: e2e_db_restore_quarantine_no_autodelete
-      description: After a simulated PITR restore, resources newer than the horizon are quarantined and require approval, not auto-deleted
-      status: pending
+      description: After a simulated PITR restore, a resource newer than the horizon is quarantined (durably tracked across ≥2 scans, never marked deleted, never alerted) and requires operator approval; even after the restore marker clears it stays protected by the age guard; the survived intent is adopted
+      status: passing
+      file: crates/ah-fs-snapshots/tests/crash_injection_acceptance.rs
+    - test_name: e2e_reboot_reestablishes_durable_branch_and_reaps_missing_data
+      description: Simulated reboot (composing the M4 startup path) re-establishes a branch whose durable data survived (intent stays running, subsequently adopted) and reaps a branch whose data is gone (confirm-before-terminal), with nothing left to leak
+      status: passing
+      file: crates/ah-fs-snapshots/tests/crash_injection_acceptance.rs
+    - test_name: e2e_force_teardown_destroys_children_before_parents_no_leak
+      description: A forced teardown handed the resource closure parent-first still destroys children before parents (teardown_rank ascending), is idempotent on re-force, and leaves a co-resident live branch's resource untouched
+      status: passing
+      file: crates/ah-fs-snapshots/tests/crash_injection_acceptance.rs
+
+*** Implementation Details
+    The acceptance gate is a single integration-test harness,
+    ~crates/ah-fs-snapshots/tests/crash_injection_acceptance.rs~, deliberately
+    placed in ~ah-fs-snapshots~ because that crate is the one that already
+    composes *both* contracts the catalog exercises: the M2
+    ~ResourceProvider~ trait and (via ~ah-local-db~) the M1 ledger + durable
+    ~QuarantineStore~. It drives only the *public* APIs of the earlier
+    milestones — ~Reconciler::reconcile_once~ / ~reestablish_once~,
+    ~ResourceIntentStore~, ~QuarantineStore~ — so it is a true composition test,
+    not a re-test of internals.
+
+    *One controllable fake substrate.* A ~Substrate~ (a set of ~Arc<Mutex<…>>~
+    handles shared by every clone) models one substrate: the live ~inventory~
+    ~ResourceProvider::inventory~ returns, a ~durable~ set of branch ids whose
+    on-disk data survives a reboot (drives ~durable_data_present~ /
+    ~reestablish~), and recorded ~create~ / ~destroy~ / ~reestablish~ call logs
+    so a test observes exactly what the engine did. ~FakeProvider~ wraps it and
+    implements the M2 trait: ~destroy~ removes the resource (so the confirming
+    re-inventory sees it gone), ~create~ allocates a resource stamped with its
+    R3 owning-branch tag, ~reestablish~ re-mounts a durable branch's wiped
+    handle. This is the same fake pattern the M3 reconciler and M4 reestablish
+    tests use, lifted to the integration boundary.
+
+    *How each failure is injected (§3 catalog rows) and what it asserts.*
+    - *Agent/holder OOM-killed mid-branch (§3 row 1).*
+      ~e2e_no_leak_on_agent_oom_kill_midbranch~ seeds two branches, each with a
+      ~running~ intent + its live resource, then injects the fault by rewriting
+      the OOM-killed branch's ownership-root ~last_seen~ to 48h ago (DB time, via
+      ~db_now_plus~) — the "session heartbeat stops" the catalog names — while
+      the live branch keeps a fresh heartbeat. With the default 24h salvage
+      window, one reconcile pass reaps *only* the abandoned branch's resource
+      (~destroy~ then ~mark_terminated(confirm_gone=true)~), asserts the branch
+      *record persists* (~branch_exists~ still true — only the resource is
+      reclaimed), and asserts the live branch's intent stays ~running~ and its
+      resource is untouched (adopted).
+    - *Crash after substrate create, before R2 write-back (§3 row 6).*
+      ~e2e_no_leak_on_crash_after_substrate_create~ uses an *on-disk* SQLite DB
+      as the crash proxy (mirroring the M1 ledger's own crash test): commit the
+      intent (~creating~), have the substrate create the resource with an
+      identity that DIFFERS from the planned name (so re-association is possible
+      ONLY by the R3 owning-branch tag), then crash by closing the DB *before*
+      ~record_identity~. On reopen the durable ~creating~ intent survived with no
+      identity; the first ~reconcile_once~ adopts the resource by R3 tag
+      (~state → running~, identity recorded), and the test asserts NO provider
+      ~create~ was ever issued (no blind second create) and NO ~destroy~ (not
+      reaped as a leak) — the resource stays discoverable.
+    - *Simulated reboot (§3 row 4).*
+      ~e2e_reboot_reestablishes_durable_branch_and_reaps_missing_data~ composes
+      the M4 ~reestablish_once~: a reboot wipes every ephemeral handle
+      (~Substrate::reboot~ clears the inventory) while ~set_durable_only~ keeps
+      only the surviving branch's durable data. The durable branch is
+      re-established (intent stays ~running~; a follow-up ~reconcile_once~ adopts
+      it), the data-gone branch is reaped to ~terminated~ (confirm-before-
+      terminal), and nothing is left to leak.
+    - *Force teardown out of order.*
+      ~e2e_force_teardown_destroys_children_before_parents_no_leak~ hands the
+      abandoned branch's closure to ~destroy_all~ *parent-first* and asserts the
+      recorded ~destroy~ order is children-before-parents (~teardown_rank~
+      ascending), that a re-force is an idempotent ~AlreadyGone~ no-op, and that
+      a co-resident live branch's resource survives.
+    - *DB dropped / restored to an earlier point — PITR (§3 row 7).*
+      ~e2e_db_restore_quarantine_no_autodelete~ models the restored ledger as one
+      that lost the intent for a live substrate resource created *after* the
+      restore horizon (5 min ago vs a ~1h horizon), keeping one intent that
+      *survived* the restore. Under the PITR runbook's ~restore_in_progress~
+      marker, four reconcile passes NEVER auto-delete the orphan — it is held
+      every pass, no operator alert is emitted, and the durable quarantine record
+      shows ~scan_count ≥ 2~ with ~deleted_at = NULL~ (tracked, awaiting operator
+      approval) — while the survived intent is adopted each pass. "Operator
+      approval" is then modelled by clearing the restore marker; the test asserts
+      the newer-than-horizon orphan is STILL protected by the age guard (never
+      auto-deleted just because the marker cleared), and the survived branch's
+      resource is untouched throughout.
+
+    *Fault-injection dependency.* The one thing the public ledger API cannot do
+    is backdate a branch's heartbeat, which the OOM-kill scenario needs to model
+    a holder whose last heartbeat predates the salvage window. The harness
+    injects it directly with a single ~UPDATE resource_branches SET last_seen~
+    against the pool, so ~sqlx~ is added to ~ah-fs-snapshots~'s dev-dependencies
+    (feature set mirroring ~ah-local-db~, so the already-compiled artifact is
+    reused). No production code was modified for M7; the milestone is a pure
+    composition of M1–M5 through their existing public contracts.
+
+    *No M1–M5 gap exposed.* Every invariant held without weakening any
+    assertion. The composed reconciler correctly (a) reaps a stale-heartbeat
+    branch's resource while preserving its ownership-root record and untouched
+    live neighbours, (b) adopts a crash-orphaned resource by R3 tag rather than
+    re-creating or leaking it, (c) re-establishes vs reaps across a reboot, (d)
+    tears down children-before-parents under a forced out-of-order teardown, and
+    (e) holds PITR orphans quarantine-only. No scenario required a change to
+    M1–M5 to pass.
+
+    *Tests (all run and pass on this host; no ~#[ignore]~, fake-driven, no live
+    substrate).* Run:
+    ~scripts/run-test-suite.sh cargo nextest run -p ah-fs-snapshots --test
+    crash_injection_acceptance~ → ~Summary: 5 tests run: 5 passed, 0 skipped~.
+    ~cargo check --workspace~ is clean and ~cargo clippy -p ah-fs-snapshots
+    --tests~ is warning-free.
+
+*** Outstanding Tasks
+    - None. All five failure modes from the §3 catalog are exercised end to end
+      and all five verification tests pass; the three named M7 verifications
+      (~e2e_no_leak_on_agent_oom_kill_midbranch~,
+      ~e2e_no_leak_on_crash_after_substrate_create~,
+      ~e2e_db_restore_quarantine_no_autodelete~) plus the reboot and
+      force-teardown scenarios assert the three invariants with no weakening.
+
+*** Key Source Files
+    - ~crates/ah-fs-snapshots/tests/crash_injection_acceptance.rs~ — the full
+      M7 acceptance harness: the controllable ~Substrate~ + ~FakeProvider~, the
+      ~backdate_branch_heartbeat~ fault injector, and all five fault-injection
+      scenarios composing the real M1 ledger, M3 reconciler, M4 re-establishment
+      pass, and the durable ~QuarantineStore~.
+    - ~crates/ah-fs-snapshots/Cargo.toml~ — the ~sqlx~ dev-dependency (feature
+      set mirrored from ~ah-local-db~) the harness uses to inject a stale
+      owning-branch heartbeat directly.
+    - ~crates/ah-fs-snapshots/src/reconciler.rs~ — the M3 ~Reconciler~ engine
+      (~reconcile_once~) the harness drives for the OOM-kill, crash-mid-create,
+      and PITR scenarios.
+    - ~crates/ah-fs-snapshots/src/reestablish.rs~ — the M4 ~reestablish_once~
+      pass the reboot scenario composes.
+    - ~crates/ah-local-db/src/resource_intents.rs~ — the M1 ledger
+      (~provision~, ~commit_intent~, ~branch_exists~) the harness composes,
+      including the on-disk close/reopen crash proxy.
+    - ~crates/ah-local-db/src/quarantine.rs~ — the durable ~QuarantineStore~
+      the PITR scenario inspects (~scan_count~, ~deleted_at~, ~alerted_at~).
 
 ** M8: Agent liveness and split-brain-safe restart
    :PROPERTIES:
