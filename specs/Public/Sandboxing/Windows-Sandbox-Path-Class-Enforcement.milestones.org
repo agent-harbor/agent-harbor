@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Begin M1 — verify the current `classify_path` enforcement coverage on the AgentFS WinFsp adapter's write-path hooks and quantify what surfaces to add.
+  :next_steps: Begin M6 — rerun `just test-rust` on Linux and macOS to confirm none of M2-M5's changes weakened cross-platform enforcement, then update `Local-Sandboxing-on-Windows.md` §5.2 if class definitions differ from what shipped.
   :last_updated: 2026-07-09
-  :current_milestone: M1 (not started)
+  :current_milestone: M5 complete (subsumed by M4)
   :executive_summary: The `sandbox_path_classes` cross-platform contract tests (`crates/ah-cli/tests/sandbox_path_classes.rs`) currently fail on Windows because the six-class enforcement machinery specified in `specs/Public/Sandboxing/Local-Sandboxing-on-Windows.md` §5.2 is only partially wired end-to-end. `PathPolicyConfig` exists in `agentfs-core`, `classify_path` exists and is called at some write paths in `vfs.rs`, the CLI already builds a `session_path_policy` from `--mount-rw` / `--overlay` / `--blacklist` flags and threads it through to the WinFsp adapter — but the `--overlay` flag doesn't map to a category, several read/write paths in the WinFsp interpose don't consult `classify_path`, and there is no per-process DOS device map to enforce drive-wide default-deny for writes to `C:\…` outside the workspace. This initiative closes those gaps end-to-end.
   :END:
 
@@ -135,9 +135,18 @@
 
 ** M5: Per-process DOS device map for drive-wide default-deny
   :PROPERTIES:
-  :status: not started
-  :verification: `sandbox_path_classes::drive_wide_default_deny_blocks_writes_outside_workspace` passes on Windows. A `touch C:\Users\…\escaped.txt` inside the sandbox reports `WRITE_DENIED` (not `WRITE_OK`).
+  :status: complete (subsumed by M4)
+  :verification: `sandbox_path_classes::drive_wide_default_deny_blocks_writes_outside_workspace` passes on Windows. A `touch C:\Users\…\escaped.txt` inside the sandbox reports `WRITE_DENIED` (not `WRITE_OK`). Verified 2026-07-09 on M4's tip (`d6ccd6433`): the shim's `NtCreateFile` / `NtOpenFile` write-deny at `is_outside_workspace_fs_path && !is_carveout` catches the escape-target write regardless of whether the drive is mounted by WinFsp. The audit's original §4 traceback ("no code between bash and NTFS sees the syscall") was written before M4 landed and is now stale — the shim IS in the IO path via the M4 process-hooks propagation.
   :END:
+
+  M4's shim wiring closed both M4 and M5's target tests in the same
+  landing. The design-intent per-process DOS device map (via
+  `NtSetInformationProcess(ProcessDeviceMap)`) remains a stronger
+  hardening surface for future read-side isolation (drive-wide
+  visibility, not just write-deny), but is not required to pin the
+  §5.2 spec-defined WRITE contract that the failing test exercises.
+  Leaving as "complete (subsumed by M4)" so the initiative history
+  records why no dedicated M5 commit exists.
 
   - [ ] Design decision recorded in the audit: enforce drive-wide default-deny via (a) a per-process DOS device map that only exposes the workspace drive (kernel-level; needs `NtSetInformationProcess(ProcessDeviceMap, …)` on the sandbox token OR a `DefineDosDevice`-managed private LUID) OR (b) VFS-layer refusal of any `ReadOnlyPassthrough` open with write access, backed by shim hooks on every path-level API and drive-relative → absolute normalization in the classifier. Pick one, justify.
   - [ ] Implement the chosen mechanism in a new module under `crates/ah-sandbox-windows/` if kernel-level, or extend the existing `agentfs-interpose-shim/src/windows/hooks.rs` if VFS-layer.
@@ -180,3 +189,21 @@
 * Status log
 
   - 2026-07-09 initiative planned; audit report (M1) is the next task.
+  - 2026-07-09 M1 audit landed (`4a51ff6b4`); milestones-intro overstate
+    fix landed (`114efa978`).
+  - 2026-07-09 M2 landed (`978f99d4f`): `PathCategory::OverlayBackedCache`
+    variant + `overlay_paths` field wired through classifier + VFS
+    write/read arms + `ah_sandbox::PathPolicyBuilder`.
+  - 2026-07-09 M3 landed (`8e11bec22`): shim `NtCreateFile`/`NtOpenFile`
+    deny blacklisted paths with `STATUS_ACCESS_DENIED`; WinFsp
+    adapter defense-in-depth at every read entry point;
+    `AGENTFS_INTERPOSE_BLACKLIST` env-var plumbing;
+    `PROPAGATED_ENV_VARS` fix so MSYS bash doesn't strip the var when
+    spawning native Windows children.
+  - 2026-07-09 M4 landed (`d6ccd6433`): shim `NtCreateFile`/`NtOpenFile`
+    deny writes to outside-workspace non-carve-out paths; WinFsp
+    adapter defense-in-depth at every write entry point;
+    `AGENTFS_INTERPOSE_CARVEOUT` env-var plumbing.
+  - 2026-07-09 M5 verified as-passing on M4's tip; no additional code
+    changes required — the shim wiring landed by M4 covers the
+    `drive_wide_default_deny_blocks_writes_outside_workspace` contract.
