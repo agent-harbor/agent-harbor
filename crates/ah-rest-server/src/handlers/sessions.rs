@@ -35,8 +35,8 @@ use ah_fs_snapshots_traits::{
     SnapshotProviderKind, SnapshotRef, WorkingCopyMode,
 };
 use ah_local_db::{
-    FsSnapshotRecord, FsSnapshotStore, TaskId, TaskLaunchParamsRecord, TaskLaunchParamsStore,
-    TaskStore, TenantContext,
+    FsSnapshotRecord, FsSnapshotStore, RecordingsIndexStore, TaskId, TaskLaunchParamsRecord,
+    TaskLaunchParamsStore, TaskStore, TenantContext,
 };
 use ah_rest_api_contract::*;
 use axum::{
@@ -898,6 +898,10 @@ pub(crate) async fn legacy_session_material_exists(
         {
             return Ok(true);
         }
+
+        if recordings_index_material_exists(state, recordings_dir, session_id).await? {
+            return Ok(true);
+        }
     }
 
     let snapshots = state.agentfs_snapshots.list_snapshots_for_tenant(
@@ -910,6 +914,30 @@ pub(crate) async fn legacy_session_material_exists(
         true,
     )?;
     Ok(!snapshots.snapshots.is_empty())
+}
+
+async fn recordings_index_material_exists(
+    state: &AppState,
+    recordings_dir: &FsPath,
+    session_id: &str,
+) -> ServerResult<bool> {
+    if !ahr_events::is_safe_session_id_component(session_id) {
+        return Ok(false);
+    }
+
+    let Some(row) =
+        RecordingsIndexStore::new(state.db.pool())
+            .get(session_id)
+            .await
+            .map_err(|err| {
+                ServerError::Internal(format!("failed to look up recordings_index row: {err}"))
+            })?
+    else {
+        return Ok(false);
+    };
+
+    let expected_events_path = ahr_events::events_ahr_path(recordings_dir, session_id);
+    Ok(row.events_ahr_path == expected_events_path.to_string_lossy())
 }
 
 #[allow(dead_code)]
