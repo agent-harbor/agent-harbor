@@ -1,8 +1,14 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
+// The sole test below is gated to non-macOS (reset-fskitd is macOS-only, so the
+// platform-boundary assertion only applies off-macOS); gate its imports the same
+// way so macOS builds don't trip `-D warnings` on now-unused imports.
+#[cfg(not(target_os = "macos"))]
 use std::fs;
+#[cfg(not(target_os = "macos"))]
 use std::process::Command;
+#[cfg(not(target_os = "macos"))]
 use std::time::{SystemTime, UNIX_EPOCH};
 
 #[cfg(not(target_os = "macos"))]

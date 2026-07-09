@@ -816,7 +816,10 @@ async fn run_umount(mount_point: &std::path::Path) -> bool {
         .unwrap_or(false)
 }
 
-#[cfg(test)]
+// The only test here is non-macOS (reset-fskitd is macOS-only, so the
+// unsupported-platform assertion only applies off-macOS); gate the whole module
+// so macOS builds don't trip `-D warnings` on the then-unused helper + imports.
+#[cfg(all(test, not(target_os = "macos")))]
 mod tests {
     use super::*;
     use std::path::PathBuf;
