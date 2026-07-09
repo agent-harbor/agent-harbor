@@ -358,6 +358,11 @@ const server = http.createServer((req, res) => {
       );
     } else if (pathname === '/api/v1/drafts') {
       res.end(JSON.stringify({ items: [] }));
+    } else if (pathname === '/api/v1/tasks') {
+      // Matches TaskListResponse shape in js-libs/rest-client/src/types.ts.
+      // Dashboard reads `data.tasks.length` — an untyped `{mock:true}` fallback
+      // makes that throw and short-circuits the whole Electron WebUI mount.
+      res.end(JSON.stringify({ tasks: [], total: 0 }));
     } else {
       // Default mock response for other endpoints
       res.end(JSON.stringify({ mock: true, endpoint: pathname }));

@@ -23,7 +23,38 @@ import {
 } from 'electron';
 import { createInterface, Interface } from 'readline';
 import { createDecipheriv, createHmac, randomUUID } from 'crypto';
-import { DatabaseSync } from 'node:sqlite';
+import { createRequire } from 'node:module';
+// `node:sqlite` is loaded lazily at call time (see loadDatabaseSyncCtor). It is a
+// Node.js 22.5+ / 24 stable builtin and does NOT exist in the Node.js runtime
+// bundled with Electron 33.x (Node 20). A top-level static import here would
+// force ESM resolution at module init and crash EVERY Electron launch with
+// `ERR_UNKNOWN_BUILTIN_MODULE: node:sqlite` — even though only the Linux
+// Chromium-cookie priming path (best-effort, wrapped in try/catch) uses it.
+// Keeping the reference behind a runtime lookup means the main GUI, the tests,
+// and non-Linux automation flows load fine on Node 20, and the Linux cookie
+// path degrades to "no cookies imported" when sqlite is unavailable.
+type DatabaseSyncCtor = new (
+  path: string,
+  options?: { readOnly?: boolean },
+) => {
+  prepare(sql: string): { get(): unknown; all(): unknown[] };
+  close(): void;
+};
+let cachedDatabaseSyncCtor: DatabaseSyncCtor | null | undefined;
+function loadDatabaseSyncCtor(): DatabaseSyncCtor | null {
+  if (cachedDatabaseSyncCtor !== undefined) {
+    return cachedDatabaseSyncCtor;
+  }
+  try {
+    const req = createRequire(import.meta.url);
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const mod = req('node:sqlite') as { DatabaseSync?: DatabaseSyncCtor };
+    cachedDatabaseSyncCtor = mod.DatabaseSync ?? null;
+  } catch {
+    cachedDatabaseSyncCtor = null;
+  }
+  return cachedDatabaseSyncCtor;
+}
 import {
   chmodSync,
   closeSync,
@@ -3490,6 +3521,10 @@ function readSqliteCookieRowCount(cookieDbPath: string): number | null {
   if (!isReasonableChromiumCookieDb(cookieDbPath)) {
     return null;
   }
+  const DatabaseSync = loadDatabaseSyncCtor();
+  if (!DatabaseSync) {
+    return null;
+  }
 
   try {
     const db = new DatabaseSync(cookieDbPath, { readOnly: true });
@@ -3530,6 +3565,10 @@ function decryptLinuxBasicChromiumCookieValue(encryptedHex: string): string | nu
 
 function readLinuxChromiumCookieRows(cookieDbPath: string): ChromiumCookieRow[] {
   if (!isReasonableChromiumCookieDb(cookieDbPath)) {
+    return [];
+  }
+  const DatabaseSync = loadDatabaseSyncCtor();
+  if (!DatabaseSync) {
     return [];
   }
 
