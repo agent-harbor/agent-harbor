@@ -232,7 +232,9 @@ impl StaticSoImage {
         for i in 0..ph_num {
             let base = ph_off + i * PHDR64_SIZE;
             if base + PHDR64_SIZE > img.elf_bytes.len() {
-                return Err(StaticInjectError::ElfParse("phdr table out of bounds".into()));
+                return Err(StaticInjectError::ElfParse(
+                    "phdr table out of bounds".into(),
+                ));
             }
             let p_type = read_u32(&img.elf_bytes, base);
             let p_flags = read_u32(&img.elf_bytes, base + 4);
@@ -441,7 +443,15 @@ fn apply_relocs(
     tls_aligned: u64,
 ) -> Result<RelocStats> {
     let mut stats = RelocStats::default();
-    apply_reloc_table(session, base, img, img.rela_vaddr, img.rela_sz, tls_aligned, &mut stats)?;
+    apply_reloc_table(
+        session,
+        base,
+        img,
+        img.rela_vaddr,
+        img.rela_sz,
+        tls_aligned,
+        &mut stats,
+    )?;
     apply_reloc_table(
         session,
         base,
@@ -587,7 +597,9 @@ fn setup_tls(session: &mut TraceeSession, img: &StaticSoImage) -> Result<u64> {
         let f_start = img.tls_file_off as usize;
         let f_end = (img.tls_file_off + img.tls_filesz) as usize;
         if f_end > img.elf_bytes.len() {
-            return Err(StaticInjectError::ElfParse("PT_TLS file range out of bounds".into()));
+            return Err(StaticInjectError::ElfParse(
+                "PT_TLS file range out of bounds".into(),
+            ));
         }
         // Place image so its END aligns to tp: start = tp - tls_memsz (rounded
         // like the aligned region). Simplest correct placement for variant-2:

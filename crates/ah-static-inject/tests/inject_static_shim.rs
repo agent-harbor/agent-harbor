@@ -30,7 +30,7 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use ah_static_inject::{spawn_and_inject, StaticInjectError, TraceeSession};
+use ah_static_inject::{StaticInjectError, TraceeSession, spawn_and_inject};
 
 /// Freestanding static target: hand-rolled `_start` that writes "target ran\n"
 /// via a raw syscall, then `exit(0)`. `-nostdlib -static -no-pie` → a real
@@ -108,31 +108,22 @@ fn locate_or_build_shim_so() -> Option<PathBuf> {
     // The integration test binary lives under target/<profile>/deps; the
     // workspace target dir is its ancestor. Derive it from CARGO_TARGET_DIR or
     // the manifest dir.
-    let target_dir = std::env::var("CARGO_TARGET_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| {
-            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                .parent()
-                .unwrap()
-                .parent()
-                .unwrap()
-                .join("target")
-        });
-    let so = target_dir
-        .join("release")
-        .join("libah_command_trace_shim_static.so");
+    let target_dir = std::env::var("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(|_| {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("target")
+    });
+    let so = target_dir.join("release").join("libah_command_trace_shim_static.so");
     if so.exists() {
         return Some(so);
     }
 
     eprintln!("SBI-M1 .so not found at {}; building it…", so.display());
     let out = Command::new(env!("CARGO"))
-        .args([
-            "build",
-            "--release",
-            "-p",
-            "ah-command-trace-shim-static",
-        ])
+        .args(["build", "--release", "-p", "ah-command-trace-shim-static"])
         .output();
     match out {
         Ok(o) if o.status.success() && so.exists() => Some(so),

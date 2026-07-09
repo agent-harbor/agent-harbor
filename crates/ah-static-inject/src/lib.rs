@@ -58,7 +58,7 @@ pub use driver::{RunBlobOutcome, SyscallInjectOutcome, TraceeSession};
 pub mod elf_loader;
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-pub use elf_loader::{inject_runtime, spawn_and_inject, LoadedImage, RelocStats};
+pub use elf_loader::{LoadedImage, RelocStats, inject_runtime, spawn_and_inject};
 
 // x86_64 syscall numbers used by the driver's convenience helpers. Kept here
 // (not behind cfg) so callers can reference them in tests regardless of host.
