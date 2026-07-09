@@ -342,7 +342,17 @@ if [ "${stage0_nim#/}" = "$stage0_nim" ]; then
 else
   stage0_cmd="$stage0_nim"
 fi
-nim_cc_flags=(--lib:"$repo_root/lib" --cc:clang --clang.exe:cc --clang.linkerexe:cc --nimcache:"$nimcache_dir")
+# Point Nim at the host C compiler. On POSIX `cc` is always a real
+# clang/gcc alias; on Windows MinGW there is no `cc.exe`, only `gcc.exe`,
+# so trying `--clang.exe:cc` there dies with "Requested command not found:
+# 'cc.exe -c ...'". Use the MinGW `gcc` toolchain on Windows and keep
+# clang-as-cc on POSIX (which is where 438b62a8c's macOS interpose fix
+# originally needed the clang backend).
+if [ "$is_windows" = "1" ]; then
+	nim_cc_flags=(--lib:"$repo_root/lib" --cc:gcc --nimcache:"$nimcache_dir")
+else
+	nim_cc_flags=(--lib:"$repo_root/lib" --cc:clang --clang.exe:cc --clang.linkerexe:cc --nimcache:"$nimcache_dir")
+fi
 "$stage0_cmd" c --noNimblePath --skipUserCfg --skipParentCfg --hints:off "${nim_cc_flags[@]}" koch
 ah_phase_end
 
