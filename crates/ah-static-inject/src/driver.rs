@@ -189,6 +189,23 @@ impl TraceeSession {
         ptrace::setregs(self.pid, regs).map_err(|e| classify_ptrace("SETREGS", e))
     }
 
+    /// **SBI-M3 — install a persistent FS base (thread pointer) for TLS.**
+    ///
+    /// `SETREGS` writes `fs_base`, and every helper here (`inject_syscall`,
+    /// `run_blob_with_trap`, `detach`) restores the *saved entry* registers
+    /// afterwards. A one-off `arch_prctl(ARCH_SET_FS)` would therefore be
+    /// clobbered by the very next restore. To make the thread pointer stick
+    /// for the DT_INIT_ARRAY ctors and beyond, we fold it into the saved entry
+    /// registers so every restore (and the final detach) carries it, then push
+    /// it to the tracee immediately. This is the register-level twin of
+    /// `arch_prctl(ARCH_SET_FS, tp)`.
+    pub fn set_persistent_fs_base(&mut self, tp: u64) -> Result<()> {
+        self.orig_regs.fs_base = tp;
+        let mut cur = self.get_regs()?;
+        cur.fs_base = tp;
+        self.set_regs(cur)
+    }
+
     /// **Piece 3 (word) — PEEKTEXT.** Read one 8-byte word at `addr`.
     ///
     /// `ptrace(PEEK...)` returns `-1` as a *valid* word, so nix clears errno

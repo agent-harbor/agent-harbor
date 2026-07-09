@@ -96,6 +96,24 @@ pub enum StaticInjectError {
     /// The child exited/was killed abnormally after detach.
     #[error("child exited abnormally: {0}")]
     ChildAbnormalExit(String),
+
+    /// **SBI-M3.** The `.so` could not be parsed as a self-contained ET_DYN
+    /// static shim (bad magic / class / not ET_DYN / DT_NEEDED present / a
+    /// table vaddr out of bounds, etc.).
+    #[error("static ELF loader: {0}")]
+    ElfParse(String),
+
+    /// **SBI-M3.** A relocation referenced a dynamic symbol that is undefined
+    /// in the `.so`. For a zero-`DT_NEEDED` shim every symbol must be local;
+    /// an undefined one means the .so is not self-contained.
+    #[error("static ELF loader: {0}")]
+    UnresolvedSymbol(String),
+
+    /// **SBI-M3.** The `.so` emitted a relocation type the loader does not
+    /// implement. We fail loudly (never silently skip) so an unexpected reloc
+    /// is caught rather than producing a subtly-broken image.
+    #[error("static ELF loader: {0}")]
+    UnsupportedReloc(String),
 }
 
 impl StaticInjectError {

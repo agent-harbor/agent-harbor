@@ -52,6 +52,14 @@ mod driver;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub use driver::{RunBlobOutcome, SyscallInjectOutcome, TraceeSession};
 
+/// SBI-M3 static ELF loader: parse the SBI-M1 `.so`, map + relocate it into a
+/// tracee, set up TLS, and run its `DT_INIT_ARRAY`.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub mod elf_loader;
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub use elf_loader::{inject_runtime, spawn_and_inject, LoadedImage, RelocStats};
+
 // x86_64 syscall numbers used by the driver's convenience helpers. Kept here
 // (not behind cfg) so callers can reference them in tests regardless of host.
 /// `mmap(2)` syscall number on x86_64-linux.
