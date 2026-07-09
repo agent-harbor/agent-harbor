@@ -150,6 +150,21 @@ pub enum AgentType {
     /// which is pointed at the mock proxy.
     Qwen,
 
+    /// GitHub Copilot CLI (github-copilot-cli 1.0.40)
+    ///
+    /// GitHub's Copilot CLI, driven through its NATIVE interactive TUI here
+    /// (RA-Copilot). Copilot is an **ApprovalPromptOnly** agent (Agent-Question-
+    /// Automation M13): it has NO structured agent-initiated question tool. Its
+    /// genuine native consent surface is the on-screen TOOL-EXECUTION approval
+    /// prompt it renders before running a gated tool (e.g. `bash`), recognized by
+    /// `recognize_approval_prompt` (the numbered `1. Yes` / `[y/N]` heuristic).
+    ///
+    /// Copilot uses BYOK against the mock proxy (`COPILOT_PROVIDER_BASE_URL` ending
+    /// in `/v1`, `COPILOT_PROVIDER_API_KEY`, `COPILOT_MODEL`, `COPILOT_PROVIDER_WIRE_API=completions`,
+    /// `COPILOT_OFFLINE=true`) — NO GitHub auth. It speaks an OpenAI-compatible
+    /// Chat Completions surface (streaming SSE + tool calls).
+    Copilot,
+
     /// Mock agent for spec-compliant reference testing
     ///
     /// This is a hypothetical spec-compliant agent for testing the test infrastructure
@@ -172,16 +187,16 @@ impl From<AgentSoftware> for AgentType {
             AgentSoftware::Grok => AgentType::Grok,
             AgentSoftware::Gemini => AgentType::Gemini,
             AgentSoftware::Qwen => AgentType::Qwen,
+            AgentSoftware::Copilot => AgentType::Copilot,
             // Cloud agents map to their local equivalents for testing purposes
             AgentSoftware::CloudCodex => AgentType::Codex,
-            AgentSoftware::CloudCopilot => AgentType::OpenCode,
+            AgentSoftware::CloudCopilot => AgentType::Copilot,
             AgentSoftware::CloudCursor => AgentType::OpenCode,
             AgentSoftware::CloudJules => AgentType::OpenCode,
             // Agents without specific test implementations fallback to OpenCode
-            AgentSoftware::Copilot
-            | AgentSoftware::CursorCli
-            | AgentSoftware::Acp
-            | AgentSoftware::Amp => AgentType::OpenCode,
+            AgentSoftware::CursorCli | AgentSoftware::Acp | AgentSoftware::Amp => {
+                AgentType::OpenCode
+            }
         }
     }
 }
@@ -202,6 +217,7 @@ impl TryFrom<AgentType> for AgentSoftware {
             AgentType::Grok => Ok(AgentSoftware::Grok),
             AgentType::Gemini => Ok(AgentSoftware::Gemini),
             AgentType::Qwen => Ok(AgentSoftware::Qwen),
+            AgentType::Copilot => Ok(AgentSoftware::Copilot),
             AgentType::MockAgent => {
                 Err("MockAgent is test-only and has no AgentSoftware equivalent")
             }
@@ -241,6 +257,10 @@ impl AgentType {
             // `ask_user` capability; the native version is threaded to the proxy
             // separately.
             AgentType::Qwen => Some((QuestionAgent::Qwen, "0.14.5")),
+            // Copilot is ApprovalPromptOnly: it has no structured question tool,
+            // so its consent is the on-screen tool-approval gate. Version-pinned to
+            // the tested github-copilot-cli build.
+            AgentType::Copilot => Some((QuestionAgent::Copilot, "1.0.40")),
             AgentType::MockAgent => None,
         }
     }
@@ -304,6 +324,7 @@ impl AgentType {
             AgentType::Grok => &["grok"],
             AgentType::Gemini => &["gemini"],
             AgentType::Qwen => &["qwen"],
+            AgentType::Copilot => &["copilot"],
             AgentType::MockAgent => &["mock-agent"],
         }
     }
@@ -326,6 +347,7 @@ impl AgentType {
             AgentType::OpenCode => Some("opencode"),
             AgentType::Gemini => Some("gemini"),
             AgentType::Qwen => Some("qwen"),
+            AgentType::Copilot => Some("copilot"),
             AgentType::MockAgent => None,
         }
     }
@@ -352,6 +374,10 @@ impl AgentType {
             // Qwen (Gemini-CLI fork) is likewise driven only through its NATIVE TUI
             // here (RA-Qwen); no ACP subcommand is used.
             AgentType::Qwen => vec![],
+            // Copilot is driven only through its NATIVE TUI here (RA-Copilot); no
+            // ACP subcommand is used (copilot has an `--acp` mode but the consent
+            // round-trip exercises the native approval surface).
+            AgentType::Copilot => vec![],
             AgentType::MockAgent => vec![], // mock-agent runs in ACP mode by default, needs --scenario
         }
     }
@@ -470,6 +496,10 @@ impl AgentType {
             // Canonical `qwen` key: matches QuestionAgent::Qwen's software_key and
             // AgentSoftware::Qwen's string; from_str_flexible accepts "qwen"/"qwencode".
             AgentType::Qwen => "qwen",
+            // Canonical `copilot` key: matches QuestionAgent::Copilot's software_key
+            // and AgentSoftware::Copilot's string; the proxy's tool_profiles has a
+            // dedicated Copilot profile (bash/apply_patch/view) + map_copilot_tool_call.
+            AgentType::Copilot => "copilot",
             AgentType::MockAgent => "mock-agent",
         }
     }
@@ -487,6 +517,8 @@ impl AgentType {
             AgentType::Grok => crate::config_gen::ApiStyle::OpenAi,
             AgentType::Gemini => crate::config_gen::ApiStyle::OpenAi,
             AgentType::Qwen => crate::config_gen::ApiStyle::OpenAi,
+            // Copilot BYOK speaks an OpenAI-compatible Chat Completions surface.
+            AgentType::Copilot => crate::config_gen::ApiStyle::OpenAi,
             AgentType::MockAgent => crate::config_gen::ApiStyle::OpenAi,
         }
     }
@@ -544,6 +576,7 @@ impl AgentType {
             AgentType::Grok => true,
             AgentType::Gemini => true,
             AgentType::Qwen => true,
+            AgentType::Copilot => true,
             AgentType::MockAgent => false, // MockAgent only works via ACP
         }
     }
@@ -574,6 +607,10 @@ impl AgentType {
             AgentType::Gemini => ah_core::observed_events::AgentType::Unknown("Gemini".to_string()),
             // ah_core has no dedicated Qwen variant yet; carry the name through.
             AgentType::Qwen => ah_core::observed_events::AgentType::Unknown("Qwen".to_string()),
+            // ah_core has no dedicated Copilot variant yet; carry the name through.
+            AgentType::Copilot => {
+                ah_core::observed_events::AgentType::Unknown("Copilot".to_string())
+            }
             AgentType::MockAgent => ah_core::observed_events::AgentType::MockAgent,
         }
     }
@@ -639,6 +676,13 @@ impl AgentType {
                 requires_auth: false,
                 preferred_api_style: crate::config_gen::ApiStyle::OpenAi,
                 supports_multimodal: true,
+            },
+            AgentType::Copilot => AgentCapabilities {
+                supports_thinking: false,
+                // BYOK to the mock proxy: no GitHub auth required.
+                requires_auth: false,
+                preferred_api_style: crate::config_gen::ApiStyle::OpenAi,
+                supports_multimodal: false,
             },
             AgentType::MockAgent => AgentCapabilities {
                 supports_thinking: true,
@@ -942,6 +986,9 @@ pub fn get_agent_behavior(agent_type: AgentType) -> Box<dyn AgentBehavior> {
         // Qwen (Gemini-CLI fork) is likewise exercised only through its native TUI
         // here (RA-Qwen); the generic behavior is sufficient for that path.
         AgentType::Qwen => Box::new(OpenCodeBehavior),
+        // Copilot is exercised only through its native TUI here (RA-Copilot); the
+        // generic behavior is sufficient for that path.
+        AgentType::Copilot => Box::new(OpenCodeBehavior),
         AgentType::MockAgent => Box::new(MockAgentBehavior),
     }
 }

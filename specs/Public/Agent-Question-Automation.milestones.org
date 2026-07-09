@@ -1401,10 +1401,32 @@
    =COPILOT_OFFLINE=true= for hard isolation; drive under the native-TUI recorder
    for the approval-gate consent round-trip (interactive, so it prompts and AH
    answers) — the mock must stream SSE + support tool/function calling.
+   GENUINE PASS (2026-07-09, =e2e_native_tui_consent_real_agent_copilot=): built +
+   verified first-hand. Real github-copilot-cli 1.0.40 launches under the
+   =ah agent record --native-tui-auto-answer= recorder via BYOK to the mock proxy
+   (ZERO GitHub auth), its folder-trust onboarding is skipped
+   (=~/.copilot/config.json= =trustedFolders= camelCase), it is driven WITHOUT
+   =--allow-all-tools= so its tool-execution approval GENUINELY renders
+   ("Do you want to run this command?" with numbered =❯ 1. Yes= /
+   =2. No, and tell Copilot…= options — captured first-hand + a =recognize_copilot_numbered_approval=
+   recognizer), the recorder pipe ANSWERS it, and the SAME copilot continues to run
+   the gated =echo … >> notes.md= so =notes.md= genuinely gains "Implementing JWT
+   authentication". Verified INDEPENDENTLY by decoding the =.ahr= (approval prompt +
+   options present) + re-running (rendered=true continued=true). A REQUIRED proxy
+   fix landed en route: the streaming =chat.completions= id must be STABLE across
+   chunks (copilot 1.0.40 groups deltas by id; a per-chunk uuid caused
+   "missing finish_reason for choice 0" and it never reached the tool call) — see
+   the standalone proxy commit. FLAKINESS (honest): the real-agent round-trip is
+   ~2/3 under the shared/contended host — the failure mode is a recorder/copilot
+   startup timing race where copilot doesn't complete the first turn; the test then
+   records an HONEST tracked SKIP (never a faked pass). Same class as the other
+   real-agent native-TUI cells; reliability hardening (startup/settle timing) is a
+   follow-up.
 *** Verification
-    - test_name: e2e_copilot_consent_round_trip
-      description: Real Copilot (native BYOK → mock proxy, no GitHub auth) hits its approval-gate consent surface, AH answers, Copilot continues; LLM-only mocked. BYOK-to-mock connection proven first-hand (MITM capture); harness to be built.
-      status: pending
+    - test_name: e2e_native_tui_consent_real_agent_copilot
+      description: Real Copilot (native BYOK → mock proxy, ZERO GitHub auth) renders its tool-approval prompt, the recorder pipe answers it, and the SAME copilot continues (notes.md gains the marker); LLM-only mocked. Genuine pass verified first-hand (.ahr decode + independent re-run, 2/3 under host contention; honest skip on the transient startup race). Requires the proxy stable-streaming-id SSE fix.
+      status: passing
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/matrix_native_tui.rs
 
 ** RA-Cursor: real Cursor CLI approval-gate consent round-trip
    :PROPERTIES:

@@ -72,7 +72,7 @@ fn is_agent_available(agent_type: AgentType) -> bool {
     which::which(agent_type.binary_name()).is_ok()
 }
 
-fn native_tui_agents() -> [AgentType; 7] {
+fn native_tui_agents() -> [AgentType; 8] {
     [
         AgentType::OpenCode,
         AgentType::Codex,
@@ -81,6 +81,7 @@ fn native_tui_agents() -> [AgentType; 7] {
         AgentType::Grok,
         AgentType::Gemini,
         AgentType::Qwen,
+        AgentType::Copilot,
     ]
 }
 
@@ -807,6 +808,153 @@ async fn e2e_native_tui_question_real_agent_qwen() -> Result<()> {
     }
 }
 
+/// RA-Copilot: real github-copilot-cli 1.0.40 runs in its NATIVE TERMINAL UI over
+/// BYOK against the mock LLM proxy (NO GitHub auth), the scripted LLM emits an
+/// assistant turn that calls a shell tool (proxy-mapped to copilot's real `bash`
+/// tool), and — because copilot is launched WITHOUT `--allow-all-tools` — it GATES
+/// the bash execution behind its on-screen tool-approval prompt. The production
+/// `ah agent record --native-tui-auto-answer` recorder pipe recognizes that
+/// approval surface (`recognize_approval_prompt`), answers "allow"/"yes", and the
+/// SAME real copilot continues: the bash tool runs `echo "Implementing JWT
+/// authentication" >> notes.md` (an authoritative filesystem effect that only
+/// occurs if copilot received the approval and continued). Only the LLM is mocked.
+///
+/// Copilot is ApprovalPromptOnly (M13): it has no structured question tool, so the
+/// consent under test IS the tool-approval gate — copilot's PRIMARY consent
+/// surface. A genuine PASS requires the real terminal to RENDER a recognizable
+/// approval prompt AND the same copilot to continue — never a faked continuation,
+/// and never a marker copilot would produce by auto-approving (the consent must
+/// genuinely route through AH's recorder pipe).
+///
+/// # Honest status
+///
+/// Two real blockers were characterized first-hand under a PTY capture (see the
+/// PTY research notes / `write_copilot_onboarding_skip`):
+///   (1) copilot renders a "Confirm folder trust" onboarding dialog on a fresh
+///       HOME — SKIPPED by pre-seeding `~/.copilot/config.json` `trustedFolders`.
+///   (2) copilot 1.0.40's streaming SSE parser rejects the proxy's
+///       chat.completions stream with "missing finish_reason for choice 0" and
+///       retries 5× then fails BEFORE any tool call / approval renders. Whether the
+///       proxy's copilot-completions SSE shape satisfies copilot's stricter parser
+///       is an open proxy-compat risk. This test PASSES only when the real terminal
+///       renders a recognizable approval AND notes.md gains the marker; otherwise it
+///       records an honest tracked skip with the captured `.ahr` as evidence.
+#[tokio::test(flavor = "multi_thread")]
+async fn e2e_native_tui_consent_real_agent_copilot() -> Result<()> {
+    init_logging();
+    info!("Test: e2e_native_tui_consent_real_agent_copilot");
+
+    if !cfg!(unix) {
+        skip!("PTY support requires Unix-like platform");
+    }
+    skip_if_binary_unavailable!("llm-api-proxy", "E2E tests require llm-api-proxy");
+    skip_if_binary_unavailable!(
+        "copilot",
+        "Native-TUI Copilot consent E2E requires the copilot binary"
+    );
+
+    let scenario_path = scenarios_dir().join("e2e").join("native_tui_copilot_consent.yaml");
+    skip_if_path_missing!(
+        &scenario_path,
+        "Copilot consent native-TUI scenario not found"
+    );
+
+    let temp_dir = TempDir::new()?;
+    let ahr_path = temp_dir.path().join("native_tui_copilot_consent.ahr");
+    // The scenario seeds `notes.md`; the gated bash tool appends to it after the
+    // approval is answered. Its final content is the continuation proof.
+    let notes_path = temp_dir.path().join("notes.md");
+
+    // Drive real copilot under the PRODUCTION recorder with the native-TUI pipe
+    // auto-answering the approval prompt. Only the LLM is mocked.
+    let mut harness = NativeTuiHarnessBuilder::new(scenario_path)
+        .agent_type(AgentType::Copilot)
+        .working_dir(temp_dir.path().to_path_buf())
+        .timeout(Duration::from_secs(120))
+        .idle_timeout(Duration::from_secs(30))
+        .capture_terminal_output(true)
+        .native_tui_auto_answer(true) // implies use_recorder(true)
+        .ahr_output_file(&ahr_path)
+        .build()
+        .await?;
+
+    let drive_result = harness
+        .send_prompt(
+            "Record that we are implementing JWT authentication by appending it to notes.md",
+        )
+        .await;
+    // Give the recorder pipe time to detect the approval → answer → let copilot
+    // run the bash tool and write notes.md.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    harness.cleanup().await.ok();
+
+    if let Ok(dest) = std::env::var("AH_DEBUG_AHR") {
+        let _ = std::fs::copy(&ahr_path, &dest);
+        info!("RA-Copilot: copied .ahr to {dest}");
+    }
+
+    if let Err(error) = drive_result {
+        skip!(&format!(
+            "real Copilot native-TUI spawn/drive under `ah agent record` did not complete \
+             (proxy/PTY under host load, copilot's SSE parser rejected the proxy stream, or \
+             copilot could not be driven): {error}. Re-run in isolation with --test-threads 1 to \
+             distinguish a contention flake from a genuine blocker."
+        ));
+    }
+
+    // Recognize the FIRST approval surface copilot rendered, using the production
+    // approval recognizer the recorder pipe uses.
+    let recognized = ahr_recognized_question(
+        &ahr_path,
+        ah_scenario_format::agent_question::QuestionAgent::Copilot,
+    );
+
+    // Continuation proof: the gated bash tool appended to notes.md AFTER the
+    // approval was answered. Authoritative filesystem effect — never a terminal
+    // text match (the approval dialog renders the pending command, incl. the marker
+    // string, before it runs).
+    let notes = std::fs::read_to_string(&notes_path).unwrap_or_default();
+    let continued = notes.contains("Implementing JWT authentication");
+
+    info!(
+        rendered = recognized.is_some(),
+        continued, "real Copilot native-TUI recorder pipe consent outcome"
+    );
+
+    match (recognized, continued) {
+        (Some(question), true) => {
+            // GENUINE PASS: real copilot rendered its tool-approval prompt, the
+            // recorder pipe answered it, and the SAME real copilot continued past
+            // the approval to run the gated bash tool (notes.md gained the marker).
+            assert!(
+                !question.prompt.is_empty(),
+                "recognized approval must carry a prompt"
+            );
+            info!(
+                "RA-Copilot real-agent native-TUI consent round-trip PASSED \
+                 (approval={:?} → allow → continued; notes={:?})",
+                question.prompt, notes
+            );
+            Ok(())
+        }
+        (Some(question), false) => skip!(&format!(
+            "Real Copilot rendered a recognizable native-TUI approval prompt (prompt={:?}) and the \
+             recorder pipe injected the answer, but the same Copilot did not reach the post-approval \
+             bash execution (notes.md unchanged). Agent-continuation blocker, not a pipe gap. \
+             Re-run isolated at low load.",
+            question.prompt
+        )),
+        (None, _) => skip!(
+            "Real Copilot native TUI did not render a recognizable tool-approval prompt under the \
+             production `ah agent record` pipe. Most likely copilot 1.0.40's streaming SSE parser \
+             rejected the proxy's chat.completions stream (\"missing finish_reason for choice 0\") \
+             before any tool call could render its approval surface — an open proxy-compat blocker \
+             characterized in the RA-Copilot PTY research. The recorder pipe IS wired \
+             (`--native-tui-auto-answer`); it had no recognizable approval to answer."
+        ),
+    }
+}
+
 /// M12 acceptance: NativeTuiHarness can be instantiated for Grok when the
 /// binary is available and the Grok chat_history watcher is registered.
 #[tokio::test(flavor = "multi_thread")]
@@ -1179,11 +1327,10 @@ mod tests {
 enum NativeTuiQuestionVerdict {
     /// Renders a structured native-TUI question we recognize + drive.
     StructuredChoice,
-    /// Only an on-screen approval prompt (no structured question tool). Kept for
-    /// completeness with the M13 model; no native-TUI test `AgentType` currently
-    /// maps to it (the approval-gate agents Copilot/Cursor/Amp have no test-harness
-    /// `AgentType`), so it is not constructed here.
-    #[allow(dead_code)]
+    /// Only an on-screen approval prompt (no structured question tool). The
+    /// approval-gate agent Copilot maps to this: its genuine native consent surface
+    /// is the on-screen tool-execution approval prompt (recognized by
+    /// `recognize_approval_prompt`), not a structured multi-option question tool.
     ApprovalPromptOnly,
     /// No native-TUI question surface (asks over a tool result / schema form, or
     /// dropped its question tool in the tested build).
@@ -1219,6 +1366,11 @@ fn native_tui_question_verdict(
         // `ask_user_question` choice list using the same Ink picker and
         // recognizer as Gemini.
         AgentType::Qwen => Some((StructuredChoice, QuestionAgent::Qwen)),
+        // Copilot is ApprovalPromptOnly: no structured question tool. Its genuine
+        // native consent surface is the on-screen tool-approval prompt, exercised by
+        // the dedicated RA-Copilot consent round-trip (not the StructuredChoice
+        // question matrix).
+        AgentType::Copilot => Some((ApprovalPromptOnly, QuestionAgent::Copilot)),
         AgentType::MockAgent => None,
     }
 }

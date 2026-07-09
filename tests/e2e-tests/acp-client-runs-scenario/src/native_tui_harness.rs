@@ -382,6 +382,43 @@ fn write_qwen_onboarding_skip(home_dir: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Pre-write GitHub Copilot CLI config under `<home>/.copilot` so real copilot
+/// skips its interactive folder-trust dialog at startup.
+///
+/// Captured first-hand from github-copilot-cli 1.0.40 driven under a PTY: on a
+/// fresh HOME, copilot renders a "Confirm folder trust — Do you trust the files
+/// in this folder? 1. Yes / 2. Yes, and remember / 3. No (Esc)" numbered dialog
+/// BEFORE it processes any prompt (it never reaches the LLM/tool-approval surface
+/// while parked there). Copilot persists trust in `~/.copilot/config.json` under
+/// the camelCase key `trustedFolders` (NOT the snake_case `trusted_folders` the
+/// ah-agents launcher wrote for older builds — copilot 1.0.40 rewrites it), and
+/// tracks onboarding via `firstLaunchAt`. Pre-seeding both skips the dialog so
+/// copilot reaches its composer and, after the prompt, its genuine tool-approval
+/// consent surface. User settings (theme) live in `settings.json`.
+fn write_copilot_onboarding_skip(home_dir: &Path) -> std::io::Result<()> {
+    let copilot_dir = home_dir.join(".copilot");
+    fs::create_dir_all(&copilot_dir)?;
+    let working = home_dir.to_string_lossy().to_string();
+    // config.json: managed-automatically file holding trustedFolders + firstLaunchAt.
+    let config = serde_json::json!({
+        "trustedFolders": [".", working],
+        "firstLaunchAt": "2026-03-11T00:00:00.000Z",
+    });
+    fs::write(
+        copilot_dir.join("config.json"),
+        serde_json::to_string_pretty(&config)?,
+    )?;
+    // settings.json: user settings; pin the theme so no theme picker renders.
+    let settings = serde_json::json!({
+        "theme": "dark",
+    });
+    fs::write(
+        copilot_dir.join("settings.json"),
+        serde_json::to_string_pretty(&settings)?,
+    )?;
+    Ok(())
+}
+
 fn collect_session_search_dirs(root: &Path, dirs: &mut Vec<PathBuf>) {
     let Ok(entries) = std::fs::read_dir(root) else {
         return;
@@ -1016,6 +1053,11 @@ impl NativeTuiHarness {
             // (Gemini-CLI fork) has the same Ink startup cost, so it gets the same
             // generous settle.
             AgentType::Gemini | AgentType::Qwen => Duration::from_millis(12000),
+            // Copilot's Ink TUI runs offline detection, workspace init (session
+            // store), IDE-lock scan, and skill/LSP setup before its composer
+            // accepts input; under the recorder it needs a generous settle or the
+            // injected prompt is dropped and no turn is ever started.
+            AgentType::Copilot => Duration::from_millis(12000),
             AgentType::Codex | AgentType::ClaudeCode => Duration::from_millis(5000),
             _ => Duration::from_millis(2000),
         };
@@ -1213,6 +1255,31 @@ impl NativeTuiHarness {
                 cmd.env("OPENAI_API_KEY", "test-session");
                 cmd.env("OPENAI_BASE_URL", &base_url);
                 cmd.env("GEMINI_CLI_TRUST_WORKSPACE", "true");
+            }
+            AgentType::Copilot => {
+                // Copilot native TUI over BYOK (no GitHub auth): point at the mock
+                // proxy via COPILOT_PROVIDER_BASE_URL (which MUST end in `/v1` — the
+                // proxy serves `/v1/chat/completions`), send a dummy Bearer key, pin
+                // the model, select the completions wire, and force offline so no
+                // GitHub traffic is attempted. Config/onboarding (folder-trust) is
+                // isolated + skipped under the per-test HOME's ~/.copilot. Copilot is
+                // launched WITHOUT --allow-all-tools so its on-screen tool-approval
+                // prompt renders for the recorder pipe to recognize + answer; only
+                // --allow-all-paths is set to skip the file-path gate.
+                let base_url = format!("http://localhost:{}/v1", self.proxy_port);
+                if let Err(e) = write_copilot_onboarding_skip(&self.working_dir) {
+                    warn!("Failed to pre-write copilot onboarding-skip config: {}", e);
+                }
+                cmd = CommandBuilder::new("copilot");
+                cmd.arg("--allow-all-paths");
+                cmd.arg("--no-color");
+                cmd.env("HOME", &self.working_dir);
+                cmd.env("USERPROFILE", &self.working_dir);
+                cmd.env("COPILOT_PROVIDER_BASE_URL", &base_url);
+                cmd.env("COPILOT_PROVIDER_API_KEY", "test");
+                cmd.env("COPILOT_MODEL", "gpt-4o");
+                cmd.env("COPILOT_PROVIDER_WIRE_API", "completions");
+                cmd.env("COPILOT_OFFLINE", "true");
             }
             AgentType::MockAgent => {
                 // MockAgent doesn't have a native TUI mode
@@ -1513,6 +1580,30 @@ impl NativeTuiHarness {
                     shell_escape::escape(base_url.into()),
                 ))
             }
+            AgentType::Copilot => {
+                // Copilot native TUI over BYOK (no GitHub auth) under the recorder.
+                // The base URL MUST end in `/v1` (the proxy serves
+                // `/v1/chat/completions`). Config/onboarding (folder-trust) is
+                // isolated + skipped under the per-test HOME's ~/.copilot. Launched
+                // WITHOUT --allow-all-tools so copilot's on-screen tool-approval
+                // prompt renders for the recorder pipe to recognize + answer; only
+                // --allow-all-paths skips the file-path gate. --no-color keeps the
+                // vt100 stream clean for the recognizer.
+                let base_url = format!("http://localhost:{}/v1", self.proxy_port);
+                if let Err(e) = write_copilot_onboarding_skip(&self.working_dir) {
+                    warn!("Failed to pre-write copilot onboarding-skip config: {}", e);
+                }
+                let home_str = self.working_dir.to_string_lossy().to_string();
+                Ok(format!(
+                    "HOME={} USERPROFILE={} COPILOT_PROVIDER_BASE_URL={} \
+                     COPILOT_PROVIDER_API_KEY=test COPILOT_MODEL=gpt-4o \
+                     COPILOT_PROVIDER_WIRE_API=completions COPILOT_OFFLINE=true \
+                     copilot --allow-all-paths --no-color",
+                    shell_escape::escape(home_str.clone().into()),
+                    shell_escape::escape(home_str.into()),
+                    shell_escape::escape(base_url.into()),
+                ))
+            }
             AgentType::MockAgent => {
                 anyhow::bail!("MockAgent does not support native TUI mode")
             }
@@ -1777,6 +1868,13 @@ impl NativeTuiHarness {
                 collect_session_search_dirs(session_dir, &mut dirs);
                 dirs
             }
+            AgentType::Copilot => {
+                // Copilot nests per-session state under
+                // ~/.copilot/session-state/<uuid>/; search the root and child dirs.
+                let mut dirs = vec![session_dir.to_path_buf()];
+                collect_session_search_dirs(session_dir, &mut dirs);
+                dirs
+            }
             _ => vec![session_dir.to_path_buf()],
         };
         let mut search_dirs = search_dirs;
@@ -1900,6 +1998,14 @@ impl NativeTuiHarness {
                 // first live run so this can be tightened.
                 file_name.ends_with(".json") || file_name.ends_with(".jsonl")
             }
+            AgentType::Copilot => {
+                // Copilot stores per-session state under ~/.copilot/session-state/
+                // <session-uuid>/ (workspace.yaml + checkpoints/) rather than a
+                // transcript JSONL. The RA-Copilot round-trip proves continuation via
+                // the authoritative filesystem effect (notes.md) + the recorder's
+                // .ahr, not via session-file watching, so this pattern is best-effort.
+                file_name == "workspace.yaml" || file_name.ends_with(".jsonl")
+            }
             AgentType::MockAgent => false,
         }
     }
@@ -1991,6 +2097,14 @@ impl NativeTuiHarness {
                 // live run's diagnostic; find_newest_session_file searches child dirs
                 // under this root.
                 self.working_dir.join(".qwen/tmp")
+            }
+            AgentType::Copilot => {
+                // Copilot stores per-session state under
+                // ~/.copilot/session-state/<session-uuid>/ (HOME = per-test
+                // working_dir). find_newest_session_file searches child dirs under
+                // this root. The RA-Copilot continuation proof is notes.md, not the
+                // session file, so this is a best-effort location.
+                self.working_dir.join(".copilot/session-state")
             }
             AgentType::MockAgent => {
                 anyhow::bail!("MockAgent does not have a session directory");

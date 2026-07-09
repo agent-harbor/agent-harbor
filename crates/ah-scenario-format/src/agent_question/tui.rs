@@ -563,7 +563,29 @@ fn recognize_qwen(lines: &[String]) -> Option<RecognizedQuestion> {
 /// (returns `None` for those), and it is only consulted when the proxy's upfront
 /// question signal (AHR-Event-Fusion) is unavailable.
 fn recognize_approval_prompt(agent: QuestionAgent, lines: &[String]) -> Option<RecognizedQuestion> {
-    // The prompt is the last non-empty line (these agents print inline at cursor).
+    // First, try Copilot's genuine tool-approval layout (captured first-hand from
+    // github-copilot-cli 1.0.40 under a PTY): a boxed dialog whose title asks to
+    // allow/run a tool and whose options are a NUMBERED list with a focus cursor,
+    // e.g.
+    //   ❯ 1. Yes
+    //     2. Yes, and approve <tool> for the rest of the running session
+    //     3. No, and tell Copilot what to do differently (Esc)
+    // (the folder-trust variant uses the same numbered "1. Yes / 3. No (Esc)"
+    // shape). The generic last-line y/N heuristic below never matches this, so
+    // recognize the numbered-Yes approval explicitly. Only Copilot uses this shape.
+    if agent == QuestionAgent::Copilot {
+        if let Some(prompt) = recognize_copilot_numbered_approval(lines) {
+            return Some(RecognizedQuestion {
+                agent,
+                prompt,
+                kind: RecognizedKind::Confirmation,
+            });
+        }
+    }
+
+    // Generic fallback: the prompt is the last non-empty line (these agents print
+    // inline at cursor). A confirmation prompt carries a `(Y)es/(N)o` (or `[y/n]`)
+    // marker; a free-form input line ends with a bare `:`.
     let line = lines.iter().rev().find(|l| !l.trim().is_empty())?;
     let trimmed = line.trim();
     let lower = trimmed.to_ascii_lowercase();
@@ -582,6 +604,85 @@ fn recognize_approval_prompt(agent: QuestionAgent, lines: &[String]) -> Option<R
     } else {
         None
     }
+}
+
+/// Recognize GitHub Copilot CLI's numbered tool-approval dialog.
+///
+/// Copilot renders approvals as a numbered option list where the FIRST (focused)
+/// option is an affirmative "Yes"/"Allow" and a later option is a "No" (often
+/// tagged `(Esc)`). We accept the layout when we find a numbered `1.`/`❯ 1.`
+/// affirmative option AND (a numbered "No"/"don't" option OR an approval-intent
+/// prompt line above the options). Returns the prompt line (the dialog title /
+/// the pending action) so the caller can carry it as evidence.
+fn recognize_copilot_numbered_approval(lines: &[String]) -> Option<String> {
+    let numbered = |line: &str| -> Option<(u32, String)> {
+        let t = line.trim_start_matches('❯').trim();
+        let mut chars = t.char_indices();
+        let (_, first) = chars.next()?;
+        if !first.is_ascii_digit() {
+            return None;
+        }
+        let mut idx = 1;
+        for (i, c) in t.char_indices().skip(1) {
+            if c.is_ascii_digit() {
+                idx = i + 1;
+            } else {
+                break;
+            }
+        }
+        let n: u32 = t[..idx].parse().ok()?;
+        let rest = t[idx..].strip_prefix('.').or_else(|| t[idx..].strip_prefix(')'))?;
+        let label = rest.trim().to_string();
+        if label.is_empty() {
+            return None;
+        }
+        Some((n, label))
+    };
+
+    let mut has_affirmative = false;
+    let mut has_negative = false;
+    let mut first_option_line: Option<usize> = None;
+    for (i, line) in lines.iter().enumerate() {
+        if let Some((_, label)) = numbered(line) {
+            let ll = label.to_ascii_lowercase();
+            if ll.starts_with("yes") || ll.starts_with("allow") || ll.starts_with("approve") {
+                has_affirmative = true;
+                first_option_line.get_or_insert(i);
+            }
+            if ll.starts_with("no") || ll.contains("don't") || ll.contains("do not") {
+                has_negative = true;
+            }
+        }
+    }
+    if !has_affirmative {
+        return None;
+    }
+
+    // Find the prompt: the nearest non-empty, non-chrome, non-option line ABOVE the
+    // first option (the dialog title / pending action). Fall back to a generic
+    // approval label if none is found but a negative option confirms it is a
+    // yes/no approval (not a mid-list selection).
+    if let Some(opt_idx) = first_option_line {
+        for line in lines[..opt_idx].iter().rev() {
+            let t = line.trim();
+            if t.is_empty() || is_chrome(t) || numbered(t).is_some() {
+                continue;
+            }
+            // Skip box-border-only lines.
+            if t.chars().all(|c| "╭╮╰╯│─ ".contains(c)) {
+                continue;
+            }
+            let cleaned = t.trim_matches(|c| "│╭╮╰╯─ ".contains(c)).trim();
+            if cleaned.is_empty() {
+                continue;
+            }
+            return Some(cleaned.to_string());
+        }
+    }
+    if has_negative {
+        return Some("Copilot tool-approval prompt".to_string());
+    }
+    None
 }
 
 // ------------------------------------------------------------------------

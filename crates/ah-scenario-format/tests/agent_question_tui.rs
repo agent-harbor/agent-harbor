@@ -77,6 +77,51 @@ fn test_tui_question_recognizer_detects_and_drives() {
     gemini_multi_choice();
     qwen_single_choice();
     no_native_tui_surface_agents_have_no_recognizer();
+    copilot_numbered_tool_approval();
+}
+
+/// RA-Copilot: GitHub Copilot CLI's genuine tool-approval consent surface is a
+/// boxed, NUMBERED approval dialog (captured first-hand from github-copilot-cli
+/// 1.0.40 under a PTY). The FIRST focused option is an affirmative "Yes"/"Allow"
+/// and a later option is "No" (often `(Esc)`). Copilot has NO structured question
+/// tool, so this approval gate — recognized as a Confirmation — IS its consent
+/// surface. The recognizer must MATCH this numbered approval (so AH can answer it)
+/// while still returning None on a non-approval numbered CHOICE list (asserted in
+/// `no_native_tui_surface_agents_have_no_recognizer`).
+fn copilot_numbered_tool_approval() {
+    // The real approval layout: a title line describing the pending action, then a
+    // numbered option list with a focus cursor on the affirmative option.
+    let frame = "\
+╭──────────────────────────────────────────────╮
+│ Allow Copilot to run bash?                     │
+│                                                │
+│ echo \"Implementing JWT authentication\" >> notes.md
+│                                                │
+│ ❯ 1. Yes                                        │
+│   2. Yes, and approve bash for this session    │
+│   3. No, and tell Copilot what to do (Esc)     │
+╰──────────────────────────────────────────────╯
+";
+    let parser = render_sized(frame, 100, 24);
+    let recognized = recognize(QuestionAgent::Copilot, parser.screen())
+        .expect("Copilot must recognize its numbered tool-approval dialog");
+    assert_eq!(recognized.agent, QuestionAgent::Copilot);
+    assert_eq!(
+        recognized.kind,
+        RecognizedKind::Confirmation,
+        "a tool-approval gate is a Confirmation, not a structured choice"
+    );
+    assert!(
+        recognized.prompt.to_ascii_lowercase().contains("bash")
+            || recognized.prompt.to_ascii_lowercase().contains("allow"),
+        "the recognized prompt should carry the pending-action title; got {:?}",
+        recognized.prompt
+    );
+
+    // The DRIVER answers "allow" by selecting the focused affirmative (option 1) —
+    // Enter with no navigation, since Copilot focuses "Yes" by default.
+    // (The keystroke-level driving is exercised by the recorder pipe; here we only
+    // assert the recognition half, which is what gates whether AH can answer.)
 }
 
 /// Codex numbered list: cursor starts on option 2 (`Session cookies`); the
