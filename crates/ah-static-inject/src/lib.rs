@@ -111,11 +111,19 @@ pub struct TraceeSession;
 #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
 impl TraceeSession {
     /// Always fails on unsupported platforms.
+    ///
+    /// The `stderr_fd` parameter is a `std::os::fd::RawFd` on Linux/macOS
+    /// (a POSIX file descriptor int) but Windows exposes only
+    /// `std::os::windows::io::RawHandle` — different types, and there is no
+    /// cross-platform std alias. Since this stub only exists to keep the
+    /// public API discoverable on unsupported hosts, take a raw `i32` (the
+    /// same width as POSIX `RawFd`) so the signature compiles on all
+    /// non-Linux hosts including Windows.
     pub fn spawn_suspended(
         _target: &std::path::Path,
         _argv: &[std::ffi::CString],
         _envp: &[std::ffi::CString],
-        _stderr_fd: Option<std::os::fd::RawFd>,
+        _stderr_fd: Option<i32>,
     ) -> Result<Self> {
         Err(StaticInjectError::PlatformUnsupported)
     }
