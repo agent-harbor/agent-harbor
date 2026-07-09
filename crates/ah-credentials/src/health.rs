@@ -21,8 +21,14 @@ use crate::{
     types::{Account, AccountStatus, AgentSoftware, HealthTelemetry, RateLimitInfo, VerifyResult},
 };
 use chrono::{DateTime, Utc};
+use reqwest::{StatusCode, header::HeaderMap};
 use std::collections::HashMap;
+use std::time::Duration;
 use tracing::{debug, info, instrument, warn};
+
+const DEFAULT_CLAUDE_BASE_URL: &str = "https://api.anthropic.com";
+const ANTHROPIC_VERSION: &str = "2023-06-01";
+const DEFAULT_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Options for controlling health verification behavior
 #[derive(Debug, Clone, Default)]
@@ -41,6 +47,47 @@ pub struct HealthCheckOptions {
 
     /// Passphrase provider for encrypted accounts (if None, encrypted accounts are skipped)
     pub passphrase: Option<String>,
+
+    /// Provider endpoint configuration used by API probes.
+    pub provider_probe: ProviderProbeConfig,
+}
+
+/// Endpoint configuration for credential provider probes.
+///
+/// This is intentionally part of the public health API so production callers
+/// can later supply enterprise gateways or test-compatible provider endpoints
+/// without changing the health-check contract.
+#[derive(Debug, Clone)]
+pub struct ProviderProbeConfig {
+    /// Claude/Anthropic-compatible API probe configuration.
+    pub claude: ClaudeProbeConfig,
+}
+
+impl Default for ProviderProbeConfig {
+    fn default() -> Self {
+        Self {
+            claude: ClaudeProbeConfig::default(),
+        }
+    }
+}
+
+/// Claude/Anthropic-compatible API probe configuration.
+#[derive(Debug, Clone)]
+pub struct ClaudeProbeConfig {
+    /// Base URL for an Anthropic-compatible API. The probe appends `/v1/models`.
+    pub base_url: String,
+
+    /// HTTP timeout for the credential-validity probe.
+    pub timeout: Duration,
+}
+
+impl Default for ClaudeProbeConfig {
+    fn default() -> Self {
+        Self {
+            base_url: DEFAULT_CLAUDE_BASE_URL.to_string(),
+            timeout: DEFAULT_PROBE_TIMEOUT,
+        }
+    }
 }
 
 /// Result of a health check for a single account
@@ -205,9 +252,13 @@ pub async fn check_account_health(
 
             // Step 2: Optionally probe the provider API
             if !options.skip_api_probe {
-                let api_result =
-                    probe_provider_api(&account.agent, &credential_data, &mut result.telemetry)
-                        .await;
+                let api_result = probe_provider_api(
+                    &account.agent,
+                    &credential_data,
+                    &mut result.telemetry,
+                    &options.provider_probe,
+                )
+                .await;
                 result.api_verified = Some(api_result.is_ok());
 
                 match api_result {
@@ -235,13 +286,15 @@ pub async fn check_account_health(
                         );
                     }
                     Err(e) => {
+                        let verify_result = e.verify_result();
+                        let error_message = e.to_string();
                         warn!(
                             account = %account.name,
-                            error = %e,
+                            error = %error_message,
                             "API probe failed"
                         );
-                        result.error = Some(e.to_string());
-                        result.telemetry.record_failure(VerifyResult::Error, Some(e.to_string()));
+                        result.error = Some(error_message.clone());
+                        result.telemetry.record_failure(verify_result, Some(error_message));
                         result.new_status = AccountStatus::Error;
                     }
                 }
@@ -370,6 +423,29 @@ struct ApiProbeTelemetry {
     plan_tier: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ApiProbeError {
+    InvalidCredentials(String),
+    Verification(String),
+}
+
+impl ApiProbeError {
+    fn verify_result(&self) -> VerifyResult {
+        match self {
+            Self::InvalidCredentials(_) => VerifyResult::Invalid,
+            Self::Verification(_) => VerifyResult::Error,
+        }
+    }
+}
+
+impl std::fmt::Display for ApiProbeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidCredentials(message) | Self::Verification(message) => f.write_str(message),
+        }
+    }
+}
+
 /// Probe the provider API to verify credential validity.
 ///
 /// This function attempts to make a lightweight API call to verify
@@ -387,16 +463,18 @@ async fn probe_provider_api(
     agent: &AgentSoftware,
     credential_data: &serde_json::Value,
     _existing_telemetry: &mut HealthTelemetry,
-) -> std::result::Result<ApiProbeTelemetry, String> {
-    // For now, we do basic credential structure validation.
-    // Full API probing would require making actual API calls which
-    // could have rate limit implications. This is a foundation that
-    // can be extended with actual API calls per provider.
-
+    probe_config: &ProviderProbeConfig,
+) -> std::result::Result<ApiProbeTelemetry, ApiProbeError> {
     match agent {
-        AgentSoftware::Claude => probe_claude_credentials(credential_data),
-        AgentSoftware::Codex => probe_codex_credentials(credential_data),
-        AgentSoftware::CursorCli => probe_cursor_credentials(credential_data),
+        AgentSoftware::Claude => {
+            probe_claude_credentials(credential_data, &probe_config.claude).await
+        }
+        AgentSoftware::Codex => {
+            probe_codex_credentials(credential_data).map_err(ApiProbeError::Verification)
+        }
+        AgentSoftware::CursorCli => {
+            probe_cursor_credentials(credential_data).map_err(ApiProbeError::Verification)
+        }
         _ => {
             // For unsupported agents, just verify the data is valid JSON
             debug!(agent = %agent.cli_arg(), "No specific probe available for agent");
@@ -407,21 +485,26 @@ async fn probe_provider_api(
 
 /// Probe Claude credentials for validity.
 ///
-/// Checks for expected credential structure (API key format).
-fn probe_claude_credentials(
+/// API-key credentials are validated with a lightweight authenticated
+/// Anthropic-compatible HTTP request. Claude Code OAuth/session credentials do
+/// not have a safe provider validation endpoint wired in this bounded slice, so
+/// they remain structural-only and are reported as verified by local shape.
+async fn probe_claude_credentials(
     credential_data: &serde_json::Value,
-) -> std::result::Result<ApiProbeTelemetry, String> {
+    probe_config: &ClaudeProbeConfig,
+) -> std::result::Result<ApiProbeTelemetry, ApiProbeError> {
     // Check for API key presence (common field names)
-    let has_valid_key = credential_data
+    let api_key = credential_data
         .get("api_key")
         .or_else(|| credential_data.get("apiKey"))
         .or_else(|| credential_data.get("ANTHROPIC_API_KEY"))
-        .map(|v| v.as_str().map(|s| !s.is_empty()).unwrap_or(false))
-        .unwrap_or(false);
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
 
-    if has_valid_key {
-        debug!("Claude credentials have valid API key structure");
-        Ok(ApiProbeTelemetry::default())
+    if let Some(api_key) = api_key {
+        debug!("Claude credentials include API key; probing provider");
+        probe_claude_api_key(api_key, probe_config).await
     } else {
         // Check for session token (Claude Code uses this)
         let has_session = credential_data
@@ -431,11 +514,120 @@ fn probe_claude_credentials(
             .unwrap_or(false);
 
         if has_session {
-            debug!("Claude credentials have valid session structure");
+            debug!("Claude session credentials structurally validated; API probe not implemented");
             Ok(ApiProbeTelemetry::default())
         } else {
-            Err("Missing required credential fields (api_key or sessionKey)".to_string())
+            Err(ApiProbeError::InvalidCredentials(
+                "Missing required credential fields (api_key or sessionKey)".to_string(),
+            ))
         }
+    }
+}
+
+async fn probe_claude_api_key(
+    api_key: &str,
+    probe_config: &ClaudeProbeConfig,
+) -> std::result::Result<ApiProbeTelemetry, ApiProbeError> {
+    // Anthropic documents GET /v1/models as an authenticated metadata endpoint:
+    // https://docs.anthropic.com/en/api/models-list
+    let url = claude_models_url(&probe_config.base_url)?;
+    let response = reqwest::Client::builder()
+        .timeout(probe_config.timeout)
+        .build()
+        .map_err(|e| {
+            ApiProbeError::Verification(redact_probe_message(
+                format!("Failed to build Claude API probe client: {e}"),
+                api_key,
+            ))
+        })?
+        .get(url)
+        .header("x-api-key", api_key)
+        .header("anthropic-version", ANTHROPIC_VERSION)
+        .send()
+        .await
+        .map_err(|e| {
+            ApiProbeError::Verification(redact_probe_message(
+                format!("Claude API probe request failed: {e}"),
+                api_key,
+            ))
+        })?;
+
+    let status = response.status();
+    let telemetry = telemetry_from_claude_headers(response.headers());
+
+    if status.is_success() {
+        debug!(status = status.as_u16(), "Claude API key probe succeeded");
+        Ok(telemetry)
+    } else if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
+        Err(ApiProbeError::InvalidCredentials(format!(
+            "Claude API rejected credentials with HTTP {}",
+            status.as_u16()
+        )))
+    } else if status == StatusCode::TOO_MANY_REQUESTS {
+        debug!("Claude API key probe was rate limited; treating credential as valid");
+        Ok(telemetry)
+    } else {
+        Err(ApiProbeError::Verification(format!(
+            "Claude API probe failed with HTTP {}",
+            status.as_u16()
+        )))
+    }
+}
+
+fn claude_models_url(base_url: &str) -> std::result::Result<String, ApiProbeError> {
+    let base_url = base_url.trim();
+    if base_url.is_empty() {
+        return Err(ApiProbeError::Verification(
+            "Claude API probe base URL is empty".to_string(),
+        ));
+    }
+
+    Ok(format!("{}/v1/models", base_url.trim_end_matches('/')))
+}
+
+fn telemetry_from_claude_headers(headers: &HeaderMap) -> ApiProbeTelemetry {
+    // Rate limit response headers are documented by Anthropic:
+    // https://docs.anthropic.com/en/api/rate-limits
+    let requests_limit = parse_u64_header(headers, "anthropic-ratelimit-requests-limit");
+    let requests_remaining = parse_u64_header(headers, "anthropic-ratelimit-requests-remaining");
+    let reset_at = parse_datetime_header(headers, "anthropic-ratelimit-requests-reset");
+
+    let rate_limits =
+        if requests_limit.is_some() || requests_remaining.is_some() || reset_at.is_some() {
+            Some(RateLimitInfo {
+                requests_used: requests_limit
+                    .zip(requests_remaining)
+                    .map(|(limit, remaining)| limit.saturating_sub(remaining)),
+                requests_limit,
+                requests_remaining,
+                reset_at,
+                window_seconds: None,
+                observed_at: Utc::now(),
+                usage_percent: None,
+            })
+        } else {
+            None
+        };
+
+    ApiProbeTelemetry {
+        rate_limits,
+        ..Default::default()
+    }
+}
+
+fn parse_u64_header(headers: &HeaderMap, name: &str) -> Option<u64> {
+    headers.get(name)?.to_str().ok()?.parse().ok()
+}
+
+fn parse_datetime_header(headers: &HeaderMap, name: &str) -> Option<DateTime<Utc>> {
+    headers.get(name)?.to_str().ok()?.parse().ok()
+}
+
+fn redact_probe_message(message: String, secret: &str) -> String {
+    if secret.is_empty() {
+        message
+    } else {
+        message.replace(secret, "[REDACTED]")
     }
 }
 
@@ -551,6 +743,10 @@ mod tests {
     use crate::types::AccountStatus;
     use std::time::Duration;
     use tempfile::TempDir;
+    use wiremock::{
+        Mock, MockServer, ResponseTemplate,
+        matchers::{header, method, path},
+    };
 
     /// Creates a test configuration with a temporary directory
     fn create_test_config() -> (CredentialsConfig, TempDir) {
@@ -565,6 +761,15 @@ mod tests {
     /// Creates a test account with default values
     fn create_test_account(name: &str, agent: AgentSoftware) -> Account {
         Account::new(name.to_string(), agent)
+    }
+
+    fn claude_probe_config_for(mock_server: &MockServer) -> ProviderProbeConfig {
+        ProviderProbeConfig {
+            claude: ClaudeProbeConfig {
+                base_url: mock_server.uri(),
+                timeout: Duration::from_secs(5),
+            },
+        }
     }
 
     // =========================================================================
@@ -1011,27 +1216,161 @@ mod tests {
         assert!(!should_verify_on_start(&config_disabled));
     }
 
-    /// Test: Provider-specific credential probes.
-    #[test]
-    fn test_claude_credential_probe_valid() {
-        let cred_with_api_key = serde_json::json!({"api_key": "sk-ant-valid-key"});
-        let result = probe_claude_credentials(&cred_with_api_key);
-        assert!(result.is_ok(), "Should accept api_key");
+    #[tokio::test]
+    async fn test_claude_api_key_probe_valid_with_mock_server() {
+        let mock_server = MockServer::start().await;
+        let api_key = "sk-ant-valid-key-with-secret-suffix";
 
+        Mock::given(method("GET"))
+            .and(path("/v1/models"))
+            .and(header("x-api-key", api_key))
+            .and(header("anthropic-version", ANTHROPIC_VERSION))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("anthropic-ratelimit-requests-limit", "100")
+                    .insert_header("anthropic-ratelimit-requests-remaining", "42"),
+            )
+            .expect(1)
+            .mount(&mock_server)
+            .await;
+
+        let cred_with_api_key = serde_json::json!({"api_key": api_key});
+        let probe_config = claude_probe_config_for(&mock_server).claude;
+        let result = probe_claude_credentials(&cred_with_api_key, &probe_config).await;
+
+        assert!(result.is_ok(), "Should accept provider-verified api_key");
+        let telemetry = result.unwrap();
+        let rate_limits = telemetry.rate_limits.expect("rate limit headers should be captured");
+        assert_eq!(rate_limits.requests_limit, Some(100));
+        assert_eq!(rate_limits.requests_remaining, Some(42));
+        assert_eq!(rate_limits.requests_used, Some(58));
+    }
+
+    #[tokio::test]
+    async fn test_claude_session_probe_remains_structural() {
         let cred_with_session = serde_json::json!({"sessionKey": "valid-session"});
-        let result = probe_claude_credentials(&cred_with_session);
+        let result =
+            probe_claude_credentials(&cred_with_session, &ClaudeProbeConfig::default()).await;
         assert!(result.is_ok(), "Should accept sessionKey");
     }
 
-    #[test]
-    fn test_claude_credential_probe_invalid() {
+    #[tokio::test]
+    async fn test_claude_credential_probe_invalid() {
         let empty_cred = serde_json::json!({});
-        let result = probe_claude_credentials(&empty_cred);
+        let result = probe_claude_credentials(&empty_cred, &ClaudeProbeConfig::default()).await;
         assert!(result.is_err(), "Should reject empty credentials");
 
         let missing_key = serde_json::json!({"username": "test"});
-        let result = probe_claude_credentials(&missing_key);
+        let result = probe_claude_credentials(&missing_key, &ClaudeProbeConfig::default()).await;
         assert!(result.is_err(), "Should reject missing key fields");
+    }
+
+    #[tokio::test]
+    async fn test_health_check_rejects_invalid_claude_api_key_without_leaking_secret() {
+        let _log = setup_test_logging("health_check_invalid_claude_api_key");
+        let mock_server = MockServer::start().await;
+        let (config, _temp_dir) = create_test_config();
+        let mut account = create_test_account("test-invalid-claude", AgentSoftware::Claude);
+        let api_key = "sk-ant-invalid-key-super-secret";
+
+        Mock::given(method("GET"))
+            .and(path("/v1/models"))
+            .and(header("x-api-key", api_key))
+            .respond_with(
+                ResponseTemplate::new(401).set_body_string(format!("invalid key: {api_key}")),
+            )
+            .expect(1)
+            .mount(&mock_server)
+            .await;
+
+        let cred_data = serde_json::json!({"api_key": api_key});
+        crate::storage::write_account_credentials(&config, &account, &cred_data, None, None)
+            .await
+            .expect("Failed to write test credentials");
+
+        let options = HealthCheckOptions {
+            provider_probe: claude_probe_config_for(&mock_server),
+            ..Default::default()
+        };
+
+        let result = check_account_health(&config, &mut account, &options).await;
+
+        assert_eq!(result.api_verified, Some(false));
+        assert_eq!(result.new_status, AccountStatus::Error);
+        assert_eq!(
+            result.telemetry.last_verify_result,
+            Some(VerifyResult::Invalid)
+        );
+        let error = result.error.expect("invalid probe should return an error");
+        assert!(error.contains("HTTP 401"));
+        assert!(
+            !error.contains(api_key),
+            "error must not leak API key: {error}"
+        );
+        assert!(
+            !result.telemetry.verify_notes.as_deref().unwrap_or_default().contains(api_key),
+            "telemetry notes must not leak API key"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_health_check_accepts_valid_claude_api_key_with_mock_server() {
+        let _log = setup_test_logging("health_check_valid_claude_api_key");
+        let mock_server = MockServer::start().await;
+        let (config, _temp_dir) = create_test_config();
+        let mut account = create_test_account("test-valid-claude", AgentSoftware::Claude);
+        let api_key = "sk-ant-valid-key-super-secret";
+
+        Mock::given(method("GET"))
+            .and(path("/v1/models"))
+            .and(header("x-api-key", api_key))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&mock_server)
+            .await;
+
+        let cred_data = serde_json::json!({"api_key": api_key});
+        crate::storage::write_account_credentials(&config, &account, &cred_data, None, None)
+            .await
+            .expect("Failed to write test credentials");
+
+        let options = HealthCheckOptions {
+            provider_probe: claude_probe_config_for(&mock_server),
+            ..Default::default()
+        };
+
+        let result = check_account_health(&config, &mut account, &options).await;
+
+        assert_eq!(result.api_verified, Some(true));
+        assert_eq!(result.new_status, AccountStatus::Active);
+        assert_eq!(
+            result.telemetry.last_verify_result,
+            Some(VerifyResult::Success)
+        );
+        assert!(result.error.is_none());
+    }
+
+    #[tokio::test]
+    async fn test_claude_rate_limit_response_counts_as_verified() {
+        let mock_server = MockServer::start().await;
+        let api_key = "sk-ant-rate-limited-valid-key";
+
+        Mock::given(method("GET"))
+            .and(path("/v1/models"))
+            .and(header("x-api-key", api_key))
+            .respond_with(ResponseTemplate::new(429))
+            .expect(1)
+            .mount(&mock_server)
+            .await;
+
+        let cred_with_api_key = serde_json::json!({"api_key": api_key});
+        let probe_config = claude_probe_config_for(&mock_server).claude;
+        let result = probe_claude_credentials(&cred_with_api_key, &probe_config).await;
+
+        assert!(
+            result.is_ok(),
+            "429 means the key authenticated but is limited"
+        );
     }
 
     #[test]
