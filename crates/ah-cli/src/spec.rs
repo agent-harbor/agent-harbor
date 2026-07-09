@@ -18,11 +18,15 @@
 
 use crate::cloud_coding::ProviderResult;
 use crate::config::Config;
+use crate::implement::LoopMode;
 use crate::parallel_query::{self, QueryConfig};
 use crate::provider_discovery::{self, SelectionMode};
+use ah_config_types::ask::ThinkingLevel;
+use ah_config_types::bundles::BundlesConfig;
 use ah_lib_loader::AhLib;
 use anyhow::{Context, Result};
-use clap::{Args, Subcommand};
+use clap::{Args, Subcommand, ValueEnum};
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use tracing::debug;
@@ -68,7 +72,7 @@ impl SpecArgs {
     pub async fn run(self, config: &Config, ah_lib: &AhLib) -> Result<()> {
         match self.command {
             Some(SpecCommand::New(args)) => args.run(config, ah_lib).await,
-            Some(SpecCommand::Refine(args)) => args.run().await,
+            Some(SpecCommand::Refine(args)) => args.run(config).await,
             None => self.bare_new.run(config, ah_lib).await,
         }
     }
@@ -190,6 +194,10 @@ pub struct SpecRefineArgs {
     #[arg(value_name = "BUNDLE_GLOB")]
     pub bundle_glob: Option<String>,
 
+    /// Refinement loop mode.
+    #[arg(long = "loop", value_enum, default_value_t = SpecRefineLoopMode::Rigid)]
+    pub loop_mode: SpecRefineLoopMode,
+
     /// Output directory where spec suites live.
     #[arg(long, default_value = "specs")]
     pub output_dir: PathBuf,
@@ -197,6 +205,23 @@ pub struct SpecRefineArgs {
     /// Project name whose refinement ledger should be started or resumed.
     #[arg(long)]
     pub project_name: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum SpecRefineLoopMode {
+    Rigid,
+    Agentic,
+    Smart,
+}
+
+impl SpecRefineLoopMode {
+    fn as_loop_mode(self) -> LoopMode {
+        match self {
+            Self::Rigid => LoopMode::Rigid,
+            Self::Agentic => LoopMode::Agentic,
+            Self::Smart => LoopMode::Smart,
+        }
+    }
 }
 
 impl SpecNewArgs {
@@ -565,10 +590,11 @@ impl SpecNewArgs {
         // Phase 3: Hand off into the real refinement flow/ledger.
         let refine_args = SpecRefineArgs {
             bundle_glob: None,
+            loop_mode: SpecRefineLoopMode::Rigid,
             output_dir: self.output_dir.clone(),
             project_name: Some(project_name.to_string()),
         };
-        refine_args.start_refinement(project_dir, ledger_root_override).await?;
+        refine_args.bootstrap_refinement(project_dir, ledger_root_override).await?;
 
         eprintln!(
             "\nSpec generation complete. {} documents written to {}",
@@ -581,7 +607,7 @@ impl SpecNewArgs {
 }
 
 impl SpecRefineArgs {
-    pub async fn run(self) -> Result<()> {
+    pub async fn run(self, config: &Config) -> Result<()> {
         let project_name = self.project_name.clone().ok_or_else(|| {
             anyhow::anyhow!(
                 "`ah spec refine` currently requires --project-name so it can create or resume \
@@ -589,14 +615,26 @@ impl SpecRefineArgs {
             )
         })?;
         let project_dir = self.output_dir.join(&project_name);
-        self.start_refinement(&project_dir, None).await
+        let ledger_path = self.bootstrap_refinement(&project_dir, None).await?;
+        match self.loop_mode.as_loop_mode() {
+            LoopMode::Rigid => self.run_rigid_round(config, &project_dir, &ledger_path).await,
+            other => anyhow::bail!(
+                "`ah spec refine --loop {}` is not implemented yet; use `--loop rigid`.",
+                match other {
+                    LoopMode::Rigid => "rigid",
+                    LoopMode::Smart => "smart",
+                    LoopMode::Agentic => "agentic",
+                    LoopMode::Program => "program",
+                }
+            ),
+        }
     }
 
-    async fn start_refinement(
+    async fn bootstrap_refinement(
         &self,
         project_dir: &Path,
         ledger_root_override: Option<&Path>,
-    ) -> Result<()> {
+    ) -> Result<PathBuf> {
         if !project_dir.exists() {
             anyhow::bail!("Spec directory does not exist: {}", project_dir.display());
         }
@@ -634,6 +672,122 @@ impl SpecRefineArgs {
                 .map(|glob| format!(" (bundle selector: {glob})"))
                 .unwrap_or_default()
         );
+
+        Ok(ledger_path)
+    }
+
+    async fn run_rigid_round(
+        &self,
+        config: &Config,
+        project_dir: &Path,
+        ledger_path: &Path,
+    ) -> Result<()> {
+        let ask_config = config.ask().cloned().unwrap_or_default();
+        let research_config = config.research().cloned().unwrap_or_default();
+        let browser_profile = ask_config.browser_profile.as_deref();
+        let chat_services = provider_discovery::discover_chat_services(browser_profile);
+        let agents = provider_discovery::discover_agents().await;
+        let providers = provider_discovery::select_providers(
+            chat_services,
+            agents,
+            &ask_config.service_preference_or_default(),
+            &ask_config.agent_preference_or_default(),
+            &SelectionMode::First,
+            false,
+            None,
+            None,
+        );
+
+        if providers.is_empty() {
+            anyhow::bail!("No available providers found for `ah spec refine`.");
+        }
+
+        let query_config = QueryConfig {
+            non_interactive: false,
+            timeout_secs: research_config.timeout.unwrap_or(SpecNewArgs::SPEC_TIMEOUT),
+            stream: research_config.stream_enabled(),
+            deep_research: true,
+            thinking_level: ThinkingLevel::DeepThink,
+            continuation: Default::default(),
+            browser_engine: Default::default(),
+            incognito: true,
+        };
+
+        self.run_rigid_round_with_query(
+            project_dir,
+            ledger_path,
+            config.bundles().cloned().unwrap_or_default(),
+            &providers,
+            &query_config,
+            &|prompt, providers, query_config| {
+                let prompt = prompt.to_string();
+                let providers = providers.to_vec();
+                let query_config = query_config.clone();
+                async move { parallel_query::query_parallel(&prompt, &providers, &query_config).await }
+            },
+            &default_git_commit,
+        )
+        .await
+    }
+
+    async fn run_rigid_round_with_query<F, Fut, C>(
+        &self,
+        project_dir: &Path,
+        ledger_path: &Path,
+        bundles: BundlesConfig,
+        providers: &[provider_discovery::Provider],
+        query_config: &QueryConfig,
+        query: &F,
+        commit: &C,
+    ) -> Result<()>
+    where
+        F: Fn(&str, &[provider_discovery::Provider], &QueryConfig) -> Fut,
+        Fut: Future<Output = Vec<ProviderResult>>,
+        C: Fn(&Path, &str, &[&Path]) -> Result<String>,
+    {
+        let artifact_root = ledger_path.parent().unwrap_or_else(|| Path::new("."));
+        let bundle_dir = artifact_root.join("bundles");
+        let review_dir = artifact_root.join("reviews");
+        let triage_dir = artifact_root.join("triage");
+        std::fs::create_dir_all(&bundle_dir)?;
+        std::fs::create_dir_all(&review_dir)?;
+        std::fs::create_dir_all(&triage_dir)?;
+
+        for (bundle_name, bundle_content) in
+            resolve_refinement_bundles(self.bundle_glob.as_deref(), &bundles, project_dir)?
+        {
+            let bundle_path = bundle_dir.join(format!("{bundle_name}.md"));
+            std::fs::write(&bundle_path, &bundle_content)?;
+
+            let review_prompt =
+                render_external_design_review_prompt(&bundle_content, "design reviewer");
+            let review_results = query(&review_prompt, providers, query_config).await;
+            let review = first_successful_result(&review_results)?;
+            let review_path = review_dir.join(format!("{bundle_name}.md"));
+            std::fs::write(&review_path, &review.content)?;
+
+            let triage_prompt = render_unprimed_triage_prompt(&bundle_content, &review.content);
+            let triage_results = query(&triage_prompt, providers, query_config).await;
+            let triage = first_successful_result(&triage_results)?;
+            let triage_path = triage_dir.join(format!("{bundle_name}.md"));
+            std::fs::write(&triage_path, &triage.content)?;
+
+            let findings = parse_triaged_findings(&triage.content)?;
+            if findings.is_empty() {
+                continue;
+            }
+
+            let touched =
+                apply_findings_with_query(project_dir, &findings, providers, query_config, query)
+                    .await?;
+            let touched_refs: Vec<&Path> = touched.iter().map(PathBuf::as_path).collect();
+            let commit_sha = commit(
+                project_dir,
+                &format!("spec(refine): checkpoint rigid round for {bundle_name}"),
+                &touched_refs,
+            )?;
+            append_round_to_ledger(ledger_path, &bundle_name, &findings, &commit_sha)?;
+        }
 
         Ok(())
     }
@@ -831,6 +985,273 @@ The generation pipeline completed and handed control to `ah spec refine`.\n\
     )
 }
 
+const EXTERNAL_DESIGN_REVIEW_PROMPT: &str = r#"# External Design Review
+
+You are a rigorous, skeptical {{REVIEWER_PERSONA}} reviewing ONE subsystem of a larger system.
+Review ONLY this bundle; ignore any prior conversation.
+
+For each finding: SEVERITY, exact location, precise problem, concrete failure scenario, and a
+specific recommended fix.
+
+MANDATORY closing section — "External dependencies I could not verify".
+
+## Subsystem under review
+
+{{SUBSYSTEM_BUNDLE}}
+"#;
+
+const UNPRIMED_TRIAGE_PROMPT: &str = r#"# Un-primed Triage
+
+Judge each finding against the current subsystem bundle without assuming it is already covered.
+
+Return one item per finding in this exact format:
+- STATUS: ACCEPT|ALREADY_PRESENT
+  LOCATION: <document path>
+  SECTION: <section heading or NEW SECTION>
+  SUMMARY: <one-line summary>
+  INSTRUCTION: <design-as-planned update instruction>
+
+## Current subsystem bundle
+{{SUBSYSTEM_BUNDLE}}
+
+## Review findings
+{{REVIEW_OUTPUT}}
+"#;
+
+const APPLY_PROMPT: &str = r#"# Specification Refinement
+
+Provide the complete updated document in design-as-planned voice. Do not use history wording such
+as previously, now, changed from, fixed, updated, or changelog.
+
+## Original Document
+{{DOCUMENT_CONTENT}}
+
+## Issues To Address
+{{ISSUES_LIST}}
+"#;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TriagedFinding {
+    location: String,
+    section: String,
+    summary: String,
+    instruction: String,
+}
+
+fn render_external_design_review_prompt(bundle_content: &str, persona: &str) -> String {
+    EXTERNAL_DESIGN_REVIEW_PROMPT
+        .replace("{{REVIEWER_PERSONA}}", persona)
+        .replace("{{SUBSYSTEM_BUNDLE}}", bundle_content)
+}
+
+fn render_unprimed_triage_prompt(bundle_content: &str, review_output: &str) -> String {
+    UNPRIMED_TRIAGE_PROMPT
+        .replace("{{SUBSYSTEM_BUNDLE}}", bundle_content)
+        .replace("{{REVIEW_OUTPUT}}", review_output)
+}
+
+fn resolve_refinement_bundles(
+    bundle_glob: Option<&str>,
+    bundles: &BundlesConfig,
+    project_dir: &Path,
+) -> Result<Vec<(String, String)>> {
+    if !bundles.is_empty() {
+        let selected = if let Some(pattern) = bundle_glob {
+            crate::bundle::select_bundles_by_glob(pattern, bundles)?
+        } else {
+            bundles.iter().map(|(name, cfg)| (name.clone(), cfg)).collect()
+        };
+        let repo_root = std::env::current_dir().context("cannot determine current directory")?;
+        return selected
+            .into_iter()
+            .map(|(name, cfg)| {
+                let content = crate::bundle::pack_bundle(&name, cfg, &repo_root, None, None)?;
+                Ok((name, content))
+            })
+            .collect();
+    }
+
+    Ok(vec![(
+        bundle_glob.unwrap_or("full-spec").to_string(),
+        synthesize_project_bundle(project_dir)?,
+    )])
+}
+
+fn synthesize_project_bundle(project_dir: &Path) -> Result<String> {
+    let mut files: Vec<PathBuf> = std::fs::read_dir(project_dir)?
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "md"))
+        .collect();
+    files.sort();
+
+    let mut bundle = String::new();
+    for path in files {
+        let name = path.file_name().and_then(|value| value.to_str()).unwrap_or("unknown");
+        bundle.push_str(&format!("# File: {name}\n\n"));
+        bundle.push_str(&std::fs::read_to_string(&path)?);
+        bundle.push_str("\n\n");
+    }
+    Ok(bundle)
+}
+
+fn parse_triaged_findings(content: &str) -> Result<Vec<TriagedFinding>> {
+    let mut findings = Vec::new();
+    let normalized = if content.contains("\n- STATUS: ") {
+        content.to_string()
+    } else {
+        format!("- STATUS: {content}")
+    };
+    for block in normalized.split("\n- STATUS: ").filter(|block| !block.trim().is_empty()) {
+        let block = if block.starts_with("ACCEPT") || block.starts_with("ALREADY_PRESENT") {
+            format!("- STATUS: {block}")
+        } else {
+            block.to_string()
+        };
+        if !block.contains("STATUS: ACCEPT") {
+            continue;
+        }
+        findings.push(TriagedFinding {
+            location: extract_triage_field(&block, "LOCATION")?,
+            section: extract_triage_field(&block, "SECTION")?,
+            summary: extract_triage_field(&block, "SUMMARY")?,
+            instruction: extract_triage_field(&block, "INSTRUCTION")?,
+        });
+    }
+    Ok(findings)
+}
+
+fn extract_triage_field(block: &str, key: &str) -> Result<String> {
+    block
+        .lines()
+        .find_map(|line| line.trim().strip_prefix(&format!("{key}: ")).map(str::to_string))
+        .ok_or_else(|| anyhow::anyhow!("triage output missing {key} field"))
+}
+
+async fn apply_findings_with_query<F, Fut>(
+    project_dir: &Path,
+    findings: &[TriagedFinding],
+    providers: &[provider_discovery::Provider],
+    query_config: &QueryConfig,
+    query: &F,
+) -> Result<Vec<PathBuf>>
+where
+    F: Fn(&str, &[provider_discovery::Provider], &QueryConfig) -> Fut,
+    Fut: Future<Output = Vec<ProviderResult>>,
+{
+    let mut touched = Vec::new();
+    for finding in findings {
+        let doc_path = project_dir.join(&finding.location);
+        let original = std::fs::read_to_string(&doc_path)
+            .with_context(|| format!("Failed to read {}", doc_path.display()))?;
+        let issues = format!(
+            "- Section: {}\n- Summary: {}\n- Instruction: {}",
+            finding.section, finding.summary, finding.instruction
+        );
+        let prompt = APPLY_PROMPT
+            .replace("{{DOCUMENT_CONTENT}}", &original)
+            .replace("{{ISSUES_LIST}}", &issues);
+        let applied_results = query(&prompt, providers, query_config).await;
+        let applied = first_successful_result(&applied_results)?;
+        lint_design_as_planned_voice(&original, &applied.content)?;
+        std::fs::write(&doc_path, &applied.content)
+            .with_context(|| format!("Failed to write {}", doc_path.display()))?;
+        touched.push(doc_path);
+    }
+    Ok(touched)
+}
+
+fn lint_design_as_planned_voice(original: &str, updated: &str) -> Result<()> {
+    for added_line in added_lines(original, updated) {
+        let lowered = added_line.to_lowercase();
+        for banned in [
+        "previously",
+        "changed from",
+        "fixed",
+        "updated",
+        "addresses issue",
+        "review found",
+        "changelog",
+        ] {
+            if lowered.contains(banned) {
+                anyhow::bail!(
+                    "design-as-planned voice violation: found banned history marker {:?} in added line {:?}",
+                    banned,
+                    added_line.trim()
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+fn added_lines(original: &str, updated: &str) -> Vec<String> {
+    let mut original_counts = BTreeMap::new();
+    for line in original.lines() {
+        *original_counts.entry(line).or_insert(0usize) += 1;
+    }
+
+    let mut added = Vec::new();
+    for line in updated.lines() {
+        match original_counts.get_mut(line) {
+            Some(count) if *count > 0 => *count -= 1,
+            _ => added.push(line.to_string()),
+        }
+    }
+    added
+}
+
+fn append_round_to_ledger(
+    ledger_path: &Path,
+    bundle_name: &str,
+    findings: &[TriagedFinding],
+    commit_sha: &str,
+) -> Result<()> {
+    let mut ledger = std::fs::read_to_string(ledger_path)?;
+    ledger.push_str(&format!(
+        "\n*** Round: {bundle_name}\n- commit: {commit_sha}\n- accepted-findings: {}\n",
+        findings.len()
+    ));
+    std::fs::write(ledger_path, ledger)?;
+    Ok(())
+}
+
+fn default_git_commit(repo: &Path, message: &str, paths: &[&Path]) -> Result<String> {
+    use std::process::Command;
+
+    let mut add = Command::new("git");
+    add.arg("add");
+    for path in paths {
+        add.arg(path.strip_prefix(repo).unwrap_or(path));
+    }
+    let add_status = add.current_dir(repo).status().context("failed to spawn git add")?;
+    if !add_status.success() {
+        anyhow::bail!("git add failed in {}", repo.display());
+    }
+
+    let commit_status = Command::new("git")
+        .args(["commit", "-m", message])
+        .current_dir(repo)
+        .status()
+        .context("failed to spawn git commit")?;
+    if !commit_status.success() {
+        anyhow::bail!("git commit failed in {}", repo.display());
+    }
+
+    let output = Command::new("git")
+        .args(["rev-parse", "HEAD"])
+        .current_dir(repo)
+        .output()
+        .context("failed to run git rev-parse HEAD")?;
+    if !output.status.success() {
+        anyhow::bail!("git rev-parse HEAD failed in {}", repo.display());
+    }
+    Ok(String::from_utf8(output.stdout)
+        .context("git rev-parse HEAD output is not valid UTF-8")?
+        .trim()
+        .to_string())
+}
+
 // =============================================================================
 // Tests
 // =============================================================================
@@ -881,6 +1302,183 @@ mod tests {
         assert!(ledger.contains(":project: my-project"));
         assert!(ledger.contains(":spec_dir: specs/my-project"));
         assert!(ledger.contains("ah spec refine"));
+    }
+
+    #[test]
+    fn test_refine_apply_rejects_history_voice() {
+        let err = lint_design_as_planned_voice(
+            "# Architecture\n\n- Keep the first release simple.\n",
+            "# Architecture\n\n- Keep the first release simple.\n- Previously this section said one thing and now says another.\n",
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("design-as-planned voice violation"));
+    }
+
+    #[test]
+    fn test_refine_apply_allows_existing_history_wording_when_diff_is_clean() {
+        lint_design_as_planned_voice(
+            "# Architecture\n\n- This was documented elsewhere.\n",
+            "# Architecture\n\n- This was documented elsewhere.\n- Add retry budgets for remote dependencies.\n",
+        )
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_refine_single_round_bundles_reviews_applies_commits() {
+        let tmp = tempfile::tempdir().unwrap();
+        init_git_repo(tmp.path());
+
+        let project_dir = tmp.path().join("specs").join("demo");
+        std::fs::create_dir_all(&project_dir).unwrap();
+        std::fs::write(
+            project_dir.join("Architecture.md"),
+            "# Architecture\n\n## Reliability\n\n- Keep the first release simple.\n",
+        )
+        .unwrap();
+
+        let ledger_root = tmp.path().join(".spec-refinement");
+        let args = SpecRefineArgs {
+            bundle_glob: None,
+            loop_mode: SpecRefineLoopMode::Rigid,
+            output_dir: tmp.path().join("specs"),
+            project_name: Some("demo".to_string()),
+        };
+        let ledger_path =
+            args.bootstrap_refinement(&project_dir, Some(&ledger_root)).await.unwrap();
+
+        let responses = Arc::new(Mutex::new(VecDeque::from([
+            String::from(
+                "SEVERITY: HIGH\nLocation: Architecture.md / Reliability\nProblem: The spec omits a retry budget.\nFailure scenario: A dependency outage can trigger an unbounded retry storm.\nRecommended fix: Add explicit exponential-backoff retry limits and a circuit breaker.\n",
+            ),
+            String::from(
+                "- STATUS: ACCEPT\n  LOCATION: Architecture.md\n  SECTION: Reliability\n  SUMMARY: Define retry budgets and circuit breaking.\n  INSTRUCTION: Specify bounded retries with exponential backoff and a circuit breaker around remote dependencies.\n",
+            ),
+            String::from(
+                "# Architecture\n\n## Reliability\n\n- Keep the first release simple.\n- Bound retries with exponential backoff and a circuit breaker around remote dependencies.\n",
+            ),
+        ])));
+
+        args.run_rigid_round_with_query(
+            &project_dir,
+            &ledger_path,
+            BundlesConfig::new(),
+            &[provider_discovery::Provider::Agent {
+                name: "mock".to_string(),
+            }],
+            &test_query_config(),
+            &move |_prompt, _providers, _config| {
+                let responses = Arc::clone(&responses);
+                async move {
+                    vec![ProviderResult {
+                        provider: "mock".to_string(),
+                        content: responses.lock().unwrap().pop_front().unwrap(),
+                        model: Some("mock-model".to_string()),
+                        duration_ms: Some(1),
+                        error: None,
+                        conversation_id: None,
+                    }]
+                }
+            },
+            &default_git_commit,
+        )
+        .await
+        .unwrap();
+
+        let bundle_artifact =
+            std::fs::read_to_string(ledger_root.join("bundles/full-spec.md")).unwrap();
+        let review_artifact =
+            std::fs::read_to_string(ledger_root.join("reviews/full-spec.md")).unwrap();
+        let triage_artifact =
+            std::fs::read_to_string(ledger_root.join("triage/full-spec.md")).unwrap();
+        let architecture = std::fs::read_to_string(project_dir.join("Architecture.md")).unwrap();
+        let ledger = std::fs::read_to_string(&ledger_path).unwrap();
+
+        assert!(bundle_artifact.contains("# File: Architecture.md"));
+        assert!(review_artifact.contains("retry budget"));
+        assert!(triage_artifact.contains("STATUS: ACCEPT"));
+        assert!(architecture.contains("Bound retries with exponential backoff"));
+        assert!(ledger.contains("accepted-findings: 1"));
+
+        let head = git_output(&project_dir, &["rev-parse", "HEAD"]);
+        assert_eq!(head, ledger_commit(&ledger));
+        let subject = git_output(&project_dir, &["log", "-1", "--pretty=%s"]);
+        assert_eq!(
+            subject,
+            "spec(refine): checkpoint rigid round for full-spec"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_refine_apply_rejects_history_voice_during_rigid_round() {
+        let tmp = tempfile::tempdir().unwrap();
+        init_git_repo(tmp.path());
+
+        let project_dir = tmp.path().join("specs").join("demo");
+        std::fs::create_dir_all(&project_dir).unwrap();
+        std::fs::write(
+            project_dir.join("Architecture.md"),
+            "# Architecture\n\n## Reliability\n\n- Keep the first release simple.\n",
+        )
+        .unwrap();
+
+        let ledger_root = tmp.path().join(".spec-refinement");
+        let args = SpecRefineArgs {
+            bundle_glob: None,
+            loop_mode: SpecRefineLoopMode::Rigid,
+            output_dir: tmp.path().join("specs"),
+            project_name: Some("demo".to_string()),
+        };
+        let ledger_path =
+            args.bootstrap_refinement(&project_dir, Some(&ledger_root)).await.unwrap();
+        let initial_head = git_output(&project_dir, &["rev-parse", "HEAD"]);
+
+        let responses = Arc::new(Mutex::new(VecDeque::from([
+            String::from(
+                "SEVERITY: HIGH\nLocation: Architecture.md / Reliability\nProblem: The spec omits a retry budget.\nFailure scenario: A dependency outage can trigger an unbounded retry storm.\nRecommended fix: Add explicit exponential-backoff retry limits and a circuit breaker.\n",
+            ),
+            String::from(
+                "- STATUS: ACCEPT\n  LOCATION: Architecture.md\n  SECTION: Reliability\n  SUMMARY: Define retry budgets and circuit breaking.\n  INSTRUCTION: Specify bounded retries with exponential backoff and a circuit breaker around remote dependencies.\n",
+            ),
+            String::from(
+                "# Architecture\n\n## Reliability\n\n- Keep the first release simple.\n- Previously the spec omitted retry limits, but now it uses bounded retries with exponential backoff.\n",
+            ),
+        ])));
+
+        let err = args
+            .run_rigid_round_with_query(
+                &project_dir,
+                &ledger_path,
+                BundlesConfig::new(),
+                &[provider_discovery::Provider::Agent {
+                    name: "mock".to_string(),
+                }],
+                &test_query_config(),
+                &move |_prompt, _providers, _config| {
+                    let responses = Arc::clone(&responses);
+                    async move {
+                        vec![ProviderResult {
+                            provider: "mock".to_string(),
+                            content: responses.lock().unwrap().pop_front().unwrap(),
+                            model: Some("mock-model".to_string()),
+                            duration_ms: Some(1),
+                            error: None,
+                            conversation_id: None,
+                        }]
+                    }
+                },
+                &default_git_commit,
+            )
+            .await
+            .unwrap_err();
+
+        assert!(err.to_string().contains("design-as-planned voice violation"));
+        assert_eq!(
+            std::fs::read_to_string(project_dir.join("Architecture.md")).unwrap(),
+            "# Architecture\n\n## Reliability\n\n- Keep the first release simple.\n"
+        );
+        assert_eq!(git_output(&project_dir, &["rev-parse", "HEAD"]), initial_head);
+        let ledger = std::fs::read_to_string(&ledger_path).unwrap();
+        assert!(!ledger.contains("- commit: "));
     }
 
     #[tokio::test]
@@ -1044,5 +1642,67 @@ mod tests {
             incognito: false,
             non_interactive: true,
         }
+    }
+
+    fn init_git_repo(path: &Path) {
+        use std::process::Command;
+
+        assert!(
+            Command::new("git")
+                .arg("init")
+                .arg("-q")
+                .current_dir(path)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            Command::new("git")
+                .args(["config", "user.email", "spec-refine-test@example.invalid"])
+                .current_dir(path)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            Command::new("git")
+                .args(["config", "user.name", "Spec Refine Test"])
+                .current_dir(path)
+                .status()
+                .unwrap()
+                .success()
+        );
+        std::fs::write(path.join(".gitignore"), "target/\n").unwrap();
+        assert!(
+            Command::new("git")
+                .args(["add", ".gitignore"])
+                .current_dir(path)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            Command::new("git")
+                .args(["commit", "-m", "chore: seed repo"])
+                .current_dir(path)
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+
+    fn git_output(repo: &Path, args: &[&str]) -> String {
+        use std::process::Command;
+
+        let output = Command::new("git").args(args).current_dir(repo).output().unwrap();
+        assert!(output.status.success(), "git {:?} failed", args);
+        String::from_utf8(output.stdout).unwrap().trim().to_string()
+    }
+
+    fn ledger_commit(ledger: &str) -> String {
+        ledger
+            .lines()
+            .find_map(|line| line.strip_prefix("- commit: ").map(str::to_string))
+            .unwrap()
     }
 }
