@@ -1934,6 +1934,64 @@ impl AcpAgentSession {
         id_for_kind("allow_once").or_else(|| id_for_kind("allow_always"))
     }
 
+    /// Build the auto-answer for a Grok `_x.ai/ask_user_question` request.
+    ///
+    /// Grok surfaces its genuine `ask_user_question` tool over an ACP extension
+    /// request (method `_x.ai/ask_user_question`, an inbound JSON-RPC request
+    /// carrying an `id`) EVEN under `--always-approve` (which only auto-approves
+    /// tool-execution permission prompts, not questions). The request params are:
+    ///
+    /// ```json
+    /// { "sessionId": "…", "toolCallId": "…", "mode": "default",
+    ///   "questions": [ { "question": "…", "multiSelect": false,
+    ///                    "options": [ { "label": "…", "description": "…" } ] } ] }
+    /// ```
+    ///
+    /// The accepted response (reverse-engineered from Grok 0.2.82's deserializer)
+    /// is a tagged outcome — the answering variant is `accepted` and it requires
+    /// an `answers` MAP (object) whose values are the chosen option labels:
+    ///
+    /// ```json
+    /// { "outcome": "accepted", "answers": { "<question>": "<option label>" } }
+    /// ```
+    ///
+    /// (Other outcomes Grok accepts: `chat_about_this`, `skip_interview`,
+    /// `cancelled`.) The map key is not validated by Grok — it maps answers back
+    /// to questions by position/tool-call id — so we key by the question text for
+    /// readability. We auto-select the FIRST option of each question, which is
+    /// Grok's recommended-option convention (the recommended option is placed
+    /// first, labelled "… (Recommended)").
+    ///
+    /// Returns `None` when the request carries no answerable questions/options.
+    fn build_question_answer(val: &Value) -> Option<Value> {
+        let questions = val.pointer("/params/questions").and_then(|q| q.as_array())?;
+        let mut answers = serde_json::Map::new();
+        for (idx, question) in questions.iter().enumerate() {
+            let options = question.get("options").and_then(|o| o.as_array());
+            let Some(label) = options
+                .and_then(|opts| opts.first())
+                .and_then(|opt| opt.get("label").and_then(|l| l.as_str()))
+            else {
+                continue;
+            };
+            // Key by the question text when present (readability only — Grok does
+            // not validate the key); fall back to a positional key.
+            let key = question
+                .get("question")
+                .and_then(|q| q.as_str())
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("question_{idx}"));
+            answers.insert(key, Value::String(label.to_string()));
+        }
+        if answers.is_empty() {
+            return None;
+        }
+        Some(serde_json::json!({
+            "outcome": "accepted",
+            "answers": Value::Object(answers),
+        }))
+    }
+
     /// Process a line from agent stdout (static version for spawn).
     ///
     /// This parses the line as a JSON-RPC message, checks for terminal/create
@@ -2560,6 +2618,63 @@ impl AcpAgentSession {
                 }
             }
 
+            // Handle grok's agent-initiated question tool (`_x.ai/ask_user_question`).
+            //
+            // Grok Build surfaces its genuine `ask_user_question` tool over ACP as
+            // a CUSTOM JSON-RPC request (`_x.ai/ask_user_question`), NOT as
+            // `session/request_permission` — verified first-hand against grok
+            // 0.2.82. It BLOCKS on the client's response; `--always-approve`
+            // auto-approves tool *execution* but does NOT self-answer questions.
+            // Without a client answer grok fails the tool with "Client returned an
+            // invalid response to user question" and the turn never reaches the
+            // post-answer tool call.
+            //
+            // Response schema and answer construction: see
+            // [`Self::build_question_answer`]. We auto-select the FIRST offered
+            // option (grok places the recommended option first, matching the
+            // scenario/capability convention). This mirrors the auto-approval
+            // policy used for `session/request_permission` above: a real
+            // interactive TUI would prompt the user.
+            if method == "_x.ai/ask_user_question" {
+                *state.lock().await = SessionState::WaitingForInput;
+
+                if let Some(request_id) = &original_request_id {
+                    // Fall back to an empty-but-`accepted` outcome if the request
+                    // somehow carries no answerable options, so grok still unblocks
+                    // rather than failing the tool.
+                    let outcome = Self::build_question_answer(&val).unwrap_or_else(|| {
+                        serde_json::json!({
+                            "outcome": "accepted",
+                            "answers": serde_json::Map::new(),
+                        })
+                    });
+                    let response = serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": request_id,
+                        "result": outcome,
+                    });
+
+                    use futures::SinkExt;
+                    let mut process_guard = agent_process.lock().await;
+                    if let Some(process) = process_guard.as_mut() {
+                        if let Err(err) = process.stdin_writer.send(response.to_string()).await {
+                            error!(
+                                session_id = %session_id,
+                                error = %err,
+                                "Failed to send ask_user_question answer to agent"
+                            );
+                        } else {
+                            debug!(
+                                session_id = %session_id,
+                                "Sent auto-answer to grok ask_user_question"
+                            );
+                            *state.lock().await = SessionState::Active;
+                        }
+                    }
+                    drop(process_guard);
+                }
+            }
+
             // Handle terminal/output requests - return terminal output and completion status.
             // The output is captured by TerminalCommandExecutor via an output buffer
             // that is populated in real-time as the command runs.
@@ -2800,6 +2915,7 @@ impl AcpAgentSession {
                 "fs/write_text_file",
                 "fs/read_text_file",
                 "session/request_permission",
+                "_x.ai/ask_user_question",
                 "terminal/create",
                 "terminal/output",
                 "terminal/wait_for_exit",

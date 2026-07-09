@@ -291,8 +291,51 @@ fn build_tool_input(
                 .collect();
             json!({ "questions": qs })
         }
-        // Grok `ask_user_question` — questions with choice options.
-        QuestionAgent::Grok | QuestionAgent::OpenCode => {
+        // Grok `ask_user_question` — verified first-hand against grok 0.2.82's
+        // live `AskUserQuestionInput` JSON Schema (the tool grok declares over
+        // its Responses backend). Each question REQUIRES `question` and
+        // `options`, and every option is an OBJECT that REQUIRES both `label`
+        // and `description` (optional `preview`); the multi-select flag is
+        // `multi_select` (snake_case, nullable). Emitting `options` as bare
+        // strings (or the `multiple` key) makes grok's adapter reject the tool
+        // call with `invalid type: string …, expected struct QuestionOption`, so
+        // the question never surfaces. This is the Claude-family shape with
+        // grok's snake_case flag name.
+        QuestionAgent::Grok => {
+            let qs: Vec<JsonValue> = questions
+                .iter()
+                .map(|q| {
+                    let options: Vec<JsonValue> = q
+                        .options
+                        .iter()
+                        .map(|o| {
+                            let mut m = Map::new();
+                            m.insert("label".into(), json!(o.label));
+                            // `description` is required per grok's schema;
+                            // default to an empty string when the abstract
+                            // option omits it.
+                            m.insert(
+                                "description".into(),
+                                json!(o.description.clone().unwrap_or_default()),
+                            );
+                            if let Some(p) = &o.preview {
+                                m.insert("preview".into(), json!(p));
+                            }
+                            JsonValue::Object(m)
+                        })
+                        .collect();
+                    json!({
+                        "question": q.prompt,
+                        "header": q.header.clone().unwrap_or_default(),
+                        "multi_select": q.kind == QuestionKind::MultiChoice,
+                        "options": options,
+                    })
+                })
+                .collect();
+            json!({ "questions": qs })
+        }
+        // OpenCode `ask_user_question` — questions with string-label options.
+        QuestionAgent::OpenCode => {
             let qs: Vec<JsonValue> = questions
                 .iter()
                 .map(|q| {

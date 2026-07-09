@@ -1868,6 +1868,31 @@ expect:
     path
 }
 
+/// Extract the FIRST `userInputs` entry's `input` text from a scenario YAML file.
+///
+/// The scripted proxy matches the recorder's user prompt against the scenario's
+/// `userInputs` by content (`find_response_for_user_input`), so the recorder MUST
+/// drive the agent with a prompt equal to the scenario's first user input or the
+/// cursor never advances to the scripted `agentQuestion`. Returns `None` when the
+/// scenario has no `userInputs` (the caller then uses the default marker prompt).
+fn first_scenario_user_input(scenario_path: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(scenario_path).ok()?;
+    let value: serde_yaml::Value = serde_yaml::from_str(&text).ok()?;
+    let timeline = value.get("timeline")?.as_sequence()?;
+    for event in timeline {
+        if let Some(user_inputs) = event.get("userInputs").and_then(|v| v.as_sequence()) {
+            if let Some(input) = user_inputs
+                .first()
+                .and_then(|entry| entry.get("input"))
+                .and_then(|v| v.as_str())
+            {
+                return Some(input.to_string());
+            }
+        }
+    }
+    None
+}
+
 /// Drive a REAL agent through the **full production `ah ssh` launch path**:
 ///
 /// ```text
@@ -1914,6 +1939,7 @@ fn run_real_agent_recorded(
     session_id: &str,
     interpose_env: &[(String, String)],
     disable_shim: bool,
+    prompt_override: Option<&str>,
 ) -> anyhow::Result<(String, String)> {
     let ah = ah_bin();
     // Per-session request-capture out-dir where `raw-tls-mitm-launch` writes its
@@ -2080,7 +2106,7 @@ fn run_real_agent_recorded(
         .arg("--acp-agent-cmd")
         .arg(&acp_cmd)
         .arg("--prompt")
-        .arg("Create the marker file and read it back")
+        .arg(prompt_override.unwrap_or("Create the marker file and read it back"))
         .arg("--agent-flags")
         .arg(agent_flags);
     // Bound the run so a misbehaving agent fails the cell rather than hanging.
@@ -2318,6 +2344,16 @@ async fn run_real_agent_cell_inner(
     };
     let proxy = ScriptedProxy::start(&scenario, agent, tmp.path())?;
 
+    // The user prompt the recorder drives the agent with MUST match the scenario's
+    // first `userInputs` entry, or the scripted proxy's content-based
+    // `find_response_for_user_input` never matches and the scenario cursor stays
+    // pinned at the userInput (so a scripted `agentQuestion` is never served). The
+    // canonical marker scenario uses the fixed "Create the marker file …" prompt,
+    // but the RA-Grok question scenario (`grok_question_round_trip.yaml`) scripts a
+    // DIFFERENT first userInput, so we extract it from the scenario and pass it as
+    // the recorder prompt.
+    let prompt_override = first_scenario_user_input(&scenario);
+
     // Open the in-place session (the spec default; serves the remote's REAL FS
     // under --workdir). In in-place mode the FS-interpose shim is deliberately
     // NOT deployed (matching production `ah task --remote`: `crates/ah-cli/src/
@@ -2382,6 +2418,7 @@ async fn run_real_agent_cell_inner(
     let ahr_c = ahr.clone();
     let sid_c = session_id.clone();
     let env_c = interpose_env.clone();
+    let prompt_c = prompt_override.clone();
     let (recording_sig, command_sig) = tokio::task::spawn_blocking(move || {
         run_real_agent_recorded(
             agent,
@@ -2393,6 +2430,7 @@ async fn run_real_agent_cell_inner(
             &sid_c,
             &env_c,
             !expect_routing,
+            prompt_c.as_deref(),
         )
     })
     .await

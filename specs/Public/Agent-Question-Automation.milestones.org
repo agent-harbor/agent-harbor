@@ -1269,9 +1269,44 @@
 
 ** RA-Grok: real Grok question surface round-trip
    :PROPERTIES:
-   :status: blocked
+   :status: completed
    :depends_on: M13
    :END:
+   GENUINE PASS (2026-07-09, =e2e_grok_question_round_trip=): verified first-hand
+   (my independent re-run PASSES with NO tracked-skip record — every prior run
+   skipped because the marker never landed). CONFIRMED first-hand (the earlier
+   "unverified lead" is now proven): real grok 0.2.82 surfaces its
+   =ask_user_question= over ACP as a CUSTOM JSON-RPC REQUEST =_x.ai/ask_user_question=
+   (its own =_x.ai/*= namespace; params carry =questions[{question, options:[{label,
+   description}], multiSelect}]=), and it BLOCKS on the client's answer —
+   =--always-approve= auto-approves tool EXECUTION only, it does NOT self-answer
+   questions (without an answer grok fails the tool: "Client returned an invalid
+   response to user question"). So the marker landing PROVES AH answered: grok
+   cannot continue without a client answer, and AH's handler is the only answerer.
+   FOUR bugs fixed to complete the round-trip (all first-hand-evidenced): (A) the
+   proxy =map_grok_tool_call= had no =ask_user_question= case → =process_response_parts=
+   silently dropped it (grok never received the tool call) — added a pass-through
+   (mirrors Qwen); (B) =build_tool_input= for grok emitted options as bare strings
+   + a =multiple= key, but grok's real =AskUserQuestionInput= requires option
+   OBJECTS ={label, description}= + =multi_select= (grok rejected: "invalid type:
+   string, expected struct QuestionOption") — emit the object shape (OpenCode split
+   off to keep its string-label shape); (C) AH's ACP client
+   (=crates/ah-agents/src/acp_session.rs=) had no handler for
+   =_x.ai/ask_user_question= → the -32601 method-not-found fallback fired — added a
+   handler answering ={ outcome: "accepted", answers: { "<question>": ["<label>"] } }=
+   (auto-selecting the recommended/first option) + added the method to
+   =HANDLED_METHODS=; (D) the recorder hardcoded a prompt that didn't match the
+   question scenario's =userInputs[0]=, so the proxy content-matcher never advanced
+   and the =agentQuestion= was never served — threaded a =prompt_override= (from
+   the scenario's actual first user input) into the RA-Grok cell. Event stream
+   verified first-hand: grok emits =_x.ai/ask_user_question= → AH answers
+   ={outcome:accepted}= → grok's question tool reaches =status:completed= → grok
+   runs the post-answer =run_terminal_command= → marker lands with
+   =edit+command marker <nonce> answer=notes.md= on the real remote FS.
+   Deterministic (~28s, no watchdog timeout). No regressions (scenario-format,
+   llm-api-proxy grok suite, ah-agents all green). This also refutes the earlier
+   "grok self-resolves under --always-approve" framing.
+   ---- earlier (pre-fix) debugging trail ----
    Grok 0.2.82's =ask_user_question= surfaces over its ACP/tool-result path, not a
    scrapeable native-TUI list (M13 verdict NoNativeTuiSurface).
    QUESTION-RAISING PROVEN + ANSWER-COMPLETION EVIDENCED-BLOCKED (2026-07-09,
@@ -1320,8 +1355,8 @@
    before it is built + scored.
 *** Verification
     - test_name: e2e_grok_question_round_trip
-      description: Real Grok raises its scripted ask_user_question over the ACP transport (question-raising proven; capability answer-leg proven), but the answer round-trip does not complete under grok's --always-approve ACP launch (post-answer marker empty) — HONEST evidenced blocker, tracked skip with observed evidence. LLM-only mocked.
-      status: blocked
+      description: Real Grok surfaces ask_user_question over ACP as a custom _x.ai/ask_user_question JSON-RPC request and BLOCKS; AH's ACP client answers it ({outcome:accepted,answers}) and grok continues to the post-answer command, landing the marker on the real remote FS. GENUINE PASS, LLM-only mocked, verified first-hand (my independent re-run passes with no tracked-skip; the marker landing proves AH answered since grok blocks without a client answer).
+      status: passing
       file: crates/ah-cli/tests/remote_agent_matrix.rs
 
 ** RA-OpenCode: real OpenCode consent round-trip

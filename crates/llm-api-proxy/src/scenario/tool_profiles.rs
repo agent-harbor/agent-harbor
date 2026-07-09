@@ -1053,6 +1053,22 @@ impl ToolProfiles {
                     args,
                 })
             }
+            // Genuine agent-initiated question tool: Grok Build advertises
+            // `ask_user_question` (Claude-shaped `questions` schema) among its
+            // native tools (verified first-hand — grok 0.2.82 declares it over
+            // both the Responses and chat-completions backends). The
+            // Agent-Question-Automation capability model classifies grok
+            // Supported over both Native and ACP transports and `build_tool_call`
+            // emits the tool call as `ask_user_question`; pass it through
+            // unchanged so the mock LLM's question tool call actually reaches grok
+            // (otherwise it is silently dropped in `process_response_parts` and
+            // grok never surfaces the question). Mirrors the Qwen
+            // `ask_user_question` pass-through.
+            "ask_user_question" => Some(super::ToolCall {
+                id,
+                name: "ask_user_question".to_string(),
+                args: scenario_args.clone(),
+            }),
             _ => None,
         }
     }
