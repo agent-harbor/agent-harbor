@@ -2003,6 +2003,38 @@ fn terminal_command_executor_create_terminal_usage_is_detected_as_pty_backed() {
     }
 }
 
+#[test]
+fn static_command_trace_cdylib_is_not_a_nextest_runnable_target() {
+    let root = workspace_root();
+    let path = root.join("crates/ah-command-trace-shim-static/Cargo.toml");
+    let contents = fs::read_to_string(&path)
+        .unwrap_or_else(|err| panic!("failed to read {}: {err}", path.display()));
+    let manifest: toml::Value = toml::from_str(&contents)
+        .unwrap_or_else(|err| panic!("failed to parse {}: {err}", path.display()));
+    let lib = manifest
+        .get("lib")
+        .and_then(toml::Value::as_table)
+        .unwrap_or_else(|| panic!("{} must declare [lib]", path.display()));
+    let crate_types = lib
+        .get("crate-type")
+        .and_then(toml::Value::as_array)
+        .unwrap_or_else(|| panic!("{} [lib] must declare crate-type", path.display()));
+    assert_eq!(
+        crate_types.iter().filter_map(toml::Value::as_str).collect::<Vec<_>>(),
+        vec!["cdylib"],
+        "ah-command-trace-shim-static must remain cdylib-only so the injected \
+         artifact keeps its loader contract"
+    );
+    assert_eq!(
+        lib.get("test").and_then(toml::Value::as_bool),
+        Some(false),
+        "ah-command-trace-shim-static must set [lib] test=false. Cargo's \
+         default test=true makes nextest execute a cdylib-only shim harness \
+         during discovery, producing a PIE with entry point 0 that segfaults \
+         before the suite can list tests."
+    );
+}
+
 fn workspace_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()

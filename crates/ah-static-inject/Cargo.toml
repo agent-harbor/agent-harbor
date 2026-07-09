@@ -16,6 +16,11 @@ repository.workspace = true
 libc.workspace = true
 thiserror.workspace = true
 
+[dev-dependencies]
+libc.workspace = true
+# The integration test builds and injects into a real static ELF target.
+tempfile.workspace = true
+
 [target.'cfg(all(target_os = "linux", target_arch = "x86_64"))'.dependencies]
 nix = { workspace = true, features = [
   "ptrace",
@@ -23,8 +28,3 @@ nix = { workspace = true, features = [
   "process",
   "signal",
 ] }
-
-[dev-dependencies]
-# The integration test builds and injects into a real static ELF target.
-tempfile.workspace = true
-libc.workspace = true

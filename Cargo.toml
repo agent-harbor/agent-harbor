@@ -6,7 +6,6 @@ members = [
   "bins/cloud-worker",
   "crates/agent-browser-profiles",
   "crates/agent-browser-profiles-utils",
-  "crates/amp-poc-backend",
   # AgentFS crates
   "crates/agentfs",
   "crates/agentfs-backstore-macos",
@@ -57,8 +56,6 @@ members = [
   "crates/ah-browser-detect",
   "crates/ah-cli",
   "crates/ah-client-api",
-  # Shared per-command allowlist (proxy-driven command routing, M20)
-  "crates/ah-cmdtrace-allowlist",
   "crates/ah-cloud-adapter-noop",
   # Cloud-VM adapter protocol (CV13 — Cloud-VM-Adapters campaign)
   "crates/ah-cloud-adapter-proto",
@@ -66,6 +63,8 @@ members = [
   "crates/ah-cloud-bootstrap",
   # Cloud VM adapters implementing VmOrchestrator for public + local clouds (SC13)
   "crates/ah-cloud-vm",
+  # Shared per-command allowlist (proxy-driven command routing, M20)
+  "crates/ah-cmdtrace-allowlist",
   "crates/ah-command-trace-client",
   "crates/ah-command-trace-e2e-tests",
   # Command trace shim
@@ -73,7 +72,6 @@ members = [
   "crates/ah-command-trace-server",
   "crates/ah-command-trace-shim",
   "crates/ah-command-trace-shim-static",
-  "crates/ah-static-inject",
   # "crates/ah-agent-claude", # Temporarily disabled
   # "crates/ah-agent-codex", # Temporarily disabled
   "crates/ah-config-types",
@@ -190,6 +188,7 @@ members = [
   # Agent stall detector for anti-halting system (thinking progress watchdog)
   "crates/ah-stall-detector",
   "crates/ah-starting-point",
+  "crates/ah-static-inject",
   # Configurable sudo broker — policy engine + transport (Sudo-Broker spec)
   "crates/ah-sudo-broker",
   "crates/ah-test-scenarios",
@@ -210,6 +209,7 @@ members = [
   "crates/ah-voice",
   "crates/ah-workflows",
   "crates/ah-workspace-delta",
+  "crates/amp-poc-backend",
   "crates/browser-credentials-migration",
   # Testing tools
   "crates/cargo-test-catalog",
@@ -334,18 +334,17 @@ ah-bot-manager = { path = "./crates/ah-bot-manager" }
 ah-browser-detect = { path = "./crates/ah-browser-detect" }
 ah-cli = { path = "./crates/ah-cli" }
 ah-client-api = { path = "./crates/ah-client-api" }
-ah-cmdtrace-allowlist = { path = "./crates/ah-cmdtrace-allowlist" }
 ah-cloud-adapter-noop = { path = "./crates/ah-cloud-adapter-noop" }
 ah-cloud-adapter-proto = { path = "./crates/ah-cloud-adapter-proto" }
 ah-cloud-bootstrap = { path = "./crates/ah-cloud-bootstrap" }
 ah-cloud-vm = { path = "./crates/ah-cloud-vm" }
+ah-cmdtrace-allowlist = { path = "./crates/ah-cmdtrace-allowlist" }
 ah-command-trace-client = { path = "./crates/ah-command-trace-client" }
 ah-command-trace-e2e-tests = { path = "./crates/ah-command-trace-e2e-tests" }
 ah-command-trace-proto = { path = "./crates/ah-command-trace-proto" }
 ah-command-trace-server = { path = "./crates/ah-command-trace-server" }
 ah-command-trace-shim = { path = "./crates/ah-command-trace-shim" }
 ah-command-trace-shim-static = { path = "./crates/ah-command-trace-shim-static" }
-ah-static-inject = { path = "./crates/ah-static-inject" }
 # ah-agent-claude = { path = "./ crates/ah-agent-claude" } # Temporarily disable
 # ah-agent-codex = { path = "./ crates/ah-agent-codex" } # Temporarily disable
 ah-config-types = { path = "./crates/ah-config-types" }
@@ -419,6 +418,7 @@ ah-snapshot-service = { path = "./crates/ah-snapshot-service" }
 ah-ssh-bridge = { path = "./crates/ah-ssh-bridge" }
 ah-stall-detector = { path = "./crates/ah-stall-detector" }
 ah-starting-point = { path = "./crates/ah-starting-point" }
+ah-static-inject = { path = "./crates/ah-static-inject" }
 ah-sudo-broker = { path = "./crates/ah-sudo-broker" }
 ah-test-scenarios = { path = "./crates/ah-test-scenarios" }
 ah-tier1 = { path = "./crates/ah-tier1" }

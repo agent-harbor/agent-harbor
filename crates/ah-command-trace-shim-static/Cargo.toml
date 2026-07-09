@@ -14,6 +14,10 @@ repository.workspace = true
 # cdylib so the injected artifact is a loadable ELF with an .init_array
 # constructor the ptrace bootstrap (SBI-M2) can drive via DT_INIT_ARRAY.
 crate-type = ["cdylib"]
+# This crate is not a runnable Rust test target. If Cargo builds a test harness
+# for this cdylib-only shim, nextest tries to execute a malformed PIE during
+# discovery and crashes before running any suite tests.
+test = false
 
 # This crate carries its own raw-syscall stubs, bump allocator and
 # /proc/self/maps walker; it must have ZERO dependencies (no libc, no std)
