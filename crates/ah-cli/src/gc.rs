@@ -1872,37 +1872,31 @@ struct ZfsListEntry {
 }
 
 fn parse_zfs_list_output(output: &str) -> Vec<ZfsListEntry> {
-    output
-        .lines()
-        .filter_map(|line| {
-            let mut fields = line.split_whitespace();
-            let name = fields.next()?.trim();
-            if name.is_empty() {
-                return None;
-            }
-            let used = fields.next().map(|value| value.trim().to_string());
-            let creation = fields.next().map(|value| value.trim().to_string());
-            let creation_epoch = creation.as_deref().and_then(|value| value.parse::<i64>().ok());
-            Some(ZfsListEntry {
-                name: name.to_string(),
-                used,
-                creation,
-                creation_epoch,
-            })
+    // Delegate to the canonical parser in `ah-fs-snapshots` so the reaper
+    // (Task-Resource-Management M2) and this GC command share one source of
+    // truth for the ZFS naming convention rather than each keeping a copy.
+    ah_fs_snapshots::resource_provider::zfs_identity::parse_zfs_list_output(output)
+        .into_iter()
+        .map(|entry| ZfsListEntry {
+            name: entry.name,
+            used: entry.used,
+            creation: entry.creation,
+            creation_epoch: entry.creation_epoch,
         })
         .collect()
 }
 
 fn zfs_clone_base_dataset(name: &str) -> Option<(&str, ZfsCloneDatasetKind)> {
-    for (marker, kind) in [
-        ("-ah_clone_", ZfsCloneDatasetKind::TemporaryWorkspace),
-        ("-ah_branch_", ZfsCloneDatasetKind::Branch),
-    ] {
-        if let Some(index) = name.find(marker) {
-            return Some((&name[..index], kind));
-        }
-    }
-    None
+    // Canonical marker detection lives in `ah-fs-snapshots`; map its kind onto
+    // this command's local enum.
+    use ah_fs_snapshots::resource_provider::zfs_identity::ZfsCloneKind;
+    let (base, kind) =
+        ah_fs_snapshots::resource_provider::zfs_identity::zfs_clone_base_dataset(name)?;
+    let kind = match kind {
+        ZfsCloneKind::TemporaryWorkspace => ZfsCloneDatasetKind::TemporaryWorkspace,
+        ZfsCloneKind::Branch => ZfsCloneDatasetKind::Branch,
+    };
+    Some((base, kind))
 }
 
 fn matches_dataset_prefix(dataset: &str, prefixes: &[String]) -> bool {

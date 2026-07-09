@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M1 landed (local resource-intent ledger: R1/R2 write-ahead in ah-local-db). Next: M2 — the ResourceProvider contract + provider adoption (R3 discovery).
+  :next_steps: M2 landed (ResourceProvider contract + the four local providers + R3 discovery in ah-fs-snapshots). Next: M3 — the local reconciler/reaper that drives the contract against the M1 ledger (inventory-match, quarantine-not-delete, recover escalation).
   :last_updated: 2026-07-09
-  :current_milestone: M2
+  :current_milestone: M3
   :executive_summary: Planning campaign to generalize crash-tight resource lifecycle (R1–R3 + reaper) to all local providers; FSKit prevention + reboot-free reset already landed as code/scripts.
   :END:
 
@@ -251,7 +251,7 @@
 
 ** M2: ResourceProvider contract + provider adoption (R3 discovery)
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M1
    :complexity: large
    :END:
@@ -263,27 +263,148 @@
     mechanism so resources are re-attributable without the DB.
 
 *** Deliverables
-    - [ ] ~ResourceProvider~ trait: ~plan~, ~create~, ~inventory~, ~destroy~,
+    - [x] ~ResourceProvider~ trait: ~plan~, ~create~, ~inventory~, ~destroy~,
       ~creation_time~, ~health~, and optional ~recover~.
-    - [ ] AgentFS-FSKit provider: inventory via ~hdiutil info -plist~ + the mount
+    - [x] AgentFS-FSKit provider: inventory via ~hdiutil info -plist~ + the mount
       table + livefsd registry; identity via cache-dir path + the
       ~agentfs-fskit-<id>~ prefix; ~recover~ = the M0 daemon reset.
-    - [ ] ZFS/Btrfs provider: inventory + naming-convention identity
+    - [x] ZFS/Btrfs provider: inventory + naming-convention identity
       (~-ah_branch_<id>~ / ~ah_snapshot_<id>~), aligning the existing
       ~ah gc zfs-snapshots~ behavior with the contract.
-    - [ ] AgentFS-FUSE and devcontainer providers implement the same contract.
-    - [ ] Documented per-provider identity mechanism table matching the specs.
+    - [x] AgentFS-FUSE and devcontainer providers implement the same contract.
+    - [x] Documented per-provider identity mechanism table matching the specs.
 
 *** Verification
     - test_name: test_fskit_inventory_lists_attachments_by_backing_path
       description: The FSKit provider enumerates leaked attachments via hdiutil info independent of any DB row
-      status: pending
+      status: passing
+      file: crates/ah-fs-snapshots/src/resource_provider/fskit.rs
     - test_name: test_zfs_provider_identity_naming_roundtrip
       description: A created ZFS clone/snapshot carries a parseable owning-branch id recoverable by inventory
-      status: pending
+      status: passing
+      file: crates/ah-fs-snapshots/src/resource_provider/zfs_identity.rs
     - test_name: test_provider_destroy_is_idempotent_on_absent_resource
       description: destroy() on an already-gone resource succeeds and destroys children before parents
-      status: pending
+      status: passing
+      file: crates/ah-fs-snapshots/src/resource_provider/zfs_identity.rs
+
+*** Implementation Details
+    The contract and all four local providers live in a new
+    ~resource_provider~ module tree in the ~ah-fs-snapshots~ crate. That crate
+    is the natural home: it already depends on ~ah-fs-snapshots-daemon~ (so the
+    FSKit provider's ~recover~ can call ~DaemonClient::reset_fskitd~ from M0) and
+    is depended on by ~ah-cli~ (so ~ah gc zfs-snapshots~ can share the ZFS
+    naming parse). No new crate was created. The trait is intentionally small
+    and deliberately independent of the M1 ledger (~ah-local-db~); the
+    reconciler that wires the two together is M3.
+
+    - *The trait (~resource_provider/mod.rs~).* ~ResourceProvider~ is an
+      ~async_trait~ (object-safe, so M3 can hold ~Box<dyn ResourceProvider>~)
+      with ~kind~, ~plan(branch_id) -> ResourcePlan~ (R1: name/token chosen
+      before allocation), ~create(plan, owner) -> ResourceHandle~ (R2/R3:
+      idempotent by the plan's token, stamps owning-branch id +
+      ~ah-owner=<deployment>~), ~inventory(deployment_id) ->
+      Vec<DiscoveredResource>~ (R3 discovery), ~destroy(&DiscoveredResource) ->
+      DestroyOutcome~ (idempotent; ~AlreadyGone~ on an absent resource),
+      ~creation_time~, ~health() -> Ok|Degraded(reason)~, and a defaulted
+      ~recover() -> RecoverOutcome~. A default ~destroy_all~ realises
+      *children-before-parents* by stable-sorting on each resource's
+      ~teardown_rank~ (lower is destroyed first). Substrate calls go through an
+      injectable ~CommandRunner~ (real ~SystemCommandRunner~ in production, an
+      in-memory fake in tests), so create/inventory/destroy are exercised
+      deterministically with no live substrate. Pure, unit-tested helpers:
+      ~order_children_before_parents~, ~is_absent_error~ (idempotency
+      classification), ~validate_embeddable_branch_id~, ~owner_label_pairs~.
+
+    - *Per-provider identity mechanism (R3), matching the specs* — the table is
+      also embedded as module docs in ~resource_provider/mod.rs~:
+
+      | Provider      | Owning branch (R3.1)                                      | ~ah-owner~ (R3.2)                     | Inventory source                                      |
+      | ------------- | -------------------------------------------------------- | ------------------------------------- | ----------------------------------------------------- |
+      | AgentFS-FSKit | backing-path component ~agentfs-fskit-<branch>~          | backing image under the AH cache dir  | ~hdiutil info -plist~ (+ ~mount(8)~ + livefsd registry) |
+      | ZFS / Btrfs   | name ~…-ah_branch_<branch>~ / ~@ah_snapshot_<branch>~    | ~ah:owner=<deployment>~ user property | ~zfs list -H -p -o name,ah:branch,ah:owner,creation~  |
+      | AgentFS-FUSE  | mount-path component ~agentfs-fuse-<branch>~            | mount under the AH cache dir          | mount table (~mount(8)~ / ~/proc/mounts~)             |
+      | devcontainer  | container label ~ah-branch=<branch>~                    | container label ~ah-owner=<deployment>~ | ~docker ps --filter label=ah-owner=<deployment>~    |
+
+    - *AgentFS-FSKit (~resource_provider/fskit.rs~).* ~inventory~ parses
+      ~hdiutil info -plist~ (an XML property list, ~allow_dtd~) directly with
+      ~roxmltree~ — a *pure, deterministic* parse that needs no ~plutil~ and no
+      live FSKit — extracting each image's ~image-path~ and ~system-entities~
+      ~dev-entry~ values, then filters to backing images under the AH cache dir
+      and maps the ~agentfs-fskit-<branch>~ path component to the owning branch
+      id. This catches attachments that are *attached but not mounted* and thus
+      invisible to ~mount(8)~ — the leak class R3 must reclaim from the substrate
+      alone. ~destroy~ cleanly ~umount~s a mount (never forced — forcing creates
+      the zombie, A3) and ~hdiutil detach~es an attachment, idempotent on absent.
+      ~recover~ delegates to the M0 privileged-daemon reset
+      (~DaemonClient::reset_fskitd(false)~), mapping refusals/no-ops to
+      ~RecoverOutcome::NoActionNeeded~ and success to ~Recovered~. ~health~
+      surfaces the descriptor-exhaustion signal (F2) via a pure
+      ~fskit_health_from_probe~.
+
+    - *ZFS/Btrfs (~resource_provider/zfs_identity.rs~).* This module is the
+      *canonical* source of truth for the AH ZFS naming convention:
+      ~zfs_clone_base_dataset~, ~parse_zfs_list_output~,
+      ~zfs_clone_owning_branch~, ~zfs_snapshot_owning_branch~, and the richer
+      ~parse_zfs_inventory_output~/~zfs_row_to_discovered~ (which read the
+      ~ah:owner~/~ah:branch~ user properties and fall back to name-parse for a
+      leaked/legacy resource). ~ah gc zfs-snapshots~ (~crates/ah-cli/src/gc.rs~)
+      was refactored to *delegate* its ~parse_zfs_list_output~ and
+      ~zfs_clone_base_dataset~ to these functions, so the reaper and the GC
+      command can never drift — sharing, not forking. ~create~ issues a real,
+      idempotent ~zfs snapshot~ + ~zfs clone -o ah:owner=… -o ah:branch=…~
+      sequence; ~destroy~ unmounts clones then ~zfs destroy -r~, treating
+      "dataset does not exist" as idempotent success.
+
+    - *AgentFS-FUSE (~resource_provider/fuse.rs~) and devcontainer
+      (~resource_provider/devcontainer.rs~).* Thinner but real (no
+      ~unimplemented!()~). FUSE ~inventory~ parses the mount table (both the
+      macOS ~mount(8)~ "~<dev> on <mp> (opts)~" shape and Linux ~/proc/mounts~),
+      filters to ~agentfs-fuse-<branch>~ mounts under the cache dir, and
+      ~destroy~ unmounts idempotently. devcontainer ~inventory~ parses
+      ~docker ps --filter label=ah-owner=<deployment>~ label columns and
+      ~destroy~ runs ~docker rm --force~, idempotent on "No such container".
+      Both stamp their R3 identity at ~create~ (path component / labels).
+
+    *Tests (all pure/parser-level, run on this host, no ~#[ignore]~, no live
+    substrate).* The three required verifications
+    (~test_fskit_inventory_lists_attachments_by_backing_path~ parses a captured
+    ~hdiutil info -plist~ fixture and asserts the backing-path→identity mapping;
+    ~test_zfs_provider_identity_naming_roundtrip~ round-trips a branch id through
+    ~plan~ → the naming convention → ~inventory~; ~test_provider_destroy_is_idempotent_on_absent_resource~
+    asserts ~destroy~ returns ~AlreadyGone~ on an absent resource and
+    ~destroy_all~ orders the clone (child) before the snapshot (parent) via a
+    fake ~zfs~ runner that records call order). An additional ~21~ unit tests
+    cover the ordering/idempotency helpers, the FSKit health decision, the FUSE
+    mount-table shapes, and the devcontainer label parse. Run:
+    ~scripts/run-test-suite.sh cargo nextest run -p ah-fs-snapshots -E
+    'test(resource_provider)'~ → 21 passed. The genuinely live-substrate paths
+    (~create~ against real ZFS/hdiutil/docker, the macOS FSKit ~recover~) are
+    factored so their *pure* identity/inventory/ordering cores are unit-tested,
+    mirroring the M0 pattern.
+
+*** Key Source Files
+    - ~crates/ah-fs-snapshots/src/resource_provider/mod.rs~ — the
+      ~ResourceProvider~ trait, shared types (~ResourcePlan~, ~OwnerTags~,
+      ~ResourceHandle~, ~DiscoveredResource~, ~ProviderHealth~,
+      ~RecoverOutcome~, ~DestroyOutcome~), the ~CommandRunner~ abstraction,
+      ~order_children_before_parents~ / ~is_absent_error~ /
+      ~validate_embeddable_branch_id~, and the identity-mechanism table.
+    - ~crates/ah-fs-snapshots/src/resource_provider/fskit.rs~ — the
+      AgentFS-FSKit provider, the ~roxmltree~ ~hdiutil info -plist~ parse, the
+      cache-dir/~agentfs-fskit-<id>~ identity, ~recover~ → M0 daemon reset, and
+      the FSKit verification test.
+    - ~crates/ah-fs-snapshots/src/resource_provider/zfs_identity.rs~ — the
+      canonical ZFS naming parse (shared with ~ah gc zfs-snapshots~), the ZFS
+      provider, and the naming-roundtrip + destroy-idempotency verification
+      tests.
+    - ~crates/ah-fs-snapshots/src/resource_provider/fuse.rs~ /
+      ~devcontainer.rs~ — the AgentFS-FUSE and devcontainer providers.
+    - ~crates/ah-fs-snapshots/src/lib.rs~ — ~pub mod resource_provider~.
+    - ~crates/ah-fs-snapshots/Cargo.toml~ — the ~roxmltree~ dependency.
+    - ~crates/ah-cli/src/gc.rs~ — ~parse_zfs_list_output~ /
+      ~zfs_clone_base_dataset~ refactored to delegate to the canonical
+      functions in ~ah-fs-snapshots~ (share, not fork).
 
 ** M3: Local reconciler / reaper
    :PROPERTIES:

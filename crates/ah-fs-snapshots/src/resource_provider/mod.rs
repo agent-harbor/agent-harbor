@@ -1,0 +1,442 @@
+// Copyright 2025 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The substrate-independent **resource-provider contract** —
+//! Task-Resource-Management M2 (§5) and R3 self-describing discovery (§2).
+//!
+//! Each provider adapts one class of resource on one substrate (ZFS/Btrfs
+//! snapshots+clones, AgentFS-FSKit attachments+mounts, AgentFS-FUSE mounts,
+//! devcontainers). The shared reconciler/reaper (M3) and the CLI drive them
+//! through the small [`ResourceProvider`] trait defined here. This module is
+//! only the contract plus the four local implementations and their discovery;
+//! the reaper loop is out of scope for M2.
+//!
+//! # The three requirements the contract encodes
+//!
+//! - **R1 — plan before allocation.** [`ResourceProvider::plan`] chooses the
+//!   resource's name/id and idempotency token *before* creation, so the M1
+//!   intent row (`ah-local-db::resource_intents`) is complete before any
+//!   substrate mutation.
+//! - **R2 — idempotent create + confirm-before-terminal.**
+//!   [`ResourceProvider::create`] is idempotent by the plan's token (a re-issue
+//!   never double-allocates); [`ResourceProvider::destroy`] is idempotent and
+//!   safe on an already-gone resource (returns [`DestroyOutcome::AlreadyGone`]).
+//! - **R3 — self-describing resources.** Every created resource carries, via
+//!   the substrate's native mechanism, *both* its owning-branch id *and* an
+//!   `ah-owner=<deployment-id>` marker, so [`ResourceProvider::inventory`] can
+//!   reconstruct ownership from the substrate alone — with no database row.
+//!
+//! # Per-provider identity mechanism (R3)
+//!
+//! | Provider          | Owning-branch id (R3.1)                                   | `ah-owner` marker (R3.2)                          | Inventory source                                        |
+//! | ----------------- | -------------------------------------------------------- | ------------------------------------------------- | ------------------------------------------------------- |
+//! | AgentFS-FSKit     | backing path component `agentfs-fskit-<branch>`          | backing path under the AH cache dir               | `hdiutil info -plist` + `mount(8)` + livefsd registry   |
+//! | ZFS / Btrfs       | dataset name `…-ah_branch_<branch>` / `@ah_snapshot_<branch>` | `ah:owner=<deployment>` user property         | `zfs list -H -p -o name,ah:branch,ah:owner,creation`    |
+//! | AgentFS-FUSE      | mount path component `agentfs-fuse-<branch>`            | mount path under the AH cache dir                 | mount table (`mount(8)` / `/proc/mounts`)               |
+//! | devcontainer      | container label `ah-branch=<branch>`                    | container label `ah-owner=<deployment>`           | `docker ps --filter label=ah-owner=<deployment>`        |
+//!
+//! Teardown is always **children before parents** (a clone before the snapshot
+//! it depends on; a mount before its backing attachment before the backing
+//! image). [`order_children_before_parents`] realizes this ordering from each
+//! discovered resource's [`DiscoveredResource::teardown_rank`], and
+//! [`ResourceProvider::destroy_all`] applies it.
+
+use std::time::SystemTime;
+
+use ah_fs_snapshots_traits::{Error, Result};
+
+pub mod devcontainer;
+pub mod fskit;
+pub mod fuse;
+pub mod zfs_identity;
+
+pub use devcontainer::DevcontainerResourceProvider;
+pub use fskit::FskitResourceProvider;
+pub use fuse::FuseResourceProvider;
+pub use zfs_identity::ZfsResourceProvider;
+
+/// The stable label written into the substrate for the owning AH deployment
+/// (R3.2). Matches the ledger's provider-independent `ah-owner` concept.
+pub const AH_OWNER_KEY: &str = "ah-owner";
+/// The stable label written into the substrate for the owning branch (R3.1).
+pub const AH_BRANCH_KEY: &str = "ah-branch";
+
+/// Which substrate a provider adapts. The tags line up with
+/// `ah-local-db::resource_intents::ResourceProvider::as_db_str` so a discovered
+/// resource maps cleanly onto its intent row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResourceProviderKind {
+    /// AgentFS on macOS FSKit (disk-image attachments, livefsd registrations).
+    AgentfsFskit,
+    /// ZFS snapshots and clones.
+    Zfs,
+    /// Btrfs snapshots and subvolumes.
+    Btrfs,
+    /// AgentFS over FUSE.
+    AgentfsFuse,
+    /// A devcontainer runtime (Docker/OCI).
+    Devcontainer,
+}
+
+impl ResourceProviderKind {
+    /// Stable tag, aligned with the M1 ledger's provider tags.
+    pub fn as_tag(self) -> &'static str {
+        match self {
+            Self::AgentfsFskit => "agentfs-fskit",
+            Self::Zfs => "zfs",
+            Self::Btrfs => "btrfs",
+            Self::AgentfsFuse => "agentfs-fuse",
+            Self::Devcontainer => "devcontainer",
+        }
+    }
+}
+
+/// The plan for a single resource — its substrate name/id and idempotency
+/// token chosen **before** creation (R1). This is exactly the information the
+/// M1 intent row needs to be complete before any allocation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResourcePlan {
+    /// The owning branch (ownership root).
+    pub branch_id: String,
+    /// The provider that will create the resource.
+    pub kind: ResourceProviderKind,
+    /// The substrate resource kind (e.g. `clone`, `snapshot`, `attachment`,
+    /// `mount`, `container`).
+    pub resource_kind: String,
+    /// The planned substrate name/path, chosen up front so it already carries
+    /// the owning-branch id (R3.1).
+    pub planned_name: String,
+    /// The stable per-resource idempotency token.
+    pub idempotency_token: String,
+}
+
+/// The owner tags stamped into a resource at creation (R3): the owning branch
+/// and the AH deployment id.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OwnerTags {
+    /// The owning branch id (R3.1).
+    pub branch_id: String,
+    /// The AH deployment id (R3.2, `ah-owner`).
+    pub deployment_id: String,
+}
+
+/// A handle to a created (or adopted) resource, carrying enough to destroy it
+/// and to write the identity back to its intent row (R2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResourceHandle {
+    /// The provider that owns the resource.
+    pub kind: ResourceProviderKind,
+    /// The substrate resource kind.
+    pub resource_kind: String,
+    /// The resolved substrate identity (name/path/device/container id).
+    pub identity: String,
+    /// The idempotency token this resource was created under.
+    pub token: String,
+    /// The owning branch id (R3.1).
+    pub owning_branch_id: String,
+    /// The AH deployment id (R3.2).
+    pub deployment_id: String,
+}
+
+/// A resource discovered by [`ResourceProvider::inventory`], carrying enough
+/// identity (R3) to map it back to a branch even with no database row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiscoveredResource {
+    /// The provider that owns the resource.
+    pub kind: ResourceProviderKind,
+    /// The substrate resource kind (`clone`, `snapshot`, `attachment`,
+    /// `mount`, `container`, …).
+    pub resource_kind: String,
+    /// The substrate identity used to destroy the resource.
+    pub identity: String,
+    /// The owning-branch id recovered from the substrate (R3.1); `None` when
+    /// the resource is AH-owned (matched `ah-owner`) but its branch could not
+    /// be parsed — a quarantine candidate for the reaper.
+    pub owning_branch_id: Option<String>,
+    /// The AH deployment id recovered from the substrate (R3.2), when present.
+    pub deployment_id: Option<String>,
+    /// The resource's creation time, for the reaper's age guard.
+    pub creation_time: Option<SystemTime>,
+    /// Teardown ordering rank: **lower is destroyed first** (children before
+    /// parents). A ZFS clone (0) is destroyed before its snapshot (1); an FSKit
+    /// mount (0) before its attachment (1) before its backing image (2).
+    pub teardown_rank: u8,
+}
+
+/// The result of a [`ResourceProvider::destroy`] call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DestroyOutcome {
+    /// The resource was present and has now been destroyed.
+    Destroyed,
+    /// The resource was already gone; destroy is a safe no-op (idempotent).
+    AlreadyGone,
+}
+
+/// A provider's health, per §5. `Degraded` carries a human-readable reason and
+/// signals the reaper to consider [`ResourceProvider::recover`] rather than
+/// destroying branches.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProviderHealth {
+    /// The substrate control plane is healthy.
+    Ok,
+    /// The control plane is impaired (e.g. FSKit descriptor exhaustion).
+    Degraded(String),
+}
+
+/// The outcome of a [`ResourceProvider::recover`] escalation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RecoverOutcome {
+    /// This provider's control plane cannot wedge; there is nothing to recover.
+    NotSupported,
+    /// Recovery ran but nothing needed doing (e.g. no phantoms/exhaustion).
+    NoActionNeeded(String),
+    /// Recovery repaired the control plane.
+    Recovered(String),
+}
+
+/// Order a set of resources for teardown: **children before parents**, by
+/// [`DiscoveredResource::teardown_rank`] (ascending, stable so equal ranks keep
+/// their relative order).
+pub fn order_children_before_parents(
+    mut resources: Vec<DiscoveredResource>,
+) -> Vec<DiscoveredResource> {
+    resources.sort_by_key(|r| r.teardown_rank);
+    resources
+}
+
+/// Classify a substrate command's stderr as an "already gone" signal, so
+/// [`ResourceProvider::destroy`] is idempotent on an absent resource. Pure and
+/// unit-tested; every provider's destroy funnels its error text through this.
+pub fn is_absent_error(stderr: &str) -> bool {
+    let s = stderr.to_ascii_lowercase();
+    [
+        "does not exist",
+        "no such",
+        "not found",
+        "not currently mounted",
+        "no matching",
+        "could not find",
+        "cannot open", // zfs: "cannot open 'x': dataset does not exist"
+        "no mount point",
+        "is not attached",
+    ]
+    .iter()
+    .any(|needle| s.contains(needle))
+}
+
+/// A minimal command runner so each provider's substrate calls are injectable
+/// (real shell-out in production, an in-memory fake in tests). Kept sync — the
+/// substrate commands are short — and called from the providers' async methods.
+pub trait CommandRunner: Send + Sync {
+    /// Run `program args…` and capture the outcome.
+    fn run(&self, program: &str, args: &[&str]) -> CommandResult;
+}
+
+/// The captured outcome of a [`CommandRunner::run`] call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommandResult {
+    /// Whether the process exited 0.
+    pub success: bool,
+    /// Captured stdout (lossy UTF-8).
+    pub stdout: String,
+    /// Captured stderr (lossy UTF-8).
+    pub stderr: String,
+}
+
+impl CommandResult {
+    /// A synthetic failure result (e.g. the process could not be spawned).
+    pub fn failure(stderr: impl Into<String>) -> Self {
+        Self {
+            success: false,
+            stdout: String::new(),
+            stderr: stderr.into(),
+        }
+    }
+}
+
+/// The production [`CommandRunner`]: shells out via [`std::process::Command`].
+#[derive(Debug, Default, Clone, Copy)]
+pub struct SystemCommandRunner;
+
+impl CommandRunner for SystemCommandRunner {
+    fn run(&self, program: &str, args: &[&str]) -> CommandResult {
+        match std::process::Command::new(program).args(args).output() {
+            Ok(output) => CommandResult {
+                success: output.status.success(),
+                stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+                stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+            },
+            Err(err) => CommandResult::failure(format!("failed to spawn {program}: {err}")),
+        }
+    }
+}
+
+/// The substrate-independent resource-provider contract (§5).
+///
+/// Object-safe (via `async_trait`) so the reaper can hold
+/// `Vec<Box<dyn ResourceProvider>>`.
+#[async_trait::async_trait]
+pub trait ResourceProvider: Send + Sync {
+    /// Which substrate this provider adapts.
+    fn kind(&self) -> ResourceProviderKind;
+
+    /// **R1.** Choose the resource's name/id and idempotency token *before*
+    /// creation, so the intent row is complete before allocation.
+    fn plan(&self, branch_id: &str) -> ResourcePlan;
+
+    /// **R2/R3.** Create the resource, idempotent by `plan.idempotency_token`
+    /// (a re-issue never double-allocates), stamping the owning-branch id and
+    /// `ah-owner=<deployment>` via the substrate's native mechanism.
+    async fn create(&self, plan: &ResourcePlan, owner: &OwnerTags) -> Result<ResourceHandle>;
+
+    /// **R3.** List everything `deployment_id` owns on this substrate, each
+    /// carrying enough identity to map back to a branch — independent of any
+    /// database row.
+    async fn inventory(&self, deployment_id: &str) -> Result<Vec<DiscoveredResource>>;
+
+    /// Destroy one resource. **Idempotent**: safe on an already-gone resource
+    /// (returns [`DestroyOutcome::AlreadyGone`]).
+    async fn destroy(&self, target: &DiscoveredResource) -> Result<DestroyOutcome>;
+
+    /// The resource's creation time, for the reaper's age guard. Defaults to
+    /// the value inventory recorded.
+    fn creation_time(&self, resource: &DiscoveredResource) -> Option<SystemTime> {
+        resource.creation_time
+    }
+
+    /// The substrate control-plane health. Defaults to healthy for substrates
+    /// that cannot wedge.
+    async fn health(&self) -> ProviderHealth {
+        ProviderHealth::Ok
+    }
+
+    /// A gated escalation that repairs the substrate without destroying live
+    /// branches (e.g. the FSKit `reset-fskitd`). Defaults to
+    /// [`RecoverOutcome::NotSupported`].
+    async fn recover(&self) -> Result<RecoverOutcome> {
+        Ok(RecoverOutcome::NotSupported)
+    }
+
+    /// Destroy a whole resource closure **children before parents**, idempotent
+    /// throughout. Orders by [`DiscoveredResource::teardown_rank`] and destroys
+    /// in that order, returning each resource's identity and outcome.
+    async fn destroy_all(
+        &self,
+        resources: &[DiscoveredResource],
+    ) -> Result<Vec<(String, DestroyOutcome)>> {
+        let ordered = order_children_before_parents(resources.to_vec());
+        let mut outcomes = Vec::with_capacity(ordered.len());
+        for resource in ordered {
+            let outcome = self.destroy(&resource).await?;
+            outcomes.push((resource.identity, outcome));
+        }
+        Ok(outcomes)
+    }
+}
+
+/// Helper for providers: build the `ah-owner` / `ah-branch` label pairs a
+/// substrate that supports key/value tags should stamp (R3). Returned as a
+/// stable-ordered vec so callers can splat them onto a command line.
+pub fn owner_label_pairs(owner: &OwnerTags) -> Vec<(String, String)> {
+    vec![
+        (AH_OWNER_KEY.to_string(), owner.deployment_id.clone()),
+        (AH_BRANCH_KEY.to_string(), owner.branch_id.clone()),
+    ]
+}
+
+/// Guard used by every provider `plan`: reject a branch id that cannot be
+/// embedded in a substrate name without breaking the round-trip (R3.1). A valid
+/// id is non-empty and made of `[A-Za-z0-9_.-]` — the intersection accepted by
+/// ZFS names, path components, and container labels.
+pub fn validate_embeddable_branch_id(branch_id: &str) -> Result<()> {
+    if branch_id.is_empty() {
+        return Err(Error::provider("branch id must not be empty"));
+    }
+    if let Some(bad) = branch_id
+        .chars()
+        .find(|c| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-')))
+    {
+        return Err(Error::provider(format!(
+            "branch id {branch_id:?} contains character {bad:?} that cannot be embedded in a \
+             substrate identity; use [A-Za-z0-9_.-]"
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn res(kind: &str, identity: &str, rank: u8) -> DiscoveredResource {
+        DiscoveredResource {
+            kind: ResourceProviderKind::Zfs,
+            resource_kind: kind.to_string(),
+            identity: identity.to_string(),
+            owning_branch_id: None,
+            deployment_id: None,
+            creation_time: None,
+            teardown_rank: rank,
+        }
+    }
+
+    #[test]
+    fn order_children_before_parents_is_rank_ascending_and_stable() {
+        let ordered = order_children_before_parents(vec![
+            res("snapshot", "pool/ds@ah_snapshot_b", 1),
+            res("clone", "pool/ds-ah_branch_b", 0),
+            res("snapshot", "pool/ds@ah_snapshot_a", 1),
+        ]);
+        let identities: Vec<&str> = ordered.iter().map(|r| r.identity.as_str()).collect();
+        // The clone (child, rank 0) comes first; the two snapshots keep their
+        // original relative order (stable).
+        assert_eq!(
+            identities,
+            vec![
+                "pool/ds-ah_branch_b",
+                "pool/ds@ah_snapshot_b",
+                "pool/ds@ah_snapshot_a",
+            ]
+        );
+    }
+
+    #[test]
+    fn absent_error_classification() {
+        assert!(is_absent_error(
+            "cannot open 'tank/x': dataset does not exist"
+        ));
+        assert!(is_absent_error("umount: /mnt/x: not currently mounted"));
+        assert!(is_absent_error(
+            "Error: No such container: ah-devcontainer-b"
+        ));
+        assert!(is_absent_error(
+            "hdiutil: detach: /dev/disk9 is not attached"
+        ));
+        assert!(!is_absent_error("permission denied"));
+        assert!(!is_absent_error("device busy"));
+    }
+
+    #[test]
+    fn embeddable_branch_id_guard() {
+        assert!(validate_embeddable_branch_id("ah_12345_678_0").is_ok());
+        assert!(validate_embeddable_branch_id("branch-a.1").is_ok());
+        assert!(validate_embeddable_branch_id("").is_err());
+        assert!(validate_embeddable_branch_id("bad/slash").is_err());
+        assert!(validate_embeddable_branch_id("bad space").is_err());
+    }
+
+    #[test]
+    fn owner_labels_are_stable_ordered() {
+        let pairs = owner_label_pairs(&OwnerTags {
+            branch_id: "b1".to_string(),
+            deployment_id: "dep1".to_string(),
+        });
+        assert_eq!(
+            pairs,
+            vec![
+                ("ah-owner".to_string(), "dep1".to_string()),
+                ("ah-branch".to_string(), "b1".to_string()),
+            ]
+        );
+    }
+}

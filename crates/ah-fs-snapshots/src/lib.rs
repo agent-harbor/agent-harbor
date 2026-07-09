@@ -12,6 +12,10 @@ use std::path::Path;
 
 pub mod fs_snapshots_config;
 
+/// The substrate-independent resource-provider contract (Task-Resource-Management
+/// M2, §5) and the four local provider implementations + their R3 discovery.
+pub mod resource_provider;
+
 mod agentfs;
 
 #[cfg(target_os = "windows")]
