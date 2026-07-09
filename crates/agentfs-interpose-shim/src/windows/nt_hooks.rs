@@ -2007,7 +2007,11 @@ stackable_hooks::hook! {
                     // kernel close complete delete-on-close for the physical
                     // backstore file, then remove the overlay name through
                     // the daemon.
-                    super::hooks::deferred_unlink_via_daemon("NtClose", &r.original_path);
+                    super::hooks::deferred_unlink_via_daemon(
+                        "NtClose",
+                        &r.original_path,
+                        r.kind,
+                    );
                 }
             }
         }
