@@ -3255,18 +3255,33 @@ async fn run_prepared_reviewers_directly(plans: &[ParallelReviewerRun]) -> anyho
             .stdout(Stdio::inherit())
             .stderr(Stdio::inherit());
         apply_review_recording_daemon_reviewer_env(&mut command, plan.agent, &plan.recording_env);
-        let status =
-            run_reviewer_process(&mut command, &plan.reviewer, &plan.recording_env).await?;
+        let status = run_reviewer_process_with_cancellation_policy(
+            &mut command,
+            &plan.reviewer,
+            &plan.recording_env,
+            reviewer_cancellation_policy_for_plan(plan),
+        )
+        .await?;
         let status_code = status.status_code();
         fs::write(&plan.status_file, format!("{status_code}\n")).with_context(|| {
             format!("failed to write status file {}", plan.status_file.display())
         })?;
 
         if !status.success() {
-            anyhow::bail!(
-                "{} reviewer exited with status {}",
-                plan.reviewer,
-                status.display_code()
+            let can_validate_stopped_remote_report =
+                status.session_termination_status().is_some() && plan.output_file.exists();
+            if !can_validate_stopped_remote_report {
+                anyhow::bail!(
+                    "{} reviewer exited with status {}",
+                    plan.reviewer,
+                    status.display_code()
+                );
+            }
+            tracing::warn!(
+                reviewer = %plan.reviewer,
+                status = %status.display_code(),
+                report = %plan.output_file.display(),
+                "remote reviewer launcher exited non-zero after session termination; validating collected report without nudging"
             );
         }
 
@@ -3277,25 +3292,27 @@ async fn run_prepared_reviewers_directly(plans: &[ParallelReviewerRun]) -> anyho
         // reuses `plan.args` (the same `ah <agent>` invocation) so the
         // relaunch sees the same sandbox, VM/devcontainer, home-isolation,
         // and filesystem snapshot settings as the initial launch.
-        let mut driver = LocalReviewerGateDriver::new(LocalReviewerGateDriverParams {
-            reviewer: plan.reviewer.clone(),
-            output_file: plan.output_file.clone(),
-            original_prompt_file: plan.prompt_file.clone(),
-            launcher_args: plan.args.clone(),
-            cwd: plan.workspace.exec_path.clone(),
-            base_commit: plan.workspace.base_commit.clone(),
-            remote_patch_file: plan.remote_patch_file.clone(),
-            agent: plan.agent,
-            recording_env: plan.recording_env.clone(),
-        });
-        let outcome = run_reviewer_schema_gate(&plan.output_file, &mut driver).await?;
-        if let ReviewerGateOutcome::InfrastructureFailure { last_error } = outcome {
-            anyhow::bail!(
-                "{} reviewer exhausted nudge budget ({} retries) without producing a valid report at {}: {last_error}",
-                plan.reviewer,
-                REVIEWER_NUDGE_BUDGET,
-                plan.output_file.display()
-            );
+        if status.session_termination_status().is_none() {
+            let mut driver = LocalReviewerGateDriver::new(LocalReviewerGateDriverParams {
+                reviewer: plan.reviewer.clone(),
+                output_file: plan.output_file.clone(),
+                original_prompt_file: plan.prompt_file.clone(),
+                launcher_args: plan.args.clone(),
+                cwd: plan.workspace.exec_path.clone(),
+                base_commit: plan.workspace.base_commit.clone(),
+                remote_patch_file: plan.remote_patch_file.clone(),
+                agent: plan.agent,
+                recording_env: plan.recording_env.clone(),
+            });
+            let outcome = run_reviewer_schema_gate(&plan.output_file, &mut driver).await?;
+            if let ReviewerGateOutcome::InfrastructureFailure { last_error } = outcome {
+                anyhow::bail!(
+                    "{} reviewer exhausted nudge budget ({} retries) without producing a valid report at {}: {last_error}",
+                    plan.reviewer,
+                    REVIEWER_NUDGE_BUDGET,
+                    plan.output_file.display()
+                );
+            }
         }
         let report = read_review_report(&plan.output_file).with_context(|| {
             format!(
@@ -3334,16 +3351,26 @@ async fn run_prepared_reviewers_directly(plans: &[ParallelReviewerRun]) -> anyho
 #[derive(Debug)]
 enum ReviewerProcessStatus {
     Exited(ExitStatus),
+    ExitedAfterSessionTermination {
+        exit_status: ExitStatus,
+        session_status: SessionStatus,
+    },
 }
 
 impl ReviewerProcessStatus {
     fn success(&self) -> bool {
-        matches!(self, Self::Exited(status) if status.success())
+        match self {
+            Self::Exited(status) => status.success(),
+            Self::ExitedAfterSessionTermination { exit_status, .. } => exit_status.success(),
+        }
     }
 
     fn status_code(&self) -> i32 {
         match self {
             Self::Exited(status) => status.code().unwrap_or(1),
+            Self::ExitedAfterSessionTermination { exit_status, .. } => {
+                exit_status.code().unwrap_or(1)
+            }
         }
     }
 
@@ -3352,14 +3379,45 @@ impl ReviewerProcessStatus {
             Self::Exited(status) => {
                 status.code().map_or_else(|| "signal".to_string(), |code| code.to_string())
             }
+            Self::ExitedAfterSessionTermination { exit_status, .. } => {
+                exit_status.code().map_or_else(|| "signal".to_string(), |code| code.to_string())
+            }
         }
     }
+
+    fn session_termination_status(&self) -> Option<&SessionStatus> {
+        match self {
+            Self::Exited(_) => None,
+            Self::ExitedAfterSessionTermination { session_status, .. } => Some(session_status),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReviewerCancellationPolicy {
+    TerminateProcessTree,
+    AwaitProcessExit,
 }
 
 async fn run_reviewer_process(
     command: &mut Command,
     reviewer: &str,
     recording_env: &[(OsString, OsString)],
+) -> anyhow::Result<ReviewerProcessStatus> {
+    run_reviewer_process_with_cancellation_policy(
+        command,
+        reviewer,
+        recording_env,
+        ReviewerCancellationPolicy::TerminateProcessTree,
+    )
+    .await
+}
+
+async fn run_reviewer_process_with_cancellation_policy(
+    command: &mut Command,
+    reviewer: &str,
+    recording_env: &[(OsString, OsString)],
+    cancellation_policy: ReviewerCancellationPolicy,
 ) -> anyhow::Result<ReviewerProcessStatus> {
     let mut shutdown_signals = ReviewerShutdownSignals::new()
         .with_context(|| format!("failed to listen for {reviewer} reviewer shutdown signals"))?;
@@ -3382,15 +3440,31 @@ async fn run_reviewer_process(
             status.with_context(|| format!("failed to wait for {reviewer} reviewer"))?
         }
         status = cancellation_monitor.wait_for_cancelled() => {
-            #[cfg(unix)]
-            terminate_reviewer_child(&mut child, process_group_id).await;
-            #[cfg(not(unix))]
-            terminate_reviewer_child(&mut child).await;
-            await_reviewer_output(output_tasks).await;
-            anyhow::bail!(
-                "{reviewer} reviewer cancelled through review session status {}",
-                status
-            );
+            match cancellation_policy {
+                ReviewerCancellationPolicy::TerminateProcessTree => {
+                    #[cfg(unix)]
+                    terminate_reviewer_child(&mut child, process_group_id).await;
+                    #[cfg(not(unix))]
+                    terminate_reviewer_child(&mut child).await;
+                    await_reviewer_output(output_tasks).await;
+                    anyhow::bail!(
+                        "{reviewer} reviewer cancelled through review session status {}",
+                        status
+                    );
+                }
+                ReviewerCancellationPolicy::AwaitProcessExit => {
+                    let exit_status = child.wait()
+                        .await
+                        .with_context(|| format!("failed to wait for {reviewer} reviewer after session status {status}"))?;
+                    await_reviewer_output(output_tasks).await;
+                    #[cfg(unix)]
+                    cleanup_reviewer_process_group_after_exit(process_group_id).await;
+                    return Ok(ReviewerProcessStatus::ExitedAfterSessionTermination {
+                        exit_status,
+                        session_status: status,
+                    });
+                }
+            }
         }
         interrupt = shutdown_signals.wait() => {
             let signal_name = match interrupt {
@@ -5738,6 +5812,14 @@ struct ParallelReviewerRun {
     recording_env: Vec<(OsString, OsString)>,
 }
 
+fn reviewer_cancellation_policy_for_plan(plan: &ParallelReviewerRun) -> ReviewerCancellationPolicy {
+    if plan.remote_patch_file.is_some() {
+        ReviewerCancellationPolicy::AwaitProcessExit
+    } else {
+        ReviewerCancellationPolicy::TerminateProcessTree
+    }
+}
+
 #[derive(Debug, Deserialize)]
 pub(crate) struct ReviewReport {
     #[allow(dead_code)]
@@ -6808,8 +6890,18 @@ impl ReviewerGateDriver for LocalReviewerGateDriver {
             .stdout(Stdio::inherit())
             .stderr(Stdio::inherit());
         apply_review_recording_daemon_reviewer_env(&mut command, self.agent, &self.recording_env);
-        let status =
-            run_reviewer_process(&mut command, &self.reviewer, &self.recording_env).await?;
+        let cancellation_policy = if self.remote_patch_file.is_some() {
+            ReviewerCancellationPolicy::AwaitProcessExit
+        } else {
+            ReviewerCancellationPolicy::TerminateProcessTree
+        };
+        let status = run_reviewer_process_with_cancellation_policy(
+            &mut command,
+            &self.reviewer,
+            &self.recording_env,
+            cancellation_policy,
+        )
+        .await?;
         if !status.success() {
             anyhow::bail!(
                 "{} reviewer follow-up exited with status {}",
@@ -9188,6 +9280,91 @@ mod tests {
             "cancelled reviewer child process {child_pid} survived cleanup. full log: {} ({} bytes)",
             log_file.display(),
             size
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn remote_reviewer_process_stop_can_await_launcher_output_collection() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let finished_file = dir.path().join("remote-reviewer-launcher-finished");
+        let log_file = dir.path().join(format!(
+            "reviewer-process-stopped-awaits-launcher-{}.log",
+            uuid::Uuid::new_v4()
+        ));
+        fs::write(
+            &log_file,
+            "starting stopped remote reviewer launcher regression\n",
+        )
+        .expect("write log");
+
+        let reviewer = "security-lifecycle";
+        let (port, server) = spawn_review_session_status_server(vec![review_session_for_status(
+            "stopped-reviewer",
+            reviewer,
+            SessionStatus::Stopped,
+            42,
+        )])
+        .await;
+        let pid_file = dir.path().join("daemon.pid");
+        crate::daemon::write_pid_file_atomic(
+            &pid_file,
+            &crate::daemon::DaemonPidFile {
+                pid: std::process::id(),
+                version: "test".to_string(),
+                started_at: "2026-06-26T00:00:00Z".to_string(),
+                control_sock: dir.path().join("daemon.sock"),
+                rest: Some(crate::daemon::RestEndpoint {
+                    host: "127.0.0.1".to_string(),
+                    port,
+                }),
+                fleet: None,
+                acp_sock: None,
+                task_manager_sock: None,
+            },
+        )
+        .expect("write fake daemon pid file");
+        let recording_env = vec![(
+            OsString::from("AH_DAEMON_PID_FILE"),
+            pid_file.into_os_string(),
+        )];
+
+        let script = format!(
+            "sleep 2; printf finished > {}",
+            shell_escape(&finished_file.display().to_string())
+        );
+        let mut command = Command::new("sh");
+        command
+            .args(["-c", &script])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+
+        let status = run_reviewer_process_with_cancellation_policy(
+            &mut command,
+            reviewer,
+            &recording_env,
+            ReviewerCancellationPolicy::AwaitProcessExit,
+        )
+        .await
+        .expect("stopped remote launcher should be allowed to exit");
+        server.abort();
+
+        assert!(
+            status.success(),
+            "launcher should exit successfully after observed stop; {}",
+            log_failure_hint(&log_file)
+        );
+        assert_eq!(
+            status.session_termination_status(),
+            Some(&SessionStatus::Stopped),
+            "status should record that the process exit followed a REST stop"
+        );
+        assert_eq!(
+            fs::read_to_string(&finished_file).expect("launcher finished marker"),
+            "finished",
+            "remote output collection launcher must not be killed before it can finish; {}",
+            log_failure_hint(&log_file)
         );
     }
 
