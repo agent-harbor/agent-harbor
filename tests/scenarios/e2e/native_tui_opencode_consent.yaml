@@ -1,0 +1,89 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# RA-OpenCode — Native-TUI real-agent APPROVAL-gate consent round-trip.
+#
+# OpenCode (opencode 1.14.31, baseline non-AVX2 build) dropped its structured
+# agent-initiated `question` tool in the tested build (Agent-Question-Automation
+# M13). Its genuine native consent surface is the on-screen TOOL-EXECUTION
+# approval prompt opencode renders before running a gated tool — captured
+# first-hand from opencode 1.14.31 under a PTY: a boxed "△ Permission required"
+# dialog with a "# Shell command" section and a horizontal button row
+# "Allow once / Allow always / Reject" (default focus "Allow once", Enter
+# confirms). This is triggered by config `permission: { bash: "ask" }`.
+#
+# A REAL opencode runs in its NATIVE TERMINAL UI under the production recorder,
+# pointed at Agent Harbor's mock LLM proxy over an OpenAI-compatible custom
+# provider (opencode.json `@ai-sdk/openai-compatible`, baseURL
+# `http://localhost:<proxy_port>/v1`, NO real key). The scripted LLM emits an
+# assistant turn that calls a `runCmd` tool (mapped by the proxy to opencode's
+# real `bash` tool — see map_opencode_tool_call / initialize_opencode_tools).
+# Because opencode gates `bash` (`permission: ask`), it renders its on-screen
+# "Permission required" approval prompt. The M12 native-TUI pipe recognizes that
+# approval surface (recognize_approval_prompt → recognize_opencode_permission_
+# prompt), answers "allow", and the SAME real opencode continues: the bash tool
+# runs `echo "Implementing JWT authentication" >> notes.md`, an authoritative
+# filesystem effect that only occurs if opencode received the approval and
+# continued.
+#
+# Only the LLM is mocked; the opencode binary, its terminal rendering, and its
+# approval gate are all real. There is NO agentQuestion here — the consent is the
+# tool-approval gate itself (opencode's native consent surface in this build).
+
+name: Native TUI OpenCode approval-gate consent E2E
+description: Real opencode (native TUI, OpenAI-compatible custom provider to mock proxy, no real key) gates a bash tool behind its on-screen "Permission required" approval prompt; the M12 pipe recognizes + answers it, and the same real opencode continues (notes.md gains the marker)
+tags: [e2e, live, agent-question, aqa, m13, m14, native-tui, opencode, approval-gate]
+
+acp:
+  capabilities:
+    loadSession: true
+
+repo:
+  files:
+    - path: notes.md
+      contents: "project notes\n"
+
+timeline:
+  # User asks the agent to record the chosen approach — a task that requires
+  # running a shell command opencode will GATE behind its approval prompt.
+  - userInputs:
+      - relativeTime: 0
+        input: 'Record that we are implementing JWT authentication by appending it to notes.md'
+        expectedResponse:
+          sessionId: 'ra-opencode-consent-001'
+          stopReason: end_turn
+
+  - sessionStart:
+      sessionId: 'ra-opencode-consent-001'
+
+  # The scripted LLM assistant turn calls the shell tool. The proxy maps this
+  # `runCmd` event to opencode's real `bash` tool. OpenCode, with `permission:
+  # { bash: "ask" }`, renders its on-screen "△ Permission required" approval
+  # prompt for this bash execution — the genuine consent surface under test.
+  # After the pipe answers "allow", opencode runs the command and notes.md gains
+  # the continuation marker.
+  - agentToolUse:
+      toolName: runCmd
+      toolCallId: ra-opencode-consent-bash-1
+      args:
+        command: 'echo "Implementing JWT authentication" >> notes.md && cat notes.md'
+        description: 'Record the chosen approach'
+      toolExecution:
+        startTimeMs: 0
+        events:
+          - type: stdout
+            timeMs: 100
+            content: "project notes\nImplementing JWT authentication\n"
+          - type: completion
+            timeMs: 200
+            exitCode: 0
+      result: "project notes\nImplementing JWT authentication\n"
+      status: ok
+
+  - llmResponse:
+      - assistant:
+          - relativeTime: 200
+            content: 'Done. I appended the JWT authentication note to notes.md.'
+
+expect:
+  stopReason: end_turn

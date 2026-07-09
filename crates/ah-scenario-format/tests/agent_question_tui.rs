@@ -78,6 +78,57 @@ fn test_tui_question_recognizer_detects_and_drives() {
     qwen_single_choice();
     no_native_tui_surface_agents_have_no_recognizer();
     copilot_numbered_tool_approval();
+    opencode_permission_dialog_approval();
+}
+
+/// RA-OpenCode: opencode's genuine tool-approval consent surface is a boxed
+/// "△ Permission required" dialog with a HORIZONTAL button row
+/// "Allow once / Allow always / Reject" (captured first-hand from opencode 1.14.31
+/// under a PTY: the model called `bash`, gated by `permission: { bash: "ask" }`).
+/// Unlike Copilot's numbered list this has no `N.` prefixes and no y/N marker, so
+/// the generic heuristics never match it; the dedicated recognizer keys on the
+/// "Permission required" title + the "Allow …"/"Reject" button pair. The default
+/// focus is "Allow once" and a bare Enter confirms it — verified by answering the
+/// live dialog (the SAME opencode continued to run the gated bash → notes.md
+/// gained the marker). The recognizer must MATCH this approval (so AH can answer
+/// it) while still returning None on a plain choice list (asserted in
+/// `no_native_tui_surface_agents_have_no_recognizer`).
+fn opencode_permission_dialog_approval() {
+    // The real approval layout: a "△ Permission required" title, a section label
+    // naming the pending action, the command, then the horizontal button row.
+    let frame = "\
+╭───────────────────────────────────────────────────────────╮
+│  △ Permission required                                     │
+│                                                            │
+│  # Shell command                                           │
+│                                                            │
+│  echo \"Implementing JWT authentication\" >> notes.md        │
+│                                                            │
+│  Allow once   Allow always   Reject      ⇆ select  enter confirm
+╰───────────────────────────────────────────────────────────╯
+";
+    let parser = render_sized(frame, 110, 24);
+    let recognized = recognize(QuestionAgent::OpenCode, parser.screen())
+        .expect("OpenCode must recognize its Permission-required approval dialog");
+    assert_eq!(recognized.agent, QuestionAgent::OpenCode);
+    assert_eq!(
+        recognized.kind,
+        RecognizedKind::Confirmation,
+        "a tool-approval gate is a Confirmation, not a structured choice"
+    );
+    assert!(
+        recognized.prompt.to_ascii_lowercase().contains("shell")
+            || recognized.prompt.to_ascii_lowercase().contains("command")
+            || recognized.prompt.to_ascii_lowercase().contains("permission"),
+        "the recognized prompt should carry the pending-action label; got {:?}",
+        recognized.prompt
+    );
+
+    // The DRIVER answers "allow" via the Confirmation path (`y` + Enter). OpenCode
+    // ignores the stray `y` (focus stays on the default "Allow once" button) and
+    // Enter confirms — verified first-hand against the live dialog. Recognition is
+    // what gates whether AH can answer; the keystroke driving is exercised by the
+    // recorder pipe and the RA-OpenCode round-trip.
 }
 
 /// RA-Copilot: GitHub Copilot CLI's genuine tool-approval consent surface is a
@@ -286,11 +337,11 @@ fn qwen_single_choice() {
 
 /// The honest verdict for agents with no structured multi-option question tool:
 /// NONE of them yields a structured choice list from a choice-style frame. The
-/// tool-result askers (Grok/OpenCode) and the schema-form elicitor (Goose) have
-/// no native-TUI layout at all; the approval-gate agents (Copilot/Cursor/Amp)
-/// have only an on-screen y/n approval prompt, which is NOT a structured choice —
-/// so all six return `None` on a choice frame. Never a faked structured
-/// recognizer.
+/// tool-result asker Grok and the schema-form elicitor Goose have no native-TUI
+/// layout at all; the approval-gate agents (Copilot/Cursor/Amp, and OpenCode via
+/// its "Permission required" dialog) have only an on-screen approval prompt, which
+/// is NOT a structured choice — so all six return `None` on a choice frame. Never
+/// a faked structured recognizer.
 fn no_native_tui_surface_agents_have_no_recognizer() {
     // A Codex-style CHOICE frame that WOULD be recognized for Codex — proving the
     // None below is the agent verdict, not an empty screen.
@@ -582,33 +633,91 @@ fn test_native_tui_recognizer_per_supported_agent() {
     let qwen_frame = "│ Which auth method?          │\n│ \u{276f} 1. JWT (Recommended)   │\n│   2. Session cookies        │\n";
     let radio_frame = "Which auth method?\n\u{25cf} JWT\n\u{25cb} Session cookies\n";
     let confirm_frame = "Apply the changes? (Y)es/(N)o [Yes]:\n";
+    // OpenCode's genuine consent surface is its "△ Permission required" dialog with
+    // an "Allow once / Allow always / Reject" button row (not a y/N line), captured
+    // first-hand from opencode 1.14.31. It is ApprovalPromptOnly but keys on this
+    // dialog rather than the generic y/N heuristic, so it gets its own confirm frame.
+    let opencode_permission_frame = "△ Permission required\n\n# Shell command\n\necho hi >> notes.md\n\nAllow once   Allow always   Reject\n";
 
     // Every supported agent gets EXACTLY ONE explicit verdict + the choice frame
-    // used to exercise it.
-    let table: &[(QuestionAgent, RecognizerVerdict, &str)] = &[
-        (QuestionAgent::Codex, StructuredChoice, codex_frame),
-        (QuestionAgent::Claude, StructuredChoice, claude_frame),
-        (QuestionAgent::Gemini, StructuredChoice, radio_frame),
+    // used to exercise it + the confirmation frame its consent surface uses.
+    let table: &[(QuestionAgent, RecognizerVerdict, &str, &str)] = &[
+        (
+            QuestionAgent::Codex,
+            StructuredChoice,
+            codex_frame,
+            confirm_frame,
+        ),
+        (
+            QuestionAgent::Claude,
+            StructuredChoice,
+            claude_frame,
+            confirm_frame,
+        ),
+        (
+            QuestionAgent::Gemini,
+            StructuredChoice,
+            radio_frame,
+            confirm_frame,
+        ),
         // Qwen's ask_user_question renders the boxed, numbered `❯ N.` picker.
-        (QuestionAgent::Qwen, StructuredChoice, qwen_frame),
-        (QuestionAgent::Copilot, ApprovalPromptOnly, codex_frame),
-        (QuestionAgent::Cursor, ApprovalPromptOnly, codex_frame),
-        (QuestionAgent::Amp, ApprovalPromptOnly, codex_frame),
-        (QuestionAgent::Grok, NoNativeTuiSurface, codex_frame),
-        (QuestionAgent::OpenCode, NoNativeTuiSurface, codex_frame),
-        (QuestionAgent::Goose, NoNativeTuiSurface, codex_frame),
+        (
+            QuestionAgent::Qwen,
+            StructuredChoice,
+            qwen_frame,
+            confirm_frame,
+        ),
+        (
+            QuestionAgent::Copilot,
+            ApprovalPromptOnly,
+            codex_frame,
+            confirm_frame,
+        ),
+        (
+            QuestionAgent::Cursor,
+            ApprovalPromptOnly,
+            codex_frame,
+            confirm_frame,
+        ),
+        (
+            QuestionAgent::Amp,
+            ApprovalPromptOnly,
+            codex_frame,
+            confirm_frame,
+        ),
+        // OpenCode dropped its `question` tool in the tested build, but its native
+        // TUI renders a genuine "Permission required" tool-approval dialog — an
+        // ApprovalPromptOnly consent surface exercised by the RA-OpenCode round-trip.
+        (
+            QuestionAgent::OpenCode,
+            ApprovalPromptOnly,
+            codex_frame,
+            opencode_permission_frame,
+        ),
+        (
+            QuestionAgent::Grok,
+            NoNativeTuiSurface,
+            codex_frame,
+            confirm_frame,
+        ),
+        (
+            QuestionAgent::Goose,
+            NoNativeTuiSurface,
+            codex_frame,
+            confirm_frame,
+        ),
     ];
 
     // Every supported agent must have exactly one verdict row.
     for agent in QuestionAgent::ALL {
         assert!(
-            table.iter().filter(|(a, _, _)| a == agent).count() == 1,
+            table.iter().filter(|(a, _, _, _)| a == agent).count() == 1,
             "{} must have exactly one M13 native-TUI recognizer verdict",
             agent.label()
         );
     }
 
-    for (agent, verdict, choice_frame) in table {
+    for (agent, verdict, choice_frame, agent_confirm_frame) in table {
         let choice = render_sized(choice_frame, 80, 24);
         let on_choice = recognize(*agent, choice.screen());
         match verdict {
@@ -626,7 +735,7 @@ fn test_native_tui_recognizer_per_supported_agent() {
                     "{} is ApprovalPromptOnly but matched a structured choice: {on_choice:?}",
                     agent.label()
                 );
-                let confirm = render_sized(confirm_frame, 80, 24);
+                let confirm = render_sized(agent_confirm_frame, 110, 24);
                 let on_confirm = recognize(*agent, confirm.screen());
                 assert_eq!(
                     on_confirm.as_ref().map(|r| &r.kind),

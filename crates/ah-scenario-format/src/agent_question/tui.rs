@@ -160,10 +160,20 @@ pub fn recognize(agent: QuestionAgent, screen: &Screen) -> Option<RecognizedQues
         QuestionAgent::Copilot | QuestionAgent::Cursor | QuestionAgent::Amp => {
             recognize_approval_prompt(agent, &lines)
         }
-        // Grok/OpenCode ask structurally over a tool result (no native-TUI layout
-        // to scrape); Goose elicitation is a schema form, not a TUI list. No
+        // OpenCode's genuine agent-initiated question tool (`question`) is dropped
+        // in the tested build, but — like Copilot — its NATIVE TUI renders an
+        // on-screen TOOL-EXECUTION approval prompt before running a gated tool
+        // (permission `ask`). Captured first-hand from opencode 1.14.31 under a PTY:
+        // a boxed "△ Permission required" dialog with a horizontal button row
+        // "Allow once  Allow always  Reject" (default focus on "Allow once", Enter
+        // confirms). We recognize that approval gate as a Confirmation so the M12
+        // recorder pipe can answer it — an honest FALLBACK approval surface (RA-
+        // OpenCode consent round-trip), NOT the structured `question` tool.
+        QuestionAgent::OpenCode => recognize_approval_prompt(agent, &lines),
+        // Grok asks structurally over a tool result (no native-TUI layout to
+        // scrape); Goose elicitation is a schema form, not a TUI list. No
         // recognizer — honestly None, never a fake.
-        QuestionAgent::Goose | QuestionAgent::OpenCode | QuestionAgent::Grok => None,
+        QuestionAgent::Goose | QuestionAgent::Grok => None,
     }
 }
 
@@ -583,6 +593,23 @@ fn recognize_approval_prompt(agent: QuestionAgent, lines: &[String]) -> Option<R
         }
     }
 
+    // OpenCode's genuine tool-approval layout (captured first-hand from opencode
+    // 1.14.31 under a PTY): a boxed dialog titled "△ Permission required" with a
+    // section label (e.g. "# Shell command") and a HORIZONTAL button row
+    //   Allow once   Allow always   Reject      ⇆ select  enter confirm
+    // (default focus on "Allow once", Enter confirms). This is not a numbered list
+    // and carries no y/N marker, so the generic heuristics below never match it;
+    // recognize the "Permission required" + "Allow …/Reject" button row explicitly.
+    if agent == QuestionAgent::OpenCode {
+        if let Some(prompt) = recognize_opencode_permission_prompt(lines) {
+            return Some(RecognizedQuestion {
+                agent,
+                prompt,
+                kind: RecognizedKind::Confirmation,
+            });
+        }
+    }
+
     // Generic fallback: the prompt is the last non-empty line (these agents print
     // inline at cursor). A confirmation prompt carries a `(Y)es/(N)o` (or `[y/n]`)
     // marker; a free-form input line ends with a bare `:`.
@@ -658,31 +685,106 @@ fn recognize_copilot_numbered_approval(lines: &[String]) -> Option<String> {
         return None;
     }
 
-    // Find the prompt: the nearest non-empty, non-chrome, non-option line ABOVE the
-    // first option (the dialog title / pending action). Fall back to a generic
-    // approval label if none is found but a negative option confirms it is a
-    // yes/no approval (not a mid-list selection).
+    // Find the prompt among the lines ABOVE the first option (the dialog title /
+    // pending action). PREFER a line carrying approval-intent ("Allow …?", "run",
+    // "permission", "trust") — the boxed title — over an incidental line such as
+    // the raw command being run (which also sits directly above the option list).
+    // Fall back to the nearest non-chrome line, then to a generic approval label if
+    // a negative option confirms it is a yes/no approval (not a mid-list selection).
     if let Some(opt_idx) = first_option_line {
-        for line in lines[..opt_idx].iter().rev() {
-            let t = line.trim();
-            if t.is_empty() || is_chrome(t) || numbered(t).is_some() {
-                continue;
-            }
-            // Skip box-border-only lines.
-            if t.chars().all(|c| "╭╮╰╯│─ ".contains(c)) {
-                continue;
-            }
-            let cleaned = t.trim_matches(|c| "│╭╮╰╯─ ".contains(c)).trim();
-            if cleaned.is_empty() {
-                continue;
-            }
-            return Some(cleaned.to_string());
+        let candidates: Vec<String> = lines[..opt_idx]
+            .iter()
+            .rev()
+            .filter_map(|line| {
+                let t = line.trim();
+                if t.is_empty() || is_chrome(t) || numbered(t).is_some() {
+                    return None;
+                }
+                if t.chars().all(|c| "╭╮╰╯│─ ".contains(c)) {
+                    return None;
+                }
+                let cleaned = t.trim_matches(|c| "│╭╮╰╯─ ".contains(c)).trim();
+                if cleaned.is_empty() {
+                    return None;
+                }
+                Some(cleaned.to_string())
+            })
+            .collect();
+        // First choice: a line expressing approval intent (the dialog title).
+        if let Some(intent) = candidates.iter().find(|c| {
+            let l = c.to_ascii_lowercase();
+            l.contains("allow")
+                || l.contains("permission")
+                || l.contains("run ")
+                || l.contains("trust")
+                || l.ends_with('?')
+        }) {
+            return Some(intent.clone());
+        }
+        // Fall back to the nearest such line.
+        if let Some(first) = candidates.into_iter().next() {
+            return Some(first);
         }
     }
     if has_negative {
         return Some("Copilot tool-approval prompt".to_string());
     }
     None
+}
+
+/// Recognize OpenCode's tool-execution permission dialog.
+///
+/// Captured first-hand from opencode 1.14.31 driven under a PTY pointed at a mock
+/// OpenAI-compatible provider (the model called `bash`, which the config gated via
+/// `permission: { bash: "ask" }`). OpenCode renders the approval as a boxed dialog
+/// with a title line "△ Permission required", a section label naming the pending
+/// action (e.g. "# Shell command"), and a HORIZONTAL button row of choices:
+///   Allow once   Allow always   Reject                 ⇆ select  enter confirm
+/// The default focus is on "Allow once" and a bare Enter confirms it (verified by
+/// answering the live dialog: the SAME opencode continued to run the gated bash).
+///
+/// Unlike Copilot's numbered list this carries no `N.` prefixes and no y/N marker,
+/// so it is recognized by the "Permission required" title together with an
+/// affirmative "Allow …" button and a "Reject"/"Deny" button on the same screen.
+/// Returns the pending-action label (the section title, else a generic label) so
+/// the caller can carry it as evidence. The recognizer is width-agnostic: the
+/// button row and title can wrap or be truncated by the emulated geometry, so we
+/// scan for the marker substrings across the whole screen (not a single line).
+fn recognize_opencode_permission_prompt(lines: &[String]) -> Option<String> {
+    let joined = lines.join("\n");
+    let lower = joined.to_ascii_lowercase();
+
+    // The dialog title. OpenCode uses "Permission required" (with a "△" glyph).
+    let has_title = lower.contains("permission required")
+        || lower.contains("permission requested")
+        || lower.contains("requires permission");
+    // The affirmative button ("Allow once" / "Allow always" / "Allow").
+    let has_allow = lower.contains("allow once")
+        || lower.contains("allow always")
+        || lower.contains("allow all")
+        || lower.contains("allow");
+    // A negative button confirms this is an approval gate, not incidental text.
+    let has_reject = lower.contains("reject") || lower.contains("deny");
+
+    // Require the title AND the allow/reject button pair. The title alone is not
+    // enough (it could appear in help text); the button pair alone is not enough
+    // (avoid matching a settings screen). Together they are the approval gate.
+    if !(has_title && has_allow && has_reject) {
+        return None;
+    }
+
+    // Prefer the section label naming the pending action (e.g. "# Shell command",
+    // "# Edit file"), which opencode prints between the title and the buttons.
+    for line in lines {
+        let cleaned = line.trim().trim_matches(|c| "│╭╮╰╯─┃┏┓┗┛━ ".contains(c)).trim();
+        if let Some(rest) = cleaned.strip_prefix('#') {
+            let label = rest.trim();
+            if !label.is_empty() {
+                return Some(label.to_string());
+            }
+        }
+    }
+    Some("Permission required".to_string())
 }
 
 // ------------------------------------------------------------------------

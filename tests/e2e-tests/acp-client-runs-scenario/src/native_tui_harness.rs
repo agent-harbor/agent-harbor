@@ -1058,6 +1058,12 @@ impl NativeTuiHarness {
             // accepts input; under the recorder it needs a generous settle or the
             // injected prompt is dropped and no turn is ever started.
             AgentType::Copilot => Duration::from_millis(12000),
+            // OpenCode's interactive TUI (RA-OpenCode consent path, recorder only)
+            // performs a one-time SQLite DB migration on a fresh HOME and boots its
+            // Bubble Tea UI before the composer accepts input; under the recorder it
+            // needs a generous settle or the injected prompt is dropped and no turn
+            // starts. (The non-recorder `opencode run` path never reaches here.)
+            AgentType::OpenCode if self.use_recorder => Duration::from_millis(12000),
             AgentType::Codex | AgentType::ClaudeCode => Duration::from_millis(5000),
             _ => Duration::from_millis(2000),
         };
@@ -1112,12 +1118,20 @@ impl NativeTuiHarness {
                 // We generate the config here and store the path for later use by
                 // send_opencode_run_command().
                 let api_style = self.agent_type.preferred_api_style();
+                // RA-OpenCode consent round-trip: when driven under the recorder's
+                // native-TUI auto-answer pipe, gate tool execution so opencode
+                // renders its "△ Permission required" approval dialog (its genuine
+                // native consent surface) for the pipe to recognize + answer. In the
+                // plain `opencode run` path (no recorder) tools stay ungated so the
+                // non-interactive session completes without a dialog.
+                let gate_permissions = self.use_recorder && self.native_tui_auto_answer;
                 let config_path = config_gen::generate_opencode_config_with_options(
                     &self.working_dir,
                     &config_gen::ConfigOptions::new()
                         .with_proxy_port(self.proxy_port)
                         .with_session_id(uuid::Uuid::new_v4().to_string())
-                        .with_api_style(api_style),
+                        .with_api_style(api_style)
+                        .with_gate_permissions(gate_permissions),
                 )
                 .context("Failed to generate OpenCode config")?;
 

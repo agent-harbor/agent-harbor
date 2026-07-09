@@ -1307,9 +1307,34 @@
 
 ** RA-OpenCode: real OpenCode consent round-trip
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M13
    :END:
+   GENUINE PASS (2026-07-09, =e2e_native_tui_consent_real_agent_opencode=):
+   =rendered=true continued=true=, verified first-hand (=.ahr= decode shows the
+   approval rendered + independent re-run). Real opencode 1.14.31 (the committed
+   BASELINE non-AVX2 build; =opencode-local --version → 1.14.31=) launches under
+   the =ah agent record --native-tui-auto-answer= recorder, pointed at the mock
+   proxy via a custom OpenAI-compatible provider (=~/.config/opencode/opencode.json=
+   =@ai-sdk/openai-compatible=, =baseURL http://localhost:<proxy>/v1=, dummy key —
+   NO real credential; auto-update dialog suppressed via =autoupdate:false= +
+   =OPENCODE_DISABLE_AUTOUPDATE=), with =permission.bash=ask= on the recorder path
+   so its GENUINE tool-approval renders — a horizontal button row
+   ("△ Permission required" / =Allow once= · =Allow always= · =Reject=, Enter
+   confirms; captured first-hand + a =recognize_opencode_permission_prompt=
+   recognizer). The recorder pipe answers it and the SAME opencode continues to run
+   the gated =echo … >> notes.md= so =notes.md= genuinely gains "Implementing JWT
+   authentication" (the =.ahr= shows the =cat notes.md= readback). Uses the proxy
+   stable-streaming-id SSE fix + the existing =map_opencode_tool_call=
+   (=runCmd→bash=). HARNESS FIX en route: the consent test's early hard-skip on a
+   =send_prompt= drive error was made NON-FATAL — opencode's fresh-HOME SQLite
+   migration + Bubble Tea startup can make the session-file/completion detection
+   return an error even when the round-trip genuinely completes in the recording,
+   so the test now falls through to the authoritative =.ahr= + =notes.md= verdict
+   (mirrors the gemini/qwen tests; still skips honestly if the effect is genuinely
+   absent — never a faked pass). Real-agent startup flakiness remains (opencode
+   occasionally doesn't finish its first turn → honest tracked skip).
+   ---- earlier correction (baseline build) ----
    CORRECTION (2026-07-09): the earlier "needs AVX2 hardware" verdict was WRONG —
    an AVX2-free build runs on THIS host. First-hand root cause: the default
    opencode build is a Bun-compiled single-file executable whose Bun RUNTIME uses
@@ -1327,8 +1352,8 @@
    tool (M13) so the surface is the approval gate — build the native consent
    round-trip against the mock proxy.
 *** Verification
-    - test_name: e2e_opencode_consent_round_trip
-      description: Real OpenCode (baseline non-AVX2 build) consent round-trip, LLM-only mocked. Baseline build confirmed runnable on this host first-hand; harness to be built.
+    - test_name: e2e_native_tui_consent_real_agent_opencode
+      description: Real OpenCode (baseline non-AVX2 build) → mock proxy via OpenAI-compatible provider renders its "Permission required" approval, the recorder pipe answers it, and the SAME opencode continues (notes.md gains the marker); LLM-only mocked. Genuine pass verified first-hand (.ahr decode + rendered=true continued=true). Requires the proxy stable-streaming-id SSE fix + the non-fatal-drive harness fix; honest skip on the startup flake.
       status: pending
 
 ** RA-Goose: real Goose elicitation round-trip
