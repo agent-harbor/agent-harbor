@@ -1941,6 +1941,112 @@
       description: In the live cell, agents re-heartbeating within the salvage window are re-adopted rather than reaped
       status: pending
 
+** M13: Wire ~ah branch~ to the resource-intent ledger
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M1 M2 M3 M5
+   :complexity: medium
+   :END:
+
+*** Goal
+    Make ~ah branch create~ actually register the cleanup obligation the abstract
+    model promises: today ~create_branch~/~delete_branch~
+    (~crates/ah-cli/src/agent/branch.rs~) call the fs-snapshots provider directly
+    and never touch the R1–R3 intent ledger, so a branch whose ~delete~ is
+    interrupted (or whose creator crashes between allocate and record) leaves an
+    orphaned snapshot/mount that nothing is obligated to reclaim. M13 threads
+    branch lifecycle through the same ~ResourceIntentStore~ + reconciler + reaper
+    the daemon already runs, so branch resources become self-describing,
+    intent-first, and reap-eligible. Implements Task-Resource-Management.md
+    §R1–R3 for the branch entry point.
+
+*** Deliverables
+    - [ ] R1 (persist-intent-before-allocation): ~create_branch~ writes a
+      ~provision~ intent (owning-branch id + provider + target path) to the
+      ~ResourceIntentStore~ BEFORE calling ~provider.*~ to allocate the snapshot/
+      mount; a crash after this point leaves a reap-eligible intent, never a
+      silent orphan.
+    - [ ] R2 (record-association / confirm-before-terminal): on successful
+      allocation ~commit_intent~ records the concrete resource handle
+      (snapshot id / mount path / device); ~delete_branch~ transitions the intent
+      to terminating and only marks it ~mark_terminated(confirm_gone)~ after the
+      provider confirms the resource is actually gone (list-back), not merely
+      that the delete call returned.
+    - [ ] R3 (self-describing resources): branch-created snapshots/mounts carry
+      the owning-branch id + ~ah-owner~ tag so the existing reconciler/reaper
+      (M3/M5) adopts, reaps, or quarantines a branch resource with no
+      branch-specific special-casing — a branch orphan is reaped by the SAME loop
+      as a session orphan.
+    - [ ] ~ah branch~ over the transport path
+      (~create_branch_via_transport~/~delete_branch_via_transport~) records intent
+      on the daemon side so remote/daemon-mediated branches get the same
+      obligation, not just the in-process path.
+    - [ ] Obligation precedes side effect: an integration assertion that the
+      intent row exists and is in the pre-terminal state BEFORE the snapshot is
+      observable, and is only cleared AFTER cleanup is confirmed.
+
+*** Verification
+    - test_name: test_branch_create_persists_intent_before_allocation
+      description: ah branch create writes a provision intent to the ledger before the fs-snapshots provider allocates; killing the process between the two leaves a reap-eligible intent (no silent orphan)
+      status: pending
+    - test_name: test_branch_delete_confirms_gone_before_terminal
+      description: ah branch delete only marks the intent terminated after the provider list-back confirms the snapshot/mount is gone; a delete that returns without the resource actually vanishing keeps the intent in terminating (reaper retries)
+      status: pending
+    - test_name: test_orphaned_branch_resource_reaped_by_shared_loop
+      description: A branch snapshot tagged with owning-branch id + ah-owner, whose intent was never committed (simulated creator crash), is adopted and reaped by the same reconciler/reaper loop that handles session orphans — no branch-specific code path
+      status: pending
+
+** M14: Strong ~ah branch~ isolation + cleanup integration test
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M13
+   :complexity: large
+   :external_prereqs: Cloud-VM-Incus-Test-Harness.md
+   :END:
+
+*** Goal
+    A scripted, adversarial end-to-end gate that proves ~ah branch~ delivers real
+    isolation AND real cleanup — the scenario the user specified: create multiple
+    branches, run an RPC-equipped program (tmux) inside a branch, drive it, prove
+    the side effects are visible through branch-state inspection tooling yet
+    INVISIBLE on the host and across sibling branches, interleave in-branch RPC
+    side effects with ~ah branch exec~ side effects, then clean up and verify the
+    M13 obligation was in place before cleanup and fully discharged after. Runs in
+    a single Tart Linux guest on macOS (Incus *containers* only, no nested-KVM) so
+    it gates on this workstation, and in the Linux/Incus CI lane.
+
+*** Deliverables
+    - [ ] Multi-branch fixture: create N branches from one workspace; assert each
+      gets its own isolated view (own snapshot/mount, own intent row).
+    - [ ] In-branch RPC program: launch tmux (RPC-equipped) inside branch A, send
+      commands over its control socket, and capture the resulting filesystem/
+      process side effects.
+    - [ ] Visibility asymmetry: the tmux-driven side effects are observable via
+      the branch-state inspection tools (~ah branch list~/inspect, snapshot diff)
+      but are NOT visible on the host filesystem/process table, and NOT visible
+      from sibling branch B — cross-branch isolation is asserted, not assumed.
+    - [ ] Interleaving: alternate RPC-driven side effects inside the branch with
+      ~ah branch exec~-driven side effects and assert both converge in the same
+      branch view and stay out of the host/sibling views.
+    - [ ] Obligation-before-cleanup: assert (via M13's ledger) that every branch
+      has a live, pre-terminal cleanup intent WHILE it exists.
+    - [ ] Cleanup verification: delete the branches and assert the expected
+      resources (snapshots, mounts, tmux processes, containers) are actually gone
+      on the substrate AND every intent reached ~confirmed_gone~ — with a
+      leak-scan (the M5/M6 candidate collector) reporting zero residue afterward.
+
+*** Verification
+    - test_name: e2e_branch_side_effects_visible_in_branch_invisible_on_host
+      description: tmux/RPC and ah branch exec side effects inside a branch are observable via branch-state inspection but absent from the host and from sibling branches (cross-branch + host isolation)
+      status: pending
+    - test_name: e2e_branch_cleanup_discharges_obligation_no_residue
+      description: After deleting all branches every M13 intent reaches confirmed_gone, the substrate shows no leftover snapshots/mounts/containers, and the leak-scan reports zero residue
+      status: pending
+    - test_name: e2e_branch_obligation_present_before_cleanup
+      description: While a branch exists its cleanup intent is live and pre-terminal; the obligation is provably recorded before the branch's side effects are observable
+      status: pending
+
+
 * References
   - [[file:Task-Resource-Management.md][Task-Resource-Management.md]] — the abstract model this plan implements.
   - [[file:AgentFS/FsKit-Resource-Management.md][FsKit-Resource-Management.md]] — the FSKit provider details (M0, M2, M6).
