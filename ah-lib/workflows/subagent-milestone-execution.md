@@ -149,6 +149,18 @@ that a Claude Code session has when managing sub-agents.
    the gate fails, task a follow-up implementer (one at a time) with a precise fix
    brief via `ah implement`, then re-review.
 
+   **RUN ONLY THE MILESTONE'S DECLARED TESTS — NEVER THE WHOLE CRATE.** To decide
+   whether a milestone verifies, run exactly the `test_name`s listed in that
+   milestone's `*** Verification` block, each with
+   `just test-rust-single <test_name>` (or a nextest `-E 'test(<name>)'` filter over
+   just those names). Do **NOT** run `just test-rust-package <crate>` or
+   `cargo nextest run -p <crate>`: the full crate suite includes unrelated
+   integration/e2e tests (browser, fs-snapshots, ACP, review-harness) that fail for
+   environmental reasons in this in-place/no-sandbox run and have nothing to do with
+   the milestone — running them makes every milestone impossible to close. A
+   milestone is "verification clean" when ITS declared tests pass, not when the
+   entire crate is green.
+
 4. On a passing review the milestone is closed automatically (status flipped to
    `completed`). Commit the milestone's work before starting the next.
 
