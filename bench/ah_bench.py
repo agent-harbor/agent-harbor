@@ -2361,6 +2361,15 @@ def _agentfs_fuse_available() -> tuple[bool, str]:
         # that has never existed in any WinFsp release) and so reported
         # "not installed" on every Windows host that actually had
         # WinFsp.  Probe the real launcher name + the registry key.
+        #
+        # NOTE: this probe answers "can the kernel-overlay transport
+        # run at all?" — the `agentfs-fuse` cell *label* is separately
+        # gated out on Windows in `_build_script_matrix` (see
+        # `_CELL_NAME_PLATFORM_GATES`) because "FUSE" is a Linux/macOS
+        # kernel concept; on Windows the same transport surfaces as
+        # `agentfs-winfsp`. Returning True here still lets a
+        # Windows-labelled `agentfs-winfsp` cell (whose canonical
+        # provider aliases back to `agentfs-fuse`) run.
         import platform as _platform
         arch_tag = "a64" if _platform.machine().lower() in ("arm64", "aarch64") else "x64"
         launcher_name = f"launcher-{arch_tag}.exe"
@@ -2494,13 +2503,28 @@ def _provider_availability(name: str) -> tuple[bool, str]:
         return False, f"btrfs is Linux-only (current OS: {platform.system()})"
     if name == "agentfs-fuse":
         return _agentfs_fuse_available()
+    if name == "agentfs-winfsp":
+        # WinFsp is the Windows kernel-mount transport for AgentFS —
+        # the same role libfuse plays on Linux and macFUSE plays on
+        # macOS. `_FS_PROVIDER_ALIASES` rewrites the canonical
+        # provider name to `agentfs-fuse` at cell-emit time so the
+        # ah CLI (which does not know the alias) still receives a
+        # valid `--fs-snapshots` value, but the availability probe is
+        # the WinFsp installer check.
+        if not IS_WINDOWS:
+            return False, f"agentfs-winfsp is Windows-only (current OS: {platform.system()})"
+        return _agentfs_fuse_available()
     if name == "agentfs-fskit":
         return _agentfs_fskit_available()
     if name == "agentfs-interpose":
         return _agentfs_interpose_available()
     if name == "agentfs":
-        # Auto-select picks whichever transport is available.
-        for variant in ("agentfs-fuse", "agentfs-fskit", "agentfs-interpose"):
+        # Auto-select picks whichever transport is available. Order matters:
+        # on Windows `agentfs-winfsp` is the correct label for the kernel
+        # overlay transport (WinFsp) — probe it first so the auto-select
+        # picks the Windows-native label instead of the POSIX `agentfs-fuse`
+        # one.
+        for variant in ("agentfs-winfsp", "agentfs-fuse", "agentfs-fskit", "agentfs-interpose"):
             ok, reason = _provider_availability(variant)
             if ok:
                 return True, f"auto-selects {variant}: {reason}"
@@ -2549,6 +2573,13 @@ def _print_provider_availability() -> None:
     available: list[str] = []
     unavailable: list[str] = []
     for name in _ALL_FS_PROVIDERS:
+        gate_reason = _cell_name_gate_reason(name)
+        if gate_reason is not None:
+            marker = "✗"
+            line = f"  {marker} {name:<22} gated on {platform.system()}: {gate_reason}"
+            unavailable.append(name)
+            print(line)
+            continue
         ok, reason = _provider_availability(name)
         marker = "✓" if ok else "✗"
         line = f"  {marker} {name:<22} {reason}"
@@ -2863,6 +2894,50 @@ _FS_PROVIDER_ALIASES: dict[str, str] = {
 }
 
 
+# Per-platform cell-label gates. A cell whose *user-facing name*
+# advertises a POSIX kernel API (FUSE) has no business running on
+# Windows even when the underlying provider probe (WinFsp) would
+# report the transport available — the label promises semantics the
+# transport does not deliver, and cross-platform matrices should
+# advertise the transport by its native label (`agentfs-winfsp`)
+# there instead. Cells matched here are dropped from
+# `_build_script_matrix` with a printed skip-reason, mirroring the
+# `ci-skip-tracker` "prerequisite genuinely unavailable" pattern
+# from `docs/contributors/how-to-run-all-test-suites-to-fix-issues.md`.
+#
+# The keys are original provider names as accepted on the `--fs`
+# command line (before alias resolution); values are the
+# platforms on which the resulting `sandbox-<provider>` cell is
+# gated out, with the reason surfaced to the operator.
+_CELL_NAME_PLATFORM_GATES: dict[str, dict[str, str]] = {
+    "agentfs-fuse": {
+        "Windows": (
+            "FUSE is a Linux/macOS kernel concept — Windows has no libfuse. "
+            "Use `--fs agentfs-winfsp` on Windows to run the WinFsp-backed "
+            "kernel-overlay transport under its native label."
+        ),
+    },
+    "agentfs-fuse-in-memory": {
+        "Windows": (
+            "FUSE is a Linux/macOS kernel concept — Windows has no libfuse. "
+            "Use `--fs agentfs-winfsp-in-memory` on Windows to run the "
+            "WinFsp-backed kernel-overlay transport under its native label."
+        ),
+    },
+}
+
+
+def _cell_name_gate_reason(provider: str) -> str | None:
+    """Return the skip reason if this provider's cell label is gated on this OS.
+
+    See `_CELL_NAME_PLATFORM_GATES` for the source-of-truth table.
+    """
+    gates = _CELL_NAME_PLATFORM_GATES.get(provider)
+    if not gates:
+        return None
+    return gates.get(platform.system())
+
+
 def _build_script_matrix(
     sandbox: str = "both",
     fs_arg: str | None = None,
@@ -2908,6 +2983,13 @@ def _build_script_matrix(
     # the supervised interpose manager launches HostFs unconditionally.
     if sandbox in ("yes", "both"):
         for provider in fs_providers:
+            gate_reason = _cell_name_gate_reason(provider)
+            if gate_reason is not None:
+                # Cell-label platform gate — surface the skip reason so
+                # `just bench-*` runs don't leave the user wondering why
+                # a POSIX-named cell disappeared on Windows (or vice versa).
+                print(f"  Skipping sandbox-{provider}: {gate_reason}")
+                continue
             if not _provider_availability(provider)[0]:
                 continue
             backstore_override: str | None = None

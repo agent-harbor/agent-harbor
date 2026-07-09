@@ -99,5 +99,38 @@ class NimBootstrapScriptTests(unittest.TestCase):
         self.assertIn("ah_remove_nested_git_dirs_under dist/nimble", script)
 
 
+class CellNamePlatformGateTests(unittest.TestCase):
+    """The `sandbox-agentfs-fuse*` cell labels advertise POSIX FUSE semantics;
+    on Windows the underlying transport is WinFsp, which the matrix
+    surfaces separately as `sandbox-agentfs-winfsp*`. Guard the gate so a
+    future refactor cannot silently re-emit these Windows-mismatched cells.
+    """
+
+    def test_agentfs_fuse_gated_on_windows(self) -> None:
+        gates = ah_bench._CELL_NAME_PLATFORM_GATES
+        self.assertIn("agentfs-fuse", gates)
+        self.assertIn("Windows", gates["agentfs-fuse"])
+        self.assertIn("agentfs-winfsp", gates["agentfs-fuse"]["Windows"])
+
+    def test_agentfs_fuse_in_memory_gated_on_windows(self) -> None:
+        gates = ah_bench._CELL_NAME_PLATFORM_GATES
+        self.assertIn("agentfs-fuse-in-memory", gates)
+        self.assertIn("Windows", gates["agentfs-fuse-in-memory"])
+
+    def test_agentfs_fuse_not_gated_on_linux_or_macos(self) -> None:
+        gates = ah_bench._CELL_NAME_PLATFORM_GATES
+        for host in ("Linux", "Darwin"):
+            self.assertNotIn(host, gates.get("agentfs-fuse", {}))
+            self.assertNotIn(host, gates.get("agentfs-fuse-in-memory", {}))
+
+    def test_winfsp_cell_is_not_gated_anywhere(self) -> None:
+        # `sandbox-agentfs-winfsp` is the Windows-native label — never a
+        # candidate for platform gating (it's already Windows-only via
+        # `_provider_availability`).
+        gates = ah_bench._CELL_NAME_PLATFORM_GATES
+        self.assertNotIn("agentfs-winfsp", gates)
+        self.assertNotIn("agentfs-winfsp-in-memory", gates)
+
+
 if __name__ == "__main__":
     unittest.main()
