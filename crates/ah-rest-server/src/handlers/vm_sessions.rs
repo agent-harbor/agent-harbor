@@ -361,8 +361,12 @@ pub async fn launch(
     // tenant would then dispatch over the attacker's QUIC channel; a follow-up
     // delete/stop on the attacker's VM session would also drop the legitimate
     // route via `forget_executor_session_route`'s parent fan-out.
-    if let Err(response) =
-        verify_parent_session_ownership(&state, &tenant_id, req.parent_session_id.as_deref()).await
+    if let Err(response) = verify_parent_session_ownership(
+        &state,
+        tenant_ctx.tenant_id().as_str(),
+        req.parent_session_id.as_deref(),
+    )
+    .await
     {
         return response;
     }
