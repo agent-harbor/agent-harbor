@@ -1603,7 +1603,40 @@
    requires an Amp-Server-protocol mock; not blocked by credentials. (Note: the
    OUTER-PATH =amp-0.7.1= is the unrelated amp.rs text editor; the real Sourcegraph
    amp-cli resolves only under =direnv exec .=.)
+
+   DEEPER FIRST-HAND UPDATE (2026-07-09, dedicated protocol probe: SEA-binary JS
+   extraction + real amp v0.0.1782120930 driven against a local capture server):
+   The "substantial Amp-Server mock" is much LARGER than an =/api/internal= JSON
+   emulation — it is an ARCHITECTURAL wall, confirmed first-hand:
+   - amp is a THIN client (=executorType:"local-client"=). The entire agent loop —
+     inference, tool orchestration, AND approval state — runs SERVER-SIDE inside a
+     RivetKit "thread actor" reached over a WebSocket. The client never calls the LLM.
+   - Startup sequence captured (all =POST {method,params}= under =AMP_URL=, never
+     touching ampcode.com): =?getUserInfo= (email/features/team TOP-LEVEL on =result=;
+     wrong shape crashes amp at =email.trim()=) → =?loadPlugins= → =POST
+     /api/thread-actors {executorType:"local-client",agentMode:"smart"}= → =GET
+     /actors/metadata= → =GET /actors/gateway/threadActor/websocket/?rvt-*= (a
+     RivetKit actor-runtime WS upgrade).
+   - The NATIVE permission surface IS a LOCAL TUI dialog (=ui.select= →
+     =showSelectDialog=; captured title "Approval Required", options ["Allow Once",
+     "Reject with feedback", "Allow All for This Session", "Allow All for Every
+     Session"]) — screen-scrapeable by =native_tui_question.rs=, same class as Cursor
+     — BUT it only fires AFTER the server-side actor pushes =tool_approval_queue=. In
+     =--execute --stream-json= mode approvals are AUTO-REJECTED.
+   - HARD WALL (tested): both =--execute= and interactive mode UNCONDITIONALLY dial
+     the RivetKit thread-actor WebSocket; setting =usesThreadActors:false= /
+     =usesDtw:false= does NOT bypass it — amp dies with =ThreadClientConnectionError:
+     WebSocket connection failed=. There is NO client-side local-loop. A minimal
+     =/api/internal= mock CANNOT produce a tool call or approval because the whole
+     loop is server-side. So the smallest viable mock is a FULL RivetKit =threadActor=
+     engine (WS gateway + RivetKit engine wire incl. hibernation/ack) PLUS amp's
+     thread-actor agent protocol (inference streaming, =inference_tools=,
+     =tool_approval_queue=, =executor_tool_lease_*=, delta/message events). That is a
+     very large reverse-engineering effort. The AH answer path, once the TUI renders,
+     is the native-TUI question pipe (=native_tui_question.rs= + =PtyRunningAgent=),
+     NOT an Amp-protocol reply. RECOMMENDATION: keep the amp cell honestly =#[ignore]=d
+     until a RivetKit thread-actor mock exists — this CONFIRMS the existing ignore.
 *** Verification
     - test_name: e2e_amp_consent_round_trip
-      description: Real Amp hits its permission delegate, AH answers, Amp continues; LLM-only mocked. EVIDENCED-BLOCKED — amp can't speak ACP over stdio + cloud-only auth; see remote_agent_matrix_amp_real_agent_over_ssh.
+      description: Real Amp hits its NATIVE local-TUI "Approval Required" dialog (screen-scraped via native_tui_question.rs), AH answers "Allow Once", Amp continues; LLM-only mocked. EVIDENCED-BLOCKED (architectural): amp is a thin client — the agent loop + approval state run server-side in a RivetKit thread actor over a WebSocket that CANNOT be bypassed; a genuine round-trip needs a full RivetKit threadActor + amp thread-actor-protocol mock (very large), not a mere /api/internal JSON mock. #[ignore] confirmed correct. See remote_agent_matrix_amp_real_agent_over_ssh.
       status: blocked
