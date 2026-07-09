@@ -428,6 +428,7 @@ impl Server {
             hosted_platform: Some(state.hosted_platform.clone()),
             sdk_tokens: Some(state.sdk_tokens.clone()),
         };
+        let novnc_tenant_config = tenant_config.clone();
 
         // Build middleware stack
         // NOTE: Tenant middleware must run before rate limiting so authenticated
@@ -1934,7 +1935,12 @@ impl Server {
         // after `with_state(state)` and crucially BEFORE the WebUI SPA fallback
         // so `/novnc/*` is handled by the proxy rather than swallowed by the
         // SPA's catch-all. See `crate::handlers::novnc_proxy`.
-        app = app.merge(crate::handlers::novnc_proxy::router());
+        let novnc =
+            crate::handlers::novnc_proxy::router().layer(axum::middleware::from_fn_with_state(
+                create_tenant_layer(novnc_tenant_config),
+                tenant_middleware,
+            ));
+        app = app.merge(novnc);
 
         // When webui serving is enabled, merge the static asset router as a
         // fallback so the API routes (/api/v1/...) always take precedence.
