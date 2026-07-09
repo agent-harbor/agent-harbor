@@ -114,9 +114,23 @@ pub struct ImplementArgs {
     #[arg(long = "milestone-strategy", value_enum, default_value = "auto")]
     pub milestone_strategy: MilestoneStrategy,
 
-    /// Agent to use for implementation
-    #[arg(long, default_value = "claude")]
+    /// Agent to use for implementation.
+    ///
+    /// Defaults from the hidden `AH_AGENT` env var when set (an explicit `--agent`
+    /// still wins), so an agentic supervisor can default the campaign agent for
+    /// every inner `ah implement`/`ah review` it spawns.
+    #[arg(long, env = "AH_AGENT", hide_env = true, default_value = "claude")]
     pub agent: String,
+
+    /// Pin the campaign agent as a HARD restriction for an agentic campaign.
+    ///
+    /// By default `--agent` is a soft default the supervisor may override per role
+    /// when the brief asks for it. With `--pin-agent`, `--agent` is forced for
+    /// every implementer and reviewer: `AH_FORCE_AGENT` is exported and overrides
+    /// even an explicit `--agent` on a spawned command. Use this when only one
+    /// agent is available/authenticated.
+    #[arg(long)]
+    pub pin_agent: bool,
 
     /// Model override
     #[arg(long)]
@@ -263,6 +277,11 @@ impl ImplementArgs {
         //    Detect the mismatch and shift positionals so both forms work.
         self.normalize_positional_file(repo_root);
 
+        // A pinned outer campaign exports `AH_FORCE_AGENT`; honor it as a hard
+        // override of the resolved `--agent`/`AH_AGENT` value so a spawned
+        // `ah implement` cannot escape the operator's pin.
+        self.agent = effective_agent(&self.agent);
+
         // 1. Resolve and read the milestones file
         let path = resolve_file(&self.file, repo_root)?;
         let all_milestones = milestone::parse_milestones_from_file(&path)?;
@@ -383,7 +402,13 @@ impl ImplementArgs {
         let milestone_abs =
             milestones_path.canonicalize().unwrap_or_else(|_| milestones_path.to_path_buf());
 
-        let prompt = render_agentic_driver_prompt(repo_root, &milestone_abs, &workspace)?;
+        let prompt = render_agentic_driver_prompt(
+            repo_root,
+            &milestone_abs,
+            &workspace,
+            &self.agent,
+            self.pin_agent,
+        )?;
 
         if self.dry_run {
             println!("=== Dry Run: agentic outer loop ===\n");
@@ -459,6 +484,22 @@ impl ImplementArgs {
         // `ensure_server` (`inherited_campaign_server_url`).
         cmd.env(CAMPAIGN_SERVER_ENV, &campaign_api_url);
         cmd.env(CAMPAIGN_SERVER_ENV_ALT, &campaign_api_url);
+
+        // Propagate the operator's campaign agent to every inner `ah` command the
+        // supervisor spawns. `AH_AGENT` is the hidden default-agent env honored by
+        // `ah implement` / `ah review` (clap `env = "AH_AGENT"`), so an implementer
+        // or reviewer launched without an explicit `--agent` still uses the
+        // campaign agent rather than falling back to the built-in default (which
+        // may be unauthenticated/unavailable). The driver prompt ALSO passes
+        // `--agent ${agent}` explicitly; this is the belt-and-suspenders default.
+        cmd.env(AGENT_ENV, &self.agent);
+        // A pinned campaign is a HARD restriction: `AH_FORCE_AGENT` overrides even
+        // an explicit `--agent` on inner commands, so no sub-session can use a
+        // different agent. Absent `--pin-agent` we leave it unset, so the
+        // supervisor stays free to honor per-role agent instructions in the brief.
+        if self.pin_agent {
+            cmd.env(FORCE_AGENT_ENV, &self.agent);
+        }
 
         // The supervising agent drives the campaign by invoking bare `ah …`
         // subcommands (implement, review, milestone, session). Those must
@@ -700,6 +741,47 @@ const CAMPAIGN_SERVER_ENV: &str = "AH_REMOTE_SERVER";
 
 /// Fallback campaign-server env var (also honored by `rest_cli`).
 const CAMPAIGN_SERVER_ENV_ALT: &str = "AH_REST_BASE_URL";
+
+/// The hidden environment variable that sets the default `--agent` for `ah`
+/// commands (honored via clap `env = "AH_AGENT"` on `ah implement` / `ah
+/// review`). The agentic supervisor exports it (see the launch site) so every
+/// inner implementer/reviewer inherits the operator's campaign agent even when a
+/// spawn command omits an explicit `--agent`. An explicit `--agent` flag still
+/// takes precedence over this env default.
+const AGENT_ENV: &str = "AH_AGENT";
+
+/// The hidden environment variable that PINS the agent as a hard restriction.
+/// Unlike `AH_AGENT` (a default that an explicit `--agent` overrides),
+/// `AH_FORCE_AGENT` overrides even an explicit `--agent` on `ah implement`.
+/// Exported by an agentic supervisor launched with `--pin-agent` so no inner
+/// implementer can escape to a different agent. (Reviewers still default to the
+/// pinned agent via `AH_AGENT`; a hard override for `ah review` is a follow-up.)
+const FORCE_AGENT_ENV: &str = "AH_FORCE_AGENT";
+
+/// Resolve the effective agent name honoring a hard `AH_FORCE_AGENT` pin.
+///
+/// Returns the pinned agent when `AH_FORCE_AGENT` is set to a non-empty value,
+/// otherwise the caller-provided `requested` agent (which already reflects an
+/// explicit `--agent` or the `AH_AGENT` default via clap).
+#[allow(clippy::disallowed_methods)] // intentional operator-facing notice (see Logging-Guidelines)
+pub fn effective_agent(requested: &str) -> String {
+    match std::env::var(FORCE_AGENT_ENV) {
+        Ok(forced) if !forced.trim().is_empty() => {
+            let forced = forced.trim().to_string();
+            // Emit a visible notice so the consuming agent (reading terminal
+            // output) knows the requested agent was overridden by the pin.
+            if forced != requested {
+                eprintln!(
+                    "[ah] agent forced to '{forced}' via {FORCE_AGENT_ENV} (requested '{requested}')"
+                );
+            } else {
+                eprintln!("[ah] agent pinned to '{forced}' via {FORCE_AGENT_ENV}");
+            }
+            forced
+        }
+        _ => requested.to_string(),
+    }
+}
 
 /// Read an inherited campaign REST server base URL from the environment, if any.
 ///
@@ -1052,6 +1134,8 @@ fn render_agentic_driver_prompt(
     repo_root: &Path,
     milestone_file_path: &Path,
     workspace: &Path,
+    agent: &str,
+    pin_agent: bool,
 ) -> anyhow::Result<String> {
     let workflow_path = resolve_agentic_workflow_path(repo_root)?;
     let raw = std::fs::read_to_string(&workflow_path).with_context(|| {
@@ -1067,10 +1151,23 @@ fn render_agentic_driver_prompt(
         )
     })?;
 
+    let agent_policy = if pin_agent {
+        format!(
+            "It is **pinned** (`--pin-agent`): use `{agent}` for every role — any `--agent` \
+override is ignored (`AH_FORCE_AGENT` enforces this)."
+        )
+    } else {
+        "Only pass `--agent <name>` for a different agent, and only if the user's \
+instructions explicitly ask for one in a given role."
+            .to_string()
+    };
+
     Ok(substitute_driver_vars(
         &body,
         &milestone_file_path.display().to_string(),
         &workspace.display().to_string(),
+        agent,
+        &agent_policy,
     ))
 }
 
@@ -1123,11 +1220,25 @@ fn extract_fenced_prompt(markdown: &str) -> Option<String> {
     Some(body.join("\n"))
 }
 
-/// Substitute `${milestone_file_path}` and `${workspace}` in the driver prompt.
-fn substitute_driver_vars(template: &str, milestone_file_path: &str, workspace: &str) -> String {
+/// Substitute `${milestone_file_path}`, `${workspace}`, and `${agent}` in the
+/// driver prompt. `${agent}` is the operator's selected campaign agent; the
+/// prompt instructs the supervisor to pass `--agent ${agent}` to every spawned
+/// implementer and reviewer so sub-sessions never fall back to a different
+/// (possibly unavailable) default agent.
+fn substitute_driver_vars(
+    template: &str,
+    milestone_file_path: &str,
+    workspace: &str,
+    agent: &str,
+    agent_policy: &str,
+) -> String {
     template
         .replace("${milestone_file_path}", milestone_file_path)
         .replace("${workspace}", workspace)
+        // Substitute the multi-char `${agent_policy}` before `${agent}` so the
+        // latter's replace does not partially rewrite the former's placeholder.
+        .replace("${agent_policy}", agent_policy)
+        .replace("${agent}", agent)
 }
 
 // ---------------------------------------------------------------------------
@@ -2493,6 +2604,7 @@ mod tests {
             loop_mode: LoopMode::Rigid,
             milestone_strategy: MilestoneStrategy::Auto,
             agent: "claude".to_string(),
+            pin_agent: false,
             model: None,
             dry_run: false,
             mode: "opaque".to_string(),
@@ -2631,11 +2743,16 @@ mod tests {
     #[test]
     fn test_substitute_driver_vars() {
         let out = substitute_driver_vars(
-            "file=${milestone_file_path} ws=${workspace}",
+            "file=${milestone_file_path} ws=${workspace} agent=${agent} policy=${agent_policy}",
             "/repo/plan.milestones.org",
             "/repo",
+            "codex",
+            "PIN",
         );
-        assert_eq!(out, "file=/repo/plan.milestones.org ws=/repo");
+        assert_eq!(
+            out,
+            "file=/repo/plan.milestones.org ws=/repo agent=codex policy=PIN"
+        );
     }
 
     #[test]
@@ -2647,13 +2764,20 @@ mod tests {
             return;
         }
         let ms = repo_root.join("specs/Public/Adaptive-Execution-Loops.milestones.org");
-        let prompt = render_agentic_driver_prompt(&repo_root, &ms, &repo_root).unwrap();
+        let prompt =
+            render_agentic_driver_prompt(&repo_root, &ms, &repo_root, "codex", false).unwrap();
         assert!(
             prompt.contains(&ms.display().to_string()),
             "prompt must be pointed at the milestone file"
         );
+        // Any agent-selection placeholders the prompt DOES carry must be
+        // substituted; the prompt need not carry them (agent selection is driven
+        // by the AH_AGENT/AH_FORCE_AGENT env, not the static prompt).
         assert!(
-            !prompt.contains("${milestone_file_path}") && !prompt.contains("${workspace}"),
+            !prompt.contains("${milestone_file_path}")
+                && !prompt.contains("${workspace}")
+                && !prompt.contains("${agent}")
+                && !prompt.contains("${agent_policy}"),
             "all template variables must be substituted"
         );
         assert!(prompt.contains("ah implement"));
@@ -2812,7 +2936,8 @@ mod tests {
         let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         if repo_root.join("ah-lib/workflows/subagent-milestone-execution.md").exists() {
             let ms = repo_root.join("specs/Public/Adaptive-Execution-Loops.milestones.org");
-            let prompt = render_agentic_driver_prompt(&repo_root, &ms, &repo_root).unwrap();
+            let prompt =
+                render_agentic_driver_prompt(&repo_root, &ms, &repo_root, "codex", false).unwrap();
             assert!(prompt.contains(&ms.display().to_string()));
             assert!(prompt.contains("ah implement"));
             assert!(prompt.contains("ah review"));
@@ -3122,6 +3247,7 @@ mod tests {
             loop_mode: LoopMode::Rigid,
             milestone_strategy: MilestoneStrategy::Auto,
             agent: "claude".to_string(),
+            pin_agent: false,
             model: None,
             dry_run: false,
             mode: "opaque".to_string(),

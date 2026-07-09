@@ -377,7 +377,11 @@ pub struct ReviewCommonArgs {
     pub accessibility: bool,
 
     /// Agent software to use for review agents.
-    #[arg(long, default_value = "claude")]
+    ///
+    /// Defaults from the hidden `AH_AGENT` env var when set (an explicit `--agent`
+    /// still wins), so an agentic campaign that pins one agent has its reviewers
+    /// use that agent instead of the full default reviewer fan-out.
+    #[arg(long, env = "AH_AGENT", hide_env = true, default_value = "claude")]
     pub agent: AgentSoftware,
 
     /// Model override passed to the selected direct agent launcher.

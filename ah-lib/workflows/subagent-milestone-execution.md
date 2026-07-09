@@ -91,8 +91,14 @@ native spawn API. The mapping is:
 - `ah session stop <id>` / `ah session pause <id>`  ≈  halting or redirecting a
   sub-agent that is off-track or looping.
 - `ah review <milestone> [file]`  ≈  handing the work to a review sub-agent. It
-  runs the integrity + completion gate and, ON PASS, closes the milestone
-  (flips `:status:` to `completed`). On failure it reports and changes nothing.
+  runs the integrity + completion gate and, ON PASS, closes the milestone (flips
+  `:status:` to `completed`). On failure it reports and changes nothing.
+
+# AGENT SELECTION
+
+The user selected **`${agent}`** as the agent for this session, so your
+`ah implement` and `ah review` commands already default to it — you normally do
+not pass `--agent` at all. ${agent_policy}
 
 See the `ah session` command docs in `specs/Public/CLI.md` for the full surface
 for communicating with and inspecting implementer agents (prompt, logs, show,
@@ -172,6 +178,12 @@ tooling. Report every infra fix you make.
 - `${milestone_file_path}`: absolute path to the `.milestones.org` file (or the
   wiki root / split directory) being executed.
 - `${workspace}`: absolute path to the repository working copy.
+- `${agent}`: the agent the user selected for this session (`ah implement
+--agent`, or the REST `agent` field). Exported as `AH_AGENT` so every inner
+  `ah implement`/`ah review` defaults to it without an explicit `--agent`.
+- `${agent_policy}`: one line describing whether the agent is a soft default
+  (deviate per role with `--agent` only if the brief asks) or hard-pinned
+  (`--pin-agent` → `AH_FORCE_AGENT`, no deviation).
 
 ## When to Use
 
