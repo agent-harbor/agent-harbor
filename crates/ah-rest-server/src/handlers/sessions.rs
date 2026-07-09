@@ -4977,30 +4977,22 @@ pub async fn get_session_logs(
 
     let mut logs = state.session_store.get_session_logs(&session_id, &query).await?;
     if logs.is_empty() {
-        logs = state
-            .session_store
-            .get_session_events(&session_id)
+        // Serve from OUR OWN recorded events for this session — the SQL event
+        // stream merged with this session's per-session AHR recording
+        // (`{recordings_dir}/{session_id}/events.ahr`), both keyed by session_id.
+        // This is one agent-agnostic source of truth.
+        //
+        // We deliberately do NOT fall back to scanning the agent's native session
+        // files (e.g. codex rollout JSONL). That path is not keyed by session_id
+        // and cross-contaminates concurrent same-agent sessions — a supervising
+        // agent's transcript leaking into an implementer's `ah session logs`,
+        // which makes supervision unsafe. If we have not recorded events for a
+        // session, returning empty is correct; returning another session's is not.
+        logs = load_session_events(&state, &session_id)
             .await
-            .unwrap_or_default()
             .into_iter()
             .filter_map(session_event_log_entry)
             .collect();
-    }
-    if logs.is_empty() {
-        logs = load_conversation_export_events(&state, &session_id)
-            .await
-            .into_iter()
-            .filter_map(session_event_log_entry)
-            .collect();
-    }
-    if logs.is_empty() {
-        if let Some(router) = state.executor_session_router.as_ref() {
-            if let Some(route) = router.route_session(&session_id).await {
-                if let Some(response) = try_dispatch_session_logs(&state, &route, &query).await? {
-                    return Ok(response);
-                }
-            }
-        }
     }
     apply_log_query(&mut logs, &query);
 
@@ -5031,6 +5023,11 @@ fn session_log_level_to_domain(level: SessionLogLevel) -> LogLevel {
     }
 }
 
+// Retained for potential remote-executor use. No longer used to serve
+// `get_session_logs`: local log serving reads our own session_id-keyed AHR/SQL
+// events instead of the executor's native-session-file scan, which
+// cross-contaminated concurrent same-agent sessions.
+#[allow(dead_code)]
 async fn try_dispatch_session_logs(
     state: &AppState,
     route: &crate::executor_routing::ExecutorRoute,
@@ -6636,6 +6633,70 @@ mod tests {
         assert!(
             item.is_some(),
             "recording-backed SSE tail should emit appended AHR events"
+        );
+    }
+
+    /// A session's recorded events are scoped strictly to its own session_id — a
+    /// concurrently-running session's transcript never leaks in. This is the
+    /// property `get_session_logs` now relies on (per-session AHR/SQL, keyed by
+    /// session_id) instead of scanning agent-native session files, which was not
+    /// session-keyed and cross-contaminated concurrent same-agent sessions (a
+    /// supervisor's transcript leaking into an implementer's `ah session logs`).
+    #[test]
+    fn recorded_session_events_are_isolated_by_session_id() {
+        let tmp = tempfile::tempdir().expect("temp recordings dir");
+        let registry = crate::ahr_events::AhrEventWriterRegistry::new(
+            tmp.path().to_path_buf(),
+            ah_core::EventStoragePolicy::AhrOnly,
+        );
+        // Two concurrent sessions record into the SAME recordings dir.
+        let supervisor = "supervisor-session";
+        let implementer = "implementer-session";
+        registry
+            .write_event(
+                supervisor,
+                &SessionEvent::log(
+                    SessionLogLevel::Info,
+                    "supervisor-only transcript".to_string(),
+                    None,
+                    1,
+                ),
+                0,
+            )
+            .expect("seed supervisor AHR event");
+        registry
+            .write_event(
+                implementer,
+                &SessionEvent::log(
+                    SessionLogLevel::Info,
+                    "implementer-only transcript".to_string(),
+                    None,
+                    2,
+                ),
+                0,
+            )
+            .expect("seed implementer AHR event");
+
+        // Reading the implementer's events returns only its own — never the
+        // supervisor's. This is the fix for session-log cross-contamination.
+        let impl_path = crate::ahr_events::events_ahr_path(tmp.path(), implementer);
+        let impl_events = crate::ahr_events::reconstruct_session_events(&impl_path)
+            .expect("read implementer AHR events");
+        let impl_text: String = impl_events
+            .iter()
+            .filter_map(|e| match e {
+                SessionEvent::Log(l) => Some(String::from_utf8_lossy(&l.message).to_string()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            impl_text.contains("implementer-only"),
+            "session logs must contain the session's own transcript"
+        );
+        assert!(
+            !impl_text.contains("supervisor-only"),
+            "session logs must NOT leak a concurrent session's transcript"
         );
     }
 
