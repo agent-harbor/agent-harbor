@@ -4400,7 +4400,24 @@ impl ScenarioSession {
             }
             crate::converters::ApiFormat::OpenAI => {
                 // For OpenAI, streaming is simpler - just text deltas
-                // OpenAI doesn't expose thinking in streaming responses
+                // OpenAI doesn't expose thinking in streaming responses.
+                //
+                // The chat-completion `id` and `created` timestamp MUST be
+                // STABLE across every chunk of a single streaming completion.
+                // Real OpenAI always reuses the same `chatcmpl-…` id + `created`
+                // for all chunks; strict SSE clients group deltas by that id and
+                // treat a changed id as a NEW choice stream. github-copilot-cli
+                // 1.0.40's parser does exactly this: with a fresh uuid per chunk
+                // it never sees a finish_reason attached to the id that carried
+                // the content/tool-call deltas and rejects the stream with
+                // "StreamingErrorRetryProcessor: Non-API error detected: missing
+                // finish_reason for choice 0" (verified under a PTY against the
+                // real CLI). A single stable id fixes Copilot BYOK while
+                // remaining valid generic OpenAI — Codex uses OpenAIResponses and
+                // qwen/gemini flow through their own converters, so this branch's
+                // shape change does not affect them.
+                let completion_id = format!("chatcmpl-{}", uuid::Uuid::new_v4());
+                let created = chrono::Utc::now().timestamp();
 
                 // Create the choice structure
                 let choice = serde_json::json!({
@@ -4413,9 +4430,9 @@ impl ScenarioSession {
                 });
 
                 let chunk = serde_json::json!({
-                    "id": format!("chatcmpl-{}", uuid::Uuid::new_v4()),
+                    "id": completion_id,
                     "object": "chat.completion.chunk",
-                    "created": chrono::Utc::now().timestamp(),
+                    "created": created,
                     "model": "gpt-4o",
                     "choices": [choice]
                 });
@@ -4433,9 +4450,9 @@ impl ScenarioSession {
                     });
 
                     let chunk = serde_json::json!({
-                        "id": format!("chatcmpl-{}", uuid::Uuid::new_v4()),
+                        "id": completion_id,
                         "object": "chat.completion.chunk",
-                        "created": chrono::Utc::now().timestamp(),
+                        "created": created,
                         "model": "gpt-4o",
                         "choices": [choice]
                     });
@@ -4469,9 +4486,9 @@ impl ScenarioSession {
                         "finish_reason": null
                     });
                     let chunk = serde_json::json!({
-                        "id": format!("chatcmpl-{}", uuid::Uuid::new_v4()),
+                        "id": completion_id,
                         "object": "chat.completion.chunk",
-                        "created": chrono::Utc::now().timestamp(),
+                        "created": created,
                         "model": "gpt-4o",
                         "choices": [choice]
                     });
@@ -4493,9 +4510,9 @@ impl ScenarioSession {
                             "finish_reason": null
                         });
                         let chunk = serde_json::json!({
-                            "id": format!("chatcmpl-{}", uuid::Uuid::new_v4()),
+                            "id": completion_id,
                             "object": "chat.completion.chunk",
-                            "created": chrono::Utc::now().timestamp(),
+                            "created": created,
                             "model": "gpt-4o",
                             "choices": [choice]
                         });
@@ -4516,9 +4533,9 @@ impl ScenarioSession {
                 });
 
                 let chunk = serde_json::json!({
-                            "id": format!("chatcmpl-{}", uuid::Uuid::new_v4()),
+                            "id": completion_id,
                             "object": "chat.completion.chunk",
-                            "created": chrono::Utc::now().timestamp(),
+                            "created": created,
                             "model": "gpt-4o",
                             "choices": [choice],
                     "usage": {
@@ -8111,6 +8128,169 @@ timeline:
         assert_eq!(
             session.current_event_index, 0,
             "minimal streaming response must not consume pending events"
+        );
+    }
+
+    /// Regression guard for RA-Copilot: github-copilot-cli 1.0.40 groups
+    /// streaming deltas by the `chatcmpl-…` id and rejects the stream with
+    /// "missing finish_reason for choice 0" when the id changes between the
+    /// content/tool-call deltas and the final finish_reason chunk. The proxy
+    /// used a fresh uuid per chunk; every chunk of one OpenAI chat completion
+    /// must instead share a single stable id (which is also how real OpenAI
+    /// behaves). This test asserts that invariant end-to-end for a completion
+    /// that streams both assistant text AND a tool call.
+    #[test]
+    fn openai_chat_streaming_uses_stable_id_across_all_chunks() {
+        // The proxy bundles a leading `llmResponse` text turn with the next
+        // `agentToolUse`, so this single streamed OpenAI response carries BOTH
+        // assistant text and a tool-call — exercising every chunk-emitting path
+        // in the OpenAI branch of `generate_streaming_response`.
+        let scenario = parse_scenario(
+            r#"
+name: streaming_stable_id
+timeline:
+  - userInputs:
+      - relativeTime: 0
+        input: "run the command"
+  - llmResponse:
+      - assistant:
+          - relativeTime: 50
+            content: "Running it now."
+  - agentToolUse:
+      toolName: bash
+      toolCallId: call-stable-1
+      args:
+        command: 'echo hi'
+      result: "hi\n"
+      status: ok
+"#,
+        );
+        let mut session = make_session(None);
+        let request = openai_chat_user_request("run the command", true);
+        let response = session
+            .find_next_scenario_event(
+                &scenario,
+                AgentExpectation::AssistantResponse,
+                &request,
+                crate::converters::ApiFormat::OpenAI,
+                true,
+            )
+            .expect("matched streaming prompt should receive SSE");
+        let sse = response.sse_data.expect("streaming response should be SSE");
+
+        let mut ids = std::collections::HashSet::new();
+        let mut createds = std::collections::HashSet::new();
+        let mut finish_id: Option<String> = None;
+        let mut delta_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut delta_chunks = 0usize;
+        for line in sse.lines().filter_map(|line| line.strip_prefix("data: ")) {
+            if line == "[DONE]" {
+                continue;
+            }
+            let chunk: serde_json::Value =
+                serde_json::from_str(line).expect("SSE data line should be JSON");
+            let id = chunk["id"].as_str().expect("chunk id").to_string();
+            ids.insert(id.clone());
+            createds.insert(chunk["created"].clone());
+            for choice in chunk["choices"].as_array().expect("choices array") {
+                let delta = &choice["delta"];
+                if delta.get("content").and_then(|value| value.as_str()).is_some()
+                    || delta.get("tool_calls").is_some()
+                    || delta.get("role").is_some()
+                {
+                    delta_ids.insert(id.clone());
+                    delta_chunks += 1;
+                }
+                if choice["finish_reason"].as_str().is_some() {
+                    finish_id = Some(id.clone());
+                }
+            }
+        }
+
+        assert!(delta_chunks > 0, "stream should carry content/role deltas");
+        assert_eq!(
+            ids.len(),
+            1,
+            "all chunks of one OpenAI chat completion must share ONE stable id, got: {ids:?}"
+        );
+        assert_eq!(
+            createds.len(),
+            1,
+            "all chunks must share ONE `created` timestamp, got: {createds:?}"
+        );
+        let finish_id = finish_id.expect("stream must carry a finish_reason chunk");
+        assert!(
+            delta_ids.contains(&finish_id),
+            "the finish_reason chunk's id must match the id that carried the deltas \
+             (copilot groups by id): finish={finish_id} deltas={delta_ids:?}"
+        );
+    }
+
+    /// Companion to the above covering the TOOL-CALL streaming path directly
+    /// (the RA-Copilot bash-approval path): a completion that streams assistant
+    /// text AND a tool call must keep ONE stable id across the role delta, the
+    /// content deltas, the tool-call name/argument deltas, AND the final
+    /// `finish_reason: "tool_calls"` chunk. This is the exact shape copilot
+    /// rejected with "missing finish_reason for choice 0" when the id changed.
+    #[test]
+    fn openai_chat_streaming_tool_call_uses_stable_id() {
+        let mut session = make_session(None);
+        let mut args = std::collections::HashMap::new();
+        args.insert(
+            "command".to_string(),
+            serde_yaml::Value::String("echo hi >> notes.md".to_string()),
+        );
+        let aggregate = AggregatedResponse {
+            assistant_text: "I'll record that now.".to_string(),
+            tool_calls: vec![ToolCall {
+                id: "call_bash_1".to_string(),
+                name: "bash".to_string(),
+                args,
+            }],
+            thinking_steps: Vec::new(),
+        };
+        let response = session
+            .generate_streaming_response(aggregate, crate::converters::ApiFormat::OpenAI)
+            .expect("tool-call streaming response");
+        let sse = response.sse_data.expect("tool-call stream should be SSE");
+
+        let mut ids = std::collections::HashSet::new();
+        let mut finish_reason: Option<String> = None;
+        let mut finish_id: Option<String> = None;
+        let mut saw_tool_call = false;
+        for line in sse.lines().filter_map(|line| line.strip_prefix("data: ")) {
+            if line == "[DONE]" {
+                continue;
+            }
+            let chunk: serde_json::Value =
+                serde_json::from_str(line).expect("SSE data line should be JSON");
+            let id = chunk["id"].as_str().expect("chunk id").to_string();
+            ids.insert(id.clone());
+            for choice in chunk["choices"].as_array().expect("choices array") {
+                if choice["delta"].get("tool_calls").is_some() {
+                    saw_tool_call = true;
+                }
+                if let Some(reason) = choice["finish_reason"].as_str() {
+                    finish_reason = Some(reason.to_string());
+                    finish_id = Some(id.clone());
+                }
+            }
+        }
+
+        assert!(saw_tool_call, "tool-call stream must emit tool_calls deltas");
+        assert_eq!(
+            ids.len(),
+            1,
+            "all chunks (incl. tool-call + finish) must share ONE id, got: {ids:?}"
+        );
+        assert_eq!(
+            finish_reason.as_deref(),
+            Some("tool_calls"),
+            "a completion with tool calls must finish with tool_calls"
+        );
+        assert_eq!(
+            finish_id, ids.into_iter().next(),
+            "finish_reason chunk id must equal the shared completion id"
         );
     }
 
