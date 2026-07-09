@@ -538,7 +538,10 @@ mod tests {
         assert_eq!(args[3], "bash"); // original program becomes $1
         // Original args preserved verbatim as later positionals — including the
         // whitespace-bearing one, proving no re-quoting/splitting.
-        assert_eq!(&args[4..], &["-O", "extglob", "-c", "printf hi", "--", "arg with spaces"]);
+        assert_eq!(
+            &args[4..],
+            &["-O", "extglob", "-c", "printf hi", "--", "arg with spaces"]
+        );
     }
 
     /// Drive a real PTY spawn through the wrapper and assert the child sees fd 3

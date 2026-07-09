@@ -1174,9 +1174,10 @@ mod tests {
         let command = CursorShellCommand {
             exec_id: 4,
             tool_call_id: "m12-edit-and-command".to_string(),
-            command: "printf 'edit+command marker %s\\n' \"$AH_REMOTE_EXEC_NONCE\" > 'm12_marker.txt'; \
+            command:
+                "printf 'edit+command marker %s\\n' \"$AH_REMOTE_EXEC_NONCE\" > 'm12_marker.txt'; \
                       cat 'm12_marker.txt'"
-                .to_string(),
+                    .to_string(),
             expected_args: serde_json::json!({}),
         };
         let mut body = Vec::new();

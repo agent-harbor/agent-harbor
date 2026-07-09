@@ -854,8 +854,7 @@ mod tests {
     /// (route nothing), never route-everything on error.
     #[test]
     fn allowlist_on_with_dead_service_routes_nothing() {
-        let cfg =
-            cfg_with_allowlist_socket(Some("/nonexistent/ah-allowlist-does-not-exist.sock"));
+        let cfg = cfg_with_allowlist_socket(Some("/nonexistent/ah-allowlist-does-not-exist.sock"));
         assert!(!cfg.command_is_allowed("/usr/bin/node index.js"));
         assert!(!cfg.command_is_allowed("git config --get remote.origin.url"));
     }

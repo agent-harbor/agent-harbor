@@ -2239,8 +2239,10 @@ fn collect_tool_commands_from_sse_stream(text: &str, out: &mut Vec<String>) {
         // OpenAI chat completions streaming deltas.
         if let Some(choices) = json.get("choices").and_then(|v| v.as_array()) {
             for choice in choices {
-                let Some(tool_calls) =
-                    choice.get("delta").and_then(|d| d.get("tool_calls")).and_then(|t| t.as_array())
+                let Some(tool_calls) = choice
+                    .get("delta")
+                    .and_then(|d| d.get("tool_calls"))
+                    .and_then(|t| t.as_array())
                 else {
                     continue;
                 };
@@ -2260,7 +2262,8 @@ fn collect_tool_commands_from_sse_stream(text: &str, out: &mut Vec<String>) {
         }
 
         // OpenAI Responses streaming argument deltas.
-        if json.get("type").and_then(|t| t.as_str()) == Some("response.function_call_arguments.delta")
+        if json.get("type").and_then(|t| t.as_str())
+            == Some("response.function_call_arguments.delta")
         {
             if let Some(delta) = json.get("delta").and_then(|d| d.as_str()) {
                 let key = json

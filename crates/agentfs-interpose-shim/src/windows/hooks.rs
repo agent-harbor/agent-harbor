@@ -2281,7 +2281,9 @@ pub(super) fn deferred_unlink_via_daemon(
         // before the remove-splitting refactor).  Accept both to
         // keep the shim compatible across daemon versions the same
         // sandbox session might see (e.g. after a hot upgrade).
-        Some(Ok(Response::Remove(_))) | Some(Ok(Response::Unlink(_))) | Some(Ok(Response::Rmdir(_))) => {
+        Some(Ok(Response::Remove(_)))
+        | Some(Ok(Response::Unlink(_)))
+        | Some(Ok(Response::Rmdir(_))) => {
             log_hook_str(
                 api,
                 None,

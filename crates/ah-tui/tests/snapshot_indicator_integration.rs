@@ -5269,9 +5269,11 @@ fn codex_transparent_config() -> AgentTestConfig {
     let mut config = transparent_config(codex_config(), "codex_transparent");
     // Floor matches the full ToolResult sequence the trace pipeline now
     // accepts for codex_all_events.yaml: six main-session commands, the
-    // deterministic pre-handoff checkpoint, and four spawned-session
-    // tool-results (one spawn_agent + three nested exec_command).
-    config.expected_min_snapshots = 11;
+    // deterministic pre-handoff checkpoint, four spawned-session tool-results
+    // (one spawn_agent + three nested exec_command), and the parent
+    // wait_agent/close_agent manager-tool results that bound the child
+    // session lifecycle.
+    config.expected_min_snapshots = 13;
     config.shim_trace_validation = Some(ShimTraceValidation::CodexTransparentMainToolResults);
     config
 }
@@ -5616,11 +5618,25 @@ fn validate_shim_trace_log(
         ShimTraceValidation::CodexTransparentMainToolResults => {
             // Sequence of ToolResult IDs the trace pipeline accepts for the
             // codex_all_events.yaml scenario. The deterministic pre-handoff
-            // checkpoint (added in 82ddd89a9) and the four spawned-session
-            // tool-results all reach ACCEPTED in the current pipeline, so the
-            // boundary check that used to keep them in PENDING no longer
-            // applies — every expected ToolResult in the scenario yaml ends up
-            // accepted.
+            // checkpoint, the spawned-session tool-results, and the parent
+            // wait/close manager-tool results all reach ACCEPTED in the
+            // current pipeline. The boundary check stays exact so scenario
+            // drift is visible instead of silently lowering snapshot coverage.
+            const EXPECTED_EVENT_IDS: &[&str] = &[
+                "codex-read-config",
+                "codex-read-lib",
+                "codex-write-validate",
+                "codex-write-lib",
+                "codex-run-clippy",
+                "codex-check-format",
+                "codex-pre-handoff-checkpoint",
+                "codex-task-tests",
+                "codex-wait-tests",
+                "codex-sub-read-validate",
+                "codex-sub-write-tests",
+                "codex-sub-run-tests",
+                "codex-close-tests",
+            ];
             const EXPECTED_ACCEPTED: &[&str] = &[
                 "codex-read-config",
                 "codex-read-lib",
@@ -5633,6 +5649,8 @@ fn validate_shim_trace_log(
                 "codex-sub-read-validate",
                 "codex-sub-write-tests",
                 "codex-sub-run-tests",
+                "codex-wait-tests",
+                "codex-close-tests",
             ];
             let expected_accepted =
                 EXPECTED_ACCEPTED.iter().map(|id| (*id).to_string()).collect::<Vec<_>>();
@@ -5669,7 +5687,7 @@ fn validate_shim_trace_log(
                 diagnostic()
             );
             let expected_ids =
-                EXPECTED_ACCEPTED.iter().map(|id| (*id).to_string()).collect::<Vec<_>>();
+                EXPECTED_EVENT_IDS.iter().map(|id| (*id).to_string()).collect::<Vec<_>>();
             anyhow::ensure!(
                 expected_modify_ids == expected_ids,
                 "Codex transparent trace expected-event ids changed: {:?}\n{}",
@@ -5852,20 +5870,24 @@ fn validates_codex_transparent_main_session_trace_boundary() -> anyhow::Result<(
 [expected #013] EXPECTED tool=exec_command id=codex-pre-handoff-checkpoint may_modify_fs=true pending=1
 [expected #014] TOOL_RESULT tool=exec_command id=codex-pre-handoff-checkpoint ACCEPTED(pending_remaining=0)
 [expected #015] EXPECTED tool=spawn_agent id=codex-task-tests may_modify_fs=true pending=1
-[expected #016] EXPECTED tool=exec_command id=codex-sub-read-validate may_modify_fs=true pending=2
-[expected #017] EXPECTED tool=exec_command id=codex-sub-write-tests may_modify_fs=true pending=3
-[expected #018] EXPECTED tool=exec_command id=codex-sub-run-tests may_modify_fs=true pending=4
-[expected #019] TOOL_RESULT tool=spawn_agent id=codex-task-tests ACCEPTED(pending_remaining=3)
-[expected #020] TOOL_RESULT tool=exec_command id=codex-sub-read-validate ACCEPTED(pending_remaining=2)
+[expected #016] TOOL_RESULT tool=spawn_agent id=codex-task-tests ACCEPTED(pending_remaining=0)
+[expected #017] EXPECTED tool=wait_agent id=codex-wait-tests may_modify_fs=true pending=1
+[expected #018] EXPECTED tool=exec_command id=codex-sub-read-validate may_modify_fs=true pending=2
+[expected #019] TOOL_RESULT tool=exec_command id=codex-sub-read-validate ACCEPTED(pending_remaining=1)
+[expected #020] EXPECTED tool=exec_command id=codex-sub-write-tests may_modify_fs=true pending=2
 [expected #021] TOOL_RESULT tool=exec_command id=codex-sub-write-tests ACCEPTED(pending_remaining=1)
-[expected #022] TOOL_RESULT tool=exec_command id=codex-sub-run-tests ACCEPTED(pending_remaining=0)
+[expected #022] EXPECTED tool=exec_command id=codex-sub-run-tests may_modify_fs=true pending=2
+[expected #023] TOOL_RESULT tool=exec_command id=codex-sub-run-tests ACCEPTED(pending_remaining=1)
+[expected #024] TOOL_RESULT tool=wait_agent id=codex-wait-tests ACCEPTED(pending_remaining=0)
+[expected #025] EXPECTED tool=close_agent id=codex-close-tests may_modify_fs=true pending=1
+[expected #026] TOOL_RESULT tool=close_agent id=codex-close-tests ACCEPTED(pending_remaining=0)
 ",
     )?;
 
     validate_shim_trace_log(
         &fixture.path,
-        11,
-        11,
+        13,
+        13,
         ShimTraceValidation::CodexTransparentMainToolResults,
     )
 }
