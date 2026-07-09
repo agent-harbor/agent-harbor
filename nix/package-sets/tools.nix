@@ -239,6 +239,17 @@
         exec ${pkgs.nodejs}/bin/npx --yes jscpd@4.0.8 "$@"
       '';
 
+      # AVX2-free (baseline) OpenCode. The default nixpkgs `pkgs.opencode`
+      # ships the AVX2 Bun target, which SIGILLs on a BMI2 `shlx` on hosts
+      # without AVX2/BMI2 (e.g. Xeon E5-2650). We repackage the OFFICIAL
+      # baseline release artifact with autoPatchelfHook so it runs directly.
+      #
+      # NOTE: `dontStrip = true` is REQUIRED in that derivation — the payload is
+      # a Bun single-file executable whose JS bundle is appended after the ELF;
+      # strip corrupts it (the binary then reports a stale embedded version like
+      # 1.3.13 and misbehaves). See ./opencode-baseline.nix.
+      opencode-baseline = pkgs.callPackage ./opencode-baseline.nix { };
+
       # Compatibility alias for E2E harnesses and ACP docs that historically
       # launched the locally-built OpenCode binary as `opencode-local`.
       #
@@ -246,7 +257,7 @@
       # official binary cache, but keeping the command name avoids forcing all
       # ACP fixtures to learn about the packaging source.
       opencode-local = pkgs.writeShellScriptBin "opencode-local" ''
-        exec ${pkgs.opencode}/bin/opencode "$@"
+        exec ${opencode-baseline}/bin/opencode "$@"
       '';
 
       # Compatibility alias for E2E harnesses that historically launched the
@@ -298,7 +309,7 @@
           ++ [
             pkgs.claude-code
             pkgs.gemini-cli
-            pkgs.opencode
+            opencode-baseline
             opencode-local
             pkgs.qwen-code
             pkgs.cursor-cli
