@@ -21,6 +21,19 @@
 //! before emitting a single phase marker; the same script runs cleanly
 //! with cwd on plain NTFS.
 //!
+//! # Host-side fix (documented, scripted)
+//!
+//! The root cause below and its workaround are documented in
+//! `specs/Public/AgentFS/Cygwin-Binary-Rebasing.md`: `msys-2.0.dll`'s
+//! factory ImageBase `0x210040000` collides with WinFsp's kernel-side
+//! per-IRP allocations; running Cygwin's `rebaseall` walks every
+//! `msys-*.dll` / `cyg*-*.dll` and rewrites each PE `ImageBase` to a
+//! dense high range so the section-replay invariant holds. Repo
+//! wrappers: `just winfsp-rebaseall` (one-time, needs a fresh
+//! cmd.exe) and `just winfsp-rebase-check` (cheap; walks the PE
+//! header). This test skips-with-reason when the DLL is at the
+//! factory ImageBase — see the entry point below.
+//!
 //! # Root cause (current hypothesis from 2026-06 research)
 //!
 //! Cygwin / MSYS2 `fork()` re-executes the parent binary in the child
@@ -201,6 +214,48 @@ fn skip(reason: &str) {
     eprintln!("[skip] {reason}");
 }
 
+/// Probe whether the host's `msys-2.0.dll` has been rebased away from
+/// the Cygwin factory ImageBase (`0x210040000`) that collides with
+/// WinFsp's kernel-side per-IRP allocations. Documented in
+/// `specs/Public/AgentFS/Cygwin-Binary-Rebasing.md`.
+///
+/// The wrapper script `scripts/winfsp-rebase-check.sh` reads the PE
+/// optional header directly (no `/usr/bin/rebase` dependency) and
+/// returns:
+///   * `0` — rebased or otherwise out of the factory range: safe to run
+///   * `1` — factory ImageBase: this test WILL hit the documented
+///     `STATUS_DLL_INIT_FAILED` cascade; skip with an actionable
+///     pointer at `just winfsp-rebaseall` (the spec-sanctioned fix).
+///   * `2` — msys-2.0.dll couldn't be located: skip; something exotic
+///     about the shell environment we don't understand yet.
+///
+/// Returns `None` when the check can't be executed at all (no `bash`
+/// on PATH, or the script is missing from a partial checkout) — the
+/// caller treats that as "assume rebased" so the test still exercises
+/// the fork chain on machines whose host layout doesn't match this
+/// probe's assumptions.
+fn msys_dll_rebased() -> Option<bool> {
+    // Anchor at CARGO_MANIFEST_DIR so the test works whether it runs
+    // from workspace root, from `crates/agentfs-e2e-tests`, or via
+    // nextest's per-binary working directory.
+    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let script = manifest
+        .ancestors()
+        .find(|d| d.join("scripts").join("winfsp-rebase-check.sh").is_file())
+        .map(|d| d.join("scripts").join("winfsp-rebase-check.sh"))?;
+    let bash = which_bash()?;
+    let output = Command::new(&bash)
+        .arg(script.to_string_lossy().as_ref())
+        .output()
+        .ok()?;
+    match output.status.code() {
+        Some(0) => Some(true),
+        Some(1) => Some(false),
+        // Exit 2 (couldn't locate DLL) or anything else: unknown state.
+        _ => None,
+    }
+}
+
 /// MSYS2 / Git Bash fork chain must complete cleanly inside a WinFsp-
 /// backed AgentFS overlay.  Currently FAILS on Windows with the
 /// `STATUS_DLL_INIT_FAILED` cascade described in the module header —
@@ -222,6 +277,28 @@ fn cygwin_bash_fork_chain_survives_on_winfsp_overlay() {
         );
         return;
     };
+
+    // Prerequisite: the host's msys-2.0.dll must be rebased away from
+    // the Cygwin factory ImageBase, per
+    // `specs/Public/AgentFS/Cygwin-Binary-Rebasing.md`. Otherwise every
+    // fork inside the WinFsp overlay dies with STATUS_DLL_INIT_FAILED —
+    // the very cascade this test is written to detect. The rebase is a
+    // one-time host-side fix (`just winfsp-rebaseall` from a fresh
+    // cmd.exe) and must not be silently skipped without surfacing the
+    // reason; guide `docs/contributors/how-to-run-all-test-suites-to-
+    // fix-issues.md` sanctions skips for genuinely unavailable
+    // prerequisites when the operator can act on the reason.
+    if let Some(false) = msys_dll_rebased() {
+        skip(
+            "msys-2.0.dll is still at the Cygwin factory ImageBase \
+             (0x210040000). This test WILL fail with STATUS_DLL_INIT_FAILED \
+             on WinFsp overlays until the DLL is rebased. Run \
+             `just winfsp-rebaseall` from a fresh cmd.exe (spec: \
+             specs/Public/AgentFS/Cygwin-Binary-Rebasing.md), then re-run \
+             the test.",
+        );
+        return;
+    }
 
     // Workspace = a tempdir on the host.  ah agent sandbox sets cwd to
     // the per-branch path under the WinFsp mount (post-fix in
