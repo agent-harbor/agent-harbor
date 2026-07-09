@@ -11,6 +11,11 @@
 //! - `ah spec new` (or bare `ah spec <description>`) generates a spec suite.
 //! - `ah spec refine` starts or resumes the refinement ledger/campaign.
 
+// This is a user-facing CLI command module: it prints progress/results to
+// stdout/stderr (allowed per Logging-Guidelines) and its generation entrypoints
+// thread many pipeline parameters.
+#![allow(clippy::disallowed_methods, clippy::too_many_arguments)]
+
 use crate::cloud_coding::ProviderResult;
 use crate::config::Config;
 use crate::parallel_query::{self, QueryConfig};
@@ -563,9 +568,7 @@ impl SpecNewArgs {
             output_dir: self.output_dir.clone(),
             project_name: Some(project_name.to_string()),
         };
-        refine_args
-            .start_refinement(project_dir, ledger_root_override)
-            .await?;
+        refine_args.start_refinement(project_dir, ledger_root_override).await?;
 
         eprintln!(
             "\nSpec generation complete. {} documents written to {}",
@@ -613,8 +616,11 @@ impl SpecRefineArgs {
 
         let ledger_path = ledger_root.join(format!("{project_name}.milestones.org"));
         if !ledger_path.exists() {
-            std::fs::write(&ledger_path, initial_refinement_ledger(project_name, project_dir))
-                .with_context(|| format!("Failed to write {}", ledger_path.display()))?;
+            std::fs::write(
+                &ledger_path,
+                initial_refinement_ledger(project_name, project_dir),
+            )
+            .with_context(|| format!("Failed to write {}", ledger_path.display()))?;
             eprintln!("  Created: {}", ledger_path.display());
         } else {
             eprintln!("  Reusing: {}", ledger_path.display());
@@ -936,8 +942,8 @@ mod tests {
         .unwrap();
 
         let spec = std::fs::read_to_string(project_dir.join("Spec.md")).unwrap();
-        let authoritative = std::fs::read_to_string(project_dir.join("Authoritative-Requirements.md"))
-            .unwrap();
+        let authoritative =
+            std::fs::read_to_string(project_dir.join("Authoritative-Requirements.md")).unwrap();
         assert!(spec.contains("# Spec"));
         assert!(spec.contains("## Goals"));
         assert!(authoritative.contains("Build a mock quick spec"));
@@ -1020,8 +1026,9 @@ mod tests {
         assert!(project_dir.join("Spec-Index.md").exists());
         assert!(!project_dir.join("Coherence-Review.md").exists());
 
-        let ledger = std::fs::read_to_string(ledger_root.join(format!("{project_name}.milestones.org")))
-            .unwrap();
+        let ledger =
+            std::fs::read_to_string(ledger_root.join(format!("{project_name}.milestones.org")))
+                .unwrap();
         assert!(ledger.contains("Spec Refinement Ledger"));
         assert!(ledger.contains("Initial refinement bootstrap"));
     }

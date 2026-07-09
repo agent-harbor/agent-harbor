@@ -190,6 +190,40 @@ const ALL_GATES_PASS_FIXTURE: &str = r#"#+TITLE: Gate Test — All Gates Pass
       status: pending
 "#;
 
+const DONE_ALIAS_PASSES_FIXTURE: &str = r#"#+TITLE: Gate Test — Done Alias Passes
+
+* Document
+  :PROPERTIES:
+  :next_steps: close M1
+  :last_updated: 2026-07-09
+  :current_milestone: M1
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: test done verification alias acceptance
+  :related_specs:
+  :END:
+
+  Done-alias fixture.
+
+* Milestones
+
+** M1: Ready to Close
+   :PROPERTIES:
+   :status: planned
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [x] First step complete
+
+*** Verification
+    - test_name: test_complete
+      description: Existing suites may record passing evidence as done
+      status: done
+"#;
+
 /// Gate blocks when an unchecked deliverable is present.
 ///
 /// Non-zero exit, status unchanged.
@@ -296,6 +330,26 @@ fn milestone_complete_gate_blocks_on_failures() {
         status_of(&file_d, "M2"),
         "planned",
         "M2 must not be affected by closing M1"
+    );
+
+    // ---- Scenario E: done alias counts as passing evidence ----
+    let file_e = tmp.path().join("done_alias_passes.milestones.org");
+    std::fs::write(&file_e, DONE_ALIAS_PASSES_FIXTURE).unwrap();
+
+    let out = Command::new(ah_bin())
+        .args(["milestone", "complete", "M1", file_e.to_str().unwrap()])
+        .current_dir(tmp.path())
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "gate should accept done verification alias; stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        status_of(&file_e, "M1"),
+        "completed",
+        "M1 status must be flipped when verification evidence is recorded as done"
     );
 }
 

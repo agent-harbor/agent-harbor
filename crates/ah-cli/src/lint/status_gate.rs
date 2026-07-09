@@ -68,7 +68,7 @@ fn verification_status_token(raw: &str) -> &str {
 /// `completed`/`done` aliases (all ≡ passing per the milestone spec). Anything
 /// else — `pending`, `failing`, `failed`, or an unrecognized verb — is NOT
 /// passing, so a `completed` milestone carrying it is a violation.
-fn verification_is_passing(raw: &str) -> bool {
+pub(crate) fn verification_is_passing(raw: &str) -> bool {
     matches!(
         verification_status_token(raw),
         "passing" | "passed" | "completed" | "done"

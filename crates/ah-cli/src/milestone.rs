@@ -12,6 +12,8 @@ use rowan::ast::AstNode;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
+use crate::lint::status_gate::verification_is_passing;
+
 #[derive(Args)]
 pub struct MilestoneArgs {
     #[command(subcommand)]
@@ -364,7 +366,7 @@ async fn check_milestone(
     for ms in &milestones {
         if ms.status == "completed" || ms.status == "done" {
             for v in &ms.verifications {
-                if v.status != "passed" && v.status != "pass" && v.status != "passing" {
+                if !verification_is_passing(&v.status) {
                     verification_ok = false;
                     println!("FAIL");
                     println!(
@@ -471,7 +473,7 @@ pub async fn complete_milestone(
     let unmet: Vec<&Verification> = target
         .verifications
         .iter()
-        .filter(|v| v.status != "passed" && v.status != "pass" && v.status != "passing")
+        .filter(|v| !verification_is_passing(&v.status))
         .collect();
     if !unmet.is_empty() {
         println!("FAIL");
@@ -2173,11 +2175,43 @@ mod tests {
         let unmet: Vec<_> = ms
             .verifications
             .iter()
-            .filter(|v| v.status != "passed" && v.status != "pass" && v.status != "passing")
+            .filter(|v| !verification_is_passing(&v.status))
             .collect();
         assert!(
             unmet.is_empty(),
             "check_milestone gate must accept 'passing' status"
+        );
+    }
+
+    #[test]
+    fn check_milestone_verification_accepts_done_alias() {
+        let content = r#"#+TITLE: Done Status Test
+
+* Milestones
+
+** M1: Done
+   :PROPERTIES:
+   :status: completed
+   :END:
+
+*** Deliverables
+    - [x] Work done
+
+*** Verification
+    - test_name: test_thing
+      status: done
+"#;
+        let milestones = parse_milestones(content);
+        let ms = milestones.iter().find(|m| m.id == "M1").unwrap();
+        assert_eq!(ms.verifications[0].status, "done");
+        let unmet: Vec<_> = ms
+            .verifications
+            .iter()
+            .filter(|v| !verification_is_passing(&v.status))
+            .collect();
+        assert!(
+            unmet.is_empty(),
+            "check_milestone gate must accept 'done' status"
         );
     }
 }
