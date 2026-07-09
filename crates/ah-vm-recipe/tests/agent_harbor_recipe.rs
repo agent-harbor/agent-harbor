@@ -3700,6 +3700,273 @@ fn nixos_qemu_base_handles_acpi_powerdown() {
 }
 
 #[test]
+fn agent_harbor_starting_point_fetches_submodules_from_bundles_when_guest_url_is_stale() {
+    let repo = repo_root();
+    let stage_script = repo
+        .join("scripts")
+        .join("dev-vm")
+        .join("stages")
+        .join("agent-harbor-starting-point.sh");
+    let common_script = repo
+        .join("scripts")
+        .join("dev-vm")
+        .join("stages")
+        .join("agent-harbor-project-common.sh");
+    let temp = tempfile::tempdir().expect("create temp dir");
+    let platform_source = temp.path().join("platform-source");
+    let superproject_source = temp.path().join("superproject-source");
+    let guest = temp.path().join("guest-agent-harbor");
+    let bundle_dir = temp.path().join("bundles");
+    fs::create_dir_all(&bundle_dir).expect("create bundle dir");
+
+    fs::create_dir_all(&platform_source).expect("create platform source");
+    run_command_for_test(
+        "git init platform source",
+        Command::new("git").arg("-C").arg(&platform_source).arg("init"),
+    );
+    fs::write(platform_source.join("platform.txt"), "old\n").expect("write old platform");
+    run_command_for_test(
+        "git add old platform file",
+        Command::new("git")
+            .arg("-C")
+            .arg(&platform_source)
+            .args(["add", "platform.txt"]),
+    );
+    git_commit_all_for_test(&platform_source, "old platform commit");
+    let old_platform_commit = command_stdout_for_test(
+        "git rev-parse old platform commit",
+        Command::new("git").arg("-C").arg(&platform_source).args(["rev-parse", "HEAD"]),
+    );
+
+    fs::create_dir_all(&superproject_source).expect("create superproject source");
+    run_command_for_test(
+        "git init superproject source",
+        Command::new("git").arg("-C").arg(&superproject_source).arg("init"),
+    );
+    let common_dest = superproject_source
+        .join("scripts")
+        .join("dev-vm")
+        .join("stages")
+        .join("agent-harbor-project-common.sh");
+    fs::create_dir_all(common_dest.parent().expect("common parent"))
+        .expect("create common script parent");
+    fs::copy(&common_script, &common_dest).expect("copy common script fixture");
+    run_command_for_test(
+        "git add platform submodule",
+        Command::new("git")
+            .arg("-C")
+            .arg(&superproject_source)
+            .args(["-c", "protocol.file.allow=always", "submodule", "add"])
+            .arg(&platform_source)
+            .arg("platform"),
+    );
+    run_command_for_test(
+        "checkout old platform gitlink",
+        Command::new("git")
+            .arg("-C")
+            .arg(superproject_source.join("platform"))
+            .args(["checkout", old_platform_commit.trim()]),
+    );
+    run_command_for_test(
+        "git add old superproject",
+        Command::new("git").arg("-C").arg(&superproject_source).args([
+            "add",
+            ".gitmodules",
+            "platform",
+            "scripts/dev-vm/stages/agent-harbor-project-common.sh",
+        ]),
+    );
+    git_commit_all_for_test(&superproject_source, "old superproject commit");
+    let old_superproject_commit = command_stdout_for_test(
+        "git rev-parse old superproject commit",
+        Command::new("git")
+            .arg("-C")
+            .arg(&superproject_source)
+            .args(["rev-parse", "HEAD"]),
+    );
+
+    run_command_for_test(
+        "clone stale guest checkout",
+        Command::new("git")
+            .arg("clone")
+            .arg("--quiet")
+            .arg(&superproject_source)
+            .arg(&guest),
+    );
+    run_command_for_test(
+        "checkout stale guest commit",
+        Command::new("git").arg("-C").arg(&guest).args([
+            "checkout",
+            "--quiet",
+            old_superproject_commit.trim(),
+        ]),
+    );
+    run_command_for_test(
+        "initialize stale guest platform submodule",
+        Command::new("git").arg("-C").arg(&guest).args([
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "update",
+            "--init",
+        ]),
+    );
+
+    fs::write(platform_source.join("platform.txt"), "new\n").expect("write new platform");
+    run_command_for_test(
+        "git add new platform file",
+        Command::new("git")
+            .arg("-C")
+            .arg(&platform_source)
+            .args(["add", "platform.txt"]),
+    );
+    git_commit_all_for_test(&platform_source, "new platform commit");
+    let new_platform_commit = command_stdout_for_test(
+        "git rev-parse new platform commit",
+        Command::new("git").arg("-C").arg(&platform_source).args(["rev-parse", "HEAD"]),
+    );
+    run_command_for_test(
+        "fetch new platform commit in source submodule",
+        Command::new("git")
+            .arg("-C")
+            .arg(superproject_source.join("platform"))
+            .args(["fetch", "origin"]),
+    );
+    run_command_for_test(
+        "checkout new platform gitlink",
+        Command::new("git")
+            .arg("-C")
+            .arg(superproject_source.join("platform"))
+            .args(["checkout", new_platform_commit.trim()]),
+    );
+    run_command_for_test(
+        "git add new platform gitlink",
+        Command::new("git")
+            .arg("-C")
+            .arg(&superproject_source)
+            .args(["add", "platform"]),
+    );
+    git_commit_all_for_test(&superproject_source, "new superproject commit");
+    let new_superproject_commit = command_stdout_for_test(
+        "git rev-parse new superproject commit",
+        Command::new("git")
+            .arg("-C")
+            .arg(&superproject_source)
+            .args(["rev-parse", "HEAD"]),
+    );
+
+    let superproject_bundle = bundle_dir.join("superproject.bundle");
+    let platform_bundle = bundle_dir.join("submodule-platform.bundle");
+    create_git_bundle_for_test(
+        &superproject_source,
+        &superproject_bundle,
+        new_superproject_commit.trim(),
+    );
+    create_git_bundle_for_test(
+        &platform_source,
+        &platform_bundle,
+        new_platform_commit.trim(),
+    );
+    let manifest = bundle_dir.join("manifest.tsv");
+    fs::write(
+        &manifest,
+        format!(
+            "platform\t{}\t{}\n",
+            platform_bundle.display(),
+            new_platform_commit.trim()
+        ),
+    )
+    .expect("write submodule bundle manifest");
+
+    run_command_for_test(
+        "poison guest recursive submodule fetch config",
+        Command::new("git").arg("-C").arg(&guest).args([
+            "config",
+            "fetch.recurseSubmodules",
+            "true",
+        ]),
+    );
+    run_command_for_test(
+        "poison guest platform submodule url",
+        Command::new("git").arg("-C").arg(&guest).args([
+            "config",
+            "submodule.platform.url",
+            "/mnt/workspaces/platform",
+        ]),
+    );
+    run_command_for_test(
+        "poison guest platform remote url",
+        Command::new("git").arg("-C").arg(guest.join("platform")).args([
+            "config",
+            "remote.origin.url",
+            "/mnt/workspaces/platform",
+        ]),
+    );
+
+    let output = Command::new("bash")
+        .arg(&stage_script)
+        .env("AH_PROJECT_BUILD_ROOT", &guest)
+        .env("AH_STARTING_POINT_MODE", "clean")
+        .env("AH_STARTING_POINT_REF", new_superproject_commit.trim())
+        .env(
+            "AH_STARTING_POINT_SUPERPROJECT_BUNDLE",
+            &superproject_bundle,
+        )
+        .env("AH_STARTING_POINT_BUNDLE_MANIFEST", &manifest)
+        .env("AH_STARTING_POINT_BUILD_COMMAND", "")
+        .env("AH_STARTING_POINT_VERIFY_COMMAND", "")
+        .output()
+        .expect("run starting-point stage");
+    if !output.status.success() {
+        let log = write_test_log(
+            "agent_harbor_starting_point_fetches_submodules_from_bundles_when_guest_url_is_stale",
+            &output,
+        );
+        panic!(
+            "starting-point stage failed; full output written to {}",
+            log.display()
+        );
+    }
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("fetching target commit from host git bundle"),
+        "stage must fetch the superproject from the generated bundle; stderr={stderr}"
+    );
+    assert!(
+        stderr.contains("fetching submodule gitlinks from host git bundles"),
+        "stage must apply the generated submodule bundle before submodule reset; stderr={stderr}"
+    );
+    assert!(
+        !stderr.contains("Errors during submodule fetch")
+            && !stderr.contains("/mnt/workspaces/platform"),
+        "superproject fetch must not recurse into stale guest submodule URLs; stderr={stderr}"
+    );
+
+    let actual_platform_commit = command_stdout_for_test(
+        "git rev-parse bundled platform commit",
+        Command::new("git")
+            .arg("-C")
+            .arg(guest.join("platform"))
+            .args(["rev-parse", "HEAD"]),
+    );
+    assert_eq!(
+        actual_platform_commit.trim(),
+        new_platform_commit.trim(),
+        "starting point must materialize the platform gitlink from the submodule bundle"
+    );
+    let clean_status = command_stdout_for_test(
+        "git status after bundle-backed starting-point stage",
+        Command::new("git").arg("-C").arg(&guest).args(["status", "--short"]),
+    );
+    assert_eq!(
+        clean_status.trim(),
+        "",
+        "bundle-backed starting point must leave the superproject and platform submodule clean"
+    );
+}
+
+#[test]
 fn agent_harbor_project_common_rewrites_all_available_submodules_from_source() {
     let repo = repo_root();
     let common_script = repo
@@ -3807,6 +4074,27 @@ fn git_commit_all_for_test(repo: &std::path::Path, message: &str) {
             "-m",
             message,
         ]),
+    );
+}
+
+fn create_git_bundle_for_test(repo: &Path, bundle: &Path, commit: &str) {
+    let ref_name = format!("refs/ah-test-bundles/{}", &commit[..12]);
+    run_command_for_test(
+        "git update-ref test bundle ref",
+        Command::new("git").arg("-C").arg(repo).args(["update-ref", &ref_name, commit]),
+    );
+    run_command_for_test(
+        "git bundle create",
+        Command::new("git")
+            .arg("-C")
+            .arg(repo)
+            .args(["bundle", "create"])
+            .arg(bundle)
+            .arg(&ref_name),
+    );
+    run_command_for_test(
+        "git delete test bundle ref",
+        Command::new("git").arg("-C").arg(repo).args(["update-ref", "-d", &ref_name]),
     );
 }
 

@@ -160,13 +160,13 @@ ah_starting_point_workspace_delta_ah() {
 ah_starting_point_fetch_superproject() {
   if [[ -r "$SUPERPROJECT_BUNDLE" ]]; then
     echo ">>> baseline: fetching target commit from host git bundle" >&2
-    git fetch --no-tags "$SUPERPROJECT_BUNDLE" "$TARGET_REF" 2>&1 | tail -10
+    git -c fetch.recurseSubmodules=false fetch --no-tags --recurse-submodules=no "$SUPERPROJECT_BUNDLE" "$TARGET_REF" 2>&1 | tail -10
     git reset --hard FETCH_HEAD 2>&1 | tail -3
     return
   fi
 
   echo ">>> baseline: checking out $TARGET_REF" >&2
-  git fetch --all 2>&1 | tail -3 || true
+  git -c fetch.recurseSubmodules=false fetch --all --recurse-submodules=no 2>&1 | tail -3 || true
   git reset --hard "$TARGET_REF" 2>&1 | tail -3
 }
 
