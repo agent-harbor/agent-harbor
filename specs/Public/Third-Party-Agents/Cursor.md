@@ -55,8 +55,22 @@ Two cursor-specific pieces were required beyond the standard allowlist model:
    real command runs on the remote filesystem. Agents that don't use fds 3/4 ignore
    them.
 
-### ACP
+## Known Limitations
 
-`cursor-agent` exposes **no ACP server** — it is a native-TUI agent only. There is
-therefore no ACP integration path; the native TUI path above is the supported and
-green integration.
+**None currently blocking** — cursor-native is green. Two layers required
+cursor-specific work, both now resolved:
+
+- **Provider MITM / command routing (resolved).** Cursor's protobuf Connect wire is
+  invisible to the JSON/SSE tool-command scan, and its `LocalShellExecutor` refuses
+  to run without `parsing_result`. The proxy now parses the `ShellArgs` frame to
+  populate the allowlist and emits `parsing_result`, so cursor self-execs and its
+  command routes.
+- **Remote command execution (resolved).** Cursor's bash-state harness depends on
+  fds 3/4; the remote command-exec daemon originally exposed only fds 0/1/2, so the
+  harness aborted before the real command ran. The daemon now provisions fd 3 (EOF)
+  and fd 4 (sink) to every routed command (see above).
+
+**No ACP path:** `cursor-agent` exposes **no ACP server** — it is a native-TUI agent
+only. This is a protocol fact, not a defect: the native-TUI path is the supported
+and green integration, so there is no ACP fallback if a future native-layer
+regression appears.

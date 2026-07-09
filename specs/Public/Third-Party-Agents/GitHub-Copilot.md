@@ -13,17 +13,27 @@ focuses on Agent Harbor's SSH remote-session integration; see
 
 ## Remote Sessions (SSH)
 
-**Status: ACP integration built; hermetic matrix cell blocked on a real credential.**
+**Status: ACP integration built; blocked at the session/auth layer in the hermetic
+matrix (needs a real credential).**
 
 Copilot runs as an ACP server. Agent Harbor implements the ACP `authenticate`
 handshake it requires (milestone M14), so the integration path itself is in place.
 
-### Limitation — requires a real GitHub-validated credential
+## Known Limitations
 
-`github-copilot-cli` 1.0.40's ACP `session/new` requires a **real,
+### Fails at the ACP session/auth layer (real credential required)
+
+For an ACP agent the integration stack is **ACP session & auth → command routing →
+remote command execution → recording**. Copilot fails at the **session/auth**
+layer: `github-copilot-cli` 1.0.40's ACP `session/new` requires a **real,
 GitHub-validated credential**. The hermetic test matrix runs against synthetic
-credentials, so the copilot cell cannot pass there without live GitHub auth.
+credentials, so no session can be established there — and because the session never
+opens, the routing/execution layers above are **never reached** in that
+environment.
 
-This is an **access/credential requirement, not a command-routing limitation** — a
-session established with a valid GitHub credential exercises the same ACP tool-call
-routing to the remote command-exec daemon as the other ACP agents.
+Downstream consequence: none of the ACP tool-call routing can be exercised **in the
+hermetic matrix** without live GitHub auth. This is an **access/credential
+requirement, not a command-routing limitation** — a session established with a valid
+GitHub credential exercises the same ACP tool-call routing to the remote
+command-exec daemon as the other ACP agents. **Resolution:** supply a real GitHub
+credential (outside the hermetic matrix).

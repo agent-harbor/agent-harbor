@@ -35,9 +35,13 @@ the remote command-exec daemon; the runtime relaunch and probe helpers match
 nothing and run **locally**. The declared tool command lands on the real remote
 filesystem.
 
-### ACP
+## Known Limitations
 
-`gemini-cli`'s `--acp` server speaks the **native Gemini API protocol, not ACP**.
-There is therefore no ACP integration path for Gemini; instead the proxy serves
-the native Gemini wire (milestone M15). This is a protocol fact, not a
-limitation — the native TUI path above is the supported and green integration.
+**None blocking.** Gemini clears every native-TUI layer — runtime, shim injection,
+provider MITM, command routing & allowlist, remote execution, and recording.
+
+One protocol fact worth recording (not a defect): `gemini-cli`'s `--acp` server
+speaks the **native Gemini API protocol, not ACP**, so there is no ACP integration
+path — instead the proxy serves the native Gemini wire (milestone M15). The
+native-TUI path is the supported and green integration, so there is no ACP fallback
+if a future native-layer regression appears.

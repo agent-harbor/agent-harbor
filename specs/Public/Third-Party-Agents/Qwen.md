@@ -37,4 +37,9 @@ deltas** (`choices[].delta.tool_calls[].function.arguments` fragments keyed by
 - **ACP (per-command allowlist):** Qwen runs as an ACP server and its declared
   terminal command is added to the allowlist so the shim routes it (milestone R2).
 
-No known remote-routing limitation.
+## Known Limitations
+
+**None.** Qwen clears every layer on both paths — native (runtime, shim injection,
+provider MITM, command routing & allowlist, remote execution, recording) and ACP
+(session/auth, command routing, remote execution). It is the only agent green on
+both the native-TUI and ACP paths.

@@ -88,5 +88,10 @@ Goose natively supports ACP. When running as an ACP server, it delegates tool ex
 Goose runs as an ACP server; Agent Harbor executes its tool calls and forwards the
 terminal command / filesystem write to the remote command-exec daemon over SSH. The
 marker lands on the real remote filesystem
-(`remote_agent_matrix_goose_real_agent_over_ssh`). No known remote-routing
-limitation. See [SSH-Remote-Sessions](../SSH-Remote-Sessions.md).
+(`remote_agent_matrix_goose_real_agent_over_ssh`). See
+[SSH-Remote-Sessions](../SSH-Remote-Sessions.md).
+
+## Known Limitations
+
+**None.** Goose clears every ACP-path layer — session/auth, command routing, remote
+execution, and recording.

@@ -96,12 +96,25 @@ See [SSH-Remote-Sessions](../SSH-Remote-Sessions.md) and
 [Proxy-Driven-Command-Routing](../Proxy-Driven-Command-Routing.md) for the
 mechanisms.
 
-### Limitation — empty command signature in recordings
+## Known Limitations
 
-The `function_call` shell command *routes and executes* correctly, but codex
-0.12.0 surfaces only `assistant` events in its recording — the verbatim tool
-command never reaches Agent Harbor's translation layer. As a result the recorded
-**command-action signature is empty**, so a matrix cell that additionally asserts a
-non-empty `command_signature` cannot pass with codex. This is a
-recording/observability gap, **not** a command-routing failure (the marker still
-lands on the real remote filesystem).
+### Fails at the recording/observability layer (empty command signature)
+
+Codex clears every layer up to and including **remote command execution** — the
+`function_call` shell command routes and its edit lands on the real remote
+filesystem (proven by `remote_agent_matrix_codex_native_exec_lands_on_real_remote_fs`).
+The one layer it does **not** satisfy is **recording/observability**: codex 0.12.0
+surfaces only `assistant` events, so the verbatim tool command never reaches Agent
+Harbor's translation layer and the recorded **command-action signature is empty**.
+
+Downstream functionality affected:
+
+- **Command-provenance assertions** — any consumer that reads the recorded
+  `command_signature` (e.g. a matrix cell asserting it is non-empty) cannot be
+  satisfied with codex. The *side effect* on the remote filesystem is correct and
+  deterministic; only the *recorded evidence of which command produced it* is
+  missing.
+
+This is strictly an observability gap, **not** a command-routing failure — routing,
+allowlist matching, and remote execution all work. **Resolution** would require
+codex to surface its tool command in its event stream (an upstream change).

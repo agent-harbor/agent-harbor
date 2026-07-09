@@ -121,5 +121,14 @@ runs locally. (Because the marker that gates shim evaluation must survive across
 of those execs, it is not consumed per-exec — see
 [Proxy-Driven-Command-Routing](../Proxy-Driven-Command-Routing.md).) The marker
 lands on the real remote filesystem
-(`remote_agent_matrix_claude_real_agent_over_ssh`). No known remote-routing
-limitation. See [SSH-Remote-Sessions](../SSH-Remote-Sessions.md).
+(`remote_agent_matrix_claude_real_agent_over_ssh`). See
+[SSH-Remote-Sessions](../SSH-Remote-Sessions.md).
+
+## Known Limitations
+
+**None.** Claude Code clears every ACP-path layer — session/auth, command routing &
+per-command allowlist, remote execution, and recording. Because it is a self-exec
+agent, correct routing depends on the marker surviving across its many bootstrap
+execs (handled — the marker is not consumed per-exec); if that invariant ever
+regressed, the symptom would be the declared tool command running locally instead
+of routing.

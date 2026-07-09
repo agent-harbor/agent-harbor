@@ -110,16 +110,24 @@ OpenCode natively supports ACP (Agent Control Protocol). When running in ACP mod
 
 ## Remote Sessions (SSH)
 
-**Status: BLOCKED on the test host's CPU baseline — not an Agent Harbor routing
-issue.**
+**Status: BLOCKED at the runtime-compatibility layer on the current test host — not
+an Agent Harbor routing issue.**
 
 OpenCode is ACP-capable, so its remote-session routing would follow the same ACP
-tool-call path as the other ACP agents (Claude Code, Goose, Qwen). However, on the
-current test host the local `opencode` binary **SIGILLs** because the host CPU lacks
-the instruction-set baseline (AVX2) the shipped build requires. The agent therefore
-cannot start locally to be driven at all.
-
-This is a **host/hardware constraint**: it needs a machine (or an `opencode` build)
-matching the required CPU features. There is no Agent-Harbor-side fix — the remote
-command-routing machinery is unaffected. See
+tool-call path as the other ACP agents (Claude Code, Goose, Qwen). See
 [SSH-Remote-Sessions](../SSH-Remote-Sessions.md).
+
+## Known Limitations
+
+### Fails at the runtime-compatibility layer (host CPU baseline)
+
+The integration stack begins with **runtime compatibility** — the agent binary must
+run on the host at all — before any of **shim injection → provider MITM → command
+routing → remote execution → ACP session** can be exercised. OpenCode fails at this
+lowest layer: on the current test host the local `opencode` binary **SIGILLs**
+because the host CPU lacks the instruction-set baseline (**AVX2**) the shipped build
+requires. The agent never starts, so **no higher layer is reachable** — this is not
+a command-routing defect; the routing machinery is simply never engaged.
+
+**Resolution:** run on a host whose CPU provides the required features (or use an
+`opencode` build compiled for this CPU baseline). There is no Agent-Harbor-side fix.
