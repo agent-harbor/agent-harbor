@@ -1061,7 +1061,7 @@ fn resolve_refinement_bundles(
         } else {
             bundles.iter().map(|(name, cfg)| (name.clone(), cfg)).collect()
         };
-        let repo_root = std::env::current_dir().context("cannot determine current directory")?;
+        let repo_root = infer_refinement_repo_root(project_dir)?;
         return selected
             .into_iter()
             .map(|(name, cfg)| {
@@ -1075,6 +1075,35 @@ fn resolve_refinement_bundles(
         bundle_glob.unwrap_or("full-spec").to_string(),
         synthesize_project_bundle(project_dir)?,
     )])
+}
+
+fn infer_refinement_repo_root(project_dir: &Path) -> Result<PathBuf> {
+    let output = std::process::Command::new("git")
+        .args(["rev-parse", "--show-toplevel"])
+        .current_dir(project_dir)
+        .output()
+        .with_context(|| {
+            format!(
+                "failed to locate git repository root for refinement project {}",
+                project_dir.display()
+            )
+        })?;
+    if output.status.success() {
+        return Ok(PathBuf::from(
+            String::from_utf8(output.stdout)
+                .context("git rev-parse --show-toplevel output is not valid UTF-8")?
+                .trim(),
+        ));
+    }
+
+    for ancestor in project_dir.ancestors() {
+        if ancestor.join(".git").exists() || ancestor.join(".agents").exists() {
+            return Ok(ancestor.to_path_buf());
+        }
+    }
+
+    std::env::current_dir()
+        .context("cannot determine current directory for bundle packing fallback")
 }
 
 fn synthesize_project_bundle(project_dir: &Path) -> Result<String> {
@@ -1482,6 +1511,36 @@ mod tests {
         );
         let ledger = std::fs::read_to_string(&ledger_path).unwrap();
         assert!(!ledger.contains("- commit: "));
+    }
+
+    #[test]
+    fn test_resolve_refinement_bundles_uses_project_repo_root_for_configured_bundles() {
+        let tmp = tempfile::tempdir().unwrap();
+        init_git_repo(tmp.path());
+
+        let project_dir = tmp.path().join("specs").join("demo");
+        std::fs::create_dir_all(&project_dir).unwrap();
+        std::fs::write(
+            project_dir.join("Architecture.md"),
+            "# Architecture\n\n- Bundle from the temp refinement repo.\n",
+        )
+        .unwrap();
+
+        let mut bundles = BundlesConfig::new();
+        bundles.insert(
+            "demo".to_string(),
+            ah_config_types::bundles::BundleConfig {
+                include: vec!["specs/demo/Architecture.md".to_string()],
+                header: Some("Temp repo bundle".to_string()),
+                ..Default::default()
+            },
+        );
+
+        let resolved = resolve_refinement_bundles(Some("demo"), &bundles, &project_dir).unwrap();
+        assert_eq!(resolved.len(), 1);
+        assert_eq!(resolved[0].0, "demo");
+        assert!(resolved[0].1.contains("Bundle from the temp refinement repo."));
+        assert!(resolved[0].1.contains("Temp repo bundle"));
     }
 
     #[tokio::test]
