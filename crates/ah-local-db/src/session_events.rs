@@ -25,6 +25,7 @@ use sqlx::{AnyPool, Row};
 
 use crate::db_time::{conn_is_postgres, db_now};
 use crate::dialect::{portable, portable_conn};
+use crate::session_fence::{EffectKind, FenceDecision, SessionEpoch, SessionEpochStore};
 
 /// A durable session event.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -247,6 +248,59 @@ impl<'a> SessionEventStore<'a> {
         unreachable!("append_fenced retry loop always returns within ATTEMPTS")
     }
 
+    /// **§8.2 session-epoch-fenced authoritative append
+    /// (Task-Resource-Management M11).**
+    ///
+    /// This is the production authoritative-sink chokepoint for a session's
+    /// *durable outputs* — the [`EffectKind::ResultPublish`] /
+    /// [`EffectKind::DurableSessionOutput`] category of §8.2. It admits the effect
+    /// against the DURABLE per-session execution epoch
+    /// ([`SessionEpochStore::admit`]) and appends the event **only if the effect's
+    /// epoch is still current for the session**. A fenced (stale-epoch) instance —
+    /// e.g. a partitioned zombie that restart already bumped past — is a *harmless
+    /// no-op* at this sink: `Ok(None)` is returned and NOTHING is written.
+    ///
+    /// Returns:
+    /// - `Ok(Some(seq))` — admitted (the effect's epoch is `>=` the session's
+    ///   high-water mark); the event was appended at the returned monotonic
+    ///   per-session `seq`.
+    /// - `Ok(None)` — **fenced**: the effect carries an epoch *below* the highest
+    ///   granted for the session (a stale instance); nothing was appended.
+    ///
+    /// Atomicity: the epoch high-water mark only ever *increases* (bump is the
+    /// sole authority, [`SessionEpochStore::bump`]) and [`admit`] is compare-only,
+    /// so the read-then-append pair is race-free with respect to the property that
+    /// matters here — a stale effect (`effect_epoch < highest`) can never be
+    /// admitted by a concurrent bump (a bump only raises `highest`, keeping the
+    /// stale effect rejected), and a *current* effect that races a concurrent
+    /// restart bump is the legitimate pre-restart instance's in-flight write, which
+    /// §8.2 admits. See [`SessionEpochStore::admit`].
+    ///
+    /// [`admit`]: SessionEpochStore::admit
+    pub async fn append_session_fenced(
+        &self,
+        epochs: &SessionEpochStore<'_>,
+        session_id: &str,
+        effect_epoch: SessionEpoch,
+        _kind: EffectKind,
+        event_kind: &str,
+        payload: Option<&str>,
+    ) -> SessionEventResult<Option<i64>> {
+        // Admit against the durable per-session execution epoch. `_kind` is the
+        // §8.2 effect classification recorded by the caller; `admit` is
+        // kind-agnostic (every authoritative effect is fenced identically).
+        let decision = epochs.admit(session_id, effect_epoch).await.map_err(|e| match e {
+            crate::session_fence::SessionEpochStoreError::Db(db) => SessionEventError::Db(db),
+        })?;
+        match decision {
+            FenceDecision::RejectedStale { .. } => Ok(None),
+            FenceDecision::Admitted { .. } => {
+                let seq = self.append(session_id, event_kind, payload).await?;
+                Ok(Some(seq))
+            }
+        }
+    }
+
     /// **Resume from a durable cursor (§4).** Return every event for the session
     /// with `seq > after_seq`, in order — exactly the gap-free, duplicate-free
     /// tail an SSE/WebSocket reconnect resumes from. `after_seq = 0` returns the
@@ -362,5 +416,73 @@ mod tests {
         // Monotonic: a lower ack does not lower it.
         store.ack_cursor("s1", "consumer-a", 1).await.unwrap();
         assert_eq!(store.cursor_of("s1", "consumer-a").await.unwrap(), 2);
+    }
+
+    #[tokio::test]
+    async fn append_session_fenced_rejects_stale_epoch_and_admits_current() {
+        use crate::session_fence::{EffectKind, SessionEpoch};
+        let db = Database::open_in_memory().await.unwrap();
+        let events = SessionEventStore::new(db.pool());
+        let epochs = SessionEpochStore::new(db.pool());
+
+        // Fresh session runs at INITIAL: the current instance's output is admitted.
+        let seq0 = events
+            .append_session_fenced(
+                &epochs,
+                "sess-fence",
+                SessionEpoch::INITIAL,
+                EffectKind::DurableSessionOutput,
+                "result",
+                Some(r#"{"n":0}"#),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            seq0,
+            Some(1),
+            "the current-epoch output is admitted + appended"
+        );
+
+        // Restart bumps the durable epoch to 1.
+        let e1 = epochs.bump("sess-fence").await.unwrap();
+        assert_eq!(e1, SessionEpoch::new(1));
+
+        // The partitioned zombie tries to publish at its stale epoch 0 → fenced,
+        // nothing appended (a harmless no-op at the live sink).
+        let stale = events
+            .append_session_fenced(
+                &epochs,
+                "sess-fence",
+                SessionEpoch::INITIAL,
+                EffectKind::ResultPublish,
+                "result",
+                Some(r#"{"zombie":true}"#),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            stale, None,
+            "the stale-epoch effect must be rejected (no-op)"
+        );
+
+        // The replacement publishes at the bumped epoch 1 → admitted.
+        let seq1 = events
+            .append_session_fenced(
+                &epochs,
+                "sess-fence",
+                e1,
+                EffectKind::ResultPublish,
+                "result",
+                Some(r#"{"n":1}"#),
+            )
+            .await
+            .unwrap();
+        assert_eq!(seq1, Some(2));
+
+        // The durable log contains exactly the two admitted events — never the
+        // zombie's.
+        let all = events.read_after("sess-fence", 0).await.unwrap();
+        assert_eq!(all.len(), 2);
+        assert!(!all.iter().any(|e| e.payload.as_deref() == Some(r#"{"zombie":true}"#)));
     }
 }

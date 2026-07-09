@@ -22,6 +22,7 @@ pub mod prewarm;
 pub mod reconciler;
 pub mod request_sudo;
 pub mod session_isolation;
+pub mod session_restart;
 pub mod start;
 pub mod status;
 pub mod sudo;
