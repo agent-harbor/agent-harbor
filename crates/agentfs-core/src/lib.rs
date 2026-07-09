@@ -32,7 +32,7 @@ pub mod vfs;
 pub mod workspace;
 
 // Re-export main types
-pub use vfs::{DirfdMapping, FsCore, PathCategory, PID};
+pub use vfs::{DirfdMapping, FsCore, PID, PathCategory};
 
 // Test-only mock implementations
 #[cfg(test)]

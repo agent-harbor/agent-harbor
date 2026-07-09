@@ -12,7 +12,9 @@ use std::path::PathBuf;
 
 #[cfg(target_os = "windows")]
 use {
-    agentfs_core::{BranchId, FsCore, FsError, HandleId, OpenOptions, PID, PathCategory, ShareMode},
+    agentfs_core::{
+        BranchId, FsCore, FsError, HandleId, OpenOptions, PID, PathCategory, ShareMode,
+    },
     agentfs_proto::{BranchInfo, Request, Response, SnapshotInfo, validate_request},
     ssz::{Decode, Encode},
     std::{
@@ -1115,8 +1117,7 @@ impl FileSystemContext for AgentFsWinFsp {
         // The `granted_access` bits mirror the ones used by
         // [`convert_open_options`] to derive `OpenOptions.write`.
         let granted = granted_access as u32;
-        let write_intent =
-            (granted & FILE_WRITE_DATA) != 0 || (granted & FILE_APPEND_DATA) != 0;
+        let write_intent = (granted & FILE_WRITE_DATA) != 0 || (granted & FILE_APPEND_DATA) != 0;
         if write_intent {
             self.deny_if_readonly_write(&resolved)?;
         }

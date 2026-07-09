@@ -93,12 +93,12 @@ pub fn mmap_anon_args(len: u64, prot: u64) -> (u64, [u64; 6]) {
     (
         SYS_MMAP,
         [
-            0,                     // addr = NULL (kernel chooses)
-            len,                   // length
-            prot,                  // protection
+            0,    // addr = NULL (kernel chooses)
+            len,  // length
+            prot, // protection
             MAP_PRIVATE | MAP_ANONYMOUS,
-            u64::MAX,              // fd = -1
-            0,                     // offset
+            u64::MAX, // fd = -1
+            0,        // offset
         ],
     )
 }

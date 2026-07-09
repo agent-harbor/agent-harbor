@@ -9,7 +9,7 @@
 //! this is the minimal real implementation, not a stub. The `FUTEX_PRIVATE`
 //! flag keeps the futex process-private, matching the injected-runtime model.
 
-use crate::raw_syscall::{sys_futex, FUTEX_PRIVATE_FLAG, FUTEX_WAIT, FUTEX_WAKE};
+use crate::raw_syscall::{FUTEX_PRIVATE_FLAG, FUTEX_WAIT, FUTEX_WAKE, sys_futex};
 use core::sync::atomic::{AtomicU32, Ordering};
 
 pub struct FutexMutex {
@@ -25,11 +25,7 @@ impl FutexMutex {
 
     pub fn lock(&self) {
         // Fast path: 0 -> 1.
-        if self
-            .state
-            .compare_exchange(0, 1, Ordering::Acquire, Ordering::Relaxed)
-            .is_ok()
-        {
+        if self.state.compare_exchange(0, 1, Ordering::Acquire, Ordering::Relaxed).is_ok() {
             return;
         }
         // Contended path: transition to 2 (maybe-waiters) and park.

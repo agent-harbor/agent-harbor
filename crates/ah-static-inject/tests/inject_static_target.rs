@@ -30,7 +30,7 @@ use std::os::fd::{AsRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use ah_static_inject::{StaticInjectError, TraceeSession, PROT_EXEC, PROT_READ, PROT_WRITE};
+use ah_static_inject::{PROT_EXEC, PROT_READ, PROT_WRITE, StaticInjectError, TraceeSession};
 
 /// The hand-assembled PIC blob (see tests/README notes / commit message):
 ///
@@ -177,19 +177,15 @@ fn inject_pic_blob_into_static_target_prints_marker_then_child_exits_zero() {
     let argv = vec![CString::new(target.to_str().unwrap()).unwrap()];
     let envp: Vec<CString> = Vec::new();
 
-    let session = match TraceeSession::spawn_suspended(
-        &target,
-        &argv,
-        &envp,
-        Some(write_fd.as_raw_fd()),
-    ) {
-        Ok(s) => s,
-        Err(e) if e.is_permission_denied() => {
-            eprintln!("SKIP: ptrace injection denied on this host: {e}");
-            return;
-        }
-        Err(e) => panic!("spawn_suspended failed: {e}"),
-    };
+    let session =
+        match TraceeSession::spawn_suspended(&target, &argv, &envp, Some(write_fd.as_raw_fd())) {
+            Ok(s) => s,
+            Err(e) if e.is_permission_denied() => {
+                eprintln!("SKIP: ptrace injection denied on this host: {e}");
+                return;
+            }
+            Err(e) => panic!("spawn_suspended failed: {e}"),
+        };
 
     // Parent no longer needs the write end; the child holds its own dup.
     drop(write_fd);
@@ -211,14 +207,20 @@ fn inject_pic_blob_into_static_target_prints_marker_then_child_exits_zero() {
         .expect("run injected blob under INT3 trap");
 
     // write(2, ..., 14) returns 14 in rax on success.
-    assert_eq!(outcome.rax, 14, "injected write(2,..,14) returned rax != 14");
+    assert_eq!(
+        outcome.rax, 14,
+        "injected write(2,..,14) returned rax != 14"
+    );
 
     // Piece 6: detach so the child resumes at its real _start and runs to exit.
     session.detach().expect("detach tracee");
 
     // Reap the child and assert a clean exit 0 (proves regs were restored).
     let code = TraceeSession::wait_child_exit(pid).expect("child exit");
-    assert_eq!(code, 0, "child did not exit 0 after detach (regs not restored?)");
+    assert_eq!(
+        code, 0,
+        "child did not exit 0 after detach (regs not restored?)"
+    );
 
     // Now read everything the child wrote to fd 2.
     let mut captured = String::new();

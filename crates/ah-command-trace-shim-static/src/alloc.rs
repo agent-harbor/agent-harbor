@@ -10,9 +10,7 @@
 //! semantics). This is sufficient for the M1 substrate (path buffers, maps
 //! parsing scratch); a real free-list can come later without changing callers.
 
-use crate::raw_syscall::{
-    sys_mmap, MAP_ANONYMOUS, MAP_FAILED, MAP_PRIVATE, PROT_READ, PROT_WRITE,
-};
+use crate::raw_syscall::{MAP_ANONYMOUS, MAP_FAILED, MAP_PRIVATE, PROT_READ, PROT_WRITE, sys_mmap};
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 /// Default arena size: 1 MiB. Ample for the M1 substrate's transient buffers.

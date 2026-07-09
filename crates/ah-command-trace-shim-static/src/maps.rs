@@ -9,7 +9,7 @@
 //! raw `openat`/`read`/`close` and parses the lines itself. M1 provides the
 //! read+parse foundation; consumers (SBI-M2+) will match ranges/permissions.
 
-use crate::raw_syscall::{sys_close, sys_openat, sys_read, AT_FDCWD, O_RDONLY};
+use crate::raw_syscall::{AT_FDCWD, O_RDONLY, sys_close, sys_openat, sys_read};
 
 /// One parsed `/proc/self/maps` entry.
 ///
@@ -72,13 +72,7 @@ pub fn walk_self_maps<F: FnMut(&MapEntry) -> bool>(buf: &mut [u8], mut f: F) -> 
             carry_len = 0;
             continue;
         }
-        let n = unsafe {
-            sys_read(
-                fd,
-                buf.as_mut_ptr().add(carry_len),
-                space,
-            )
-        };
+        let n = unsafe { sys_read(fd, buf.as_mut_ptr().add(carry_len), space) };
         if n <= 0 {
             break;
         }

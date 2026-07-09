@@ -31,11 +31,11 @@ use nix::errno::Errno;
 use nix::sys::personality::{self, Persona};
 use nix::sys::ptrace;
 use nix::sys::signal::Signal;
-use nix::sys::wait::{waitpid, WaitStatus};
-use nix::unistd::{execve, fork, ForkResult, Pid};
+use nix::sys::wait::{WaitStatus, waitpid};
+use nix::unistd::{ForkResult, Pid, execve, fork};
 
-use crate::error::StaticInjectError;
 use crate::Result;
+use crate::error::StaticInjectError;
 
 /// x86_64 `syscall` instruction, little-endian (`0f 05`).
 const SYSCALL_OPCODE_LE: u16 = 0x050F;
@@ -49,10 +49,7 @@ fn classify_ptrace(op: &'static str, errno: Errno) -> StaticInjectError {
             errno: errno as i32,
             detail: errno.desc().to_string(),
         },
-        other => StaticInjectError::Ptrace {
-            op,
-            source: other,
-        },
+        other => StaticInjectError::Ptrace { op, source: other },
     }
 }
 
@@ -324,8 +321,7 @@ impl TraceeSession {
             return Err(e);
         }
 
-        if let Err(e) = ptrace::step(self.pid, None).map_err(|e| classify_ptrace("SINGLESTEP", e))
-        {
+        if let Err(e) = ptrace::step(self.pid, None).map_err(|e| classify_ptrace("SINGLESTEP", e)) {
             restore(self);
             return Err(e);
         }
@@ -519,13 +515,11 @@ fn wait_for_stop(pid: Pid) -> Result<Signal> {
         Ok(other) => Err(StaticInjectError::ExecStopMissing(format!(
             "child not stopped (status {other:?})"
         ))),
-        Err(Errno::EPERM) | Err(Errno::EACCES) => {
-            Err(StaticInjectError::PermissionDenied {
-                context: "waitpid on tracee".into(),
-                errno: Errno::last() as i32,
-                detail: "ptrace wait denied".into(),
-            })
-        }
+        Err(Errno::EPERM) | Err(Errno::EACCES) => Err(StaticInjectError::PermissionDenied {
+            context: "waitpid on tracee".into(),
+            errno: Errno::last() as i32,
+            detail: "ptrace wait denied".into(),
+        }),
         Err(e) => Err(StaticInjectError::Ptrace {
             op: "waitpid",
             source: e,

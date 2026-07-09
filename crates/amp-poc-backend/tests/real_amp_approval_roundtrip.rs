@@ -1,3 +1,6 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Real-amp end-to-end: the amp-poc-backend drives a REAL amp-cli to its native
 //! "Approval Required" dialog, AH answers "Allow Once", amp runs the gated tool,
 //! and the marker lands.
@@ -146,7 +149,7 @@ fn amp_on_path() -> bool {
 #[ignore = "requires the real `amp` binary on PATH; drives it under a PTY (run explicitly)"]
 fn real_amp_approval_roundtrip() {
     if !amp_on_path() {
-        eprintln!("SKIP: `amp` not on PATH");
+        tracing::info!("SKIP: `amp` not on PATH");
         return;
     }
     let root = workspace_root();
