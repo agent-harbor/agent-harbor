@@ -1,0 +1,20 @@
+[package]
+name = "amp-poc-backend"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[[bin]]
+name = "amp-poc-backend"
+path = "src/main.rs"
+
+[dependencies]
+axum = { version = "0.8", features = ["ws"] }
+tokio = { version = "1.47", features = ["full"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1.0"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+clap = { version = "4.5", features = ["derive", "env"] }
+uuid = { version = "1", features = ["v4"] }
+futures-util = "0.3"

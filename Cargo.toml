@@ -6,6 +6,7 @@ members = [
   "bins/cloud-worker",
   "crates/agent-browser-profiles",
   "crates/agent-browser-profiles-utils",
+  "crates/amp-poc-backend",
   # AgentFS crates
   "crates/agentfs",
   "crates/agentfs-backstore-macos",

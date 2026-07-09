@@ -1744,7 +1744,38 @@
      is the native-TUI question pipe (=native_tui_question.rs= + =PtyRunningAgent=),
      NOT an Amp-protocol reply. RECOMMENDATION: keep the amp cell honestly =#[ignore]=d
      until a RivetKit thread-actor mock exists — this CONFIRMS the existing ignore.
+
+   POC BREAKTHROUGH (2026-07-09, =crates/amp-poc-backend/= — uncommitted→committed as
+   WIP; the "very large / keep ignored" framing is now DOWNGRADED to one characterized
+   gap): the RivetKit thread-actor protocol was REVERSE-ENGINEERED first-hand from the
+   amp SEA-binary JS and a working POC backend IMPLEMENTS it — verified by driving REAL
+   amp over a PTY (frame log =/tmp/amp-poc/framelog.jsonl=, 21 c2s + 16 s2c frames,
+   ZERO decode failures; POC =bare_engine= codec unit-tested, 2/2 pass first-hand).
+   Reconstructed wire (see =crates/amp-poc-backend/SPEC.md=): build g64087b adds a
+   two-actor architecture —
+   - userActor GATE over RivetKit's BARE-framed ENGINE path
+     (=/actors/gateway/userActor/connect=): frame =[u16 LE version][BARE body]=, tagged
+     unions (ToClient =0 Init/1 Error/2 ActionResponse/3 Event=; ToServer
+     =0 ActionRequest/1 SubscriptionRequest=), uvarint strings, LEB128 u64, CBOR in
+     BARE data blobs; WS subprotocol constant =rivet=. amp retries forever (1006) until
+     this succeeds. FULLY implemented + tested.
+   - thread actor = raw JSON-RPC over =.webSocket("/")=; server→client frames MUST carry
+     =jsonrpc:"2.0"= or amp drops them. Approval object shape (Zod =YlH=):
+     ={id,toolCallId:"TU-…",toolName,args,context:"thread"|"subagent",timestamp,reason?}=
+     inside =tool_approval_queue{approvals:[…]}=.
+   The POC drives real amp through: BARE engine Init → =getRecentThreads= → executor
+   bootstrap (=executor_connect=…=executor_tools_bootstrap_complete=) →
+   =client_append_user_msg= (the typed prompt) → a schema-valid =s2c tool_approval_queue=
+   (=touch /tmp/amp-poc/marker=) accepted with no decode error. amp then stays healthy.
+   SINGLE REMAINING GAP (honest, NOT a pass — the dialog did NOT render, marker did NOT
+   land): the native "Approval Required" dialog (fed by =toolApprovalQueue$.next=) is
+   gated on the UI/OBSERVER session reaching =ready= (=connectionReady=); amp did not
+   open the second (observer) thread WS in the runs, so its =identity.role= never
+   resolved and the status widget stayed "Connecting". Finishing = get the observer
+   session to =ready= (role resolves via =onWebSocketTraffic= on first frame), THEN the
+   delivered approval surfaces → AH answers via =native_tui_question.rs= → marker lands →
+   wire the e2e. Reproduce: =direnv exec . bash crates/amp-poc-backend/run.sh=.
 *** Verification
     - test_name: e2e_amp_consent_round_trip
-      description: Real Amp hits its NATIVE local-TUI "Approval Required" dialog (screen-scraped via native_tui_question.rs), AH answers "Allow Once", Amp continues; LLM-only mocked. EVIDENCED-BLOCKED (architectural): amp is a thin client — the agent loop + approval state run server-side in a RivetKit thread actor over a WebSocket that CANNOT be bypassed; a genuine round-trip needs a full RivetKit threadActor + amp thread-actor-protocol mock (very large), not a mere /api/internal JSON mock. #[ignore] confirmed correct. See remote_agent_matrix_amp_real_agent_over_ssh.
-      status: blocked
+      description: Real Amp hits its NATIVE local-TUI "Approval Required" dialog (screen-scraped via native_tui_question.rs), AH answers "Allow Once", Amp continues; LLM-only mocked. POC IN PROGRESS (2026-07-09): the RivetKit thread-actor protocol is reverse-engineered + implemented in crates/amp-poc-backend/ (BARE engine unit-tested; real amp driven through bootstrap + a schema-valid tool_approval_queue delivered with zero decode failures — frame log evidence). NOT yet a pass: the native dialog is gated on the UI/observer session reaching `ready`, which the POC has not yet driven, so no dialog renders and no marker lands. Remaining gap precisely characterized (observer thread-WS readiness). Downgrades the earlier "very large architectural wall" to one characterized step.
+      status: partial
