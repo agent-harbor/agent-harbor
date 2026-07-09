@@ -12,7 +12,7 @@ use std::path::PathBuf;
 
 #[cfg(target_os = "windows")]
 use {
-    agentfs_core::{BranchId, FsCore, FsError, HandleId, OpenOptions, PID, ShareMode},
+    agentfs_core::{BranchId, FsCore, FsError, HandleId, OpenOptions, PID, PathCategory, ShareMode},
     agentfs_proto::{BranchInfo, Request, Response, SnapshotInfo, validate_request},
     ssz::{Decode, Encode},
     std::{
@@ -456,6 +456,120 @@ impl AgentFsWinFsp {
         }
     }
 
+    /// Milestone M3 (spec §5.2 row 5, `Blacklisted`): consult
+    /// [`FsCore::classify_path_for_branch`] on the resolved path and
+    /// return `STATUS_ACCESS_DENIED` when the category is
+    /// [`PathCategory::Blacklisted`].  All other categories fall through
+    /// so the caller keeps its existing behavior — M4 will add
+    /// `ReadOnlyPassthrough` write-deny separately.
+    ///
+    /// Non-branch/non-workspace resolved paths (root, branches container,
+    /// control dir, control file, branch root, ghost dirs, NotFound) have
+    /// no per-entry policy meaning and are skipped: those either succeed
+    /// as virtual containers or already fail with a distinct NTSTATUS in
+    /// the entry point below.
+    ///
+    /// `WorkspacePath` classification uses the client PID's branch
+    /// (matching the workspace-flavored `FsCore::getattr`/`open`/`opendir`
+    /// paths, which internally resolve the branch via
+    /// `branch_for_process`).
+    fn deny_if_blacklisted(&self, resolved: &ResolvedPath) -> WinFspResult<()> {
+        let category = match resolved {
+            ResolvedPath::BranchPath(branch_id, branch_path) => {
+                let logical = Self::reconstruct_logical_path(branch_path);
+                self.core.classify_path_for_branch(*branch_id, &logical)
+            }
+            ResolvedPath::WorkspacePath(ws_path) => {
+                let pid = self.get_client_pid();
+                let logical = Self::reconstruct_logical_path(ws_path);
+                self.core.classify_path_for_pid(&pid, &logical)
+            }
+            // Virtual containers / control endpoints / ghost dirs / branch
+            // root / NotFound: no per-entry policy meaning.  Skip.
+            ResolvedPath::Root
+            | ResolvedPath::BranchesContainer
+            | ResolvedPath::BranchRoot(_)
+            | ResolvedPath::BranchPrefixGhost(_, _)
+            | ResolvedPath::ControlDir
+            | ResolvedPath::ControlFile
+            | ResolvedPath::NotFound => return Ok(()),
+        };
+        match category {
+            PathCategory::Blacklisted => Err(FspError::NTSTATUS(STATUS_ACCESS_DENIED)),
+            PathCategory::Workspace
+            | PathCategory::OverlayBackedCache
+            | PathCategory::WritableCarveout
+            | PathCategory::ReadOnlyPassthrough => Ok(()),
+        }
+    }
+
+    /// Reconstruct the drive-letter-anchored logical path that the agent
+    /// NAMED before the per-process device map redirected the workspace's
+    /// drive letter (typically `C:`) to the WinFsp branch mount root.
+    ///
+    /// `resolve_winfsp_path` returns paths anchored at the WinFsp virtual
+    /// root:
+    ///   * `BranchPath(..)`  → `\Users\…\ggiNZw\secret.txt` (the
+    ///     leftovers after the branch-id + workspace-prefix walk).
+    ///   * `WorkspacePath(..)` → `\Users\…\ggiNZw\secret.txt` (paths
+    ///     outside `\branches\` and `\.agentfs\` in the mount).
+    /// Neither has the drive-letter prefix — that prefix lives in the
+    /// per-process device map binding installed by the sandbox launcher,
+    /// NOT in the WinFsp mount namespace.
+    ///
+    /// But [`agentfs_core::PathPolicyConfig::blacklisted_paths`] is
+    /// populated from CLI `--blacklist` args, which ARE drive-anchored
+    /// (`C:/Users/…/ggiNZw`).  `classify_path`'s lexical `starts_with`
+    /// check is component-wise: without matching drive-prefix components
+    /// on both sides, no incoming WinFsp path could ever match a
+    /// blacklist entry.
+    ///
+    /// Prepending the workspace drive letter (`C:`) reconstructs the
+    /// SAME drive-anchored shape the blacklist stores, so a
+    /// straightforward `starts_with` in `classify_path` fires.  We
+    /// hard-code `C:` because the sandbox launcher's WinFsp overlay
+    /// device map only installs a redirect for the workspace's own
+    /// drive letter (currently `C:` in every M3 test — see
+    /// `build_winfsp_overlay_device_map` in `crates/ah-cli/src/sandbox.rs`
+    /// and the sandbox device-map log `C:→\??\C:\Users\…\branches\<id>`).
+    /// Once multi-drive sandboxes reach the WinFsp adapter, this should
+    /// be plumbed through from the mount config instead.
+    ///
+    /// The transform belongs at the adapter/shim boundary (not inside
+    /// `classify_path`) because it's the physical→logical mapping that
+    /// only the WinFsp layer knows — the classifier is deliberately
+    /// lexical.
+    fn reconstruct_logical_path(workspace_relative: &Path) -> PathBuf {
+        let raw = workspace_relative.to_string_lossy();
+        let mut s = String::with_capacity(raw.len() + 3);
+        s.push_str("C:");
+        // Guard against a workspace-relative input that lacks a leading
+        // separator (both `BranchPath` and `WorkspacePath` produce
+        // `/`-rooted paths today, but the walker in `resolve_winfsp_path`
+        // could in principle emit a bare component — defend so we do
+        // not accidentally produce a drive-relative path like `C:foo`,
+        // which would resolve against the calling process's CWD.
+        if !raw.starts_with(['/', '\\']) {
+            s.push('/');
+        }
+        s.push_str(&raw);
+        PathBuf::from(s)
+    }
+
+    /// Convenience for the handle-based `read` path where the
+    /// `FileContext.path` is a `String`.  Resolves the virtual path back
+    /// to a `ResolvedPath` and delegates to
+    /// [`AgentFsWinFsp::deny_if_blacklisted`].
+    fn deny_if_blacklisted_by_context_path(&self, context_path: &str) -> WinFspResult<()> {
+        let virtual_path = PathBuf::from(if context_path.starts_with('\\') {
+            context_path.to_string()
+        } else {
+            format!("\\{}", context_path)
+        });
+        let resolved = resolve_winfsp_path(&virtual_path, |id| self.branch_prefix_components(id));
+        self.deny_if_blacklisted(&resolved)
+    }
+
     fn fs_error_to_errno(err: &FsError) -> u32 {
         match err {
             FsError::NotFound => 2,              // ENOENT
@@ -842,7 +956,13 @@ impl FileSystemContext for AgentFsWinFsp {
         _reparse_point_resolver: impl FnOnce(&U16CStr) -> Option<FileSecurity>,
     ) -> WinFspResult<FileSecurity> {
         let path = Self::to_virtual_path(file_name);
-        match resolve_winfsp_path(&path, |id| self.branch_prefix_components(id)) {
+        let resolved = resolve_winfsp_path(&path, |id| self.branch_prefix_components(id));
+        // M3: Blacklisted read-time enforcement (spec §5.2 row 5).  Deny
+        // before we hand any attributes back — otherwise a probing agent
+        // could enumerate the presence + type of a blacklisted target from
+        // the `FileSecurity.attributes` value alone.
+        self.deny_if_blacklisted(&resolved)?;
+        match resolved {
             ResolvedPath::Root | ResolvedPath::BranchesContainer | ResolvedPath::ControlDir => {
                 Ok(FileSecurity {
                     reparse: false,
@@ -916,7 +1036,13 @@ impl FileSystemContext for AgentFsWinFsp {
         // ERROR_FILE_NOT_FOUND.  See `memfs-winfsp-rs`, which does the
         // same call for every case-insensitive open.
         Self::set_normalized_open_name(file_info, file_name);
-        match resolve_winfsp_path(&path, |id| self.branch_prefix_components(id)) {
+        let resolved = resolve_winfsp_path(&path, |id| self.branch_prefix_components(id));
+        // M3: Blacklisted read-time enforcement.  We deny unconditionally
+        // (regardless of read/write intent — see M3 brief) so no handle to
+        // a blacklisted target ever escapes, whether the caller asked for
+        // read only, write only, or read + write access.
+        self.deny_if_blacklisted(&resolved)?;
+        match resolved {
             ResolvedPath::Root | ResolvedPath::BranchesContainer | ResolvedPath::ControlDir => {
                 file_info.as_mut().file_attributes = FILE_ATTRIBUTE_DIRECTORY;
                 Ok(FileContext {
@@ -1184,7 +1310,17 @@ impl FileSystemContext for AgentFsWinFsp {
             format!("\\{}", context.path)
         });
 
-        match resolve_winfsp_path(&virtual_path, |id| self.branch_prefix_components(id)) {
+        let resolved = resolve_winfsp_path(&virtual_path, |id| self.branch_prefix_components(id));
+        // M3: Blacklisted read-time enforcement.  Metadata queries on a
+        // blacklisted handle must fail — otherwise the caller can infer
+        // presence, size, and timestamps of the blacklisted target from
+        // the returned FileInfo even though the file contents are gated
+        // in `read`.  The `open` above already rejected blacklisted
+        // targets, but we re-check because the policy could have been
+        // reconfigured after the open (see the SECURITY note in
+        // `classify_path`).
+        self.deny_if_blacklisted(&resolved)?;
+        match resolved {
             ResolvedPath::Root | ResolvedPath::BranchesContainer | ResolvedPath::ControlDir => {
                 file_info.file_attributes = FILE_ATTRIBUTE_DIRECTORY;
                 file_info.file_size = 0;
@@ -1230,6 +1366,14 @@ impl FileSystemContext for AgentFsWinFsp {
         offset: u64,
     ) -> WinFspResult<u32> {
         let handle = context.handle_id.ok_or(FspError::NTSTATUS(STATUS_INVALID_DEVICE_REQUEST))?;
+        // M3: Blacklisted read-time enforcement.  The `open` above already
+        // rejects blacklisted targets, but we re-check here because the
+        // per-branch policy could have been reconfigured AFTER the handle
+        // was issued, and because the handle's underlying target could be
+        // a symlink whose realpath resolves into the blacklist (see the
+        // SECURITY note in `crates/agentfs-core/src/vfs.rs` around
+        // `classify_path`).
+        self.deny_if_blacklisted_by_context_path(&context.path)?;
         let pid = self.get_client_pid();
         let read = self
             .core
@@ -1270,7 +1414,12 @@ impl FileSystemContext for AgentFsWinFsp {
             format!("\\{}", context.path)
         });
 
-        match resolve_winfsp_path(&virtual_path, |id| self.branch_prefix_components(id)) {
+        let resolved = resolve_winfsp_path(&virtual_path, |id| self.branch_prefix_components(id));
+        // M3: Blacklisted read-time enforcement — enumeration of a
+        // blacklisted directory must fail, and no entries may leak.  We
+        // deny before we synthesize any DirInfo bytes into the buffer.
+        self.deny_if_blacklisted(&resolved)?;
+        match resolved {
             ResolvedPath::Root => self.list_virtual_root(&marker, buffer),
             ResolvedPath::BranchesContainer => self.list_branches(&marker, buffer),
             ResolvedPath::ControlDir => self.list_control_dir(&marker, buffer),
@@ -1482,7 +1631,13 @@ impl FileSystemContext for AgentFsWinFsp {
         out_dir_info: &mut DirInfo,
     ) -> WinFspResult<()> {
         let path = Self::to_virtual_path(file_name);
-        match resolve_winfsp_path(&path, |id| self.branch_prefix_components(id)) {
+        let resolved = resolve_winfsp_path(&path, |id| self.branch_prefix_components(id));
+        // M3: Blacklisted read-time enforcement.  Deny before populating
+        // any DirInfo fields — otherwise a probing agent could infer
+        // presence/type of a blacklisted entry from the returned
+        // attributes.
+        self.deny_if_blacklisted(&resolved)?;
+        match resolved {
             ResolvedPath::Root
             | ResolvedPath::BranchesContainer
             | ResolvedPath::ControlDir

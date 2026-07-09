@@ -359,9 +359,13 @@ pub(crate) struct User {
     pub(crate) groups: Vec<u32>,
 }
 
-/// Path category for access control and policy enforcement
+/// Path category for access control and policy enforcement.
+///
+/// Public so downstream adapters (WinFsp host, FUSE host) can query
+/// the classifier via [`FsCore::classify_path_for_branch`] and gate
+/// per-entry-point read/write access on the returned category.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum PathCategory {
+pub enum PathCategory {
     /// Inside the workspace - full overlay semantics
     Workspace,
     /// Overlay-backed cache (spec §5.2 row 2) — reads pass through to the
@@ -4110,6 +4114,28 @@ impl FsCore {
         branch_id: BranchId,
     ) -> Option<crate::config::PathPolicyConfig> {
         self.branches.lock().ok()?.get(&branch_id)?.path_policy.clone()
+    }
+
+    /// Public wrapper around [`FsCore::classify_path`] for downstream
+    /// adapters (WinFsp host, FUSE host).  Consults the per-branch
+    /// `PathPolicyConfig` and returns the spec §5.2 category of `path`
+    /// so callers can gate read/write access at every entry point.
+    ///
+    /// This is the sole authoritative classifier — callers MUST NOT
+    /// reinvent the priority order (see `classify_path` for the ordered
+    /// list).  Blacklisted read-time enforcement (M3) and outside-workspace
+    /// write-time enforcement (M4) both flow through this method.
+    pub fn classify_path_for_branch(&self, branch_id: BranchId, path: &Path) -> PathCategory {
+        self.classify_path(branch_id, path)
+    }
+
+    /// Public wrapper for callers that operate on a `PID` rather than a
+    /// resolved `BranchId` — resolves the branch via
+    /// [`FsCore::branch_for_process`] first, then delegates to
+    /// [`FsCore::classify_path_for_branch`].
+    pub fn classify_path_for_pid(&self, pid: &PID, path: &Path) -> PathCategory {
+        let branch_id = self.branch_for_process(pid);
+        self.classify_path(branch_id, path)
     }
 
     /// Create a branch with a fresh empty upper-VFS root.

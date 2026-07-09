@@ -584,6 +584,21 @@ stackable_hooks::hook! {
             );
         }
 
+        // Milestone M3 (spec §5.2 row 5, `Blacklisted`): deny access to
+        // any path under a configured blacklist root BEFORE the
+        // workspace_absolute check.  This has to run at the shim layer
+        // because blacklist paths typically sit OUTSIDE the workspace
+        // and would otherwise fall through to real NTFS via `call_next!`
+        // in the passthrough branch below, leaking the target's
+        // contents through the agent's read hook (see the failing
+        // integration test `blacklisted_path_denies_read_and_does_not_leak_contents`
+        // in `crates/ah-cli/tests/sandbox_path_classes.rs`).
+        if super::is_blacklisted(&raw_path) {
+            log_hook_str("NtCreateFile", Some(&raw_path), None, "blacklisted", Outcome::Error(STATUS_ACCESS_DENIED as u32));
+            write_iosb(IoStatusBlock, STATUS_ACCESS_DENIED, 0);
+            return STATUS_ACCESS_DENIED;
+        }
+
         let abs_path = match super::workspace_absolute(&raw_path) {
             Some(p) => p,
             None => {
@@ -633,6 +648,15 @@ stackable_hooks::hook! {
                 FileHandle, DesiredAccess, ObjectAttributes,
                 IoStatusBlock, ShareAccess, OpenOptions
             );
+        }
+
+        // Milestone M3: see `NtCreateFile` above for rationale.  Same
+        // early deny before workspace_absolute so paths OUTSIDE the
+        // workspace can be blacklisted.
+        if super::is_blacklisted(&raw_path) {
+            log_hook_str("NtOpenFile", Some(&raw_path), None, "blacklisted", Outcome::Error(STATUS_ACCESS_DENIED as u32));
+            write_iosb(IoStatusBlock, STATUS_ACCESS_DENIED, 0);
+            return STATUS_ACCESS_DENIED;
         }
 
         let abs_path = match super::workspace_absolute(&raw_path) {

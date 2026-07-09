@@ -1897,6 +1897,7 @@ impl SandboxRunArgs {
                         && k != "AGENTFS_INTERPOSE_BACKSTORE"
                         && k != "AGENTFS_INTERPOSE_LOGICAL_CWD"
                         && k != "AGENTFS_INTERPOSE_FAIL_FAST"
+                        && k != "AGENTFS_INTERPOSE_BLACKLIST"
                 });
                 env_vars.push(("AGENTFS_INTERPOSE_PIPE".to_string(), pipe_name.clone()));
                 env_vars.push((
@@ -1913,6 +1914,19 @@ impl SandboxRunArgs {
                 // Without this, a connect failure would log a warning and
                 // every hook would then `call_next!` to NTFS.
                 env_vars.push(("AGENTFS_INTERPOSE_FAIL_FAST".to_string(), "1".to_string()));
+
+                // Milestone M3 (spec §5.2 row 5, `Blacklisted`): forward
+                // the effective blacklist to the shim so its NT-API
+                // hooks (`NtCreateFile` / `NtOpenFile` in
+                // `crates/agentfs-interpose-shim/src/windows/nt_hooks.rs`)
+                // can deny out-of-workspace reads before they reach real
+                // NTFS.  Semicolon-separated (NOT colon) because Windows
+                // drive letters use `:` — a colon separator would split
+                // `C:\Users\...` into `C` + `\Users\...`.
+                if !effective_config.blacklist_paths.is_empty() {
+                    let joined = effective_config.blacklist_paths.join(";");
+                    env_vars.push(("AGENTFS_INTERPOSE_BLACKLIST".to_string(), joined));
+                }
 
                 tracing::info!(
                     target: "ah::sandbox::agentfs",

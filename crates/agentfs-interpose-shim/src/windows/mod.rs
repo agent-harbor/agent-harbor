@@ -61,8 +61,28 @@ static PIPE_NAME: OnceCell<String> = OnceCell::new();
 /// under this directory and convert them to relative paths for the daemon.
 static WORKDIR_ROOT: OnceCell<String> = OnceCell::new();
 
+/// Milestone M3 (spec §5.2 row 5, `Blacklisted`): normalized absolute
+/// blacklist root prefixes, populated from `AGENTFS_INTERPOSE_BLACKLIST`
+/// at shim init.  Each entry is stripped of `\??\` / `\\?\` prefixes,
+/// backslashes are converted to forward slashes, and the whole thing is
+/// lowercased — matching the same shape `is_blacklisted()` builds from
+/// the runtime path.
+///
+/// The env var is semicolon-separated (NOT colon) because Windows drive
+/// letters use `:` and the sandbox launcher emits the raw absolute
+/// paths (`C:\Users\…\Temp\.tmpXXX;C:\…`).
+///
+/// Enforcement happens in the NT-API path hooks (`NtCreateFile`,
+/// `NtOpenFile`) BEFORE the `workspace_absolute` check, so a
+/// blacklisted read is denied even when the target sits OUTSIDE the
+/// workspace and would otherwise fall through to NTFS via the shim's
+/// passthrough branch.  The WinFsp adapter enforces the same
+/// classification for paths inside the mount (`crates/agentfs-winfsp-host/src/main.rs`).
+static BLACKLIST_ROOTS: OnceCell<Vec<String>> = OnceCell::new();
+
 pub(crate) const ENV_INTERPOSE_BACKSTORE: &str = "AGENTFS_INTERPOSE_BACKSTORE";
 pub(crate) const ENV_INTERPOSE_LOGICAL_CWD: &str = "AGENTFS_INTERPOSE_LOGICAL_CWD";
+pub(crate) const ENV_INTERPOSE_BLACKLIST: &str = "AGENTFS_INTERPOSE_BLACKLIST";
 
 /// PID for which daemon initialization has been attempted.
 ///
@@ -217,6 +237,27 @@ pub fn init() {
         let workdir =
             std::env::var("AGENTFS_INTERPOSE_WORKDIR").unwrap_or_else(|_| "<unset>".into());
         eprintln!("[agentfs-interpose-shim] init pid={pid} pipe={pipe} workdir={workdir}");
+    }
+
+    // Milestone M3 (spec §5.2 row 5, `Blacklisted`): populate the
+    // blacklist BEFORE the pipe-var early return so enforcement works
+    // even in shims that were injected without daemon plumbing (e.g.
+    // when the WinFsp adapter, not the daemon, mediates the workspace,
+    // but blacklist paths sit OUTSIDE the mount and would otherwise
+    // reach real NTFS through the shim's passthrough branch).  A hook
+    // hitting a blacklisted target denies the call regardless of
+    // whether `AGENTFS_INTERPOSE_PIPE` was ever set.
+    if let Ok(list) = std::env::var(ENV_INTERPOSE_BLACKLIST) {
+        let normalized: Vec<String> = list
+            .split(';')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(normalize_blacklist_entry)
+            .filter(|s| !s.is_empty())
+            .collect();
+        if !normalized.is_empty() {
+            let _ = BLACKLIST_ROOTS.set(normalized);
+        }
     }
 
     let pipe_name = match std::env::var("AGENTFS_INTERPOSE_PIPE") {
@@ -521,6 +562,54 @@ fn strip_windows_namespace_prefix(path: &str) -> &str {
     path.strip_prefix(r"\\?\")
         .or_else(|| path.strip_prefix(r"\??\"))
         .unwrap_or(path)
+}
+
+/// Normalize a blacklist entry (from `AGENTFS_INTERPOSE_BLACKLIST`) or an
+/// NT-API raw path into the shape used for lexical `starts_with` matching:
+/// namespace prefixes stripped, backslashes → forward slashes, lowercased,
+/// no trailing separator.  Consumed by both [`normalize_blacklist_entry`]
+/// (which loses the trailing `/` from the stored root) and
+/// [`is_blacklisted`] (which appends `/` before the prefix compare so a
+/// blacklist entry `C:/foo` matches `C:/foo/bar.txt` but NOT `C:/foobar`).
+fn blacklist_normalized(path: &str) -> String {
+    let stripped = strip_windows_namespace_prefix(path);
+    let with_slashes = stripped.replace('\\', "/");
+    let lowered = with_slashes.to_ascii_lowercase();
+    lowered.trim_end_matches('/').to_string()
+}
+
+fn normalize_blacklist_entry(entry: &str) -> String {
+    blacklist_normalized(entry)
+}
+
+/// Returns true if `input` (any form the NT-API layer might name a file
+/// as — bare, `\??\`-prefixed, `\\?\`-prefixed, mixed slashes, mixed case)
+/// resolves under any registered blacklist root.
+///
+/// Comparison is lexical, case-insensitive, and component-boundary-safe:
+/// a root `C:\Users\...\Temp\.tmpXX` matches `.../.tmpXX\secret.txt` but
+/// NOT a sibling like `.../.tmpXXsib`.  We rely on the sandbox launcher
+/// having already resolved every configured blacklist path to an absolute
+/// form before emitting the env var — the shim does not re-canonicalize
+/// via CreateFile / GetFinalPathNameByHandle (would recurse through our
+/// own hooks) and does not follow symlinks (the launcher owns any
+/// realpath resolution it wants).
+pub fn is_blacklisted(input: &str) -> bool {
+    let roots = match BLACKLIST_ROOTS.get() {
+        Some(r) => r,
+        None => return false,
+    };
+    if input.is_empty() {
+        return false;
+    }
+    let normalized = blacklist_normalized(input);
+    let with_slash = format!("{}/", normalized);
+    roots.iter().any(|root| {
+        let root_slash = format!("{}/", root);
+        // Match either the entry itself (a hook can be called on the
+        // blacklist dir's stat / opendir) or anything under it.
+        normalized == *root || with_slash.starts_with(&root_slash)
+    })
 }
 
 fn normalized_windows_prefix_path(path: &str) -> String {

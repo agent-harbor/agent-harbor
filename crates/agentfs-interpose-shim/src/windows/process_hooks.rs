@@ -1247,6 +1247,17 @@ const PROPAGATED_ENV_VARS: &[&str] = &[
     "AGENTFS_INTERPOSE_FAIL_FAST",
     "AGENTFS_INTERPOSE_LOG",
     "AGENTFS_CONTROL_PATH",
+    // Milestone M3 (spec §5.2 row 5, `Blacklisted`): must be re-injected
+    // into every shim-hosted child because MSYS2 / Cygwin bash strips
+    // arbitrary Win32 env vars when spawning native Windows binaries
+    // (`cat.exe`, `git.exe`, etc.).  Without this line the shim in the
+    // grandchild (the process that actually opens the blacklisted
+    // target — bash forks a subshell then execve's cat) sees
+    // BLACKLIST_ROOTS empty at init time and every read falls through
+    // to real NTFS, leaking the target's contents through the agent's
+    // stdout (see `blacklisted_path_denies_read_and_does_not_leak_contents`
+    // in `crates/ah-cli/tests/sandbox_path_classes.rs`).
+    super::ENV_INTERPOSE_BLACKLIST,
 ];
 
 /// Build a UTF-16 environment block (`KEY=VALUE\0KEY=VALUE\0\0`) that
