@@ -303,10 +303,11 @@ The mount is created **lazily, on first use**. This avoids consuming system reso
 
 2. **Subsequent workspace requests**: Reuse the existing mount. Create new branches via the control plane (xattr RPC: `snapshot.create` + `branch.create`). This is near-instant.
 
-3. **Mount discovery**: The mount point is standardized per platform:
-   - **Production**: `~/Library/Caches/agent-harbor/agentfs-mount` (or derived from the filesystem root being overlaid).
-   - **Development/test**: `~/.cache/agent-harbor/fskit_mount` (as set up by `just create-test-filesystems`).
-   - **Environment override**: `AGENTFS_FSKIT_MOUNT_POINT` env var.
+3. **Mount discovery**: The mount point is discovered per platform:
+   - **Production**: a unique per-mount tempdir path (never a fixed path), or one derived from the filesystem root being overlaid.
+   - **Development/test**: a **unique per-mount path** under `~/.cache/agent-harbor/fskit_mounts/mount-<discriminator>`, allocated fresh by `just create-test-filesystems` so a leaked phantom `livefsd` registration at a prior path can never collide with the new mount (see [FsKit-Resource-Management.md](FsKit-Resource-Management.md) §3.2). The current path is recorded in a **"current mount pointer" file** (`~/.cache/agent-harbor/fskit_mount.current`); tests and tooling resolve the pointer to find the live mount. A stale or missing pointer falls back to the legacy fixed path `~/.cache/agent-harbor/fskit_mount`, so pre-existing consumers keep working.
+   - **Environment override**: `AGENTFS_FSKIT_MOUNT_POINT` env var (takes precedence over the pointer).
+   - The pure resolver (`crates/ah-fs-snapshots/src/fskit_mount_paths.rs`, mirrored in `scripts/test-filesystems-config.sh`) implements this allocation + pointer discovery and is unit-tested without a live mount.
 
 4. **Teardown**: The mount is torn down when:
    - The last branch on the mount is cleaned up, or
@@ -330,9 +331,9 @@ FUSE already supports mount reuse via the daemon socket discovery mechanism (`AG
 
 - An APFS filesystem (file-backed via `hdiutil`) for containing test data.
 - An AgentFS FSKit mount over that filesystem.
-- The mount point is at `~/.cache/agent-harbor/fskit_mount`.
+- The mount lives at a unique per-run path under `~/.cache/agent-harbor/fskit_mounts/`, recorded in the `~/.cache/agent-harbor/fskit_mount.current` pointer file (see Mount discovery above).
 
-Tests reuse this pre-existing mount. Workspace creation in tests is just branch creation on the already-mounted filesystem, which is near-instant and fits within the 5s performance budget.
+Tests reuse this pre-existing mount by resolving the pointer (falling back to the legacy `~/.cache/agent-harbor/fskit_mount` path). Workspace creation in tests is just branch creation on the already-mounted filesystem, which is near-instant and fits within the 5s performance budget.
 
 ---
 

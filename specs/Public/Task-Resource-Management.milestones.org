@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M3 + M4 are COMPLETED; M5 is PARTIALLY COMPLETED. M5 integrated the reaper's cleanup candidates with the REAL notification backend (~ah-notification-routing~): the ~ResourceCleanupSuggested~ kind + ~NotificationState::Retracted~, the router's ~publish_level_triggered~ (create-or-update-in-place by stable ~correlation_id~) + source-initiated ~retract_by_correlation~ (WebUiInbox), the ledger-backed candidate production (~ah_fs_snapshots::cleanup::collect_cleanup_candidates~), the actionable multi-select response path, the unified ~ah gc resources~ + ~ah branch resources~/~ah branch rm~ CLI surfaces, and the pure decision core (~decide_level_triggered~, ~select_candidates~, ~decide_gc_disposition~, ~classify_branch_activity~) — all e2e/unit tested (fake substrate, real notification store + real in-memory ledger). The one honest gap: the long-running privileged daemon's periodic reconcile loop does not yet CALL the level-triggered publish each pass (it needs a ~NotificationRouter~ + recipient/tenant/notification-store location constructed inside the daemon — a product-wiring decision, not a missing primitive). Next: M6 — eliminate the fixed-path FSKit phantom-registration collision class by resolving reusable mount points to unique per-mount paths.
+  :next_steps: M3 + M4 are COMPLETED; M6 is COMPLETED; M5 is PARTIALLY COMPLETED. M6 eliminated the fixed-path FSKit phantom-registration collision class (LiveFS 516): reusable test/dev mounts (~fskit_mount~, ~fskit_bump_mount~) now resolve to UNIQUE per-mount paths, discovered through a "current mount pointer" file, via a pure deterministically-testable resolver (~crates/ah-fs-snapshots/src/fskit_mount_paths.rs~: ~allocate_unique_mount_path~, ~write_pointer~/~read_pointer~, ~resolve_current_mount_point~) mirrored in ~scripts/test-filesystems-config.sh~; backward compatibility is preserved (env var → pointer → legacy fixed path); both verifications pass (~e2e_fskit_unique_paths_avoid_phantom_collision~, ~test_fskit_mount_point_discovery_resolves_current~) plus a shell resolver self-test. M5's one honest gap remains: the long-running privileged daemon's periodic reconcile loop does not yet CALL the level-triggered publish each pass (it needs a ~NotificationRouter~ + recipient/tenant/notification-store location constructed inside the daemon — a product-wiring decision, not a missing primitive). Next: M7 — the crash-injection acceptance harness that turns the failure-mode catalog into an automated fault-injection suite.
   :last_updated: 2026-07-09
-  :current_milestone: M6
+  :current_milestone: M7
   :executive_summary: Planning campaign to generalize crash-tight resource lifecycle (R1–R3 + reaper) to all local providers; FSKit prevention + reboot-free reset already landed as code/scripts.
   :END:
 
@@ -988,7 +988,7 @@
 
 ** M6: FSKit mount-path collision elimination
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M2
    :complexity: small
    :END:
@@ -1000,17 +1000,79 @@
     the M0 reset, which still handles descriptor exhaustion.
 
 *** Deliverables
-    - [ ] Reusable test/dev FSKit mounts resolve to unique per-mount paths, with
+    - [x] Reusable test/dev FSKit mounts resolve to unique per-mount paths, with
       discovery so tests and tooling find the current mount.
-    - [ ] Documentation updated to reflect the dynamic-path resolution.
+    - [x] Documentation updated to reflect the dynamic-path resolution.
 
 *** Verification
     - test_name: e2e_fskit_unique_paths_avoid_phantom_collision
       description: A phantom registration left at a prior unique path does not block a fresh mount at a new unique path
-      status: pending
+      status: passing
+      file: crates/ah-fs-snapshots/src/fskit_mount_paths.rs
     - test_name: test_fskit_mount_point_discovery_resolves_current
       description: Mount-point discovery resolves the current dynamic path for tooling
-      status: pending
+      status: passing
+      file: crates/ah-fs-snapshots/src/fskit_mount_paths.rs
+
+*** Implementation Details
+    The reusable test/dev FSKit mounts (`fskit_mount`, `fskit_bump_mount`) — the
+    only mounts still on FIXED paths and thus the sole victims of the LiveFS 516
+    fixed-path collision class (FsKit-Resource-Management.md §3.2) — now resolve
+    to UNIQUE per-mount paths, with a pointer-file discovery mechanism.
+
+    - *Pure resolver (cross-platform, deterministically testable).* A new module
+      ~crates/ah-fs-snapshots/src/fskit_mount_paths.rs~ factors the logic away
+      from any live FSKit mount: ~mount_path_for(base, discriminator)~ (a total
+      function; distinct discriminators → distinct paths), ~unique_discriminator~
+      (nanos + pid + a process-global atomic counter — never repeats within a
+      run), ~allocate_unique_mount_path~, atomic ~write_pointer~ / ~read_pointer~
+      for the "current mount pointer" file, and
+      ~resolve_current_mount_point(pointer, legacy_fallback, exists)~ with an
+      injected existence predicate. Resolution order: live pointer target →
+      legacy fixed path → ~None~; stale (target gone) and missing pointers are
+      handled by the fallback.
+    - *Collision-avoidance proof.* ~e2e_fskit_unique_paths_avoid_phantom_collision~
+      models the ~livefsd~ registry as a set keyed by ~mountedOn~ path where a
+      duplicate registration returns the 516 collision. A phantom left at a prior
+      unique path never blocks a fresh mount at a new unique path (registration
+      succeeds); the OLD fixed path is shown to reproduce 516 on reuse. This
+      proves the elimination at the path-allocation level, no live mount needed.
+    - *Discovery.* ~test_fskit_mount_point_discovery_resolves_current~ writes a
+      pointer, resolves the current dynamic path, follows a re-provision, and
+      exercises stale-target and missing-pointer fallbacks against a real tempdir.
+    - *Backward compatibility.* Existing consumers keep working unchanged: the Rust
+      FSKit provider's ~discover_existing_fskit_mount~ now consults the pointer
+      (after ~AGENTFS_FSKIT_MOUNT_POINT~) before the legacy fixed path;
+      ~crates/agentfs/tests/shared_fs_tests.rs~ resolves the pointer then the
+      legacy path; the shell ~FSKIT_MOUNT_POINT~ / ~FSKIT_BUMP_MOUNT_POINT~
+      variables still exist and now resolve through the pointer.
+    - *Shell side.* ~scripts/test-filesystems-config.sh~ mirrors the resolver
+      (~allocate_fskit_mount_point~, ~write_fskit_mount_pointer~,
+      ~resolve_fskit_mount_point~) with base dirs + pointer + legacy-fallback
+      variables; ~create-test-filesystems.sh~ allocates a unique path per mount and
+      writes the pointer; ~cleanup-test-filesystems.sh~ drops the pointers and
+      empty base dirs on teardown. A standalone self-test
+      ~scripts/tests/test-fskit-mount-resolver.sh~ exercises the shell resolver
+      (unique allocation, pointer round-trip, current/latest resolution, stale +
+      missing fallbacks) — all checks pass.
+
+*** Key Source Files
+    - ~crates/ah-fs-snapshots/src/fskit_mount_paths.rs~ — the pure resolver +
+      discovery + both M6 verification tests.
+    - ~crates/ah-fs-snapshots/src/lib.rs~ — ~pub mod fskit_mount_paths~.
+    - ~crates/ah-fs-snapshots/src/agentfs.rs~ — ~discover_existing_fskit_mount~
+      consults the pointer before the legacy fixed path.
+    - ~crates/agentfs/tests/shared_fs_tests.rs~ — ~preexisting_fskit_mount_point~
+      resolves the pointer then the legacy path.
+    - ~scripts/test-filesystems-config.sh~ — shell resolver + base/pointer/legacy
+      variables; backward-compatible ~FSKIT_MOUNT_POINT~ / ~FSKIT_BUMP_MOUNT_POINT~.
+    - ~scripts/create-test-filesystems.sh~ — per-mount unique-path allocation +
+      pointer write.
+    - ~scripts/cleanup-test-filesystems.sh~ — pointer + base-dir cleanup.
+    - ~scripts/tests/test-fskit-mount-resolver.sh~ — shell resolver self-test.
+    - ~specs/Public/AgentFS/FsKit-Resource-Management.md~ §3.2,
+      ~specs/Public/AgentFS/AgentFS-Backing-Storage-Lifecycle.md~ §4 —
+      dynamic-path resolution documentation.
 
 ** M7: Crash-injection acceptance harness
    :PROPERTIES:

@@ -2552,12 +2552,19 @@ impl AgentFsProvider {
     ///
     /// Checks (in order):
     /// 1. `AGENTFS_FSKIT_MOUNT_POINT` environment variable
-    /// 2. Well-known path: `~/.cache/agent-harbor/fskit_mount`
+    /// 2. The current-mount pointer written by `create-test-filesystems.sh`
+    ///    (`~/.cache/agent-harbor/fskit_mount.current`), which records the unique
+    ///    per-mount path of the most recent provisioning (M6, §3.2). This lets
+    ///    the reusable test/dev mount live at a dynamic, collision-free path.
+    /// 3. Legacy well-known fixed path: `~/.cache/agent-harbor/fskit_mount`
+    ///    (backward compatibility for pre-M6 provisionings).
     ///
     /// Returns `Some(path)` if a functional mount is found (verified via a
     /// `snapshot_list` liveness probe), `None` otherwise.
     #[cfg(target_os = "macos")]
     fn discover_existing_fskit_mount() -> Option<PathBuf> {
+        use crate::fskit_mount_paths;
+
         let candidates: Vec<PathBuf> = {
             let mut v = Vec::new();
             if let Ok(env_path) = std::env::var("AGENTFS_FSKIT_MOUNT_POINT") {
@@ -2567,7 +2574,24 @@ impl AgentFsProvider {
                 }
             }
             if let Some(home) = dirs::home_dir() {
-                v.push(home.join(".cache/agent-harbor/fskit_mount"));
+                let cache = home.join(".cache/agent-harbor");
+                let pointer = cache.join("fskit_mount.current");
+                let legacy = cache.join("fskit_mount");
+                // Resolve the dynamic current-mount pointer first, then the legacy
+                // fixed path. The liveness probe below is the final arbiter, so
+                // this predicate only needs to filter obvious non-directories.
+                if let Some(current) =
+                    fskit_mount_paths::resolve_current_mount_point(&pointer, Some(&legacy), |p| {
+                        p.is_dir()
+                    })
+                {
+                    v.push(current);
+                }
+                // Always keep the legacy fixed path as an explicit fallback in
+                // case the pointer resolved to a since-vanished directory.
+                if !v.iter().any(|p| p == &legacy) {
+                    v.push(legacy);
+                }
             }
             v
         };

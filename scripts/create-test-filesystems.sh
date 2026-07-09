@@ -366,6 +366,11 @@ if [[ "$(uname -s)" == "Darwin" ]]; then
     AH_BIN="$REPO_ROOT/target/debug/ah"
 
     # --- FSKit InMemory mount ---------------------------------------------
+    # Allocate a UNIQUE per-mount path so a leaked phantom livefsd registration
+    # at a prior path can never collide with this fresh mount (M6, §3.2), then
+    # record it in the current-mount pointer so tests/tooling can discover it.
+    FSKIT_MOUNT_POINT="$(allocate_fskit_mount_point "$FSKIT_MOUNT_BASE")"
+    mkdir -p "$FSKIT_MOUNT_POINT"
     "$AH_BIN" system create-fskit-image \
       --backstore in-memory \
       --capacity-mb 20480 \
@@ -374,6 +379,7 @@ if [[ "$(uname -s)" == "Darwin" ]]; then
       --image "$FSKIT_FILE" \
       --mount-point "$FSKIT_MOUNT_POINT" \
       --device-file "$FSKIT_DEVICE_FILE"
+    write_fskit_mount_pointer "$FSKIT_MOUNT_POINTER" "$FSKIT_MOUNT_POINT"
     # AgentFS uses synthetic inodes; chown -R confuses it. Set ownership on
     # the mount point only.
     sudo chown "$USER:$GID" "$FSKIT_MOUNT_POINT" 2>/dev/null || true
@@ -382,6 +388,9 @@ if [[ "$(uname -s)" == "Darwin" ]]; then
     # --- FSKit BumpAllocator mount (kernel-assisted I/O) ------------------
     echo ""
     echo "Setting up FSKit/AgentFS BumpAllocator test filesystem..."
+    # Unique per-mount path + pointer, as for the InMemory mount above (M6).
+    FSKIT_BUMP_MOUNT_POINT="$(allocate_fskit_mount_point "$FSKIT_BUMP_MOUNT_BASE")"
+    mkdir -p "$FSKIT_BUMP_MOUNT_POINT"
     "$AH_BIN" system create-fskit-image \
       --backstore default \
       --capacity-mb 20480 \
@@ -390,6 +399,7 @@ if [[ "$(uname -s)" == "Darwin" ]]; then
       --image "$FSKIT_BUMP_FILE" \
       --mount-point "$FSKIT_BUMP_MOUNT_POINT" \
       --device-file "$FSKIT_BUMP_DEVICE_FILE"
+    write_fskit_mount_pointer "$FSKIT_BUMP_MOUNT_POINTER" "$FSKIT_BUMP_MOUNT_POINT"
     sudo chown "$USER:$GID" "$FSKIT_BUMP_MOUNT_POINT" 2>/dev/null || true
     # Configure the BumpAllocator backstore via the user.afs.backstore xattr.
     # Uses "capacity" mode (a temp-file-backed bump allocator created

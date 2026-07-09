@@ -240,8 +240,29 @@ fn preexisting_fuse_mount_point() -> PathBuf {
     }
 }
 
+/// Resolve the reusable FSKit InMemory test mount.
+///
+/// Since M6, `create-test-filesystems.sh` mounts at a UNIQUE per-run path and
+/// records it in `~/.cache/agent-harbor/fskit_mount.current` (so a leaked phantom
+/// livefsd registration at a prior path can never collide with a fresh mount —
+/// FsKit-Resource-Management.md §3.2). Resolve through that pointer first, then
+/// fall back to the legacy fixed path for backward compatibility.
 fn preexisting_fskit_mount_point() -> Option<PathBuf> {
-    dirs::home_dir().map(|home| home.join(PREEXISTING_FSKIT_MOUNT))
+    let home = dirs::home_dir()?;
+    let cache = home.join(".cache/agent-harbor");
+    let pointer = cache.join("fskit_mount.current");
+    if let Ok(contents) = std::fs::read_to_string(&pointer) {
+        if let Some(line) = contents.lines().next() {
+            let line = line.trim();
+            if !line.is_empty() {
+                let p = PathBuf::from(line);
+                if p.is_dir() {
+                    return Some(p);
+                }
+            }
+        }
+    }
+    Some(home.join(PREEXISTING_FSKIT_MOUNT))
 }
 
 /// Create an isolated subdirectory within the pre-existing mount for a test.

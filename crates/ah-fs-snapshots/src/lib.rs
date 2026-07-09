@@ -12,6 +12,12 @@ use std::path::Path;
 
 pub mod fs_snapshots_config;
 
+/// Pure path-allocation + discovery for the reusable test/dev FSKit mount points
+/// (Task-Resource-Management M6, FsKit-Resource-Management.md §3.2): unique
+/// per-mount paths + a "current mount pointer" file so a leaked phantom livefsd
+/// registration at a prior path can never collide with a fresh mount.
+pub mod fskit_mount_paths;
+
 /// The substrate-independent resource-provider contract (Task-Resource-Management
 /// M2, §5) and the four local provider implementations + their R3 discovery.
 pub mod resource_provider;

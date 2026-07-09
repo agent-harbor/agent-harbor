@@ -220,6 +220,12 @@ if [[ "$(uname -s)" == "Darwin" ]]; then
     echo "WARNING: $AH_BIN not built; skipping FSKit teardown. Run \`just build-rust-test-binaries\` first." >&2
   fi
 
+  # Drop the current-mount pointers and the now-empty unique-mount base dirs so a
+  # later resolve falls back to the legacy path rather than a removed directory
+  # (M6, §3.2). rmdir is used so a still-mounted/non-empty dir is left intact.
+  rm -f "$FSKIT_MOUNT_POINTER" "$FSKIT_BUMP_MOUNT_POINTER" 2>/dev/null || true
+  rmdir "$FSKIT_MOUNT_BASE" "$FSKIT_BUMP_MOUNT_BASE" 2>/dev/null || true
+
   # --- Clean up orphaned agentfs-fskit-* attachments ---
   # FSKitMode::setup() attaches a raw disk image per mount; a test process that
   # is killed before teardown runs leaks the attachment (and its backing image).

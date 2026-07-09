@@ -137,10 +137,34 @@ invisible to `mount(8)`.
 **Collision note.** The `livefsd` registry is keyed by the `mountedOn` _path_, so
 a phantom (F3) at a **fixed** path blocks future mounts there. Production
 `FSKitMode` mounts already use **unique** per-mount tempdir paths, which
-side-steps collision entirely; only the fixed reusable **test** mount points are
-exposed to F1/F3. Unique paths do **not**, however, address F2 (exhaustion) —
-leaked attachments still accumulate — so they are a complement to, not a
+side-steps collision entirely; only the fixed reusable **test/dev** mount points
+were exposed to F1/F3. Unique paths do **not**, however, address F2 (exhaustion)
+— leaked attachments still accumulate — so they are a complement to, not a
 replacement for, §3.4.
+
+**Dynamic-path resolution (the fix).** The reusable test/dev mounts no longer live
+at fixed paths. Each provisioning allocates a **unique per-mount path** under a
+base dir (`~/.cache/agent-harbor/fskit_mounts/mount-<discriminator>` for the
+InMemory mount, `…/fskit_bump_mounts/…` for BumpAllocator) so a phantom left at a
+prior path can never sit on the path a fresh mount is allocated — the fixed-path
+collision class is eliminated by construction. Because the path is now dynamic,
+consumers discover the **current** mount through a small **"current mount pointer"
+file** (`~/.cache/agent-harbor/fskit_mount.current`,
+`…/fskit_bump_mount.current`) that `create-test-filesystems.sh` writes after each
+mount, rather than a hard-coded path. Resolution order is: the pointer target if
+it still exists → the legacy fixed path if a pre-M6 mount is present → nothing.
+A stale (target vanished) or missing pointer is handled by that fallback, so
+existing consumers that read `FSKIT_MOUNT_POINT` / the well-known
+`~/.cache/agent-harbor/fskit_mount` path keep working unchanged.
+
+The path-allocation + discovery logic is factored as a pure, deterministically
+testable resolver in `crates/ah-fs-snapshots/src/fskit_mount_paths.rs`
+(`allocate_unique_mount_path`, `write_pointer`/`read_pointer`,
+`resolve_current_mount_point`) — proven without a live FSKit mount — and mirrored
+in `scripts/test-filesystems-config.sh` (`allocate_fskit_mount_point`,
+`write_fskit_mount_pointer`, `resolve_fskit_mount_point`). The Rust FSKit
+provider's `discover_existing_fskit_mount` consults the pointer before the legacy
+fixed path.
 
 ### 3.3 Detection
 
