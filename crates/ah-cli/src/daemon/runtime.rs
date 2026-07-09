@@ -450,16 +450,23 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
                     // file-backed connections alive after `db` drops — same
                     // pattern the M3/M4/M5 HA workers above use.
                     let pool = db.pool().clone();
+                    // M10: the level-triggered cleanup inbox loop publishes into
+                    // the SAME on-disk store the REST notification inbox serves
+                    // (the daemon DB file), scoped to the local single-user
+                    // tenant/recipient. Passing the URL turns on the publish +
+                    // response-consumer loop inside `spawn_local_reconciler`.
                     let _periodic = ah_fs_snapshots::reestablish::spawn_local_reconciler(
                         pool,
                         config,
                         Duration::from_secs(interval_secs.max(1)),
+                        Some(fs_db_url.clone()),
                     )
                     .await;
                     info!(
                         interval_secs,
-                        "Task-Resource-Management M3/M4: startup re-establishment + reconcile \
-                         complete (before serving new work); periodic reaper running"
+                        "Task-Resource-Management M3/M4/M10: startup re-establishment + reconcile \
+                         + cleanup-candidate publish complete (before serving new work); periodic \
+                         reaper running"
                     );
                 }
                 Err(err) => {

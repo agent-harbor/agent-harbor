@@ -143,6 +143,22 @@ pub enum NotificationKind {
     ResourceCleanupSuggested,
 }
 
+impl NotificationKind {
+    /// Whether this kind is **level-triggered** (condition-mirrored): the
+    /// item is a live mirror of a standing condition, published under a
+    /// stable `correlation_id`, updated in place each evaluation pass, and
+    /// retracted when the condition clears.  A response to such an item is
+    /// an *action on the current condition* (e.g. "clean up the selected
+    /// subset"), NOT a terminal acknowledgement — so the response path must
+    /// persist the item as the live mirror of the *remaining* condition
+    /// rather than driving it to [`NotificationState::Completed`].  See
+    /// [`crate::router::record_level_triggered_response`].
+    #[must_use]
+    pub fn is_level_triggered(&self) -> bool {
+        matches!(self, Self::ResourceCleanupSuggested)
+    }
+}
+
 /// Urgency level — drives quiet-hours overrides and FanoutMode defaults.
 ///
 /// Ordered: `Low < Medium < High < Critical`.  The derived `Ord` is

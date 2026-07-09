@@ -36,10 +36,13 @@ use ah_local_db::AnyPool;
 use ah_local_db::quarantine::QuarantineStore;
 use ah_local_db::resource_intents::{ResourceIntentState, ResourceIntentStore};
 use ah_notification_routing::model::{
-    ContentFormat, NewNotification, NotificationKind, NotificationPayload, NotificationRecipient,
-    NotificationSource, Urgency,
+    ContentFormat, DeliveryState, NewNotification, NotificationKind, NotificationPayload,
+    NotificationRecipient, NotificationSource, ResponsePayload, Urgency,
 };
-use ah_notification_routing::{BasicNotificationRouter, LevelTriggeredOutcome, RouterError};
+use ah_notification_routing::store::NotificationStore;
+use ah_notification_routing::{
+    BasicNotificationRouter, LevelTriggeredOutcome, RouterError, SinkRegistry, WebUiInboxSink,
+};
 
 use crate::reconciler::{
     IntentView, ReconcileConfig, classify, decide_quarantine, decide_reap, ledger_provider,
@@ -872,6 +875,189 @@ pub async fn publish_cleanup_level_triggered(
 /// under by convention. The local reaper is single-tenant (one deployment per
 /// host); the notification router is constructed with this tenant.
 pub const DEFAULT_LOCAL_TENANT: &str = "local";
+
+/// The recipient the local privileged daemon publishes cleanup notifications
+/// to by convention. The local daemon is single-user; the reaper surfaces its
+/// cleanup suggestions to this one local user's inbox.
+pub const DEFAULT_LOCAL_RECIPIENT: &str = "local";
+
+// ===========================================================================
+// Daemon-loop wiring (M10): the live reconcile → publish → response loop
+// ===========================================================================
+
+/// The [`NotificationRecipient`] the local privileged daemon publishes cleanup
+/// notifications to (the single local user, [`DEFAULT_LOCAL_RECIPIENT`]).
+pub fn local_cleanup_recipient() -> NotificationRecipient {
+    NotificationRecipient::User(DEFAULT_LOCAL_RECIPIENT.to_string())
+}
+
+/// Open a real [`BasicNotificationRouter`] for the **local single-user daemon**,
+/// backed by an on-disk [`NotificationStore`] at `store_url` (by convention the
+/// SAME SQLite database the daemon uses for its ledger — the notification tables
+/// and the resource-intent tables coexist in one file — so the reaper's
+/// suggestions land in exactly the store the REST inbox serves).
+///
+/// Registers the real [`WebUiInboxSink`] and scopes the router to the
+/// [`DEFAULT_LOCAL_TENANT`]. Runs the notification migrations idempotently.
+/// This is the delivery boundary M10 wires the daemon's periodic reconcile loop
+/// against — real store, real router, real sink (no fakes).
+pub async fn open_local_notification_router(
+    store_url: &str,
+) -> anyhow::Result<BasicNotificationRouter> {
+    let store = std::sync::Arc::new(
+        NotificationStore::open_at_url(store_url)
+            .await
+            .map_err(|e| anyhow::anyhow!("open notification store at {store_url}: {e}"))?,
+    );
+    store
+        .run_migrations()
+        .await
+        .map_err(|e| anyhow::anyhow!("run notification migrations: {e}"))?;
+    let registry = SinkRegistry::new();
+    registry.register(std::sync::Arc::new(WebUiInboxSink::new(store.clone())));
+    Ok(BasicNotificationRouter::new(
+        store,
+        registry,
+        DEFAULT_LOCAL_TENANT.to_string(),
+    ))
+}
+
+/// One periodic reconcile pass's cleanup-notification side: collect the current
+/// candidate set from the live ledger + providers and publish/update/retract the
+/// level-triggered inbox item. The daemon calls this each pass (M10, closing the
+/// first M5 gap). Read-only w.r.t. the ledger; the only writes are to the
+/// notification store.
+pub async fn run_cleanup_publish_pass(
+    router: &BasicNotificationRouter,
+    recipient: NotificationRecipient,
+    scope: &str,
+    pool: &AnyPool,
+    providers: &[Box<dyn ResourceProvider>],
+    cfg: &CleanupConfig,
+    now: SystemTime,
+) -> anyhow::Result<LevelTriggeredAction> {
+    let candidates = collect_cleanup_candidates(pool, providers, cfg, now).await?;
+    let action = publish_cleanup_level_triggered(router, recipient, scope, &candidates).await?;
+    Ok(action)
+}
+
+/// A pending "Clean up selected" response awaiting execution: the structured
+/// selection value the user submitted on the live cleanup item, still recorded
+/// on a [`DeliveryState::Responded`] delivery whose parent is (deliberately) not
+/// terminally completed — see
+/// [`ah_notification_routing::record_level_triggered_response`].
+///
+/// Returns the newest such selection for the live cleanup item of `scope`, or
+/// `None` when no response is pending. Read-only against the store.
+pub async fn pending_cleanup_selection(
+    store: &NotificationStore,
+    tenant_id: &str,
+    scope: &str,
+) -> anyhow::Result<Option<serde_json::Value>> {
+    let correlation_id = cleanup_correlation_id(scope);
+    let Some(notif) = store
+        .find_live_by_correlation(tenant_id, &correlation_id)
+        .await
+        .map_err(|e| anyhow::anyhow!("find_live_by_correlation: {e}"))?
+    else {
+        return Ok(None);
+    };
+    let deliveries = store
+        .list_deliveries(notif.id)
+        .await
+        .map_err(|e| anyhow::anyhow!("list_deliveries: {e}"))?;
+    // Newest responded delivery carrying a structured selection wins.
+    for d in deliveries.iter().rev() {
+        if d.state == DeliveryState::Responded {
+            if let Some(ResponsePayload::Structured { value }) = &d.response_payload {
+                return Ok(Some(value.clone()));
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// The outcome of consuming a "Clean up selected" response on the live cleanup
+/// notification.
+#[derive(Debug, Clone)]
+pub struct CleanupResponseOutcome {
+    /// The resources actually destroyed (in destruction order).
+    pub executed: Vec<CleanupExecution>,
+    /// The candidates that remain after the acted-upon subset dropped out.
+    pub remaining: Vec<CleanupCandidate>,
+    /// The republish action taken to mirror the remainder (update-in-place, or
+    /// retract when nothing remains).
+    pub republished: LevelTriggeredAction,
+}
+
+/// The **live inbox-response consumer** (M10, closing the second M5 gap): given
+/// a received "Clean up selected" response on the `ResourceCleanupSuggested`
+/// item, execute the selected subset and republish the remainder — WITHOUT ever
+/// terminally completing the level-triggered item.
+///
+/// Composes the M5 pure functions against the live substrate:
+///   * recompute the current candidate set from the live ledger + providers
+///     (a live daemon always acts on the *current* condition, and the stable
+///     `item_id`s let a selection made against an earlier pass still resolve);
+///   * [`parse_cleanup_selection`] → [`select_candidates`] (children before
+///     parents) → [`run_cleanup_on_candidates`] (destroy via the providers);
+///   * [`remaining_after_cleanup`] + [`publish_cleanup_level_triggered`] to
+///     mirror the remainder in place (or auto-retract when the set clears).
+///
+/// The response itself arrives *through the real notification store*: the inbox
+/// `/respond` path records it on the live item's delivery via
+/// [`ah_notification_routing::record_level_triggered_response`] (which leaves
+/// the parent non-terminal); [`pending_cleanup_selection`] reads it back for
+/// this consumer.
+#[allow(clippy::too_many_arguments)]
+pub async fn consume_cleanup_response(
+    router: &BasicNotificationRouter,
+    recipient: NotificationRecipient,
+    scope: &str,
+    pool: &AnyPool,
+    providers: &[Box<dyn ResourceProvider>],
+    cfg: &CleanupConfig,
+    now: SystemTime,
+    selection_value: &serde_json::Value,
+) -> anyhow::Result<CleanupResponseOutcome> {
+    let candidates = collect_cleanup_candidates(pool, providers, cfg, now).await?;
+    let selection = parse_cleanup_selection(selection_value);
+    let subset = select_candidates(&candidates, &selection);
+    let executed = run_cleanup_on_candidates(&subset, providers).await?;
+    let remaining = remaining_after_cleanup(&candidates, &subset);
+    let republished = publish_cleanup_level_triggered(router, recipient, scope, &remaining).await?;
+    Ok(CleanupResponseOutcome {
+        executed,
+        remaining,
+        republished,
+    })
+}
+
+/// One full cleanup pass for the daemon's periodic reconcile loop (M10): if a
+/// "Clean up selected" response is pending on the live item, consume it
+/// (execute + republish remainder); otherwise run the plain publish pass
+/// (collect → publish/update/retract). Best-effort — the caller logs and
+/// continues on error, mirroring the reconciler's existing discipline.
+pub async fn run_cleanup_reconcile_pass(
+    router: &BasicNotificationRouter,
+    recipient: NotificationRecipient,
+    scope: &str,
+    pool: &AnyPool,
+    providers: &[Box<dyn ResourceProvider>],
+    cfg: &CleanupConfig,
+    now: SystemTime,
+) -> anyhow::Result<LevelTriggeredAction> {
+    if let Some(selection) =
+        pending_cleanup_selection(router.store(), router.tenant_id(), scope).await?
+    {
+        let outcome = consume_cleanup_response(
+            router, recipient, scope, pool, providers, cfg, now, &selection,
+        )
+        .await?;
+        return Ok(outcome.republished);
+    }
+    run_cleanup_publish_pass(router, recipient, scope, pool, providers, cfg, now).await
+}
 
 #[cfg(test)]
 mod tests;

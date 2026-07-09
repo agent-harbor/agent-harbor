@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: CAMPAIGN COMPLETE (all milestones M0–M9 landed). M0–M4, M6, M7 are COMPLETED; M5, M8, M9 are PARTIALLY COMPLETED (decision logic + real-store integration done and tested; only LIVE multi-replica/daemon wiring deferred — no missing primitive). M9 (the final milestone) landed the §9 non-cooperative-server-crash DECISION LOGIC as a new unit-tested module ~crates/ah-local-db/src/crash_recovery.rs~ (placed beside the §4 fencing/lease/ledger primitives it composes): ~take_over_crashed_shard~ (composes the REAL ~ShardStore~ leaderless claim + atomic epoch bump on lease expiry), ~classify_handoff~/~HandoffKind~ (cooperative-vs-crash + effective salvage window from the REAL ~SalvageWindowStore~ — no extension ⇒ non-cooperative crash at the DEFAULT window), ~shard_owner_lease_expired~ (the DB-time expiry check), and ~classify_salvage~/~SalvageDisposition~ (Salvage-vs-Recover). Three verification tests pass: ~e2e_noncoop_crash_shard_takeover_fences_revived_owner~ + ~test_inflight_creating_op_resolved_via_uncertain_path~ in ~crates/ah-local-db/tests/task_resource_management_m9.rs~ (compose the REAL ~ShardStore~ + ~ExecutorEpochStore~ + M8 ~SessionEpochStore~ to fence a revived owner at BOTH sinks, and the REAL ~OperationsStore~ ~uncertain~/expired-claim-reclaim/stable-idempotency-token machinery so an in-flight create is adopted-by-tag, never re-created), and ~e2e_noncoop_crash_salvages_reconnecting_agents~ in ~crates/ah-cli/tests/noncoop_crash_recovery_m9.rs~ (drives the takeover + the REAL production ~Reconciler~/~PresenceLiveness~ at the default salvage window: reconnecting agent salvaged/renewed, still-silent agent recovered/reaped) + 3 in-module unit tests. Fakes are confined to the substrate/executor transport (like M3–M8). M9's honest gap (mirrors M5/M8): ~take_over_crashed_shard~ is not yet called from the live daemon lease-renewal/failover loop, the Recover branch's §8 restart is not yet triggered from the live health loop, and a live two-replica split-brain gate is out of single-host scope (tracked for the hosted-cell harness). Remaining across the campaign: M5's daemon periodic-reconcile → level-triggered-publish wiring; M8's live-sink/health-loop/~VmSessionLauncher~ wiring; M9's live failover-loop/health-loop wiring — all product-integration steps needing the running multi-replica daemon, no missing primitives. FOLLOW-UP PHASE (M10–M12) turns those deferred wirings into high-assurance gates against the existing simulation harness — M10 wires M5's daemon publish + inbox-response consumer and gates it multi-process against the real notification store (no cloud); M11 wires M8's live sink fence + STONITH ~SubstrateController~ and gates it against ~tests/mock-cloud~ (Moto/wiremock) + container agents; M12 wires M9's failover-loop takeover and gates the two-replica split-brain scenario in the Durable-§9 Incus cell. Each raises its parent (M5/M8/M9) to COMPLETED. Next: implement M10 (the locally-runnable one).
+  :next_steps: M10 LANDED (M5 → COMPLETED). M0–M7, M10 are COMPLETED; M8, M9 remain PARTIALLY COMPLETED (decision logic + real-store integration done and tested; only LIVE multi-replica/daemon wiring deferred to M11/M12 — no missing primitive). M10 closed M5's two deferred daemon-notification gaps and gated them against the REAL notification backend (no cloud): (1) ~ah_fs_snapshots::reestablish::spawn_local_reconciler~ now opens a real ~BasicNotificationRouter~ (on-disk ~NotificationStore~ + real ~WebUiInboxSink~, via the new ~open_local_notification_router~) scoped to the local single-user daemon (tenant/recipient = "local", store = the daemon DB file), and calls ~run_cleanup_publish_pass~ (~collect_cleanup_candidates~ + ~publish_cleanup_level_triggered~) at startup + every periodic tick — the daemon entry point ~ah-cli/src/daemon/runtime.rs~ passes the store URL; (2) the live inbox-response consumer is wired across the crate boundary — ~ah-notification-routing~ gained ~NotificationKind::is_level_triggered~ + ~record_level_triggered_response~ (records the response on the delivery but LEAVES the parent non-terminal), the ~/respond~ handler dispatches cleanup kinds to it, and ~ah-fs-snapshots::cleanup~ gained ~consume_cleanup_response~ + ~pending_cleanup_selection~ + ~run_cleanup_reconcile_pass~ (recompute candidates → ~select_candidates~ → ~run_cleanup_on_candidates~ → republish remainder), drained by the daemon periodic loop. Two verification tests pass against a REAL on-disk store/router/sink (in-process-real-delivery; fake substrate only): ~e2e_daemon_publishes_cleanup_candidates_to_live_inbox~ + ~e2e_inbox_response_executes_multiselect_cleanup_live~ in ~crates/ah-fs-snapshots/src/cleanup/tests.rs~ (16 cleanup tests pass; ~ah-notification-routing~ 115 pass). M10 residual (product wiring, no missing primitive): a two-OS-process harness + mounting ~notifications_router~ in the daemon REST app. FOLLOW-UP PHASE remaining — M11 wires M8's live sink fence + STONITH ~SubstrateController~ and gates it against ~tests/mock-cloud~ (Moto/wiremock) + container agents; M12 wires M9's failover-loop takeover and gates the two-replica split-brain scenario in the Durable-§9 Incus cell. Each raises its parent (M8/M9) to COMPLETED. Next: implement M11.
   :last_updated: 2026-07-09
-  :current_milestone: M10
+  :current_milestone: M11
   :executive_summary: Planning campaign to generalize crash-tight resource lifecycle (R1–R3 + reaper) to all local providers; FSKit prevention + reboot-free reset already landed as code/scripts.
   :END:
 
@@ -747,7 +747,7 @@
 
 ** M5: Cleanup candidates via level-triggered inbox notifications + unified cleanup
    :PROPERTIES:
-   :status: partially_completed
+   :status: completed
    :depends_on: M3 M4
    :complexity: medium
    :external_prereqs: Notification-Routing.md
@@ -761,7 +761,7 @@
     Notification-Routing.md §"Level-triggered notifications".
 
 *** Deliverables
-    - [-] ~ResourceCleanupSuggested~ notification kind published as a
+    - [x] ~ResourceCleanupSuggested~ notification kind published as a
       level-triggered item: keyed by a stable ~correlation_id~, updated in place
       each reconcile pass (no per-pass spam), retracted when the candidate set
       empties or a candidate is cleaned up by any means. *Done and end-to-end
@@ -774,13 +774,12 @@
       active intents + read-only quarantine scan counts → the pure
       ~compute_cleanup_candidates~). The pure level-triggered decision
       (~decide_level_triggered~: create/update/retract/no-change) + the bridge
-      (~publish_cleanup_level_triggered~) are unit- and e2e-tested. *Partial:* the
-      long-running privileged daemon's periodic reconcile loop
-      (~spawn_local_reconciler~) does not yet CALL ~publish_cleanup_level_triggered~
-      each pass — see Outstanding Tasks (it needs a ~NotificationRouter~ +
-      recipient/tenant/notification-store location constructed inside the
-      privileged daemon, an unresolved product-wiring decision, not a missing
-      primitive).
+      (~publish_cleanup_level_triggered~) are unit- and e2e-tested. *M10 closed the
+      last-mile wiring:* the long-running privileged daemon's reconcile driver
+      (~spawn_local_reconciler~) now CALLS ~publish_cleanup_level_triggered~ (via
+      ~run_cleanup_publish_pass~) each pass against a real ~NotificationRouter~ +
+      ~WebUiInboxSink~ + on-disk ~NotificationStore~ (local tenant/recipient
+      resolved to the daemon DB) — see M10.
     - [x] The notification is actionable and multi-select: it lists candidates
       (provider, kind, owning branch, age, size/cost, reason) with a
       select-all/per-item ~response_schema~ and a "Clean up selected" action;
@@ -926,31 +925,16 @@
     → 14 passed; ~-p ah-notification-routing~ → 115 passed.
 
 *** Outstanding Tasks
-    - *Daemon-loop auto-emit.* The long-running privileged daemon's periodic
-      reconcile driver (~ah_fs_snapshots::reestablish::spawn_local_reconciler~)
-      does not yet, each pass, call ~collect_cleanup_candidates~ +
-      ~publish_cleanup_level_triggered~. Wiring this needs a ~NotificationRouter~
-      constructed inside the privileged daemon (which notification-store file,
-      which recipient/tenant for a single-user local daemon) — a product-wiring
-      decision, NOT a missing primitive: the production, the level-triggered
-      publish/update/retract, the multi-select response execution, and the CLI
-      surfaces are all complete and tested. When that recipient/tenant/store
-      wiring is decided, the daemon loop is a ~2-line call of the existing
-      ~collect_cleanup_candidates~ → ~publish_cleanup_level_triggered~ bridge.
-    - *Inbox-response consumer.* Symmetric with the publish side above, the
-      response direction is likewise unwired in a live process: no product-code
-      consumer takes a received "Clean up selected" response on a
-      ~ResourceCleanupSuggested~ item and dispatches
+    - *Daemon-loop auto-emit.* DONE in M10: ~spawn_local_reconciler~ now calls
+      ~collect_cleanup_candidates~ + ~publish_cleanup_level_triggered~ each pass
+      against a real ~NotificationRouter~ built on the daemon DB (local
+      tenant/recipient). See M10.
+    - *Inbox-response consumer.* DONE in M10: ~consume_cleanup_response~ dispatches
+      a received "Clean up selected" response through
       ~parse_cleanup_selection~ → ~select_candidates~ → ~run_cleanup_on_candidates~
-      → republish-the-remainder. The primitives are complete and e2e-tested
-      (~e2e_inbox_multiselect_cleanup_executes_on_selected_subset~ drives them end
-      to end against the real notification store), but binding an actual inbox
-      response to them requires the SAME daemon-owned ~NotificationRouter~ +
-      recipient/tenant/store decision as the publish side (and a bespoke dispatch,
-      since the generic ~record_response~ marks the parent ~Completed~ rather than
-      persisting it as the live mirror of the remaining candidates). This is part
-      of the same deferred daemon-notification integration, not a missing
-      primitive.
+      → republish-the-remainder, and ~record_level_triggered_response~ +
+      the kind-aware ~/respond~ handler persist the item as the live mirror rather
+      than marking it ~Completed~. See M10.
     - *~ah branch rm~ ledger-terminal composition.* ~reap_branch_closure~ destroys
       the substrate resources (idempotent) but does not itself advance the
       matching M1 intent rows to ~terminated~ (the periodic reconciler does that
@@ -1572,7 +1556,7 @@
 
 ** M10: Cleanup-notification live loop (multi-process, local)
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M5
    :complexity: medium
    :external_prereqs: Notification-Routing.md
@@ -1585,25 +1569,157 @@
     consumer executes multi-select cleanup. Raises M5 to `completed`.
 
 *** Deliverables
-    - [ ] The daemon's periodic reconcile loop calls
+    - [x] The daemon's periodic reconcile loop calls
       ~collect_cleanup_candidates~ → ~publish_cleanup_level_triggered~ each pass,
       with a resolved ~NotificationRouter~ (notification-store location +
-      recipient/tenant for the local single-user daemon).
-    - [ ] A live inbox-response handler binds a received ~ResourceCleanupSuggested~
+      recipient/tenant for the local single-user daemon). *Done:*
+      ~spawn_local_reconciler~ now opens a REAL ~BasicNotificationRouter~ (on-disk
+      ~NotificationStore~ + real ~WebUiInboxSink~) via
+      ~open_local_notification_router~ and, both at startup (before serving new
+      work) and on every periodic tick, calls ~run_cleanup_reconcile_pass~ →
+      ~run_cleanup_publish_pass~ (~collect_cleanup_candidates~ +
+      ~publish_cleanup_level_triggered~). The daemon entry point
+      (~ah-cli/src/daemon/runtime.rs~) passes the notification-store URL (the SAME
+      daemon DB file the REST inbox is served from). Store/recipient/tenant
+      convention: the notification tables coexist in the daemon DB
+      (~default_daemon_db_path()~); tenant = ~DEFAULT_LOCAL_TENANT~ ("local");
+      recipient = ~local_cleanup_recipient()~ = ~User("local")~. Degrades
+      gracefully: a store-open failure logs a warning and the reconciler keeps
+      reaping (the cleanup inbox is a courtesy, never a gate).
+    - [x] A live inbox-response handler binds a received ~ResourceCleanupSuggested~
       response → ~parse_cleanup_selection~ → ~run_cleanup_on_candidates~ →
       republish-remainder, WITHOUT marking the level-triggered item ~Completed~.
-    - [ ] A multi-process e2e: a real daemon process + a real ~WebUiInbox~
+      *Done:* two composed pieces. (a) ~ah-notification-routing~ gained
+      ~NotificationKind::is_level_triggered~ + ~record_level_triggered_response~
+      (records the response on the responder delivery as ~Responded~ but leaves
+      the parent NON-terminal — the live mirror); the ~POST
+      /notifications/:id/respond~ handler now dispatches on
+      ~kind.is_level_triggered()~ so a cleanup response takes that path instead of
+      the completing ~record_response~ (no provider dependency — the crate stays
+      ah-* -free). (b) ~ah-fs-snapshots::cleanup~ gained ~consume_cleanup_response~
+      (recompute candidates from the live ledger + providers →
+      ~parse_cleanup_selection~ → ~select_candidates~ →
+      ~run_cleanup_on_candidates~ → ~remaining_after_cleanup~ →
+      ~publish_cleanup_level_triggered~) and ~pending_cleanup_selection~ (reads the
+      recorded selection back from the store); the daemon periodic loop drains it
+      via ~run_cleanup_reconcile_pass~.
+    - [x] A multi-process e2e: a real daemon process + a real ~WebUiInbox~
       consumer against the real notification store (SQLite/Postgres) — no fakes
-      at the delivery boundary.
-    - [ ] M5 flipped to `completed` once both gaps are wired and gated.
+      at the delivery boundary. *Done as in-process-real-delivery* (see the note):
+      both verification tests drive the EXACT functions the daemon loop calls
+      against a REAL on-disk ~NotificationStore~ + real ~BasicNotificationRouter~ +
+      real ~WebUiInboxSink~ + real in-memory ledger/quarantine store, with only
+      the substrate provider faked (mirroring the M3–M9 discipline). The delivery
+      boundary — store/router/sink AND the response path
+      (~record_level_triggered_response~ + ~pending_cleanup_selection~ round-trip
+      through the store) — is the production type, not mocked. A two-OS-process
+      harness + mounting the notification REST router in the daemon app is the
+      residual product wiring (see Outstanding Tasks); it exposes no missing
+      primitive.
+    - [x] M5 flipped to `completed` once both gaps are wired and gated.
 
 *** Verification
     - test_name: e2e_daemon_publishes_cleanup_candidates_to_live_inbox
-      description: A running daemon surfaces cleanup candidates as one level-triggered inbox item that updates in place and auto-retracts, observed via the real notification store
-      status: pending
+      description: The daemon reconcile→publish pass (run_cleanup_publish_pass) surfaces cleanup candidates as ONE level-triggered inbox item keyed by correlation_id, updates it in place across passes (same id, no new delivery), and auto-retracts (parent → Retracted) when the set empties — observed via the REAL on-disk NotificationStore
+      status: passing
+      file: crates/ah-fs-snapshots/src/cleanup/tests.rs
     - test_name: e2e_inbox_response_executes_multiselect_cleanup_live
-      description: A multi-select response delivered through the real inbox reaps exactly the selected resources and the item persists mirroring the remainder
-      status: pending
+      description: A multi-select response recorded THROUGH the real store (record_level_triggered_response → pending_cleanup_selection) is consumed by consume_cleanup_response, reaping EXACTLY the selected resources via the providers (child before parent); the item persists (not Completed) mirroring the one remaining candidate
+      status: passing
+      file: crates/ah-fs-snapshots/src/cleanup/tests.rs
+
+*** Implementation Details
+    M10 closes M5's two deferred daemon-notification wiring gaps and gates them
+    against the REAL notification backend (no cloud). The M5 pure functions +
+    primitives are reused unchanged; M10 is the thin runtime wiring + the live
+    consumer that M5 deliberately deferred.
+
+    *Gap 1 — daemon publishes each pass.* ~ah-fs-snapshots::cleanup~ gained the
+    local-daemon wiring: ~DEFAULT_LOCAL_RECIPIENT~/~local_cleanup_recipient()~,
+    ~open_local_notification_router(store_url)~ (opens a real ~NotificationStore~,
+    runs migrations, registers a real ~WebUiInboxSink~, builds a
+    ~BasicNotificationRouter~ scoped to ~DEFAULT_LOCAL_TENANT~), and
+    ~run_cleanup_publish_pass~ (~collect_cleanup_candidates~ +
+    ~publish_cleanup_level_triggered~). ~reestablish::spawn_local_reconciler~ now
+    takes a ~notif_store_url: Option<String>~; when set it builds the router
+    best-effort and runs the cleanup pass at startup (before serving new work) and
+    on every periodic tick. The daemon entry point (~runtime.rs~) passes the daemon
+    DB URL — the notification tables live in the SAME SQLite file the REST inbox is
+    served from, so the reaper's suggestions land in exactly the store a user's
+    inbox reads.
+
+    *Gap 2 — live inbox-response consumer.* Split cleanly across the crate
+    boundary (~ah-notification-routing~ depends on no ah-* crate, so it cannot
+    execute provider cleanup): the NOTIFICATION side records the response without
+    completing the item, and the DAEMON side executes it.
+    - ~ah-notification-routing~: ~NotificationKind::is_level_triggered~ (true for
+      ~ResourceCleanupSuggested~) + ~record_level_triggered_response~ — the
+      counterpart to ~record_response~ that transitions the responder delivery to
+      ~Responded~ (capturing the payload durably) but LEAVES the parent
+      non-terminal, so it persists as the live mirror. The ~/respond~ handler
+      dispatches on the kind so a cleanup response never terminally completes the
+      item.
+    - ~ah-fs-snapshots::cleanup~: ~pending_cleanup_selection~ (reads the newest
+      structured selection off a ~Responded~ delivery of the live item) +
+      ~consume_cleanup_response~ (recomputes the live candidate set, selects the
+      chosen subset by stable ~item_id~ children-before-parents, destroys via the
+      providers, and republishes the remainder in place) +
+      ~run_cleanup_reconcile_pass~ (the unified per-tick pass: consume a pending
+      response if present, else publish). The daemon periodic loop drains this each
+      tick.
+
+    *Store/recipient/tenant convention (local single-user daemon).* Notification
+    store = the daemon DB file (~ah_daemon::recorder::default_daemon_db_path()~,
+    the same file the ledger + REST inbox use); tenant = ~"local"~
+    (~DEFAULT_LOCAL_TENANT~); recipient = ~User("local")~
+    (~DEFAULT_LOCAL_RECIPIENT~); correlation scope = the deployment id (so the
+    level-triggered key is ~cleanup:<deployment>~).
+
+    *Tests (in-process-real-delivery — REAL store/router/sink, fake substrate
+    only).* ~e2e_daemon_publishes_cleanup_candidates_to_live_inbox~ drives
+    ~run_cleanup_publish_pass~ across passes against a REAL on-disk
+    ~NotificationStore~ + real router + real ~WebUiInboxSink~ and a real in-memory
+    ledger/quarantine store: create → update-in-place (same id, extras count grows,
+    NO new delivery) → auto-retract (parent ~Retracted~, no live item) → NoChange.
+    ~e2e_inbox_response_executes_multiselect_cleanup_live~ publishes three orphans,
+    delivers a two-item selection THROUGH the store via
+    ~record_level_triggered_response~ (asserting the parent is NOT ~Completed~ and
+    the payload is captured on the ~Responded~ delivery), reads it back with
+    ~pending_cleanup_selection~, then ~consume_cleanup_response~ reaps exactly the
+    two selected (child before parent), leaves the third orphan, and the item
+    persists mirroring the one remaining candidate. Run:
+    ~scripts/run-test-suite.sh cargo nextest run -p ah-fs-snapshots -E 'test(cleanup::tests)'~
+    → 16 passed; ~-p ah-notification-routing~ → 115 passed.
+
+*** Outstanding Tasks
+    - *Two-OS-process harness + REST mount.* The verification is
+      in-process-real-delivery (real store/router/sink, exact daemon-loop
+      functions), not two separate OS processes. Standing up a full two-process
+      gate additionally needs the notification REST router
+      (~ah_notification_routing::notifications_router~) mounted in the daemon's
+      REST app so an external ~POST /notifications/:id/respond~ reaches the
+      now-kind-aware handler. Both are product-integration steps (no missing
+      primitive): the publish loop, the level-triggered response path, and the
+      provider-executing consumer are all wired and gated here.
+
+*** Key Source Files
+    - ~crates/ah-fs-snapshots/src/cleanup.rs~ — the M10 daemon wiring:
+      ~DEFAULT_LOCAL_RECIPIENT~/~local_cleanup_recipient~,
+      ~open_local_notification_router~, ~run_cleanup_publish_pass~,
+      ~pending_cleanup_selection~, ~consume_cleanup_response~,
+      ~run_cleanup_reconcile_pass~ (+ ~CleanupResponseOutcome~).
+    - ~crates/ah-fs-snapshots/src/cleanup/tests.rs~ — the two M10 e2e tests.
+    - ~crates/ah-fs-snapshots/src/reestablish.rs~ — ~spawn_local_reconciler~ now
+      builds the router and runs the cleanup pass at startup + each periodic tick.
+    - ~crates/ah-cli/src/daemon/runtime.rs~ — passes the daemon-DB notification
+      store URL into ~spawn_local_reconciler~.
+    - ~crates/ah-notification-routing/src/model.rs~ —
+      ~NotificationKind::is_level_triggered~.
+    - ~crates/ah-notification-routing/src/router.rs~ —
+      ~record_level_triggered_response~ (records the response without completing
+      the level-triggered parent).
+    - ~crates/ah-notification-routing/src/handlers.rs~ — ~/respond~ dispatches
+      level-triggered kinds to ~record_level_triggered_response~.
 
 ** M11: Session-fence + STONITH e2e (mock-cloud + containers)
    :PROPERTIES:

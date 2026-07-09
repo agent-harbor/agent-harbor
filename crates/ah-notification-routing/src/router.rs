@@ -1005,6 +1005,89 @@ pub async fn record_response(
     }))
 }
 
+/// Record a response to a **level-triggered** (condition-mirrored)
+/// notification WITHOUT terminally completing the parent — the counterpart
+/// to [`record_response`] for kinds where [`crate::model::NotificationKind::is_level_triggered`]
+/// is true (e.g. [`crate::model::NotificationKind::ResourceCleanupSuggested`]).
+///
+/// A level-triggered item is a *live mirror* of a standing condition: a
+/// response is an action on the current condition (e.g. "clean up the
+/// selected subset"), not a terminal acknowledgement.  Driving the parent
+/// to [`NotificationState::Completed`] (as [`record_response`] does) would
+/// tear the mirror down even though the condition may still hold for the
+/// unselected items.  This function therefore:
+///
+///   1. Picks the responder delivery (same heuristic as [`record_response`]).
+///   2. Transitions it to [`DeliveryState::Responded`] and records the
+///      response payload — so the action is captured durably in the store
+///      and a daemon-side consumer (which owns the substrate providers) can
+///      pick it up and execute it.
+///   3. Leaves the parent notification in its current (non-terminal) state
+///      so the source can keep updating it in place with the *remaining*
+///      condition (via [`BasicNotificationRouter::publish_level_triggered`])
+///      or retract it when the condition finally clears.
+///
+/// Returns the recorded [`ResolvedNotification`] (the parent is still
+/// non-terminal), or `Ok(None)` when the parent is already terminal
+/// (idempotent — the caller maps this to HTTP 409).
+pub async fn record_level_triggered_response(
+    store: &NotificationStore,
+    _registry: &SinkRegistry,
+    tenant_id: &str,
+    notification_id: uuid::Uuid,
+    response: ResponsePayload,
+    sink_id_hint: Option<&str>,
+) -> Result<Option<ResolvedNotification>, RouterError> {
+    let notif =
+        store
+            .get_notification(tenant_id, notification_id)
+            .await?
+            .ok_or(RouterError::Store(StoreError::NotificationNotFound(
+                notification_id,
+            )))?;
+    if notif.state.is_terminal() {
+        return Ok(None);
+    }
+
+    let deliveries = store.list_deliveries(notification_id).await?;
+    let target: Option<Delivery> = match sink_id_hint {
+        Some(hint) => deliveries
+            .iter()
+            .find(|d| d.sink_id == hint && !is_terminal_delivery(d.state))
+            .or_else(|| deliveries.iter().find(|d| d.sink_id == hint))
+            .cloned(),
+        None => deliveries
+            .iter()
+            .find(|d| matches!(d.state, DeliveryState::Delivered))
+            .or_else(|| deliveries.iter().find(|d| !is_terminal_delivery(d.state)))
+            .cloned(),
+    };
+    let target = target
+        .ok_or_else(|| RouterError::Store(StoreError::NotificationNotFound(notification_id)))?;
+
+    // Record the response on the responder delivery. Crucially we do NOT
+    // transition the parent notification — it must persist as the live
+    // mirror of the remaining condition.
+    store
+        .update_delivery_state(target.id, DeliveryState::Responded, Some(&response))
+        .await?;
+
+    let fresh =
+        store
+            .get_notification(tenant_id, notification_id)
+            .await?
+            .ok_or(RouterError::Store(StoreError::NotificationNotFound(
+                notification_id,
+            )))?;
+    let responded_at = Utc::now();
+    Ok(Some(ResolvedNotification {
+        notification: fresh,
+        response,
+        responded_via_sink: target.sink_id,
+        responded_at,
+    }))
+}
+
 /// Helper used by callers who want to bypass the trait dispatch — e.g.
 /// the REST handler that needs a concrete `tenant_id` + a one-shot
 /// publish.  Equivalent to constructing a [`BasicNotificationRouter`]

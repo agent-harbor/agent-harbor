@@ -15,9 +15,13 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 use ah_fs_snapshots_traits::Result as ProviderResult;
-use ah_notification_routing::model::{NotificationRecipient, NotificationState, ResponsePayload};
+use ah_notification_routing::model::{
+    DeliveryState, NotificationRecipient, NotificationState, ResponsePayload,
+};
 use ah_notification_routing::store::{ListNotificationsFilters, NotificationStore};
-use ah_notification_routing::{BasicNotificationRouter, SinkRegistry, WebUiInboxSink};
+use ah_notification_routing::{
+    BasicNotificationRouter, SinkRegistry, WebUiInboxSink, record_level_triggered_response,
+};
 
 use crate::reconciler::{IntentView, ReconcileConfig};
 use crate::resource_provider::{
@@ -956,4 +960,333 @@ async fn test_gc_preview_by_default_respects_age_guard() {
     assert_eq!(inv.len(), 2);
     assert!(inv.iter().any(|r| r.identity == "pool@young"));
     assert!(inv.iter().any(|r| r.identity == "pool@unknown"));
+}
+
+// ---------------------------------------------------------------------------
+// M10 verification: the daemon's live reconcile → publish loop + inbox-response
+// consumer, driven against a REAL on-disk NotificationStore + real router + real
+// WebUiInboxSink (the delivery boundary is real, not faked). These exercise the
+// exact functions `spawn_local_reconciler` calls each pass
+// (`run_cleanup_publish_pass`, `pending_cleanup_selection`,
+// `consume_cleanup_response`), composed with a REAL in-memory ledger + quarantine
+// store and a fake substrate provider. In-process-real-delivery (see the M10
+// milestone note): the store/router/sink are the production types opened on a
+// real SQLite file.
+// ---------------------------------------------------------------------------
+
+/// Seed the quarantine store so `identity` is a surfaced orphan: two DISTINCT
+/// scans (reaches the scan threshold) for the ZFS provider.
+async fn seed_orphan_scans(qstore: &ah_local_db::quarantine::QuarantineStore<'_>, identity: &str) {
+    use ah_local_db::quarantine::ObservedUnknown;
+    let obs = ObservedUnknown {
+        orchestrator: ResourceProviderKind::Zfs.as_tag().to_string(),
+        vm_id: identity.to_string(),
+        owner: "dep".to_string(),
+        lease_id: None,
+        cloud_resource_uri: None,
+        session_group_id: None,
+    };
+    qstore.record_seen(&obs, "scan-1").await.expect("seen 1");
+    qstore.record_seen(&obs, "scan-2").await.expect("seen 2");
+}
+
+/// M10: a running daemon (its reconcile → publish pass) surfaces cleanup
+/// candidates as ONE level-triggered inbox item keyed by `correlation_id`,
+/// updated IN PLACE across passes (no duplicate delivery), and auto-retracted
+/// when the candidate set clears — observed through the REAL on-disk
+/// notification store (the exact `run_cleanup_publish_pass` the daemon loop
+/// calls each pass).
+#[tokio::test]
+async fn e2e_daemon_publishes_cleanup_candidates_to_live_inbox() {
+    use ah_local_db::Database;
+    use ah_local_db::quarantine::QuarantineStore;
+
+    // REAL delivery boundary: on-disk NotificationStore + BasicNotificationRouter
+    // + WebUiInboxSink, opened exactly as the local daemon opens it.
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let url = format!("sqlite:{}", tmp.path().join("nr.sqlite").display());
+    let router = open_local_notification_router(&url).await.expect("open router");
+    let store = router.store().clone();
+    let recipient = local_cleanup_recipient();
+
+    // REAL in-memory ledger + quarantine store driving the candidate production.
+    let db = Database::open_in_memory().await.expect("open db");
+    let now = SystemTime::now();
+    let qstore = QuarantineStore::new(db.pool());
+    seed_orphan_scans(&qstore, "pool@orphan1").await;
+    seed_orphan_scans(&qstore, "pool@orphan2").await;
+
+    // Fake substrate provider; inventory starts with orphan1 only.
+    let orphan1 = mk_res(
+        ResourceProviderKind::Zfs,
+        "snapshot",
+        "pool@orphan1",
+        None,
+        1,
+        Some(now - Duration::from_secs(7200)),
+    );
+    let orphan2 = mk_res(
+        ResourceProviderKind::Zfs,
+        "snapshot",
+        "pool@orphan2",
+        None,
+        1,
+        Some(now - Duration::from_secs(7200)),
+    );
+    let provider = FakeProvider::new(ResourceProviderKind::Zfs, vec![orphan1]);
+    let providers: Vec<Box<dyn ResourceProvider>> = vec![Box::new(provider.clone())];
+
+    let cfg = CleanupConfig::new("dep");
+    let scope = "dep";
+    let cid = cleanup_correlation_id(scope);
+
+    // Pass 1: one candidate → CREATE one live item, one delivery.
+    let action = run_cleanup_publish_pass(
+        &router,
+        recipient.clone(),
+        scope,
+        db.pool(),
+        &providers,
+        &cfg,
+        now,
+    )
+    .await
+    .expect("pass1");
+    assert_eq!(action, LevelTriggeredAction::Create);
+    let live = store
+        .find_live_by_correlation(DEFAULT_LOCAL_TENANT, &cid)
+        .await
+        .expect("find")
+        .expect("live after create");
+    let item_id = live.id;
+    assert_eq!(live.payload.extras["count"], serde_json::json!(1));
+    let deliveries = store.list_deliveries(item_id).await.expect("deliveries");
+    assert_eq!(deliveries.len(), 1, "exactly one delivery created");
+
+    // Pass 2: the condition grows (orphan2 appears) → UPDATE IN PLACE, same id,
+    // NO new delivery (no per-pass spam).
+    provider.inventory.lock().unwrap().push(orphan2);
+    let action = run_cleanup_publish_pass(
+        &router,
+        recipient.clone(),
+        scope,
+        db.pool(),
+        &providers,
+        &cfg,
+        now,
+    )
+    .await
+    .expect("pass2");
+    assert_eq!(action, LevelTriggeredAction::UpdateInPlace);
+    let live2 = store
+        .find_live_by_correlation(DEFAULT_LOCAL_TENANT, &cid)
+        .await
+        .expect("find")
+        .expect("still live");
+    assert_eq!(live2.id, item_id, "same item id — updated in place");
+    assert_eq!(
+        live2.payload.extras["count"],
+        serde_json::json!(2),
+        "extras mirror the current condition"
+    );
+    let deliveries = store.list_deliveries(item_id).await.expect("deliveries");
+    assert_eq!(deliveries.len(), 1, "update-in-place adds no delivery");
+
+    // Pass 3: the condition clears (inventory empties) → auto-RETRACT.
+    provider.inventory.lock().unwrap().clear();
+    let action = run_cleanup_publish_pass(
+        &router,
+        recipient.clone(),
+        scope,
+        db.pool(),
+        &providers,
+        &cfg,
+        now,
+    )
+    .await
+    .expect("pass3");
+    assert_eq!(action, LevelTriggeredAction::Retract);
+    assert!(
+        store
+            .find_live_by_correlation(DEFAULT_LOCAL_TENANT, &cid)
+            .await
+            .expect("find")
+            .is_none(),
+        "no live item after the set empties"
+    );
+    let retracted = store
+        .get_notification(DEFAULT_LOCAL_TENANT, item_id)
+        .await
+        .expect("get")
+        .expect("row present");
+    assert_eq!(retracted.state, NotificationState::Retracted);
+
+    // Pass 4: empty set, no live item → NoChange (idempotent).
+    let action =
+        run_cleanup_publish_pass(&router, recipient, scope, db.pool(), &providers, &cfg, now)
+            .await
+            .expect("pass4");
+    assert_eq!(action, LevelTriggeredAction::NoChange);
+}
+
+/// M10: a multi-select "Clean up selected" response delivered THROUGH the real
+/// notification store/response path reaps EXACTLY the selected resources (via the
+/// providers, children before parents) and the item PERSISTS mirroring the
+/// remainder — never terminally `Completed`.
+#[tokio::test]
+async fn e2e_inbox_response_executes_multiselect_cleanup_live() {
+    use ah_local_db::Database;
+    use ah_local_db::quarantine::QuarantineStore;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let url = format!("sqlite:{}", tmp.path().join("nr.sqlite").display());
+    let router = open_local_notification_router(&url).await.expect("open router");
+    let store = router.store().clone();
+    let recipient = local_cleanup_recipient();
+
+    let db = Database::open_in_memory().await.expect("open db");
+    let now = SystemTime::now();
+    let qstore = QuarantineStore::new(db.pool());
+
+    // Three orphans: branch A's clone (child, rank 0) + snapshot (parent, rank 1),
+    // and an unrelated branch B orphan (rank 1). All past the age guard + scan
+    // threshold, so `collect_cleanup_candidates` surfaces all three.
+    let child = mk_res(
+        ResourceProviderKind::Zfs,
+        "clone",
+        "pool/a-clone",
+        Some("A"),
+        0,
+        Some(now - Duration::from_secs(7200)),
+    );
+    let parent = mk_res(
+        ResourceProviderKind::Zfs,
+        "snapshot",
+        "pool/a@snap",
+        Some("A"),
+        1,
+        Some(now - Duration::from_secs(7200)),
+    );
+    let orphan_b = mk_res(
+        ResourceProviderKind::Zfs,
+        "snapshot",
+        "pool/b@snap",
+        Some("B"),
+        1,
+        Some(now - Duration::from_secs(7200)),
+    );
+    for id in ["pool/a-clone", "pool/a@snap", "pool/b@snap"] {
+        seed_orphan_scans(&qstore, id).await;
+    }
+    let provider = FakeProvider::new(
+        ResourceProviderKind::Zfs,
+        vec![child.clone(), parent.clone(), orphan_b.clone()],
+    );
+    let providers: Vec<Box<dyn ResourceProvider>> = vec![Box::new(provider.clone())];
+
+    let cfg = CleanupConfig::new("dep");
+    let scope = "dep";
+    let cid = cleanup_correlation_id(scope);
+
+    // Daemon publish pass surfaces all three as one live item.
+    let action = run_cleanup_publish_pass(
+        &router,
+        recipient.clone(),
+        scope,
+        db.pool(),
+        &providers,
+        &cfg,
+        now,
+    )
+    .await
+    .expect("publish");
+    assert_eq!(action, LevelTriggeredAction::Create);
+    let item = store
+        .find_live_by_correlation(DEFAULT_LOCAL_TENANT, &cid)
+        .await
+        .expect("find")
+        .expect("live item");
+    assert_eq!(item.payload.extras["count"], serde_json::json!(3));
+
+    // Deliver the "Clean up selected" response for branch A's two resources
+    // THROUGH the real store/response path: the level-triggered response handler
+    // records it on the live item's delivery WITHOUT terminally completing the
+    // parent (the daemon-side consumer picks it up and executes it).
+    let selection_value = serde_json::json!({
+        "action": "cleanup_selected",
+        "selected_item_ids": ["zfs:pool/a-clone", "zfs:pool/a@snap"],
+    });
+    let resolved = record_level_triggered_response(
+        &store,
+        router.registry(),
+        DEFAULT_LOCAL_TENANT,
+        item.id,
+        ResponsePayload::Structured {
+            value: selection_value.clone(),
+        },
+        None,
+    )
+    .await
+    .expect("record")
+    .expect("recorded (parent still live)");
+    assert_ne!(
+        resolved.notification.state,
+        NotificationState::Completed,
+        "a level-triggered response must NOT complete the item"
+    );
+    // The response is persisted on the delivery as Responded, through the store.
+    let dels = store.list_deliveries(item.id).await.expect("deliveries");
+    assert!(
+        dels.iter().any(|d| d.state == DeliveryState::Responded
+            && matches!(&d.response_payload, Some(ResponsePayload::Structured { value }) if *value == selection_value)),
+        "the response is recorded on the delivery through the store"
+    );
+
+    // The daemon reads the pending selection back from the store and consumes it.
+    let pending = pending_cleanup_selection(&store, DEFAULT_LOCAL_TENANT, scope)
+        .await
+        .expect("pending lookup")
+        .expect("a pending selection is visible in the store");
+    assert_eq!(pending, selection_value);
+
+    let outcome = consume_cleanup_response(
+        &router,
+        recipient,
+        scope,
+        db.pool(),
+        &providers,
+        &cfg,
+        now,
+        &pending,
+    )
+    .await
+    .expect("consume");
+
+    // EXACTLY branch A's two resources were reaped, child (clone) before parent
+    // (snapshot); branch B's orphan is untouched.
+    assert_eq!(
+        provider.destroyed(),
+        vec!["pool/a-clone".to_string(), "pool/a@snap".to_string()],
+        "exactly the selected subset, child before parent"
+    );
+    assert_eq!(outcome.executed.len(), 2);
+    assert!(outcome.executed.iter().all(|e| e.outcome == DestroyOutcome::Destroyed));
+    let remaining_inv = provider.inventory("dep").await.expect("inv");
+    assert_eq!(remaining_inv.len(), 1);
+    assert_eq!(remaining_inv[0].identity, "pool/b@snap");
+
+    // The item PERSISTS mirroring the one remaining candidate — not Completed.
+    assert_eq!(outcome.republished, LevelTriggeredAction::UpdateInPlace);
+    let live = store
+        .find_live_by_correlation(DEFAULT_LOCAL_TENANT, &cid)
+        .await
+        .expect("find")
+        .expect("item still live — mirrors the remainder, not completed");
+    assert_eq!(live.id, item.id, "same persisting item");
+    assert_ne!(live.state, NotificationState::Completed);
+    assert_eq!(live.payload.extras["count"], serde_json::json!(1));
+    assert_eq!(
+        live.payload.extras["items"][0]["identity"],
+        serde_json::json!("pool/b@snap")
+    );
 }

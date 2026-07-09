@@ -65,7 +65,8 @@ pub use request_attention::{
 pub use resolver::{ResolverError, RouteResolver, match_filter};
 pub use router::{
     BasicNotificationRouter, DEFAULT_AWAIT_TIMEOUT, LevelTriggeredOutcome, NotificationRouter,
-    ResolvedNotification, RouterError, publish_with, record_response, retract_siblings,
+    ResolvedNotification, RouterError, publish_with, record_level_triggered_response,
+    record_response, retract_siblings,
 };
 pub use sink::{Sink, SinkError, SinkRegistry};
 pub use sinks::{
