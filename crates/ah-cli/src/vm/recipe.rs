@@ -19,7 +19,7 @@
 
 #![allow(clippy::disallowed_methods)] // CLI commands intentionally print to stdout
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -590,8 +590,7 @@ fn record_layer3_project_image_artifact_from_build(
     let resolved_source_commit =
         resolve_git_commit(recipe_root, "HEAD").unwrap_or_else(|| "unknown".to_string());
     let source_ref = resolve_git_source_ref(recipe_root);
-    let repo_url = git_stdout(recipe_root, &["config", "--get", "remote.origin.url"])
-        .unwrap_or_else(|| recipe_root.display().to_string());
+    let repo_url = starting_point_repo_url(recipe_root);
     let params = RecordLayer3ProjectImageArtifactParams {
         repo_url,
         resolved_source_commit,
@@ -756,7 +755,31 @@ fn architecture_for_recipe(recipe: &Recipe, arch: &str) -> StartingPointArchitec
 
 fn starting_point_repo_url(recipe_root: &Path) -> String {
     git_stdout(recipe_root, &["config", "--get", "remote.origin.url"])
-        .unwrap_or_else(|| recipe_root.display().to_string())
+        .unwrap_or_else(|| starting_point_path_repo_url(recipe_root))
+}
+
+fn starting_point_path_repo_url(recipe_root: &Path) -> String {
+    recipe_root
+        .canonicalize()
+        .unwrap_or_else(|_| recipe_root.to_path_buf())
+        .display()
+        .to_string()
+}
+
+fn push_unique_repo_alias(aliases: &mut Vec<String>, alias: String) {
+    if alias.trim().is_empty() || aliases.iter().any(|existing| existing == &alias) {
+        return;
+    }
+    aliases.push(alias);
+}
+
+fn starting_point_repo_url_aliases(recipe_root: &Path) -> Vec<String> {
+    let mut aliases = Vec::new();
+    push_unique_repo_alias(&mut aliases, starting_point_repo_url(recipe_root));
+    push_unique_repo_alias(&mut aliases, starting_point_path_repo_url(recipe_root));
+    push_unique_repo_alias(&mut aliases, recipe_root.display().to_string());
+    push_unique_repo_alias(&mut aliases, ".".to_string());
+    aliases
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -958,66 +981,74 @@ fn layer4_artifact_store_enabled() -> bool {
 }
 
 fn find_layer4_ancestor_parent_blocking(
-    repo_url: String,
+    repo_urls: Vec<String>,
     target_commit: String,
     git_workdir: PathBuf,
     artifact_kind: StartingPointArtifactKind,
     environment: StartingPointExecutionEnvironment,
     architecture: StartingPointArchitecture,
 ) -> Result<Option<Layer4ParentDecision>> {
-    let handle = std::thread::Builder::new()
-        .name("ah-layer4-parent-selector".to_string())
-        .spawn(move || -> Result<Option<Layer4ParentDecision>> {
-            let runtime = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .context("build Layer-4 parent selector runtime")?;
-            runtime.block_on(async move {
-                let db = open_starting_point_database().await?;
-                let tenant = TenantContext::default();
-                let store = StartingPointStore::new(db.pool(), &tenant);
-                let records = store
-                    .list_by_repo(&repo_url)
-                    .await
-                    .context("list starting-point artifacts by repo")?;
-                let candidates = records
-                    .iter()
-                    .filter_map(|record| {
-                        layer4_candidate_from_record(
-                            record,
-                            artifact_kind,
-                            &environment,
-                            &architecture,
-                        )
-                    })
-                    .collect::<Vec<_>>();
-                Ok(select_best_layer4_ancestor(
-                    &target_commit,
-                    &candidates,
-                    |ancestor, descendant| {
-                        git_ancestor_distance(&git_workdir, ancestor, descendant)
-                    },
-                )
-                .map(|candidate| Layer4ParentDecision {
-                    kind: Layer4ParentKind::Layer4Ancestor,
-                    record_id: Some(candidate.record_id),
-                    artifact_identity: candidate.artifact_identity,
-                    parent_artifact_identity: candidate.parent_artifact_identity,
-                    provider_reference: candidate.provider_reference,
-                    resolved_source_commit: candidate.resolved_source_commit,
-                    recipe_cache_key: candidate.recipe_cache_key,
-                    reason: "nearest reusable Layer-4 ancestor".to_string(),
-                }))
+    let handle =
+        std::thread::Builder::new()
+            .name("ah-layer4-parent-selector".to_string())
+            .spawn(move || -> Result<Option<Layer4ParentDecision>> {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .context("build Layer-4 parent selector runtime")?;
+                runtime.block_on(async move {
+                    let db = open_starting_point_database().await?;
+                    let tenant = TenantContext::default();
+                    let store = StartingPointStore::new(db.pool(), &tenant);
+                    let mut records = Vec::new();
+                    let mut seen = BTreeSet::new();
+                    for repo_url in repo_urls {
+                        for record in store.list_by_repo(&repo_url).await.with_context(|| {
+                            format!("list starting-point artifacts for {repo_url}")
+                        })? {
+                            if seen.insert(record.id.clone()) {
+                                records.push(record);
+                            }
+                        }
+                    }
+                    let candidates = records
+                        .iter()
+                        .filter_map(|record| {
+                            layer4_candidate_from_record(
+                                record,
+                                artifact_kind,
+                                &environment,
+                                &architecture,
+                            )
+                        })
+                        .collect::<Vec<_>>();
+                    Ok(select_best_layer4_ancestor(
+                        &target_commit,
+                        &candidates,
+                        |ancestor, descendant| {
+                            git_ancestor_distance(&git_workdir, ancestor, descendant)
+                        },
+                    )
+                    .map(|candidate| Layer4ParentDecision {
+                        kind: Layer4ParentKind::Layer4Ancestor,
+                        record_id: Some(candidate.record_id),
+                        artifact_identity: candidate.artifact_identity,
+                        parent_artifact_identity: candidate.parent_artifact_identity,
+                        provider_reference: candidate.provider_reference,
+                        resolved_source_commit: candidate.resolved_source_commit,
+                        recipe_cache_key: candidate.recipe_cache_key,
+                        reason: "nearest reusable Layer-4 ancestor".to_string(),
+                    }))
+                })
             })
-        })
-        .context("spawn Layer-4 parent selector thread")?;
+            .context("spawn Layer-4 parent selector thread")?;
     handle
         .join()
         .map_err(|_| anyhow::anyhow!("Layer-4 parent selector thread panicked"))?
 }
 
 fn find_layer3_parent_blocking(
-    repo_url: String,
+    repo_urls: Vec<String>,
     resolved_commit: String,
     recipe_cache_key: String,
     artifact_kind: StartingPointArtifactKind,
@@ -1035,17 +1066,28 @@ fn find_layer3_parent_blocking(
                 let db = open_starting_point_database().await?;
                 let tenant = TenantContext::default();
                 let store = StartingPointStore::new(db.pool(), &tenant);
-                let records = store
-                    .find_by_commit(
-                        &repo_url,
-                        &resolved_commit,
-                        &ah_local_db::StartingPointFilter {
-                            kind: Some("clean-build".to_string()),
-                            limit: Some(100),
-                        },
-                    )
-                    .await
-                    .context("find Layer-3 project image artifacts by commit")?;
+                let mut records = Vec::new();
+                let mut seen = BTreeSet::new();
+                for repo_url in repo_urls {
+                    for record in store
+                        .find_by_commit(
+                            &repo_url,
+                            &resolved_commit,
+                            &ah_local_db::StartingPointFilter {
+                                kind: Some("clean-build".to_string()),
+                                limit: Some(100),
+                            },
+                        )
+                        .await
+                        .with_context(|| {
+                            format!("find Layer-3 project image artifacts for {repo_url} by commit")
+                        })?
+                    {
+                        if seen.insert(record.id.clone()) {
+                            records.push(record);
+                        }
+                    }
+                }
                 Ok(records.into_iter().find_map(|record| {
                     if record.recipe_cache_key.as_deref() != Some(recipe_cache_key.as_str())
                         || !record_matches_artifact_selectors(
@@ -2163,6 +2205,7 @@ pub fn run_vm_starting_point<O: VmOrchestrator + ?Sized>(
         )
     })?;
     let repo_url = starting_point_repo_url(&recipe_root);
+    let repo_url_aliases = starting_point_repo_url_aliases(&recipe_root);
     let artifact_kind = artifact_kind_for_recipe(&recipe);
     let provider = artifact_provider_for_recipe(&recipe, orch.id());
     let execution_environment = execution_environment_for_recipe(&recipe, orch.id());
@@ -2172,7 +2215,7 @@ pub fn run_vm_starting_point<O: VmOrchestrator + ?Sized>(
         None
     } else {
         match find_layer4_ancestor_parent_blocking(
-            repo_url.clone(),
+            repo_url_aliases.clone(),
             resolved_commit.clone(),
             workdir.clone(),
             artifact_kind,
@@ -2318,7 +2361,7 @@ pub fn run_vm_starting_point<O: VmOrchestrator + ?Sized>(
                 .to_string();
             let mut parent_layer = if layer4_artifact_store_enabled() {
                 find_layer3_parent_blocking(
-                    repo_url.clone(),
+                    repo_url_aliases.clone(),
                     resolved_commit.clone(),
                     layer3_fingerprint.clone(),
                     artifact_kind,
@@ -4979,6 +5022,151 @@ tags = ["latest"]
                 .any(|call| call == &format!("image_digest:{first_image}")),
             "stale same-commit Layer-4 image must not be used as the rebuild base; calls={calls_after_second:?}; log={}",
             log_path.display()
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn run_vm_starting_point_prefers_canonical_repo_artifact_over_legacy_dot_alias() {
+        use ah_domain_types::starting_point::{
+            StartingPointArchitecture, StartingPointArtifactKind,
+            StartingPointExecutionEnvironment, StartingPointExecutionEnvironmentKind,
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let ah_home = tempfile::tempdir().unwrap();
+        let _ah_home = EnvVarGuard::set_path("AH_HOME", ah_home.path());
+        let _cache_env = EnvVarGuard::set_path("XDG_CACHE_HOME", &root.join("cache"));
+        let _layer3_recording =
+            EnvVarGuard::set_str("AH_TEST_ENABLE_LAYER3_ARTIFACT_RECORDING", "1");
+        let _layer4_recording =
+            EnvVarGuard::set_str("AH_TEST_ENABLE_LAYER4_ARTIFACT_RECORDING", "1");
+        let _layer3_recording_enabled = EnvVarGuard::remove("AH_LAYER3_ARTIFACT_RECORDING");
+        let _layer4_recording_enabled = EnvVarGuard::remove("AH_LAYER4_ARTIFACT_RECORDING");
+        let parent_commit = prepare_image_backed_starting_point_project(
+            root,
+            ".ah/vm-recipe-linux.toml",
+            LINUX_VM_RECIPE,
+        );
+        let canonical_repo = root.canonicalize().unwrap().display().to_string();
+        let log_path = write_m66_log(
+            "run_vm_starting_point_prefers_canonical_repo_artifact_over_legacy_dot_alias",
+            format!(
+                "root={}\nah_home={}\nparent_commit={parent_commit}\ncanonical_repo={canonical_repo}\n",
+                root.display(),
+                ah_home.path().display()
+            ),
+        );
+
+        let db = ah_local_db::Database::open_default().await.expect("open isolated AH database");
+        let tenant = ah_local_db::TenantContext::default();
+        let store = ah_local_db::StartingPointStore::new(db.pool(), &tenant);
+        let environment = StartingPointExecutionEnvironment {
+            kind: StartingPointExecutionEnvironmentKind::LocalVm,
+            name: "mock".to_string(),
+        };
+        let architecture = StartingPointArchitecture {
+            os: "linux".to_string(),
+            arch: std::env::consts::ARCH.to_string(),
+            variant: None,
+        };
+        store
+            .record_layer4_branch_starting_point_artifact(
+                &ah_local_db::RecordLayer4BranchStartingPointArtifactParams {
+                    repo_url: ".".to_string(),
+                    resolved_source_commit: parent_commit.clone(),
+                    source_ref: Some("refs/heads/master".to_string()),
+                    recipe_cache_key: "legacy-dot-parent".to_string(),
+                    recipe_name: "demo".to_string(),
+                    mode: "clean".to_string(),
+                    parent_artifact_identity: "sp-artifact-sha256-layer3-legacy".to_string(),
+                    artifact_kind: StartingPointArtifactKind::LocalVmImage,
+                    provider: "mock".to_string(),
+                    provider_reference: "legacy-dot-layer4-image".to_string(),
+                    provider_metadata: Default::default(),
+                    execution_environment: environment.clone(),
+                    architecture: architecture.clone(),
+                    size_bytes: 8192,
+                    actual_size_bytes: Some(4096),
+                    logical_size_bytes: Some(8192),
+                    build_duration: Duration::from_millis(100),
+                    created_at: chrono::Utc::now() - chrono::Duration::minutes(5),
+                },
+            )
+            .await
+            .expect("seed legacy dot Layer-4 artifact");
+        let canonical_record = store
+            .record_layer4_branch_starting_point_artifact(
+                &ah_local_db::RecordLayer4BranchStartingPointArtifactParams {
+                    repo_url: canonical_repo,
+                    resolved_source_commit: parent_commit.clone(),
+                    source_ref: Some("refs/heads/master".to_string()),
+                    recipe_cache_key: "canonical-parent".to_string(),
+                    recipe_name: "demo".to_string(),
+                    mode: "clean".to_string(),
+                    parent_artifact_identity: "sp-artifact-sha256-layer3-canonical".to_string(),
+                    artifact_kind: StartingPointArtifactKind::LocalVmImage,
+                    provider: "mock".to_string(),
+                    provider_reference: "canonical-layer4-image".to_string(),
+                    provider_metadata: Default::default(),
+                    execution_environment: environment,
+                    architecture,
+                    size_bytes: 16384,
+                    actual_size_bytes: Some(8192),
+                    logical_size_bytes: Some(16384),
+                    build_duration: Duration::from_millis(100),
+                    created_at: chrono::Utc::now(),
+                },
+            )
+            .await
+            .expect("seed canonical Layer-4 artifact");
+
+        write_file(&root.join("README.md"), "child\n");
+        run_git_for_test(root, &["add", "README.md"]);
+        run_git_for_test(root, &["commit", "--quiet", "-m", "child"]);
+        let child_commit = run_git_for_test(root, &["rev-parse", "HEAD"]);
+        append_m66_log(&log_path, format!("child_commit={child_commit}"));
+
+        let args = VmStartingPointArgs {
+            from_recipe: Some(root.join(".ah").join("vm-recipe-linux.toml")),
+            clean: true,
+            dirty: false,
+            r#ref: None,
+            backend: Some("qemu".to_string()),
+            rebuild: false,
+            dry_run: false,
+        };
+        let mock = Arc::new(MockOrchestrator::new());
+
+        let out = run_vm_starting_point(mock.clone(), &args, Some(root), true)
+            .expect("child Layer-4 starting point should reuse canonical parent");
+        let parsed: serde_json::Value = serde_json::from_str(&out).expect("valid JSON");
+
+        assert_eq!(
+            parsed["parent_layer"]["image"],
+            "canonical-layer4-image",
+            "canonical repo artifact must be selected over legacy dot alias; {}",
+            m66_log_context(&log_path)
+        );
+        assert_eq!(
+            parsed["parent_layer"]["artifact_identity"],
+            canonical_record.artifact_identity.as_deref().unwrap(),
+            "{}",
+            m66_log_context(&log_path)
+        );
+        assert_eq!(parsed["resolved_ref"], child_commit);
+
+        let calls = mock.calls();
+        assert!(
+            calls.iter().any(|call| call == "image_digest:canonical-layer4-image"),
+            "derived build must start from canonical parent image; calls={calls:?}; {}",
+            m66_log_context(&log_path)
+        );
+        assert!(
+            !calls.iter().any(|call| call == "image_digest:legacy-dot-layer4-image"),
+            "legacy dot alias must not win over the canonical artifact; calls={calls:?}; {}",
+            m66_log_context(&log_path)
         );
     }
 
