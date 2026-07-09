@@ -80,15 +80,40 @@ The injected shim is a **new build variant** of `ah-command-trace-shim` with
 walker), so it does not depend on grok's (absent) libc. Grok's provider MITM
 already works via `HTTP(S)_PROXY`; this spec does not change that.
 
-### Interception surface for grok
+### Interception surface for grok — why symbol hooking is not enough
 
 For grok we need to catch grok's **exec of its shell tool** (grok runs
 `run_terminal_command` by exec'ing a shell that runs the compound
-`printf … > marker; …; cat marker`). Once the shim is resident, its existing
-`execve`/`posix_spawn` hook rewrites that exec to route the whole `sh -c '…'`
-(builtin write included) to the remote command-exec daemon. Raw file-mutating
-syscalls grok issues *without* a shell are out of scope for v1 (add the seccomp
-PC-range layer later if a real agent needs it).
+`printf … > marker; …; cat marker`) and rewrite it to route the whole `sh -c '…'`
+(builtin write included) to the remote command-exec daemon.
+
+**Critical correction (2026-07-09):** the LD_PRELOAD shim catches `execve` by
+**symbol interposition** (overriding the PLT entry) — but a *static* binary has no
+PLT and issues `execve` as a **raw syscall** from its in-image static libc.
+Injecting our runtime (SBI-M1..M3) makes our *code* resident, but it does **not**
+by itself let us catch grok's `execve`: there is no symbol to interpose. Catching a
+static binary's syscalls requires one of:
+
+- **(a) external ptrace execve-supervisor** — `ah` stays attached as tracer
+  (`PTRACE_O_TRACEEXEC` / `PTRACE_SYSCALL`), stops grok at each `execve`/`execveat`,
+  and rewrites the tracee registers/memory to point at
+  `ah agent record --passthrough -- <argv>`. proot/gVisor-style. Survives grok's own
+  exec cleanly (tracer stays attached); rewriting args is native to ptrace. Does
+  **not** actually require the injected shim for the exec-redirect case, though the
+  shim remains the general substrate for in-process needs.
+- **(b) in-process seccomp `SIGSYS` handler** — the injected shim installs a
+  seccomp-BPF filter (`SECCOMP_RET_TRAP`, PC-range allowlist so the shim's own
+  syscalls run free) plus a `SIGSYS` handler that catches `execve` and re-issues the
+  rewritten exec. Matches the "inject static shim" model, but must solve
+  **seccomp-filter inheritance across the rewritten exec** (the filter survives
+  `execve`, but the handler does not — so the rewritten `ah agent record` child would
+  trap with no handler and die unless the filter allowlists it) and PC-range
+  bookkeeping. This is the MCR `program_syscall_scan` / seccomp territory.
+
+Either way, the **syscall-trapping layer is on grok's critical path**, not optional.
+Raw file-mutating syscalls grok issues *without* a shell remain out of v1 scope
+(they are caught for free by mechanism (a)/(b) once the exec is routed to a shell on
+the remote).
 
 ## macOS
 
@@ -117,10 +142,11 @@ Known Limitations); a future EndpointSecurity-based observer is a separate effor
   this **must fail loudly** (fall back to ACP for that agent, not silently local).
 - **Composition:** ptrace-tracing the agent must coexist with our PTY spawn and
   the existing shim env. The tracer loop must not deadlock the agent's own
-  `wait`/`clone`/`vfork`. `posix_spawn` internally is `clone`+`execve`; the shim's
-  existing `posix_spawn` hook still fires once the shim is resident, so the tracer
-  need only bootstrap — it does not have to intercept every exec at the ptrace
-  boundary (lower risk than a full ptrace supervisor).
+  `wait`/`clone`/`vfork`. `posix_spawn` internally is `clone`+`execve`. NOTE: unlike
+  a dynamically-linked target, the shim cannot symbol-hook a static binary's
+  `execve` — catching it needs a syscall-level trap (see "Interception surface for
+  grok"), so the interception mechanism (ptrace-supervisor or in-process seccomp) is
+  chosen in SBI-M4a below.
 - **No-libc discipline:** the static shim variant must be verified `0 DT_NEEDED`,
   `0` undefined dynsyms, in CI (the single most error-prone constraint).
 - **ASLR:** `personality(ADDR_NO_RANDOMIZE)` for deterministic injection.
@@ -137,15 +163,23 @@ Known Limitations); a future EndpointSecurity-based observer is a separate effor
   against a trivial static hello that records "ctor ran".
 - **SBI-M3 — static ELF loader.** Parse the shim `.so`'s `PT_LOAD`/`PT_TLS`/
   `DT_*`, apply `R_X86_64_RELATIVE/GLOB_DAT/JUMP_SLOT/64/TPOFF64`, lay out TLS.
-- **SBI-M4 — wire into `ah` launch.** When the agent binary is detected
+- **SBI-M4a — syscall-interception layer (ON grok's critical path).** Catch a
+  static target's `execve`/`execveat` and rewrite it to
+  `ah agent record --passthrough -- <argv>`. Choose ONE mechanism (decision
+  pending): **(a) external ptrace execve-supervisor** — `ah` stays attached
+  (`PTRACE_O_TRACEEXEC`), rewrites tracee regs/argv at the exec stop; or **(b)
+  in-process seccomp `SIGSYS` handler** installed by the injected shim, solving
+  filter-inheritance-across-the-rewritten-exec. Proven by trapping+rewriting an
+  `execve` in a static test target so it runs the substituted program.
+- **SBI-M4b — wire into `ah` launch.** When the agent binary is detected
   LD_PRELOAD-immune (no `PT_INTERP` / static-pie), route its launch through the
-  ptrace bootstrap instead of `LD_PRELOAD`; otherwise unchanged. Loud fallback to
+  chosen mechanism instead of `LD_PRELOAD`; otherwise unchanged. Loud fallback to
   ACP when ptrace permission is denied.
 - **SBI-M5 — green grok-native.** Un-`#[ignore]`
   `remote_agent_matrix_grok_native_tui_lands_on_real_remote_fs`; the marker +
   daemon nonce land on the real remote FS; no regression to any other cell.
-- **SBI-M6 (optional) — seccomp PC-range layer.** Add `SECCOMP_RET_TRAP`→`SIGSYS`
-  interception for raw file-mutating syscalls, for a future agent that mutates the
+- **SBI-M6 (optional) — raw file-syscall interposition.** Extend the trap to raw
+  file-mutating syscalls (`openat`/`unlinkat`/…) for a future agent that mutates the
   FS without exec'ing a shell.
 
 ## Acceptance
