@@ -139,6 +139,28 @@ multiple turns):
    `ah-lib/skills/*` for judgment rules and fill
    `ah-lib/workflows/*` templates for sub-agent prompts, so the
    playbook stays a thin sequencing script.
+5. **Gate substantive deliverables with independent review.** Agents
+   don't get specs right on the first try — that is why the
+   iterative-refinement pattern exists
+   (`ah-lib/guides/Iterative-Planning-Pattern.md`,
+   [Iterative-Planning](Iterative-Planning.md)). A playbook stage
+   whose deliverable feeds later decisions (research briefs, options
+   analyses, personas) is followed by a review stage that launches
+   independent reviewer sub-agents (e.g. the
+   `ah-lib/workflows/research-review.md` template: factual
+   spot-checks against live sources, consistency, missing angles,
+   inference quality) plus, where useful, an expansion sub-agent
+   hunting for what the first pass missed. The driver feeds findings
+   back as a fix-it turn before advancing.
+6. **Model and mode are the user's choice, not the playbook's.**
+   Stage prompts are service-agnostic. Each stage may declare a
+   _capability class_ it benefits from — `deep-research` (research
+   sweeps; e.g. ChatGPT Pro / Gemini Deep Research–grade services),
+   `frontier-reasoning` (options analysis, adversarial review),
+   `mechanical` (formatting, collation) — and the user's
+   configuration maps classes to concrete models/services per
+   workspace or per run (the same knob surface as `ah plan
+--service`). Playbooks never hardcode a vendor or model name.
 
 Example: `ah-lib/workflows/commercialization-playbook.md` — an
 eight-stage sequence (product understanding → competitive research →

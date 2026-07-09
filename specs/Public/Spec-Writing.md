@@ -482,13 +482,21 @@ discipline baked into the prompt rather than re-derived per session:
   cases (placeholders: `BUSINESS_MODEL_DESCRIPTION`,
   `PRECEDENT_LIST`).
 
-The full end-to-end process (understanding → research → options →
-personas → one-pagers → blind test → rollout) ships as a **multi-turn
-playbook** at `ah-lib/workflows/commercialization-playbook.md`, one
-deliverable per turn, stage prompts delivered to the live session via
-`ah session prompt` — see
-[Workflows.md](Workflows.md) §Multi-Turn Playbooks for why long
-processes must not be delivered as a single crammed prompt.
+The full end-to-end process (understanding → research → review →
+options → personas → one-pagers → blind test → rollout) ships as a
+**multi-turn playbook** at
+`ah-lib/workflows/commercialization-playbook.md`, one deliverable per
+turn, stage prompts delivered to the live session via `ah session
+prompt` — see [Workflows.md](Workflows.md) §Multi-Turn Playbooks for
+why long processes must not be delivered as a single crammed prompt.
+Two further rules from that section apply with special force to
+research: substantive deliverables are **gated by independent review
+sub-agents** (`ah-lib/workflows/research-review.md` — factual
+spot-checks against live sources, consistency, missing angles,
+inference quality) plus an expansion pass, because first-pass research
+is reliably incomplete; and stages are **service-agnostic** — research
+stages declare the `deep-research` capability class and the user's
+configuration decides which model or deep-research mode executes them.
 
 ## Market Validation and the Stage Ladder
 
