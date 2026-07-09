@@ -184,12 +184,24 @@ describe('CuratedBacklogStrategy with milestoneBacklogSource', () => {
     expect(backlog).not.toContain('Already done thing');
   });
 
-  it('skips seeding when .ah/backlog.md already exists (idempotent)', async () => {
+  it('skips reseeding when .ah/backlog.md already belongs to the same milestone', async () => {
     const orgFile = path.join(tmpDir, 'plan.milestones.org');
     await writeFile(orgFile, LARGE_COMPLEXITY_ORG, 'utf8');
 
     const backlogPath = path.join(tmpDir, '.ah/backlog.md');
-    await writeFile(backlogPath, '# existing backlog\n', 'utf8');
+    await writeFile(
+      backlogPath,
+      `# Curated Backlog: milestone M3
+
+> Seeded from milestone \`M3\` in \`${orgFile}\`.
+> The milestone file is the authoritative deliverable list; update it as you complete work.
+
+# Section 5 — Open Items
+
+## 5.1 Preserve same-milestone progress
+`,
+      'utf8',
+    );
 
     const strategy = new CuratedBacklogStrategy();
     await strategy.seedBacklogFromMilestoneForTest(
@@ -199,7 +211,40 @@ describe('CuratedBacklogStrategy with milestoneBacklogSource', () => {
     );
 
     const backlog = await readFile(backlogPath, 'utf8');
-    expect(backlog).toBe('# existing backlog\n');
+    expect(backlog).toContain('Preserve same-milestone progress');
+    expect(backlog).not.toContain('Implement feature A');
+  });
+
+  it('replaces a stale backlog from a different milestone', async () => {
+    const orgFile = path.join(tmpDir, 'plan.milestones.org');
+    await writeFile(orgFile, LARGE_COMPLEXITY_ORG, 'utf8');
+
+    const backlogPath = path.join(tmpDir, '.ah/backlog.md');
+    await writeFile(
+      backlogPath,
+      `# Curated Backlog: milestone M5
+
+> Seeded from milestone \`M5\` in \`/repo/specs/Other.milestones.org\`.
+> The milestone file is the authoritative deliverable list; update it as you complete work.
+
+# Section 5 — Open Items
+
+(All M5 items closed in iteration 1.1.)
+`,
+      'utf8',
+    );
+
+    const strategy = new CuratedBacklogStrategy();
+    await strategy.seedBacklogFromMilestoneForTest(
+      backlogPath,
+      { filePath: orgFile, milestoneId: 'M3' },
+      (_msg: string) => {},
+    );
+
+    const backlog = await readFile(backlogPath, 'utf8');
+    expect(backlog).toContain('Seeded from milestone `M3`');
+    expect(backlog).toContain('Implement feature A');
+    expect(backlog).not.toContain('All M5 items closed');
   });
 
   it('buildMilestoneContextPrefix references milestone file and ID', () => {

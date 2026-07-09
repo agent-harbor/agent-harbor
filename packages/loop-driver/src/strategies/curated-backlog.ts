@@ -1361,10 +1361,17 @@ Leverage: high (unblocks the rest of the campaign).
     milestoneSource: { filePath: string; milestoneId: string },
     log: (msg: string) => void,
   ): Promise<void> {
-    // Idempotent: a file from a prior outer-restart is valid state.
+    // Idempotent for same-milestone restarts only: a stale repo-level backlog
+    // from some other milestone would make a fresh run exit immediately.
     try {
-      await fs.access(backlogPath);
-      return;
+      const existing = await fs.readFile(backlogPath, 'utf8');
+      if (this.backlogMatchesMilestoneSource(existing, milestoneSource)) {
+        return;
+      }
+      log(
+        `[curated-backlog] Replacing stale backlog at ${backlogPath} with ` +
+          `milestone ${milestoneSource.milestoneId} from ${milestoneSource.filePath}`,
+      );
     } catch {
       // not present — fall through to seed
     }
@@ -1445,6 +1452,22 @@ Leverage: high (unblocks the rest of the campaign).
       `# Iterations\n`;
 
     await fs.writeFile(backlogPath, content, 'utf8');
+  }
+
+  private backlogMatchesMilestoneSource(
+    backlogText: string,
+    milestoneSource: { filePath: string; milestoneId: string },
+  ): boolean {
+    const escapedId = this.escapeRegExp(milestoneSource.milestoneId);
+    const escapedPath = this.escapeRegExp(milestoneSource.filePath);
+    const sourceRegex = new RegExp(
+      String.raw`Seeded from milestone \`${escapedId}\` in \`${escapedPath}\``,
+    );
+    return sourceRegex.test(backlogText);
+  }
+
+  private escapeRegExp(value: string): string {
+    return value.replace(/[.*+?^${}()|[\]\\]/g, String.raw`\$&`);
   }
 
   /**
