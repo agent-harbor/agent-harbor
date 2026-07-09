@@ -18,6 +18,7 @@ pub mod branch;
 pub mod browser;
 pub(crate) mod browser_engine;
 pub mod browser_profiles;
+pub mod bundle;
 pub mod cloud_coding;
 pub mod code;
 pub mod common_agent_flags;
@@ -220,6 +221,12 @@ pub enum Commands {
         #[command(subcommand)]
         subcommand: Box<AgentCommands>,
     },
+    /// Pack a named context bundle (primer then include set) into a single artifact.
+    ///
+    /// Bundles are declared in `[bundles.<name>]` config sections and are the
+    /// config-driven successor to ad-hoc `repomix-*` Justfile targets. See
+    /// `ah bundle --help` and `specs/Public/Configuration.md §[bundles.*]`.
+    Bundle(bundle::BundleArgs),
     /// Ask AI a question (quick answer from chat services or local agents)
     Ask(ask::AskArgs),
     /// List and download existing chat/research threads from a provider profile
@@ -511,6 +518,7 @@ impl Cli {
             Some(Commands::Winrm(_)) => {}
             Some(Commands::ScheduledTask(_)) => {}
             Some(Commands::Agent { .. }) => {}
+            Some(Commands::Bundle(_)) => {}
             Some(Commands::Ask(_)) => {}
             Some(Commands::Threads(_)) => {}
             Some(Commands::Research(_)) => {}

@@ -183,6 +183,15 @@ pub struct ResearchArgs {
         value_name = "SET"
     )]
     pub auto_answer: Option<Vec<ah_domain_types::AutoAnswerCategory>>,
+
+    /// Attach one or more named context bundles as query context.
+    ///
+    /// Bundle names are declared under `[bundles.<name>]` in configuration
+    /// (see `ah bundle --help` and `Configuration.md §[bundles.*]`). Comma-
+    /// separated and repeatable. Each named bundle is packed (primer then
+    /// include set) and prepended to the research question before dispatch.
+    #[arg(long, value_delimiter = ',', value_name = "NAMES")]
+    pub attach_bundle: Vec<String>,
 }
 
 impl ResearchArgs {
@@ -267,6 +276,7 @@ impl ResearchArgs {
             output_dir: self.output_dir,
             topic: self.topic,
             filename_template: self.filename_template,
+            attach_bundle: self.attach_bundle,
         };
 
         ask_args.run(config).await
@@ -308,10 +318,35 @@ impl ResearchArgs {
         let template = ah_lib
             .workflow("feature-discovery.md")
             .context("Failed to load feature-discovery template from ah-lib")?;
-        let prompt = template.replace("{{PROJECT_DESCRIPTION}}", description).replace(
+        let mut prompt = template.replace("{{PROJECT_DESCRIPTION}}", description).replace(
             "{{OUTPUT_DIR}}",
             output_dir.to_str().unwrap_or("specs/features"),
         );
+
+        // Prepend named bundle context (--attach-bundle).
+        if !self.attach_bundle.is_empty() {
+            let repo_root =
+                std::env::current_dir().context("cannot determine current directory")?;
+            let bundles_config = config.bundles().cloned().unwrap_or_default();
+            let mut bundle_sections: Vec<String> = Vec::new();
+            for name in &self.attach_bundle {
+                let selected = crate::bundle::select_bundles_by_glob(name, &bundles_config)
+                    .with_context(|| format!("resolving bundle {name:?}"))?;
+                if selected.is_empty() {
+                    anyhow::bail!(
+                        "no bundle matched {name:?}; use `ah bundle --list` to see configured bundles"
+                    );
+                }
+                for (bundle_name, bundle_cfg) in &selected {
+                    let content =
+                        crate::bundle::pack_bundle(bundle_name, bundle_cfg, &repo_root, None, None)
+                            .with_context(|| format!("packing bundle {bundle_name:?}"))?;
+                    bundle_sections.push(content);
+                }
+            }
+            bundle_sections.push(prompt);
+            prompt = bundle_sections.join("\n\n---\n\n");
+        }
 
         // Determine selection mode
         let mode = if self.only_agents {

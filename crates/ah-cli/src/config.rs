@@ -8,6 +8,7 @@
 //! application startup and distributed to subsystems as typed objects.
 
 use ah_config_types::ask::AskConfig;
+use ah_config_types::bundles::BundlesConfig;
 use ah_config_types::rendezvous::RendezvousConfig;
 use ah_config_types::repositories::RepositoriesConfig;
 use ah_config_types::research::ResearchConfig;
@@ -114,6 +115,14 @@ pub struct Config {
     /// `specs/Public/Configuration.md` §"[manager] Section" and
     /// `specs/Public/Agent-Question-Automation.md` §"Answering Policy".
     pub manager: Option<ManagerConfig>,
+
+    /// Named bundle declarations (`[bundles.<name>]` sections).
+    ///
+    /// Participates in normal precedence layering — a repo-scope bundle can be
+    /// overridden by name in a user- or repo-user-scope file. See
+    /// `specs/Public/Configuration.md` §"[bundles.*] Sections" and
+    /// `ah bundle --help` for usage details.
+    pub bundles: Option<BundlesConfig>,
 }
 
 /// Manager Agent autonomy configuration (`[manager]` section).
@@ -389,6 +398,11 @@ impl Config {
     pub fn starting_point(&self) -> Option<&StartingPointConfig> {
         self.starting_point.as_ref()
     }
+
+    /// Get named bundle declarations (`[bundles.*]` sections).
+    pub fn bundles(&self) -> Option<&BundlesConfig> {
+        self.bundles.as_ref()
+    }
 }
 
 /// Derive the base configuration directory used for credentials and other
@@ -543,6 +557,7 @@ mod tests {
             ah_lib_config: None,
             remote: None,
             manager: None,
+            bundles: None,
         };
 
         // Test subsystem access methods

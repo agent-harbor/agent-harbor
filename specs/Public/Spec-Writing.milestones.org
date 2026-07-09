@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Implement M0 — the first-class `ah bundle` command + `[bundles.*]` config that the refinement loop (and `ah ask`/`ah research`) depend on.
-  :last_updated: 2026-07-08
-  :current_milestone: M0
+  :next_steps: Implement M1 — `ah spec new` generation restructured (--quick/--deep, subsuming bare `ah spec`).
+  :last_updated: 2026-07-09
+  :current_milestone: M1
   :executive_summary: Redesign `ah spec` from a rigid generate-only pipeline into a lifecycle command: rigid generation (`ah spec new`) plus a first-class agentic refinement campaign (`ah spec refine`) that runs external design review to a strict convergence bar, with a durable ledger, reusing the ah implement --loop runtime, its workspace isolation modes, first-class named bundles (ah bundle), and ah ask --incognito. M7 generalizes the same runtime to `ah research`, where completeness is the analogue of soundness.
   :END:
 
@@ -54,7 +54,7 @@
 
 ** M0: Named bundles + `ah bundle` (general facility)
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :complexity: medium
    :depends_on:
    :END:
@@ -64,26 +64,26 @@
    bundle. This retires the ad-hoc `repomix-*` Justfile targets.
 
 *** Deliverables
-    - [ ] `[bundles.<name>]` config sections (include globs, `primer`, header, format, max-tokens) in Configuration.md, participating in normal precedence layering
-    - [ ] `ah bundle <name>` — packs the bundle (primer then include set) into a single artifact; `--out`/`--out-dir`/`--stdout`/`--format`/`--max-tokens`; `ah bundle --list`
-    - [ ] Packer backend (repomix or equivalent) behind the named-bundle contract; existing `repomix-*` Justfile targets migrated to `[bundles.*]` declarations
-    - [ ] `ah ask --attach-bundle <names>` and `ah research --attach-bundle <names>` consume named bundles as query context (comma-separated, repeatable)
-    - [ ] Bundle self-check: each pack contains the primer + the bundle's files and is under the single-submission budget (warn + split otherwise)
-    - [ ] `<bundle-glob>` name selection shared by all `ah spec` subcommands
+    - [x] `[bundles.<name>]` config sections (include globs, `primer`, header, format, max-tokens) in Configuration.md, participating in normal precedence layering
+    - [x] `ah bundle <name>` — packs the bundle (primer then include set) into a single artifact; `--out`/`--out-dir`/`--stdout`/`--format`/`--max-tokens`; `ah bundle --list`
+    - [x] Packer backend (repomix or equivalent) behind the named-bundle contract; existing `repomix-*` Justfile targets migrated to `[bundles.*]` declarations
+    - [x] `ah ask --attach-bundle <names>` and `ah research --attach-bundle <names>` consume named bundles as query context (comma-separated, repeatable)
+    - [x] Bundle self-check: each pack contains the primer + the bundle's files and is under the single-submission budget (warn + split otherwise)
+    - [x] `<bundle-glob>` name selection shared by all `ah spec` subcommands
 
 *** Verification
     - test_name: test_bundle_emits_primer_then_includes
       description: "Unit + CLI, no LLM (pure packing). Given a [bundles.demo] config with a primer + include globs over a temp repo, `ah bundle demo` writes an artifact whose leading section is the primer files in declared order and whose body is exactly the mapped include set; assert ordering and that a non-matching file is excluded."
-      status: pending
+      status: passing
     - test_name: test_bundle_list_shows_configured_bundles
       description: "CLI, no LLM. `ah bundle --list` enumerates every [bundles.*] from the layered config with include globs and computed size; seed a repo-scope bundle plus a user-scope override of the same name and assert precedence is applied (override wins) and both distinct names appear."
-      status: pending
+      status: passing
     - test_name: test_ask_attach_bundle_adds_context
       description: "Higher-layer, mock LLM only (LLM API Proxy / mock-agent). Drive `ah ask --attach-bundle demo`; capture the prompt actually sent to the provider at the proxy and assert it contains the real packed bundle content. The bundle producer runs for real; only the provider response is scripted."
       status: pending
     - test_name: test_bundle_glob_selects_subset
       description: "Unit, no LLM. Table-driven: a bundle-name glob passed to the shared selector resolves to only the matching [bundles.*] names across several glob/name-set cases."
-      status: pending
+      status: passing
 
 ** M1: `ah spec new` — generation restructured
    :PROPERTIES:

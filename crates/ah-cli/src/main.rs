@@ -380,6 +380,7 @@ async fn main() -> Result<()> {
             },
             AgentCommands::Status(ref args) => args.clone().run().await,
         },
+        Some(Commands::Bundle(args)) => args.run(&config_result.config).await,
         Some(Commands::Ask(mut args)) => {
             // Apply the global `--non-interactive` flag so a headless caller
             // never diverts into an interactive login surface.

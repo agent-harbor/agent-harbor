@@ -311,6 +311,7 @@ ethereum_ssz = { workspace = true }
 ethereum_ssz_derive = { workspace = true }
 futures-util = "0.3"
 gethostname = { workspace = true }
+glob = { workspace = true }
 nucleo-matcher = "0.3"
 # `ah lint` (milestone-file linter, in-process) Org-mode parsing/validation.
 orgize = "0.10.0-alpha.10"

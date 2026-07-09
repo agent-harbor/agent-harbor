@@ -248,6 +248,15 @@ pub struct AskArgs {
     /// `--non-interactive` flag.
     #[arg(long)]
     pub non_interactive: bool,
+
+    /// Attach one or more named context bundles as question context.
+    ///
+    /// Bundle names are declared under `[bundles.<name>]` in configuration
+    /// (see `ah bundle --help` and `Configuration.md §[bundles.*]`). Comma-
+    /// separated and repeatable. Each named bundle is packed (primer then
+    /// include set) and prepended to the question before dispatch.
+    #[arg(long, value_delimiter = ',', value_name = "NAMES")]
+    pub attach_bundle: Vec<String>,
 }
 
 impl AskArgs {
@@ -261,7 +270,34 @@ impl AskArgs {
         let research_config = config.research().cloned().unwrap_or_default();
 
         // Resolve question from positional arg, --prompt-file, or stdin
-        let question = self.resolve_question()?;
+        let base_question = self.resolve_question()?;
+
+        // Resolve and prepend named bundle context (--attach-bundle).
+        let question = if self.attach_bundle.is_empty() {
+            base_question
+        } else {
+            let repo_root =
+                std::env::current_dir().context("cannot determine current directory")?;
+            let bundles_config = config.bundles().cloned().unwrap_or_default();
+            let mut bundle_sections: Vec<String> = Vec::new();
+            for name in &self.attach_bundle {
+                let selected = crate::bundle::select_bundles_by_glob(name, &bundles_config)
+                    .with_context(|| format!("resolving bundle {name:?}"))?;
+                if selected.is_empty() {
+                    anyhow::bail!(
+                        "no bundle matched {name:?}; use `ah bundle --list` to see configured bundles"
+                    );
+                }
+                for (bundle_name, bundle_cfg) in &selected {
+                    let content =
+                        crate::bundle::pack_bundle(bundle_name, bundle_cfg, &repo_root, None, None)
+                            .with_context(|| format!("packing bundle {bundle_name:?}"))?;
+                    bundle_sections.push(content);
+                }
+            }
+            bundle_sections.push(base_question);
+            bundle_sections.join("\n\n---\n\n")
+        };
 
         // Resolve thinking level (deep-research defaults to deep-think). This
         // selects the browser adapter's reasoning mode (e.g. deep-think →
