@@ -1,0 +1,114 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! # ah-static-inject — SBI-M2 ptrace suspended-start driver
+//!
+//! `LD_PRELOAD` is structurally ineffective for statically-linked /
+//! static-pie / Go binaries: the kernel jumps straight to the binary's
+//! `_start`, `ld.so` never runs, and the command-trace shim `.so` never gets
+//! loaded. This crate provides the parent-side `ptrace` primitives that let
+//! `ah` become the tracer of such a target and inject code into it, mirroring
+//! the proven approach in codetracer's MCR (`static_inject/ptrace_driver.nim`).
+//!
+//! This milestone (**SBI-M2**) delivers the *ptrace mechanics only*:
+//!
+//! 1. **Suspended start** — `fork()`; child `ptrace(TRACEME)` +
+//!    `personality(ADDR_NO_RANDOMIZE)` + `execve()`; parent `waitpid()`s for
+//!    the post-exec `SIGTRAP` (child stopped at entry, no user code run).
+//! 2. **Register save/restore** — `PTRACE_GETREGS` / `PTRACE_SETREGS`.
+//! 3. **Child memory I/O** — bulk read/write via `/proc/<pid>/mem` plus
+//!    word-level `PTRACE_PEEKTEXT` / `PTRACE_POKETEXT` helpers.
+//! 4. **Syscall injection** — patch a temporary `syscall` (`0f 05`) at RIP,
+//!    single-step, read `rax`, restore. Used to `mmap` an RWX scratch page.
+//! 5. **Run a blob at a chosen address via an INT3 landing trap** — write a
+//!    PIC blob into the scratch page, push a trap-return address whose byte is
+//!    `0xCC`, set `RIP` to the blob, `PTRACE_CONT`, wait for the `SIGTRAP`.
+//! 6. **Detach** — `PTRACE_DETACH` so the child resumes at its real entry.
+//! 7. **Permissions** — attach / mem-write denial (yama `ptrace_scope`,
+//!    missing `CAP_SYS_PTRACE`) FAILs LOUDLY with a distinct error so the
+//!    caller can fall back to ACP, never silently continues.
+//!
+//! The full static-ELF loader (relocations, TLS, `DT_INIT_ARRAY`) is **not**
+//! part of this milestone — that is SBI-M3. Here we inject a *hand-written*
+//! position-independent blob to prove the ptrace machinery end-to-end.
+//!
+//! ## Platform
+//!
+//! x86_64-linux only. On other targets every entry point returns
+//! [`StaticInjectError::PlatformUnsupported`]. aarch64 support (via
+//! `PTRACE_GETREGSET`/`SETREGSET` with a different `user_regs_struct`) is a
+//! follow-up.
+
+mod error;
+
+pub use error::StaticInjectError;
+
+/// Result alias for this crate.
+pub type Result<T> = std::result::Result<T, StaticInjectError>;
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod driver;
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub use driver::{RunBlobOutcome, SyscallInjectOutcome, TraceeSession};
+
+// x86_64 syscall numbers used by the driver's convenience helpers. Kept here
+// (not behind cfg) so callers can reference them in tests regardless of host.
+/// `mmap(2)` syscall number on x86_64-linux.
+pub const SYS_MMAP: u64 = 9;
+/// `mprotect(2)` syscall number on x86_64-linux.
+pub const SYS_MPROTECT: u64 = 10;
+/// `munmap(2)` syscall number on x86_64-linux.
+pub const SYS_MUNMAP: u64 = 11;
+
+// mmap prot/flags mirrored so callers do not have to pull in `libc` directly.
+/// `PROT_READ`.
+pub const PROT_READ: u64 = 0x1;
+/// `PROT_WRITE`.
+pub const PROT_WRITE: u64 = 0x2;
+/// `PROT_EXEC`.
+pub const PROT_EXEC: u64 = 0x4;
+/// `MAP_PRIVATE`.
+pub const MAP_PRIVATE: u64 = 0x02;
+/// `MAP_ANONYMOUS`.
+pub const MAP_ANONYMOUS: u64 = 0x20;
+
+/// x86_64 single-byte `INT3` software-breakpoint opcode.
+pub const INT3_OPCODE: u8 = 0xCC;
+
+/// Convenience: `mmap(NULL, len, prot, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0)`
+/// argument tuple for use with [`TraceeSession::inject_syscall`].
+///
+/// Returned as `(nr, arg0..arg5)`; `-1` for the fd is encoded as `u64::MAX`.
+#[must_use]
+pub fn mmap_anon_args(len: u64, prot: u64) -> (u64, [u64; 6]) {
+    (
+        SYS_MMAP,
+        [
+            0,                     // addr = NULL (kernel chooses)
+            len,                   // length
+            prot,                  // protection
+            MAP_PRIVATE | MAP_ANONYMOUS,
+            u64::MAX,              // fd = -1
+            0,                     // offset
+        ],
+    )
+}
+
+/// On non-Linux/x86_64 hosts, the driver type is unavailable; this stub keeps
+/// the public surface discoverable and returns a loud error.
+#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+pub struct TraceeSession;
+
+#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+impl TraceeSession {
+    /// Always fails on unsupported platforms.
+    pub fn spawn_suspended(
+        _target: &std::path::Path,
+        _argv: &[std::ffi::CString],
+        _envp: &[std::ffi::CString],
+        _stderr_fd: Option<std::os::fd::RawFd>,
+    ) -> Result<Self> {
+        Err(StaticInjectError::PlatformUnsupported)
+    }
+}
