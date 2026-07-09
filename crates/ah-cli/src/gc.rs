@@ -59,6 +59,8 @@ use ah_domain_types::starting_point::{
     ProviderNativeArtifactRef, StartingPointArtifact, StartingPointArtifactKind,
     StartingPointRetentionClass,
 };
+use ah_fs_snapshots::cleanup::{GcDisposition, gc_providers};
+use ah_fs_snapshots::resource_provider::local_resource_providers;
 use ah_local_db::{Database, SessionStore, StartingPointRecord, StartingPointStore, TenantContext};
 use ah_starting_point::{
     CloudImageArtifact, CloudImageCreateRequest, CloudImageCreateResult, CloudImageDeleteOutcome,
@@ -1338,6 +1340,108 @@ pub enum GcCommands {
     /// Inspect or remove AH-created ZFS temporary snapshots and clones
     #[command(name = "zfs-snapshots")]
     ZfsSnapshots(GcZfsSnapshotsArgs),
+    /// Unified provider-aware GC over every local resource provider.
+    ///
+    /// Inventories AH-owned resources (FSKit attachments, ZFS clones/snapshots,
+    /// FUSE mounts, devcontainers), **previews by default**, destroys children
+    /// before parents, and applies a creation-time age guard — sharing the same
+    /// provider `destroy` paths the inbox cleanup action and `ah branch rm`
+    /// invoke. Subsumes `ah gc zfs-snapshots` + the FSKit cleanup/reset flow.
+    #[command(name = "resources")]
+    Resources(GcResourcesArgs),
+}
+
+/// Arguments for `ah gc resources` (the unified provider-aware sweep).
+#[derive(Debug, Clone, Args)]
+pub struct GcResourcesArgs {
+    /// Actually destroy matching resources. Without this flag the command is a
+    /// preview (dry run) — nothing is destroyed.
+    #[arg(long)]
+    pub apply: bool,
+
+    /// Only destroy resources at least this many hours old. Resources newer than
+    /// this (or with an unknown creation time) are protected even under --apply.
+    #[arg(long, default_value_t = DEFAULT_ZFS_GC_MIN_AGE_HOURS)]
+    pub min_age_hours: u32,
+
+    /// Output a machine-readable report.
+    #[arg(long)]
+    pub json: bool,
+}
+
+impl GcResourcesArgs {
+    /// Execute the unified provider sweep against this host's local providers.
+    pub async fn run(&self) -> Result<()> {
+        let deployment_id =
+            std::env::var("AH_DEPLOYMENT_ID").unwrap_or_else(|_| "local".to_string());
+        let providers = local_resource_providers();
+        let min_age = std::time::Duration::from_secs(u64::from(self.min_age_hours) * 3600);
+        let report = gc_providers(
+            &providers,
+            &deployment_id,
+            min_age,
+            std::time::SystemTime::now(),
+            self.apply,
+        )
+        .await
+        .context("unified provider GC failed")?;
+
+        if self.json {
+            let entries: Vec<_> = report
+                .entries
+                .iter()
+                .map(|e| {
+                    serde_json::json!({
+                        "provider": e.provider.as_tag(),
+                        "identity": e.identity,
+                        "resource_kind": e.resource_kind,
+                        "disposition": match &e.disposition {
+                            GcDisposition::Delete => "delete",
+                            GcDisposition::ProtectedTooNew { .. } => "protected_too_new",
+                            GcDisposition::ProtectedUnknownAge => "protected_unknown_age",
+                        },
+                        "destroyed": e.destroyed,
+                    })
+                })
+                .collect();
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "applied": report.applied,
+                    "to_delete": report.to_delete(),
+                    "protected": report.protected(),
+                    "entries": entries,
+                }))?
+            );
+        } else if report.entries.is_empty() {
+            println!("No AH-owned resources found.");
+        } else {
+            let mode = if report.applied {
+                "Reclaimed"
+            } else {
+                "Preview (dry run)"
+            };
+            println!("{mode}: {} resource(s) inventoried", report.entries.len());
+            for e in &report.entries {
+                let verb = match &e.disposition {
+                    GcDisposition::Delete if report.applied && e.destroyed => "destroyed",
+                    GcDisposition::Delete => "would delete",
+                    GcDisposition::ProtectedTooNew { .. } => "protected (too new)",
+                    GcDisposition::ProtectedUnknownAge => "protected (age unknown)",
+                };
+                println!(
+                    "  [{}] {} ({}) — {verb}",
+                    e.provider.as_tag(),
+                    e.identity,
+                    e.resource_kind
+                );
+            }
+            if !report.applied {
+                println!("\nRe-run with --apply to destroy the deletable resources.");
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Arguments for `ah gc starting-points`.
@@ -1419,6 +1523,7 @@ impl GcArgs {
         match self.command {
             GcCommands::StartingPoints(args) => args.run().await,
             GcCommands::ZfsSnapshots(args) => args.run().await,
+            GcCommands::Resources(args) => args.run().await,
         }
     }
 }

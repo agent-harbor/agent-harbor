@@ -98,6 +98,17 @@ pub struct ResolvedNotification {
     pub responded_at: DateTime<Utc>,
 }
 
+/// Result of [`BasicNotificationRouter::publish_level_triggered`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LevelTriggeredOutcome {
+    /// The live notification mirroring the condition.
+    pub notification: Notification,
+    /// `true` when a fresh notification was created (first pass, or after
+    /// a prior retraction); `false` when an existing live item was updated
+    /// in place (no new delivery, no re-alert).
+    pub created: bool,
+}
+
 /// Source-facing API for publishing notifications.  Mirrors the
 /// `NotificationRouter` trait in the spec.
 #[async_trait]
@@ -234,6 +245,13 @@ impl BasicNotificationRouter {
     /// routes for the new recipient.
     pub fn resolver(&self) -> &Arc<RouteResolver> {
         &self.resolver
+    }
+
+    /// The tenant this router persists notifications under (fixed at
+    /// construction).  Used by level-triggered sources that need to scope a
+    /// `find_live_by_correlation` lookup to the same tenant a publish lands in.
+    pub fn tenant_id(&self) -> &str {
+        &self.tenant_id
     }
 
     /// Resolve the list of `(sink, sink_config)` pairs to deliver `notif`
@@ -712,6 +730,100 @@ impl BasicNotificationRouter {
         } else {
             Err(RouterError::AllSinksFailed(errors.join("; ")))
         }
+    }
+
+    /// Publish a **level-triggered** (condition-mirrored) notification.
+    ///
+    /// See `specs/Public/Notification-Routing.md` § "Level-triggered
+    /// (condition-mirrored) notifications".  Keyed by a stable
+    /// `correlation_id`, a level-triggered source republishes on every
+    /// evaluation pass:
+    ///
+    ///   * If a *live* (non-terminal) notification already exists for the
+    ///     `(tenant, correlation_id)` pair, this is an **in-place update**
+    ///     of that notification's `payload` — no new [`Delivery`], no
+    ///     re-alert.  The recipient keeps seeing one item that stays current.
+    ///   * Otherwise it is published normally (create + deliver).
+    ///
+    /// Returns the resulting [`Notification`] plus whether it was newly
+    /// created (`true`) or updated in place (`false`).
+    pub async fn publish_level_triggered(
+        &self,
+        body: NewNotification,
+    ) -> Result<LevelTriggeredOutcome, RouterError> {
+        if let Some(correlation_id) = body.correlation_id.clone() {
+            if let Some(existing) =
+                self.store.find_live_by_correlation(&self.tenant_id, &correlation_id).await?
+            {
+                // In-place update of the live item — mirror the current
+                // condition without a new delivery or a re-alert.
+                self.store
+                    .update_notification_payload(&self.tenant_id, existing.id, &body.payload)
+                    .await?;
+                let refreshed = self
+                    .store
+                    .get_notification(&self.tenant_id, existing.id)
+                    .await?
+                    .unwrap_or(existing);
+                return Ok(LevelTriggeredOutcome {
+                    notification: refreshed,
+                    created: false,
+                });
+            }
+        }
+        let notif = self.publish_inner(body).await?;
+        Ok(LevelTriggeredOutcome {
+            notification: notif,
+            created: true,
+        })
+    }
+
+    /// Source-initiated retraction of a level-triggered notification when
+    /// its standing condition clears (the counterpart to the
+    /// response-driven [`retract_siblings`]).  Every non-terminal
+    /// [`Delivery`] for the live notification matching `correlation_id` is
+    /// transitioned to `Superseded` and `Sink::retract`ed best-effort, and
+    /// the parent moves to [`NotificationState::Retracted`].  Returns the
+    /// id of the retracted notification, or `None` when no live item
+    /// matched (idempotent — retracting an already-cleared condition is a
+    /// no-op).
+    pub async fn retract_by_correlation(
+        &self,
+        correlation_id: &str,
+    ) -> Result<Option<uuid::Uuid>, RouterError> {
+        let Some(notif) =
+            self.store.find_live_by_correlation(&self.tenant_id, correlation_id).await?
+        else {
+            return Ok(None);
+        };
+        let deliveries = self.store.list_deliveries(notif.id).await?;
+        for d in deliveries {
+            if is_terminal_delivery(d.state) {
+                continue;
+            }
+            if let Err(err) =
+                self.store.update_delivery_state(d.id, DeliveryState::Superseded, None).await
+            {
+                tracing::warn!(
+                    delivery_id = %d.id,
+                    error = %err,
+                    "failed to supersede delivery during retract_by_correlation",
+                );
+                continue;
+            }
+            if let Some(sink) = self.registry.get(&d.sink_id) {
+                if let Err(err) = sink.retract(&d).await {
+                    tracing::debug!(
+                        sink_id = %d.sink_id,
+                        delivery_id = %d.id,
+                        error = %err,
+                        "sink retract returned an error; superseded state already recorded",
+                    );
+                }
+            }
+        }
+        self.store.mark_retracted(&self.tenant_id, notif.id).await?;
+        Ok(Some(notif.id))
     }
 
     /// Re-build a [`ResolvedNotification`] from the database state.

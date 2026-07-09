@@ -27,6 +27,13 @@ pub mod reconciler;
 /// startup + periodic reconcile driver ([`reestablish::spawn_local_reconciler`]).
 pub mod reestablish;
 
+/// Cleanup candidates as level-triggered inbox notifications + the unified
+/// provider-aware cleanup surface (Task-Resource-Management M5, §6): turns the
+/// reaper's candidate set into a condition-mirrored, actionable, multi-select
+/// notification, and hosts the shared provider `destroy` paths behind
+/// `ah branch rm` and the unified `ah gc`.
+pub mod cleanup;
+
 mod agentfs;
 
 #[cfg(target_os = "windows")]

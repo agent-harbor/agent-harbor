@@ -23,6 +23,7 @@ agentfs-e2e-tests = { workspace = true }
 agentfs-proto = { workspace = true }
 ah-domain-types = { workspace = true }
 ah-local-db = { workspace = true }
+ah-notification-routing = { workspace = true }
 anyhow = { workspace = true }
 async-trait = "0.1"
 chrono = { workspace = true, features = ["serde"] }

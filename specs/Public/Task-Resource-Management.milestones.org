@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M3 + M4 are COMPLETED. The re-establishment engine (~decide_reestablish~, ~Reconciler::reestablish_once~), the M2 provider ~durable_data_present~/~reestablish~ contract additions (FSKit re-attaches its durable backing image via idempotent ~hdiutil attach~), the confirm-before-terminal reap-on-missing-data path, and the M3 reconcile/reaper engine are all complete and fully tested (fake-driven, no live substrate). The daemon-lifecycle scheduler ~ah_fs_snapshots::reestablish::spawn_local_reconciler~ is invoked from ~crates/ah-cli/src/daemon/runtime.rs~ (~run_unified_server~) BEFORE any work-serving surface is spawned: the awaited startup re-establishment + reconcile passes now run at ~runtime.rs:453~, before the REST server binds/serves (~runtime.rs:476~ probe / ~runtime.rs:1411~ spawn "daemon REST server listening"), before the IPC control-socket accept loop (Phase 3), and before the readiness signal — satisfying spec §4/§7 ("every local daemon reconciles before serving new work"). Next: M5 — surface the reaper's cleanup candidates as level-triggered inbox notifications + a unified ~ah gc~ / ~ah branch rm~ cleanup surface.
+  :next_steps: M3 + M4 are COMPLETED; M5 is PARTIALLY COMPLETED. M5 integrated the reaper's cleanup candidates with the REAL notification backend (~ah-notification-routing~): the ~ResourceCleanupSuggested~ kind + ~NotificationState::Retracted~, the router's ~publish_level_triggered~ (create-or-update-in-place by stable ~correlation_id~) + source-initiated ~retract_by_correlation~ (WebUiInbox), the ledger-backed candidate production (~ah_fs_snapshots::cleanup::collect_cleanup_candidates~), the actionable multi-select response path, the unified ~ah gc resources~ + ~ah branch resources~/~ah branch rm~ CLI surfaces, and the pure decision core (~decide_level_triggered~, ~select_candidates~, ~decide_gc_disposition~, ~classify_branch_activity~) — all e2e/unit tested (fake substrate, real notification store + real in-memory ledger). The one honest gap: the long-running privileged daemon's periodic reconcile loop does not yet CALL the level-triggered publish each pass (it needs a ~NotificationRouter~ + recipient/tenant/notification-store location constructed inside the daemon — a product-wiring decision, not a missing primitive). Next: M6 — eliminate the fixed-path FSKit phantom-registration collision class by resolving reusable mount points to unique per-mount paths.
   :last_updated: 2026-07-09
-  :current_milestone: M5
+  :current_milestone: M6
   :executive_summary: Planning campaign to generalize crash-tight resource lifecycle (R1–R3 + reaper) to all local providers; FSKit prevention + reboot-free reset already landed as code/scripts.
   :END:
 
@@ -747,7 +747,7 @@
 
 ** M5: Cleanup candidates via level-triggered inbox notifications + unified cleanup
    :PROPERTIES:
-   :status: planned
+   :status: partially_completed
    :depends_on: M3 M4
    :complexity: medium
    :external_prereqs: Notification-Routing.md
@@ -761,37 +761,230 @@
     Notification-Routing.md §"Level-triggered notifications".
 
 *** Deliverables
-    - [ ] ~ResourceCleanupSuggested~ notification kind published by the reaper as
-      a level-triggered item: keyed by a stable ~correlation_id~, updated in place
+    - [-] ~ResourceCleanupSuggested~ notification kind published as a
+      level-triggered item: keyed by a stable ~correlation_id~, updated in place
       each reconcile pass (no per-pass spam), retracted when the candidate set
-      empties or a candidate is cleaned up by any means.
-    - [ ] The notification is actionable and multi-select: it lists candidates
-      (provider, kind, owning branch, age, size/cost, reason) with per-item and
-      select-all checkboxes and a "Clean up selected" action; a response runs the
-      cleanup on the chosen subset via the providers and the item persists as the
-      live mirror of the remaining candidates.
-    - [ ] ~source-initiated retract_by_correlation~ wired for the WebUiInbox sink.
-    - [ ] ~ah branch list~ shows per-branch age/last-activity and flags abandoned
-      branches; ~ah branch rm~ reaps the branch's transitive resource closure via
-      the providers (children before parents).
-    - [ ] Unified ~ah gc~ surface over the providers (subsumes
-      ~ah gc zfs-snapshots~ and the FSKit cleanup/reset), preview-by-default with a
-      creation-time age guard, sharing the provider destroy/recover paths the
-      inbox action invokes.
+      empties or a candidate is cleaned up by any means. *Done and end-to-end
+      tested* against the real notification backend: the
+      ~ResourceCleanupSuggested~ kind + ~NotificationState::Retracted~ landed in
+      ~ah-notification-routing~; the router's ~publish_level_triggered~
+      (create-or-update-in-place by ~correlation_id~) + ~retract_by_correlation~
+      (source-initiated) are real; the reaper's candidate PRODUCTION is wired to
+      the live ledger + providers (~collect_cleanup_candidates~ — inventory +
+      active intents + read-only quarantine scan counts → the pure
+      ~compute_cleanup_candidates~). The pure level-triggered decision
+      (~decide_level_triggered~: create/update/retract/no-change) + the bridge
+      (~publish_cleanup_level_triggered~) are unit- and e2e-tested. *Partial:* the
+      long-running privileged daemon's periodic reconcile loop
+      (~spawn_local_reconciler~) does not yet CALL ~publish_cleanup_level_triggered~
+      each pass — see Outstanding Tasks (it needs a ~NotificationRouter~ +
+      recipient/tenant/notification-store location constructed inside the
+      privileged daemon, an unresolved product-wiring decision, not a missing
+      primitive).
+    - [x] The notification is actionable and multi-select: it lists candidates
+      (provider, kind, owning branch, age, size/cost, reason) with a
+      select-all/per-item ~response_schema~ and a "Clean up selected" action;
+      a response runs the cleanup on the chosen subset via the providers
+      (children before parents) and the item persists as the live mirror of the
+      remaining candidates (never terminally ~completed~ on first response). Pure
+      (~cleanup_response_schema~, ~parse_cleanup_selection~, ~select_candidates~,
+      ~remaining_after_cleanup~) + execution (~run_cleanup_on_candidates~), e2e
+      tested.
+    - [x] ~source-initiated retract_by_correlation~ wired for the WebUiInbox sink
+      (~store.find_live_by_correlation~ / ~mark_retracted~ +
+      ~router.retract_by_correlation~: supersedes every non-terminal delivery,
+      calls ~Sink::retract~ best-effort, moves the parent to ~Retracted~).
+    - [x] ~ah branch resources~ (the resource-ownership ~ah branch list~) shows
+      per-branch age/last-activity and flags abandoned branches (ledger
+      ~list_branches~ + pure ~classify_branch_activity~/~branch_listing~);
+      ~ah branch rm~ reaps the branch's transitive resource closure across
+      providers, children before parents (~reap_branch_closure~), with a
+      confirm-before-terminal prompt.
+    - [x] Unified ~ah gc resources~ surface over the providers, preview-by-default
+      with a creation-time age guard (~gc_providers~ / pure
+      ~decide_gc_disposition~), sharing the provider ~destroy~ paths the inbox
+      action + ~ah branch rm~ invoke. Coexists with (does not yet delete)
+      ~ah gc zfs-snapshots~; the ZFS naming/age-guard logic is already shared via
+      M2's ~zfs_identity~.
 
 *** Verification
     - test_name: e2e_cleanup_candidate_surfaces_as_level_triggered_inbox_item
-      description: A cleanup candidate appears as one inbox item keyed by correlation_id, updates in place across passes, and auto-retracts when the resource is gone
-      status: pending
+      description: A cleanup candidate appears as one inbox item keyed by correlation_id, updates in place across passes (not duplicated, no new delivery), and auto-retracts (parent → Retracted) when the set empties
+      status: passing
+      file: crates/ah-fs-snapshots/src/cleanup/tests.rs
     - test_name: e2e_inbox_multiselect_cleanup_executes_on_selected_subset
-      description: Selecting a subset of candidates and invoking Clean up selected reaps exactly those resources; the item persists mirroring the remainder
-      status: pending
+      description: Selecting a subset (branch A's clone+snapshot) and invoking Clean up selected reaps exactly those (child before parent) and leaves branch B's orphan; the item persists (not Completed) mirroring the one remaining candidate
+      status: passing
+      file: crates/ah-fs-snapshots/src/cleanup/tests.rs
     - test_name: e2e_branch_rm_reaps_full_resource_closure
-      description: ah branch rm removes every resource associated with the branch across providers, children before parents
-      status: pending
+      description: reap_branch_closure removes every resource of the branch across an FSKit + a ZFS provider, children before parents (observed order rank-ascending), leaving an unrelated branch untouched
+      status: passing
+      file: crates/ah-fs-snapshots/src/cleanup/tests.rs
     - test_name: test_gc_preview_by_default_respects_age_guard
-      description: ah gc previews without deleting and protects resources newer than the age guard
-      status: pending
+      description: gc_providers previews (apply=false) without destroying, and even under --apply protects resources newer than the age guard (and those with unknown creation time)
+      status: passing
+      file: crates/ah-fs-snapshots/src/cleanup/tests.rs
+    - test_name: collect_cleanup_candidates_surfaces_quarantined_orphan_from_ledger
+      description: The reaper produces the candidate set from the LIVE ledger + providers — an orphan past the quarantine scan threshold + age guard surfaces; below the threshold it does not
+      status: passing
+      file: crates/ah-fs-snapshots/src/cleanup/tests.rs
+
+*** Implementation Details
+    M5 turns the reaper's candidate set into a level-triggered, actionable inbox
+    notification and a unified provider-aware cleanup surface. The
+    notification subsystem (~ah-notification-routing~) is a *real, implemented*
+    Rust crate (router + store + WebUiInbox/Chat/Email/Webhook/SMS sinks, TTL
+    reaper, response state machine), so M5 *integrates* with it rather than
+    faking a backend.
+
+    *Notification backend additions (~ah-notification-routing~).*
+    - ~NotificationKind::ResourceCleanupSuggested~ + ~NotificationState::Retracted~
+      (with ~is_terminal~) landed in ~model.rs~ (and the ~store.rs~ kind
+      serialization); no schema CHECK constraints block the new discriminators.
+    - Store: ~find_live_by_correlation(tenant, correlation_id)~ (the single live,
+      non-terminal item for a condition), ~update_notification_payload~ (the
+      condition-mirrored in-place payload rewrite — no new delivery, no re-alert),
+      and ~mark_retracted~.
+    - Router (~BasicNotificationRouter~): ~publish_level_triggered~ — if a live
+      item exists for the ~correlation_id~, update its payload in place; else
+      publish normally (create + deliver) — and ~retract_by_correlation~, the
+      source-initiated counterpart to the response-driven ~retract_siblings~:
+      supersede every non-terminal delivery, call ~Sink::retract~ best-effort,
+      move the parent to ~Retracted~. A ~tenant_id()~ accessor was added so a
+      level-triggered source can scope its ~find_live_by_correlation~ to the same
+      tenant a publish lands in.
+
+    *Cleanup engine (~ah-fs-snapshots::cleanup~).* Mirrors the M0–M4 "pure core,
+    thin runtime wiring" split; every decision is a pure, fake-tested function.
+    - *Candidate model + production.* ~CleanupCandidate~ (+ ~CleanupReason~:
+      abandoned-branch / quarantined-orphan / reclaimable-leak, each with an
+      urgency). ~compute_cleanup_candidates~ (pure) classifies a per-provider
+      reaper input (inventory + intents + quarantine scan counts + markers) into
+      the three candidate classes, reusing the M3 predicates (~classify~,
+      ~decide_reap~, ~decide_quarantine~). ~collect_cleanup_candidates~ is the
+      live-ledger driver: it inventories each provider, projects active intents
+      into ~IntentView~s (with each owner's ~last_seen~), reads quarantine scan
+      counts READ-ONLY (~QuarantineStore::get~ — never bumping them), and runs the
+      pure classifier.
+    - *Level-triggered decision.* ~cleanup_correlation_id(scope)~ =
+      ~cleanup:<scope>~; ~decide_level_triggered(has_candidates, live_exists)~ →
+      ~Create|UpdateInPlace|Retract|NoChange~. ~candidates_to_payload~ builds the
+      condition-mirroring ~payload~ (title/body + structured ~extras~ listing
+      every candidate with a stable ~item_id = <provider>:<identity>~);
+      ~cleanup_response_schema~ is the multi-select schema; ~new_cleanup_notification~
+      assembles the ~expect_response~ ~ResourceCleanupSuggested~ ~NewNotification~.
+      ~publish_cleanup_level_triggered~ is the bridge composing the pure decision
+      with the router's ~publish_level_triggered~/~retract_by_correlation~.
+    - *Multi-select.* ~parse_cleanup_selection~ (tolerant of select-all vs.
+      explicit ids), ~select_candidates~ (filter + order children-before-parents),
+      ~remaining_after_cleanup~ (the live mirror after a subset is acted on),
+      ~run_cleanup_on_candidates~ (destroy the ordered subset via the providers).
+    - *Branch closure + GC.* ~reap_branch_closure(branch, deployment, providers)~
+      inventories every provider, keeps the branch's R3-owned resources, orders
+      the whole set children-before-parents, and destroys each via its provider.
+      ~gc_providers(providers, deployment, min_age, now, apply)~ is the unified
+      ~ah gc~: inventory every provider, apply the pure ~decide_gc_disposition~
+      age guard, PREVIEW by default (~apply=false~ never destroys), and in apply
+      mode destroy the past-guard resources children-before-parents.
+    - *Branch listing.* Ledger ~ResourceIntentStore::list_branches~ →
+      ~BranchRecord~; pure ~classify_branch_activity~/~branch_listing~ compute
+      per-branch age/idle + the abandoned flag.
+
+    *CLI wiring (~ah-cli~).*
+    - ~ah gc resources~ (~gc.rs~ ~GcResourcesArgs~): builds ~local_resource_providers()~
+      and calls ~gc_providers~; preview-by-default, ~--apply~ to destroy,
+      ~--min-age-hours~ age guard, ~--json~.
+    - ~ah branch resources~ + ~ah branch rm~ (~rest_branch_cmd.rs~): the resource
+      listing reads the local ledger (~list_branches~ + ~branch_listing~);
+      ~rm <branch>~ calls ~reap_branch_closure~ over the local providers with a
+      confirm-before-terminal prompt (~-y~ to skip). These are new subcommands on
+      the existing top-level ~ah branch~ (which is otherwise the REST-backed
+      task-management branch surface).
+
+    *Tests (all run and pass on this host; no ~#[ignore]~, fake-driven substrate,
+    REAL notification backend + REAL in-memory ledger).* The e2e notification
+    tests drive a real ~NotificationStore~ + ~BasicNotificationRouter~ +
+    ~WebUiInboxSink~. ~e2e_cleanup_candidate_surfaces_as_level_triggered_inbox_item~
+    asserts one row across create → update-in-place (same id, no new delivery,
+    extras count grows) → auto-retract (parent ~Retracted~, no live item) →
+    no-change. ~e2e_inbox_multiselect_cleanup_executes_on_selected_subset~ asserts
+    exactly the selected subset is destroyed child-before-parent, the unselected
+    orphan survives, and the item persists (not ~Completed~) mirroring the
+    remainder. ~e2e_branch_rm_reaps_full_resource_closure~ asserts the full
+    cross-provider closure is reaped rank-ascending with the other branch
+    untouched. ~test_gc_preview_by_default_respects_age_guard~ asserts
+    preview-never-destroys and the age guard protects newer/unknown-age resources
+    even under ~--apply~. ~collect_cleanup_candidates_surfaces_quarantined_orphan_from_ledger~
+    drives the live-ledger production path. Plus the pure-function unit tests
+    (~decide_level_triggered_covers_the_four_transitions~,
+    ~compute_candidates_classifies_abandoned_reclaimable_and_quarantined~,
+    ~compute_candidates_respects_quarantine_age_guard_and_markers~,
+    ~select_candidates_orders_children_before_parents_and_filters~,
+    ~classify_branch_activity_flags_abandoned_past_threshold~, etc.) and the ledger
+    ~test_list_branches_returns_all_ownership_roots~. Run:
+    ~scripts/run-test-suite.sh cargo nextest run -p ah-fs-snapshots -E 'test(cleanup::tests)'~
+    → 14 passed; ~-p ah-notification-routing~ → 115 passed.
+
+*** Outstanding Tasks
+    - *Daemon-loop auto-emit.* The long-running privileged daemon's periodic
+      reconcile driver (~ah_fs_snapshots::reestablish::spawn_local_reconciler~)
+      does not yet, each pass, call ~collect_cleanup_candidates~ +
+      ~publish_cleanup_level_triggered~. Wiring this needs a ~NotificationRouter~
+      constructed inside the privileged daemon (which notification-store file,
+      which recipient/tenant for a single-user local daemon) — a product-wiring
+      decision, NOT a missing primitive: the production, the level-triggered
+      publish/update/retract, the multi-select response execution, and the CLI
+      surfaces are all complete and tested. When that recipient/tenant/store
+      wiring is decided, the daemon loop is a ~2-line call of the existing
+      ~collect_cleanup_candidates~ → ~publish_cleanup_level_triggered~ bridge.
+    - *Inbox-response consumer.* Symmetric with the publish side above, the
+      response direction is likewise unwired in a live process: no product-code
+      consumer takes a received "Clean up selected" response on a
+      ~ResourceCleanupSuggested~ item and dispatches
+      ~parse_cleanup_selection~ → ~select_candidates~ → ~run_cleanup_on_candidates~
+      → republish-the-remainder. The primitives are complete and e2e-tested
+      (~e2e_inbox_multiselect_cleanup_executes_on_selected_subset~ drives them end
+      to end against the real notification store), but binding an actual inbox
+      response to them requires the SAME daemon-owned ~NotificationRouter~ +
+      recipient/tenant/store decision as the publish side (and a bespoke dispatch,
+      since the generic ~record_response~ marks the parent ~Completed~ rather than
+      persisting it as the live mirror of the remaining candidates). This is part
+      of the same deferred daemon-notification integration, not a missing
+      primitive.
+    - *~ah branch rm~ ledger-terminal composition.* ~reap_branch_closure~ destroys
+      the substrate resources (idempotent) but does not itself advance the
+      matching M1 intent rows to ~terminated~ (the periodic reconciler does that
+      via confirm-before-terminal on its next pass). A follow-up can fold the
+      ledger ~mark_terminated(confirm_gone=true)~ into the interactive ~rm~ path.
+    - *~ah gc~ subsumption.* ~ah gc resources~ is the unified surface but
+      ~ah gc zfs-snapshots~ is retained (not removed) for backward compatibility;
+      collapsing them fully is a follow-up.
+
+*** Key Source Files
+    - ~crates/ah-fs-snapshots/src/cleanup.rs~ — the cleanup engine: candidate
+      model (~CleanupCandidate~/~CleanupReason~), ~compute_cleanup_candidates~ +
+      ~collect_cleanup_candidates~ (live-ledger driver), the level-triggered pure
+      decision (~decide_level_triggered~) + payload/schema builders + the
+      ~publish_cleanup_level_triggered~ bridge, the multi-select functions,
+      ~reap_branch_closure~, ~gc_providers~ + ~decide_gc_disposition~, and the
+      branch-activity classifiers.
+    - ~crates/ah-fs-snapshots/src/cleanup/tests.rs~ — the M5 verification tests
+      (fake providers + real notification backend + real in-memory ledger).
+    - ~crates/ah-fs-snapshots/src/lib.rs~ — ~pub mod cleanup~.
+    - ~crates/ah-fs-snapshots/Cargo.toml~ — the ~ah-notification-routing~
+      dependency (no cycle; notification-routing depends on no ah-* crate).
+    - ~crates/ah-notification-routing/src/model.rs~ —
+      ~NotificationKind::ResourceCleanupSuggested~ + ~NotificationState::Retracted~
+      (+ ~is_terminal~).
+    - ~crates/ah-notification-routing/src/store.rs~ — ~find_live_by_correlation~,
+      ~update_notification_payload~, ~mark_retracted~ (+ the kind serialization).
+    - ~crates/ah-notification-routing/src/router.rs~ — ~publish_level_triggered~,
+      ~retract_by_correlation~, ~LevelTriggeredOutcome~, ~tenant_id()~.
+    - ~crates/ah-local-db/src/resource_intents.rs~ — ~list_branches~ +
+      ~BranchRecord~ (the ~ah branch list~ age/abandonment input) and its test.
+    - ~crates/ah-cli/src/gc.rs~ — the unified ~ah gc resources~ subcommand.
+    - ~crates/ah-cli/src/rest_branch_cmd.rs~ — ~ah branch resources~ +
+      ~ah branch rm~ subcommands.
 
 ** M6: FSKit mount-path collision elimination
    :PROPERTIES:

@@ -138,7 +138,8 @@ pub use quarantine::{ObservedUnknown, QuarantineRecord, QuarantineStore};
 /// effect (R1), identity written back idempotently keyed by the intent token
 /// (R2), and a confirm-before-terminal transition to `terminated`.
 pub use resource_intents::{
-    ResourceIntent, ResourceIntentPlan, ResourceIntentState, ResourceIntentStore, ResourceProvider,
+    BranchRecord, ResourceIntent, ResourceIntentPlan, ResourceIntentState, ResourceIntentStore,
+    ResourceProvider,
 };
 
 /// Independent safety-action store (Durable-Execution-State-and-HA M8 §4):

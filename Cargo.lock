@@ -1842,6 +1842,7 @@ dependencies = [
  "ah-fs-snapshots-traits",
  "ah-local-db",
  "ah-logging",
+ "ah-notification-routing",
  "ah-repo",
  "anyhow",
  "async-trait",

@@ -487,6 +487,40 @@ impl<'a> ResourceIntentStore<'a> {
             None => Ok(None),
         }
     }
+
+    /// List every branch (ownership root) with its `created_at` and
+    /// `last_seen` — the input for `ah branch list`'s per-branch
+    /// age/last-activity + abandonment flagging (§6). Ordered by
+    /// `last_seen` ascending (least-recently-active first).
+    pub async fn list_branches(&self) -> Result<Vec<BranchRecord>> {
+        let sql = portable(
+            self.pool,
+            "SELECT id, created_at, last_seen FROM resource_branches ORDER BY last_seen ASC",
+        )
+        .await?;
+        let rows = sqlx::query(&sql).fetch_all(self.pool).await?;
+        rows.iter()
+            .map(|r| {
+                Ok(BranchRecord {
+                    id: r.try_get("id")?,
+                    created_at: r.try_get("created_at")?,
+                    last_seen: r.try_get("last_seen")?,
+                })
+            })
+            .collect()
+    }
+}
+
+/// A branch (ownership root) row: its id and RFC-3339 `created_at` /
+/// `last_seen` timestamps. Returned by [`ResourceIntentStore::list_branches`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BranchRecord {
+    /// The branch id (ownership root).
+    pub id: String,
+    /// When the branch was first committed (RFC-3339).
+    pub created_at: String,
+    /// The branch's last-activity timestamp (RFC-3339).
+    pub last_seen: String,
 }
 
 const SELECT_INTENT: &str = r#"
@@ -708,5 +742,26 @@ mod tests {
             .commit_intent(&plan("no-such-branch", "tok-x"))
             .await
             .expect("intent succeeds once the branch exists");
+    }
+
+    /// M5: `list_branches` returns every ownership root with its created/last-seen
+    /// timestamps (the input for `ah branch list`'s age/abandonment flagging).
+    #[tokio::test]
+    async fn test_list_branches_returns_all_ownership_roots() {
+        let db = Database::open_in_memory().await.expect("open db");
+        let store = ResourceIntentStore::new(db.pool());
+        store.ensure_branch("branch-1").await.expect("ensure 1");
+        store.ensure_branch("branch-2").await.expect("ensure 2");
+
+        let branches = store.list_branches().await.expect("list branches");
+        let ids: Vec<&str> = branches.iter().map(|b| b.id.as_str()).collect();
+        assert!(ids.contains(&"branch-1"));
+        assert!(ids.contains(&"branch-2"));
+        assert_eq!(branches.len(), 2);
+        // Every row carries non-empty RFC-3339 timestamps.
+        for b in &branches {
+            assert!(!b.created_at.is_empty());
+            assert!(!b.last_seen.is_empty());
+        }
     }
 }
