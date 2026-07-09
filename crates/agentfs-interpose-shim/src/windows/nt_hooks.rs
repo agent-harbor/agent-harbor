@@ -146,6 +146,11 @@ const FILE_DELETE_ON_CLOSE: u32 = 0x0000_1000;
 // daemon's Win32-oriented FdOpen handler):
 const GENERIC_READ: u32 = 0x8000_0000;
 const GENERIC_WRITE: u32 = 0x4000_0000;
+/// `GENERIC_ALL` — full-access superset (`FILE_ALL_ACCESS`).  Not used in
+/// `nt_to_posix_flags` (which only cares about read/write bit resolution)
+/// but needed by M4's [`M4_WRITE_ACCESS_MASK`] below because a caller
+/// asking for `GENERIC_ALL` is implicitly asking for write.
+const GENERIC_ALL: u32 = 0x1000_0000;
 const FILE_READ_DATA: u32 = 0x0000_0001;
 const FILE_WRITE_DATA: u32 = 0x0000_0002;
 const FILE_APPEND_DATA: u32 = 0x0000_0004;
@@ -179,6 +184,57 @@ const O_RDWR: u32 = 2;
 const O_CREAT: u32 = 0o100;
 const O_TRUNC: u32 = 0o1000;
 const O_EXCL: u32 = 0o200;
+
+/// Milestone M4 (spec §5.2 row 3, `ReadOnlyPassthrough`): `DesiredAccess`
+/// bits that imply the caller wants to MUTATE the target — data, EA,
+/// attribute, DAC, ownership, deletion, or any of the "generic-write"
+/// aliases (`GENERIC_WRITE` / `GENERIC_ALL`).  If the target sits outside
+/// the workspace and any of these bits is set, we return
+/// `STATUS_ACCESS_DENIED` from `NtCreateFile` / `NtOpenFile` — that's
+/// the write-deny half of ReadOnlyPassthrough.
+///
+/// This is a strict SUPERSET of the write-mask used by
+/// [`nt_to_posix_flags`] (which additionally handles the more nuanced
+/// case of MSYS `chmod` opening with `FILE_WRITE_ATTRIBUTES` alone —
+/// we include the same rationale by keeping the mask permissive enough
+/// to catch every mutation intent).  We DELIBERATELY include
+/// `GENERIC_ALL` here even though `nt_to_posix_flags` does not, because
+/// M4 must catch it and `nt_to_posix_flags` treats `GENERIC_ALL` as
+/// `O_RDWR` implicitly via other bit interactions — the difference is
+/// intentional and documented in each mask's use site.
+const M4_WRITE_ACCESS_MASK: u32 = GENERIC_WRITE
+    | GENERIC_ALL
+    | FILE_WRITE_DATA
+    | FILE_APPEND_DATA
+    | FILE_WRITE_ATTRIBUTES
+    | FILE_WRITE_EA
+    | DELETE_ACCESS
+    | WRITE_DAC
+    | WRITE_OWNER;
+
+/// Milestone M4: returns true if `CreateDisposition` is a *destructive*
+/// disposition — one that mutates the target regardless of
+/// `DesiredAccess`.  Named-after-the-low-nibble because bits above 0x7
+/// are reserved / unused per `wdm.h`.
+///
+/// * `FILE_SUPERSEDE` (0) — replaces existing file with a new one.
+/// * `FILE_OVERWRITE` (4) — opens existing and truncates (fails if
+///   missing).
+/// * `FILE_OVERWRITE_IF` (5) — opens existing and truncates, creates if
+///   missing.
+///
+/// The remaining dispositions (`FILE_OPEN`, `FILE_CREATE`,
+/// `FILE_OPEN_IF`) are *conditional* writes: they only mutate the target
+/// when `DesiredAccess` also asks for write access, and the M4 mask
+/// above already catches that.  Splitting the check this way avoids
+/// double-denying a plain `FILE_CREATE` with `GENERIC_READ`
+/// (theoretical, but the SDK docs allow it — see `ZwCreateFile`).
+fn nt_disposition_forces_write(create_disposition: u32) -> bool {
+    matches!(
+        create_disposition & 0xF,
+        FILE_SUPERSEDE | FILE_OVERWRITE | FILE_OVERWRITE_IF
+    )
+}
 
 // ─── Helpers ────────────────────────────────────────────────────────────────
 
@@ -602,8 +658,48 @@ stackable_hooks::hook! {
         let abs_path = match super::workspace_absolute(&raw_path) {
             Some(p) => p,
             None => {
-                // Out-of-scope path. Pass through — the shim only mediates
-                // the workspace.
+                // Milestone M4 (spec §5.2 row 3, `ReadOnlyPassthrough`):
+                // deny WRITES to paths that resolve to a real filesystem
+                // target OUTSIDE the workspace.  Reads must still succeed
+                // (that's the whole point of read-only passthrough), so
+                // we look at DesiredAccess + CreateDisposition and only
+                // fire on writes.
+                //
+                // Carveouts (`--mount-rw`) are the sanctioned outside-
+                // workspace-write path; they're EXEMPTED here so the
+                // shim's existing passthrough branch below can hand the
+                // write to real NTFS.
+                //
+                // `is_outside_workspace_fs_path` is DISJOINT from
+                // `nt_should_skip_path` (already ran above) and
+                // `is_blacklisted` (also ran above): it returns true
+                // only for real drive-letter/UNC paths outside the
+                // workspace root — NT device / named-pipe / reserved-
+                // console names return false and pass through.
+                //
+                // See the failing integration test
+                // `readonly_passthrough_reads_succeed_writes_denied`
+                // in `crates/ah-cli/tests/sandbox_path_classes.rs`.
+                if super::is_outside_workspace_fs_path(&raw_path)
+                    && !super::is_carveout(&raw_path)
+                {
+                    let disposition_writes = nt_disposition_forces_write(CreateDisposition);
+                    let access_writes = (DesiredAccess & M4_WRITE_ACCESS_MASK) != 0;
+                    if disposition_writes || access_writes {
+                        log_hook_str(
+                            "NtCreateFile",
+                            Some(&raw_path),
+                            None,
+                            "ro-passthrough-write-deny",
+                            Outcome::Error(STATUS_ACCESS_DENIED as u32),
+                        );
+                        write_iosb(IoStatusBlock, STATUS_ACCESS_DENIED, 0);
+                        return STATUS_ACCESS_DENIED;
+                    }
+                }
+
+                // Out-of-scope path (and not an M4 write-deny). Pass
+                // through — the shim only mediates the workspace.
                 log_hook_str("NtCreateFile", Some(&raw_path), None, "passthrough", Outcome::Ok);
                 return stackable_hooks::call_next!(
                     FileHandle, DesiredAccess, ObjectAttributes, IoStatusBlock,
@@ -662,6 +758,26 @@ stackable_hooks::hook! {
         let abs_path = match super::workspace_absolute(&raw_path) {
             Some(p) => p,
             None => {
+                // Milestone M4: same write-deny as `NtCreateFile`.
+                // `NtOpenFile` has no `CreateDisposition` (open-existing
+                // by definition), so only the DesiredAccess mask
+                // matters — write intent means deny outside the
+                // workspace unless the target is a carveout.
+                if super::is_outside_workspace_fs_path(&raw_path)
+                    && !super::is_carveout(&raw_path)
+                    && (DesiredAccess & M4_WRITE_ACCESS_MASK) != 0
+                {
+                    log_hook_str(
+                        "NtOpenFile",
+                        Some(&raw_path),
+                        None,
+                        "ro-passthrough-write-deny",
+                        Outcome::Error(STATUS_ACCESS_DENIED as u32),
+                    );
+                    write_iosb(IoStatusBlock, STATUS_ACCESS_DENIED, 0);
+                    return STATUS_ACCESS_DENIED;
+                }
+
                 log_hook_str("NtOpenFile", Some(&raw_path), None, "passthrough", Outcome::Ok);
                 return stackable_hooks::call_next!(
                     FileHandle, DesiredAccess, ObjectAttributes,

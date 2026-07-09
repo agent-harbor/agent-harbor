@@ -1258,6 +1258,14 @@ const PROPAGATED_ENV_VARS: &[&str] = &[
     // stdout (see `blacklisted_path_denies_read_and_does_not_leak_contents`
     // in `crates/ah-cli/tests/sandbox_path_classes.rs`).
     super::ENV_INTERPOSE_BLACKLIST,
+    // Milestone M4 (spec §5.2 row 4, `WritableCarveout`): same MSYS2-
+    // bash env-strip issue as blacklist — the grandchild's shim init
+    // needs the carveout list to know which outside-workspace writes
+    // to EXEMPT from the M4 write-deny.  Without this line, `touch`
+    // to a `--mount-rw` target inside a `bash -c` command would be
+    // wrongly denied by M4 (the shim in the exec'd `touch.exe` would
+    // see CARVEOUT_ROOTS empty).
+    super::ENV_INTERPOSE_CARVEOUT,
 ];
 
 /// Build a UTF-16 environment block (`KEY=VALUE\0KEY=VALUE\0\0`) that

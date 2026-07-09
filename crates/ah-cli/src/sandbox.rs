@@ -1898,6 +1898,7 @@ impl SandboxRunArgs {
                         && k != "AGENTFS_INTERPOSE_LOGICAL_CWD"
                         && k != "AGENTFS_INTERPOSE_FAIL_FAST"
                         && k != "AGENTFS_INTERPOSE_BLACKLIST"
+                        && k != "AGENTFS_INTERPOSE_CARVEOUT"
                 });
                 env_vars.push(("AGENTFS_INTERPOSE_PIPE".to_string(), pipe_name.clone()));
                 env_vars.push((
@@ -1926,6 +1927,17 @@ impl SandboxRunArgs {
                 if !effective_config.blacklist_paths.is_empty() {
                     let joined = effective_config.blacklist_paths.join(";");
                     env_vars.push(("AGENTFS_INTERPOSE_BLACKLIST".to_string(), joined));
+                }
+
+                // Milestone M4 (spec §5.2 row 4, `WritableCarveout`):
+                // forward the effective `--mount-rw` list to the shim
+                // so its NT-API hooks EXEMPT those paths from the M4
+                // outside-workspace write-deny.  Same semicolon-
+                // separated encoding as the blacklist above (and for
+                // the same reason — colons collide with drive letters).
+                if !effective_config.rw_paths.is_empty() {
+                    let joined = effective_config.rw_paths.join(";");
+                    env_vars.push(("AGENTFS_INTERPOSE_CARVEOUT".to_string(), joined));
                 }
 
                 tracing::info!(

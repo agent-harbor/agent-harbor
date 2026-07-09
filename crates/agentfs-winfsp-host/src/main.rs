@@ -503,6 +503,72 @@ impl AgentFsWinFsp {
         }
     }
 
+    /// Milestone M4 (spec §5.2 row 3, `ReadOnlyPassthrough`): consult
+    /// [`FsCore::classify_path_for_branch`] and return
+    /// `STATUS_ACCESS_DENIED` for a WRITE operation whose target is either
+    /// `ReadOnlyPassthrough` (row 3, the default-outside category for
+    /// paths not otherwise classified) or `Blacklisted` (row 5, denied
+    /// for both reads and writes — belt-and-suspenders alongside the
+    /// M3 [`deny_if_blacklisted`] hooks at read entry points).
+    ///
+    /// This is the WinFsp-adapter half of the M4 enforcement.  The
+    /// primary M4 fix is in the interpose shim's `NtCreateFile` /
+    /// `NtOpenFile` hooks (the test's `bash -c "touch $RO/..."` names
+    /// paths OUTSIDE the WinFsp mount, so the adapter never sees them).
+    /// This adapter check catches the corner case where a write reaches
+    /// the mount because the caller addressed the workspace-mapped
+    /// drive letter directly — that path CAN classify as
+    /// ReadOnlyPassthrough when the branch's PathPolicyConfig treats
+    /// out-of-workspace-inside-mount targets that way.
+    ///
+    /// Non-branch/non-workspace `ResolvedPath` variants (virtual
+    /// containers, control endpoints, ghost dirs, `NotFound`) skip the
+    /// check because they have no per-entry policy meaning — same
+    /// rationale as [`deny_if_blacklisted`].
+    fn deny_if_readonly_write(&self, resolved: &ResolvedPath) -> WinFspResult<()> {
+        let category = match resolved {
+            ResolvedPath::BranchPath(branch_id, branch_path) => {
+                let logical = Self::reconstruct_logical_path(branch_path);
+                self.core.classify_path_for_branch(*branch_id, &logical)
+            }
+            ResolvedPath::WorkspacePath(ws_path) => {
+                let pid = self.get_client_pid();
+                let logical = Self::reconstruct_logical_path(ws_path);
+                self.core.classify_path_for_pid(&pid, &logical)
+            }
+            ResolvedPath::Root
+            | ResolvedPath::BranchesContainer
+            | ResolvedPath::BranchRoot(_)
+            | ResolvedPath::BranchPrefixGhost(_, _)
+            | ResolvedPath::ControlDir
+            | ResolvedPath::ControlFile
+            | ResolvedPath::NotFound => return Ok(()),
+        };
+        // Exhaustive match on `PathCategory` (5 variants) — see the
+        // milestone brief's rule against `_ => …` fallbacks.
+        match category {
+            PathCategory::Blacklisted | PathCategory::ReadOnlyPassthrough => {
+                Err(FspError::NTSTATUS(STATUS_ACCESS_DENIED))
+            }
+            PathCategory::Workspace
+            | PathCategory::OverlayBackedCache
+            | PathCategory::WritableCarveout => Ok(()),
+        }
+    }
+
+    /// Convenience for handle-based WRITE entry points where the
+    /// `FileContext.path` is a `String`.  Symmetric to
+    /// [`AgentFsWinFsp::deny_if_blacklisted_by_context_path`].
+    fn deny_if_readonly_write_by_context_path(&self, context_path: &str) -> WinFspResult<()> {
+        let virtual_path = PathBuf::from(if context_path.starts_with('\\') {
+            context_path.to_string()
+        } else {
+            format!("\\{}", context_path)
+        });
+        let resolved = resolve_winfsp_path(&virtual_path, |id| self.branch_prefix_components(id));
+        self.deny_if_readonly_write(&resolved)
+    }
+
     /// Reconstruct the drive-letter-anchored logical path that the agent
     /// NAMED before the per-process device map redirected the workspace's
     /// drive letter (typically `C:`) to the WinFsp branch mount root.
@@ -1042,6 +1108,18 @@ impl FileSystemContext for AgentFsWinFsp {
         // a blacklisted target ever escapes, whether the caller asked for
         // read only, write only, or read + write access.
         self.deny_if_blacklisted(&resolved)?;
+        // M4: ReadOnlyPassthrough write-deny.  Unlike the Blacklisted
+        // deny above, this one is CONDITIONAL on the caller asking for
+        // write access — a read-only `open` of a ROPassthrough target
+        // must still succeed (that's the whole point of the class).
+        // The `granted_access` bits mirror the ones used by
+        // [`convert_open_options`] to derive `OpenOptions.write`.
+        let granted = granted_access as u32;
+        let write_intent =
+            (granted & FILE_WRITE_DATA) != 0 || (granted & FILE_APPEND_DATA) != 0;
+        if write_intent {
+            self.deny_if_readonly_write(&resolved)?;
+        }
         match resolved {
             ResolvedPath::Root | ResolvedPath::BranchesContainer | ResolvedPath::ControlDir => {
                 file_info.as_mut().file_attributes = FILE_ATTRIBUTE_DIRECTORY;
@@ -1172,6 +1250,14 @@ impl FileSystemContext for AgentFsWinFsp {
         // subsequent rename IRP, breaking `std::fs::rename` after
         // create.
         Self::set_normalized_open_name(file_info, file_name);
+
+        // M4: WinFsp's `create` handler is only invoked for write-
+        // creating dispositions (`FILE_CREATE`, `FILE_OPEN_IF` where the
+        // target doesn't exist, `FILE_OVERWRITE_IF`, `FILE_OVERWRITE`,
+        // `FILE_SUPERSEDE`) — the FSD dispatches read-existing opens to
+        // `open` instead.  So every `create` invocation is
+        // unconditionally a WRITE and gets the ReadOnlyPassthrough deny.
+        self.deny_if_readonly_write(&resolved)?;
 
         match resolved {
             ResolvedPath::BranchPath(branch_id, branch_path) => {
@@ -1391,6 +1477,13 @@ impl FileSystemContext for AgentFsWinFsp {
         _constrained_io: bool,
         file_info: &mut FileInfo,
     ) -> WinFspResult<u32> {
+        // M4: handle-based write path.  The `create` / `open` guards
+        // above should have already denied any write handle to a
+        // ROPassthrough target, but we re-check defensively — the
+        // per-branch policy could have been reconfigured after the
+        // handle was issued (see the SECURITY note in
+        // `crates/agentfs-core/src/vfs.rs` around `classify_path`).
+        self.deny_if_readonly_write_by_context_path(&context.path)?;
         let handle = context.handle_id.ok_or(FspError::NTSTATUS(STATUS_INVALID_DEVICE_REQUEST))?;
         let pid = self.get_client_pid();
         let wrote = self
@@ -1457,6 +1550,15 @@ impl FileSystemContext for AgentFsWinFsp {
         _file_name: &U16CStr,
         delete_file: bool,
     ) -> WinFspResult<()> {
+        // M4: deletion is a WRITE — reject on ReadOnlyPassthrough /
+        // Blacklisted.  We only run the check when the caller is
+        // ACTUALLY marking the handle delete-on-close (`delete_file`
+        // true); a caller clearing the flag (`delete_file` false) is
+        // undoing a prior state change and should always succeed even
+        // if the target is now classified read-only.
+        if delete_file {
+            self.deny_if_readonly_write_by_context_path(&context.path)?;
+        }
         let mut pending = context
             .pending_delete
             .lock()
@@ -1472,6 +1574,8 @@ impl FileSystemContext for AgentFsWinFsp {
         _set_allocation_size: bool,
         file_info: &mut FileInfo,
     ) -> WinFspResult<()> {
+        // M4: `set_file_size` truncates / extends the file — a WRITE.
+        self.deny_if_readonly_write_by_context_path(&context.path)?;
         let handle = context.handle_id.ok_or(FspError::NTSTATUS(STATUS_INVALID_DEVICE_REQUEST))?;
         let pid = self.get_client_pid();
         self.core
@@ -1510,6 +1614,13 @@ impl FileSystemContext for AgentFsWinFsp {
         } else {
             format!("\\{}", context.path)
         });
+        // M4: `set_basic_info` changes timestamps / attributes — a
+        // WRITE.  Consulted before we synthesize the FILETIME
+        // conversions so a ROPassthrough utime never gets close to
+        // reaching AgentFS.
+        let resolved_for_m4 =
+            resolve_winfsp_path(&virtual_path, |id| self.branch_prefix_components(id));
+        self.deny_if_readonly_write(&resolved_for_m4)?;
         let pid = self.get_client_pid();
 
         // Fetch current times so the "0 means leave alone" semantics are honored
@@ -1602,6 +1713,15 @@ impl FileSystemContext for AgentFsWinFsp {
     ) -> WinFspResult<()> {
         let old_path = Self::to_virtual_path(file_name);
         let new_path = Self::to_virtual_path(new_file_name);
+
+        // M4: rename mutates both the source (unlink) and the target
+        // (create-or-replace) — a WRITE on both sides.  Either side
+        // classifying as ReadOnlyPassthrough / Blacklisted denies the
+        // whole op.
+        let old_resolved = resolve_winfsp_path(&old_path, |id| self.branch_prefix_components(id));
+        let new_resolved = resolve_winfsp_path(&new_path, |id| self.branch_prefix_components(id));
+        self.deny_if_readonly_write(&old_resolved)?;
+        self.deny_if_readonly_write(&new_resolved)?;
 
         match (
             resolve_winfsp_path(&old_path, |id| self.branch_prefix_components(id)),
