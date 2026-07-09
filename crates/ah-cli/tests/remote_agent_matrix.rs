@@ -4483,51 +4483,31 @@ async fn remote_agent_matrix_gemini_native_tui_lands_on_real_remote_fs() {
 /// remote command-exec daemon (verified: the shim rewrite-decision log shows the
 /// marker `bash -O extglob -c … -- '<marker>'` with `allowed:true`).
 ///
-/// REMAINING GENUINE residual, ORTHOGONAL to `cursor_proto` framing: the marker
-/// still does not land on the remote FS. cursor's shell tool ALWAYS wraps the
-/// command in a bash-state-continuity harness —
+/// FINAL residual (now CURED), ORTHOGONAL to `cursor_proto` framing: cursor's
+/// shell tool ALWAYS wraps the command in a bash-state-continuity harness —
 /// `snap=$(command cat <&3) && builtin eval -- "$snap" && { … builtin eval "$1"; };
 /// COMMAND_EXIT_CODE=$?; dump_bash_state >&4; builtin exit $COMMAND_EXIT_CODE` —
 /// spawned with `stdio:[stdin,stdout,stderr,pipe,pipe]`, i.e. it hard-depends on
-/// LOCAL file descriptors 3 (state-in) and 4 (state-out) for cwd/env continuity.
-/// The remote command-exec daemon spawns the routed command under a PTY with only
-/// fds 0/1/2, so on the remote host `snap=$(command cat <&3)` fails on the closed
-/// fd 3 and the leading `&&` chain aborts BEFORE `builtin eval "$1"` (the marker)
-/// ever runs → the remote marker is empty. This is architecturally analogous to
-/// the grok-native residual (a native-TUI agent whose shell-tool exec is
-/// incompatible with the remote-routing model), but for a distinct, precisely
-/// identified reason: gemini-native is GREEN because it execs a self-contained
-/// `bash -c '<command>'` with no out-of-band local-fd dependency, whereas cursor's
-/// stateful harness cannot cross the remote boundary. Un-gate once the remote
-/// command-exec daemon provides fd 3 (EOF) + fd 4 (sink) to routed commands (so
-/// cursor's harness degrades gracefully: empty snap → no-op `eval -- ""` → the
-/// marker runs) or cursor gains a stateless shell-exec mode.
+/// file descriptors 3 (state-in) and 4 (state-out) for cwd/env continuity. The
+/// remote command-exec daemon spawned the routed command under a PTY with only
+/// fds 0/1/2, so on the remote host `snap=$(command cat <&3)` failed on the closed
+/// fd 3 and the leading `&&` chain aborted BEFORE `builtin eval "$1"` (the marker)
+/// ever ran → the remote marker was empty.
+///
+/// The daemon now provisions fd 3 (readable, immediate EOF) and fd 4 (writable
+/// sink) to EVERY routed command: `wrap_argv_with_extra_fds` in
+/// `ah-remote-session-daemon::command_exec` prefixes a POSIX-`sh` prologue
+/// (`exec 3</dev/null 4>/dev/null; exec "$@"`) that re-establishes the two
+/// descriptors from *inside* the child — after `portable-pty`'s child
+/// `close_random_fds()` has run — then execs the original argv in place. cursor's
+/// harness now degrades gracefully: `cat <&3` reads empty (`snap=""`),
+/// `dump_bash_state >&4` is discarded, and `builtin eval "$1"` (the marker) runs,
+/// so the marker lands on the real remote FS with the daemon nonce. Agents that
+/// don't use fds 3/4 (gemini, qwen, claude, goose, codex) simply ignore them.
 ///
 /// @tag ah-cli ssh-remote-sessions m12 m19 m20 native-tui loopback layer3
 /// @spec specs/Public/Proxy-Driven-Command-Routing.md
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "Launch + auth + self-exec + remote routing are all now cured; ONE genuine residual \
-            remains in the remote command-exec daemon (NOT cursor_proto framing). Fixed here: (1) the \
-            ShellArgs frame carries the mandatory parsing_result (field 8) — cursor's \
-            LocalShellExecutor bails with spawnError 'Parsing result is required' BEFORE skip_approval \
-            when it is absent, which is exactly why write ran (WriteArgs has no such guard) and shell \
-            was inert — so cursor now SELF-EXECS the compound marker command; (2) the proxy now \
-            populates the server-owned allowlist from the protobuf ShellArgs frame (the JSON/SSE \
-            tool-command scan cannot see cursor's protobuf), so the shim MATCHES cursor's exec and \
-            ROUTES it to the remote command-exec daemon (verified: shim rewrite-decision log shows the \
-            marker `bash -O extglob -c … -- '<marker>'` with allowed:true). REMAINING residual: the \
-            remote marker is still empty because cursor ALWAYS wraps its shell command in a \
-            bash-state-continuity harness `snap=$(command cat <&3) && builtin eval -- \"$snap\" && { … \
-            builtin eval \"$1\"; }; dump_bash_state >&4` spawned with stdio [in,out,err,pipe,pipe] — it \
-            hard-depends on LOCAL fds 3 (state-in) and 4 (state-out). The remote daemon spawns routed \
-            commands under a PTY with only fds 0/1/2, so on the remote host `cat <&3` fails on the \
-            closed fd 3 and the leading && chain aborts before `builtin eval \"$1\"` (the marker) runs. \
-            This is analogous to the grok-native residual (native-TUI shell-tool exec incompatible \
-            with remote routing) for a distinct reason: gemini-native is GREEN because it execs a \
-            self-contained `bash -c '<command>'` with no out-of-band local-fd dependency. Un-gate once \
-            the remote command-exec daemon provides fd 3 (EOF) + fd 4 (sink) to routed commands (so \
-            cursor's harness degrades: empty snap → no-op eval → marker runs) or cursor gains a \
-            stateless shell-exec mode."]
 async fn remote_agent_matrix_cursor_native_tui_lands_on_real_remote_fs() {
     assert_native_real_agent_lands_marker_on_remote(AgentType::CursorCli).await;
 }
