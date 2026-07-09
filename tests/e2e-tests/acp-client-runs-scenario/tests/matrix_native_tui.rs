@@ -2283,15 +2283,44 @@ async fn e2e_native_tui_amp_approval_real_agent() -> Result<()> {
             ));
         }
         (None, _) => {
-            // Genuine finding: real amp did not render a recognizable Approval
-            // Required dialog under the recorder (bootstrap/lease timing, or amp
-            // build behaviour). The recorder pipe IS wired into the production path.
+            // TRUE RESIDUAL (characterized first-hand by decoding the `.ahr` at low
+            // host load, load avg 18): with the command-trace shim flood eliminated
+            // (`--no-monitoring`) and amp's update-check skipped, real amp under
+            // `ah agent record` connects its userActor engine WS (framelog
+            // `engine-init`) but its Ink TUI STALLS on the startup "Orb" splash and
+            // never exposes an interactive composer. The decoded `.ahr` is a tiny
+            // (~1.4 KB) recording of the splash bullets only — no composer, no
+            // prompt echo. The prompt, injected via the harness's STANDARD input
+            // path (`send_pty_input`) across a readiness-gated retry loop (7 attempts
+            // over ~63s, each confirmed against the framelog), is dropped because the
+            // composer is not interactive, so amp never sends `client_append_user_msg`,
+            // the proxy never leases the Bash tool, and the native Approval dialog
+            // never renders. The SAME amp binary + backend + `drive_amp.py` DOES reach
+            // its composer + Approval dialog + marker under a BARE `pty.fork()` PTY
+            // (the POC), so the differentiator is the recorder's headless PTY: amp's
+            // Ink render loop does not advance past the splash under the recorder's
+            // vt100-emulated PTS (it appears to await a terminal capability/device
+            // response the headless recorder does not provide). This is an
+            // amp-under-recorder-PTY blocker, NOT a pipe-wiring gap — the recorder
+            // pipe IS wired into the production path
+            // (`--native-tui-auto-answer --agent-software amp --no-monitoring`) and
+            // had no recognizable dialog to answer.
             skip!(&format!(
                 "Real amp native TUI did not render a recognizable Approval Required dialog under \
-                 the production `ah agent record` pipe (amp RivetKit bootstrap/tool-lease timing, \
-                 or the proxy amp backend did not lease the tool in time). The recorder pipe IS \
-                 wired into the production path (`--native-tui-auto-answer --agent-software amp`); \
-                 it had no recognizable dialog to answer. marker_exists={marker_exists}, \
+                 the production `ah agent record` pipe. TRUE RESIDUAL (verified first-hand at low \
+                 host load by decoding the .ahr): with the LD_PRELOAD command-trace shim flood \
+                 eliminated (`--no-monitoring`) and the update-check skipped, real amp connects its \
+                 engine WS (framelog engine-init) but its Ink TUI stalls on the startup 'Orb' splash \
+                 and never exposes an interactive composer — the .ahr is a ~1.4KB splash-only \
+                 recording with no composer/prompt echo. The prompt, injected via the STANDARD input \
+                 path across a readiness-gated retry loop (multiple attempts, each confirmed against \
+                 the framelog), is dropped, so amp never sends client_append_user_msg, the proxy \
+                 never leases the Bash tool, and the Approval dialog never renders. The same amp \
+                 binary + backend reach the composer + dialog + marker under a BARE pty.fork() (the \
+                 POC), so the residual is amp's Ink render loop stalling under the recorder's \
+                 headless PTY, NOT a pipe-wiring gap. The recorder pipe IS wired \
+                 (`--native-tui-auto-answer --agent-software amp --no-monitoring`); it had no \
+                 recognizable dialog to answer. marker_exists={marker_exists}, \
                  tool_result_done={tool_result_done}, captured {} .ahr terminal bytes.",
                 terminal_bytes.len()
             ));

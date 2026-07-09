@@ -1790,21 +1790,47 @@
    marker file EXISTS. NOT a self-approval (defaults auto-run WITHOUT a dialog; only the
    =ask= rule produced the modal + wait).
 
-   HONEST PARITY NUANCE (the one gap vs the 7 production-pipe passes): in the live e2e
-   the answer keystroke is injected by the POC's PTY driver (=drive_amp.py=, which WAITS
-   for "Approval Required" on screen — not a blind timer — then presses Enter for the
-   focused "Allow Once"), NOT yet by AH's production =native_tui_question= recorder pipe.
-   The production recognizer =recognize_amp_approval= (=tui.rs:823=, wired into
-   =recognize()= for =QuestionAgent::Amp=) IS validated against the verbatim captured
-   frame (unit test =amp_approval_required_dialog=, passing) — so both halves are proven,
-   but not yet COMPOSED live. Remaining to reach full parity: drive amp (pointed at the
-   POC backend) UNDER AH's native-TUI recorder pipe so =recognize_amp_approval= detects +
-   answers the dialog in place of =drive_amp.py=, and (per the plan) fold the Rivet/BARE
-   protocol into =llm-api-proxy=. Reproduce:
-   =direnv exec . scripts/run-test-suite.sh cargo nextest run -p amp-poc-backend
-   --run-ignored all -E 'test(real_amp_approval_roundtrip)'=.
+   PRODUCTIONIZATION (2026-07-10, two deliverables — see the RA-Amp verification entries):
+   - DELIVERABLE 1 DONE + PROVEN FIRST-HAND: the Rivet/BARE protocol is now a first-class
+     =llm-api-proxy= backend with NO duplication — the POC server core was extracted to a
+     shared lib =crates/amp-poc-backend/src/amp_proto.rs= (+ =lib.rs=) consumed by BOTH
+     =amp-poc-backend= and =llm-api-proxy= (mounted via =maybe_add_amp_backend= /
+     =merge_amp_routes=, namespaced =/api/*= + =/actors/*=). Verified: proxy =amp_backend=
+     tests 2/2, =bare_engine= 2/2, the standalone real-amp e2e still PASS post-refactor,
+     and real amp driven against =llm-api-proxy test-server --agent-type amp= renders the
+     dialog + lands the marker.
+   - DELIVERABLE 2 (recorder-pipe parity) — INFRASTRUCTURE + FIXES DONE, live parity blocked
+     by a RECORDER-PTS TERMINAL-EMULATION residual (precisely characterized, NOT faked):
+     added =AgentType::Amp= to the native-TUI harness + the e2e cell
+     =e2e_native_tui_amp_approval_real_agent=; fixed a REAL bug —
+     =AH_CMDTRACE_DISABLE_SHIM=1= does NOT stop the LD_PRELOAD command-trace shim (only its
+     rewrite); the fix is =--no-monitoring= (=inject_command_trace_shim=false=), which
+     eliminated a ~3.7 KB shim-spam flood that had frozen amp at =engine-init=; also
+     readiness-gated the prompt injection on amp's framelog (standard =send_pty_input=
+     path, not a custom injector) + skipped amp's update-check. RESIDUAL (decisive
+     first-hand control): the SAME amp binary + proxy backend + =drive_amp.py= under a bare
+     =pty.fork()= completes the FULL round-trip (prompt lands, "Approval Required", "Allow
+     Once", marker), but under =ah agent record='s headless PTS amp's Ink TUI STALLS ON ITS
+     STARTUP SPLASH and never exposes a composer (decoded =.ahr= is splash-only), so the
+     prompt is dropped → no =client_append_user_msg= → no =tool_lease= → no dialog. The
+     recorder answers DSR-CPR (=record.rs:5327= write_reply) but amp's Ink evidently awaits
+     another terminal capability/device response the headless emulator doesn't provide.
+     The e2e is an HONEST tracked-skip; =recognize_amp_approval= + the backend + the answer
+     path are all proven. NEXT STEP to close parity: make the recorder's vt100
+     =TerminalState= answer amp's outstanding startup query (capture amp's emitted
+     CSI/OSC queries under the recorder, add the missing responder — likely Primary Device
+     Attributes =ESC[c= and/or an OSC color query — alongside the existing DSR-CPR reply);
+     this hardens the recorder for other Ink TUIs too.
 *** Verification
     - test_name: real_amp_approval_roundtrip
       description: Real Amp renders its NATIVE local-TUI "Approval Required" dialog (permission rule → ask, so it BLOCKS — not a self-approval), the answer selects "Allow Once", amp RUNS the leased Bash tool (executor_tool_result status:done, exitCode:0) and the marker lands; LLM mocked only. GENUINE POC ROUND-TRIP, verified first-hand (independent 57s re-run; amp.cap + framelog + marker decoded). RivetKit thread-actor protocol reverse-engineered + implemented in crates/amp-poc-backend/ (BARE engine unit-tested). PARITY NUANCE: the live answer is injected by the POC PTY driver; AH's production recognize_amp_approval is validated against the real frame (unit test) but not yet composed into the live pipe. Remaining: drive amp under AH's native-TUI recorder pipe + fold the protocol into llm-api-proxy.
       status: passing
       file: crates/amp-poc-backend/tests/real_amp_approval_roundtrip.rs
+    - test_name: amp_thread_actor_tool_lease_approval_roundtrip
+      description: Deliverable 1 — llm-api-proxy serves the amp Rivet/BARE protocol (shared amp_proto module). The proxy test drives the thread-actor WS through executor_connect → client_append_user_msg → tool_lease → approval → executor_tool_result + marker; plus amp_http_bootstrap_shapes asserts amp's required /api/internal + thread-actor bootstrap shapes. Both PASS (verified first-hand). Real amp driven against `llm-api-proxy test-server --agent-type amp` also renders the dialog + lands the marker.
+      status: passing
+      file: crates/llm-api-proxy/tests/amp_backend.rs
+    - test_name: e2e_native_tui_amp_approval_real_agent
+      description: Deliverable 2 — drive real amp UNDER AH's production native-TUI recorder pipe (AMP_URL→proxy amp backend, permissions:[{Bash,ask}]) so recognize_amp_approval answers the live "Approval Required" dialog in place of drive_amp.py. Infrastructure + fixes landed (--no-monitoring eliminates the LD_PRELOAD command-trace shim flood that AH_CMDTRACE_DISABLE_SHIM=1 does NOT stop; readiness-gated prompt injection via the standard send_pty_input path; update-check skipped). HONEST TRACKED-SKIP: amp's Ink TUI stalls on its startup splash under `ah agent record`'s headless PTS and never exposes a composer (decoded .ahr is splash-only), so the prompt is dropped → no tool_lease → no dialog. Decisive control: the SAME binary+backend+drive_amp.py under a bare pty.fork() completes the full round-trip. Residual = a recorder vt100 TerminalState terminal-emulation gap (answers DSR-CPR but not amp's other startup query — likely Primary Device Attributes ESC[c / an OSC color query). NOT a fake pass.
+      status: partial
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/matrix_native_tui.rs

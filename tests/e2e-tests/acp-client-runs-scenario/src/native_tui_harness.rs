@@ -1054,26 +1054,34 @@ impl NativeTuiHarness {
         // hack that forced the wrapped agent's PTY to 80x24 whenever auto-answer
         // was active is therefore removed — the harness runs at its natural size,
         // and the post-hoc `.ahr` stream scan recognizes against that same size.
-        // RA-Amp: amp is a Bun-based Ink TUI whose terminal rendering is corrupted
-        // when the command-trace shim's verbose stderr (`[stackable-hooks] resolved
-        // / dispatch …`) is interleaved into the PTY — which happens because
-        // `scripts/run-test-suite.sh` exports `STACKABLE_HOOKS_LOG=1` and the
-        // recorder only defaults the child to `0` when the var is UNSET. amp does
-        // not need command-trace rewriting for this round-trip (the proxy leases the
-        // tool and amp runs it locally; the marker lands via amp + the proxy
-        // fallback), so force the shim logging OFF in the recorder's env — the child
-        // PTY inherits it — to keep amp's dialog paint clean for the recognizer.
+        // RA-Amp: amp is a Bun-based Ink TUI whose terminal rendering is corrupted,
+        // and whose RivetKit bootstrap is stalled, by the recorder's LD_PRELOAD
+        // command-trace shim (`libah_command_trace_shim`). ROOT CAUSE (verified
+        // first-hand by decoding the failing `.ahr`): the shim is injected into amp
+        // regardless of `AH_CMDTRACE_DISABLE_SHIM` — that env only disables the
+        // shim's passthrough REWRITE, not the LD_PRELOAD injection or its INFO
+        // logging. The result is a 3.7 KB recording whose ENTIRE terminal content is
+        // shim spam (`Socket path configured`, `Shim Ready`, `self-reported`), amp's
+        // engine WS frozen at engine-init (no `client_append_user_msg`, no
+        // `tool_lease`), and no composer, splash, or dialog ever rendered — the
+        // prompt is dropped because amp never reaches a usable composer.
+        //
+        // The FIX is to pass `--no-monitoring` to the recorder for amp, which
+        // suppresses the shim injection ENTIRELY (`inject_command_trace_shim =
+        // !args.no_monitoring && …` in ah-tui `record.rs`). amp does not need
+        // command-trace rewriting for this round-trip — the proxy amp backend leases
+        // the `Bash: touch <marker>` tool and amp runs it locally, so the marker
+        // lands and the framelog carries `executor_tool_result{done}` without the
+        // shim. The native-TUI question pipe (`--agent-software amp` +
+        // `--native-tui-auto-answer`) is INDEPENDENT of monitoring, so it stays
+        // fully wired to recognize + answer amp's Approval Required dialog.
         let mut env_vars: Vec<(String, String)> = Vec::new();
+        let mut no_monitoring = false;
         if matches!(self.agent_type, AgentType::Amp) {
-            // RA-Amp does not need command-trace rewriting: the proxy amp backend
-            // leases the `Bash: touch <marker>` tool, real amp runs it locally, and
-            // the marker lands (amp + the proxy fallback). The LD_PRELOAD shim,
-            // however, both (a) writes its own INFO logging into amp's PTY —
-            // corrupting the Ink render the recognizer reads — and (b) hooks every
-            // syscall of amp's Bun runtime, slowing its RivetKit bootstrap so far
-            // that the userActor engine WS does not connect within the drive window.
-            // Disable the shim entirely for amp (passthrough) and silence its logs,
-            // so amp boots + renders its native dialog cleanly for the recorder pipe.
+            no_monitoring = true;
+            // Belt-and-suspenders: also silence any shim/hook logging in case the
+            // shim is loaded via a route `--no-monitoring` does not cover (e.g. an
+            // externally-preloaded lib), so amp's PTY paint stays clean.
             env_vars.push(("AH_CMDTRACE_DISABLE_SHIM".into(), "1".into()));
             env_vars.push(("STACKABLE_HOOKS_LOG".into(), "0".into()));
             env_vars.push(("AH_CMDTRACE_LOG".into(), "0".into()));
@@ -1087,6 +1095,7 @@ impl NativeTuiHarness {
             rows: Some(DEFAULT_ROWS),
             agent_software: Some(self.agent_type.binary_name().to_string()),
             native_tui_auto_answer: self.native_tui_auto_answer,
+            no_monitoring,
             env_vars,
             ..Default::default()
         };
@@ -1133,12 +1142,14 @@ impl NativeTuiHarness {
             // starts. (The non-recorder `opencode run` path never reaches here.)
             AgentType::OpenCode if self.use_recorder => Duration::from_millis(12000),
             // Amp's native TUI first connects the BARE-framed userActor engine WS,
-            // creates the thread actor, and completes the executor bootstrap
-            // (executor_connect → tools_register → bootstrap_complete) before its
-            // composer accepts input. On a fresh HOME it also runs its first-run
-            // path. Under the recorder it needs a generous settle or the injected
-            // prompt is dropped and no turn (hence no tool_lease) is ever started.
-            AgentType::Amp => Duration::from_millis(15000),
+            // creates the thread actor, and completes the executor bootstrap before
+            // its composer accepts input. Rather than a blind fixed settle (which
+            // races amp's variable Bun/RivetKit bootstrap and drops the prompt),
+            // RA-Amp gates the prompt injection on amp's OWN readiness signals in
+            // `send_amp_prompt_readiness_gated` (framelog `engine-init` →
+            // `client_append_user_msg`). This startup_wait only covers recorder +
+            // PTY spin-up; the real readiness wait happens at inject time.
+            AgentType::Amp => Duration::from_millis(2000),
             AgentType::Codex | AgentType::ClaudeCode => Duration::from_millis(5000),
             _ => Duration::from_millis(2000),
         };
@@ -1738,11 +1749,32 @@ impl NativeTuiHarness {
                 // need command-trace rewriting; disabling the LD_PRELOAD shim keeps
                 // amp's PTY clean and its Bun/RivetKit bootstrap fast enough to reach
                 // its native dialog within the drive window.
+                // Emit amp's internal debug log to the per-test working dir so the
+                // RA-Amp round-trip's bootstrap/composer timing can be inspected
+                // first-hand (engine WS connect, executor bootstrap) when diagnosing
+                // a drive failure. `--no-monitoring` (RecorderOptions) already
+                // suppresses the LD_PRELOAD command-trace shim, so these are purely
+                // diagnostic.
+                let amp_log = self.working_dir.join("amp-internal.log").to_string_lossy().to_string();
+                // AMP_SKIP_UPDATE_CHECK=1 matches the standalone POC's env (its
+                // `/bin/amp` Nix wrapper sets it): the test amp binary lives at a
+                // "non-standard binary path" (a Nix store libexec), so amp's first-run
+                // update checker would otherwise render an interactive update WARNING.
+                // Setting it removes that variable from the drive so the ONLY residual
+                // is amp's Ink render loop (see `send_amp_prompt_readiness_gated` and
+                // the RA-Amp (None,_) skip in matrix_native_tui.rs for the true,
+                // first-hand-characterized residual: amp's Ink TUI stalls on its
+                // startup splash under the recorder's headless PTY — the SAME binary +
+                // backend reach the composer + Approval dialog + marker under a bare
+                // `pty.fork()`).
                 Ok(format!(
                     "AH_CMDTRACE_DISABLE_SHIM=1 STACKABLE_HOOKS_LOG=0 AH_CMDTRACE_LOG=0 \
+                     AMP_SKIP_UPDATE_CHECK=1 \
+                     AMP_LOG_LEVEL=debug AMP_LOG_FILE={} \
                      HOME={} USERPROFILE={} AMP_HOME={} AMP_URL={} \
                      AMP_API_KEY=test-session \
                      amp --no-ide --no-notifications --settings-file {}",
+                    shell_escape::escape(amp_log.into()),
                     shell_escape::escape(home_str.clone().into()),
                     shell_escape::escape(home_str.into()),
                     shell_escape::escape(amp_home.into()),
@@ -2677,6 +2709,122 @@ impl NativeTuiHarness {
         Ok(())
     }
 
+    /// Path to the amp proxy framelog (`AMP_POC_FRAMELOG`) the harness points the
+    /// proxy's amp backend at (see `start_proxy`, `AgentType::Amp` branch). Every
+    /// thread-actor WS frame amp exchanges with the proxy is appended here as one
+    /// JSON line, so the harness can gate on amp's protocol progress first-hand.
+    fn amp_framelog_path(&self) -> PathBuf {
+        self.working_dir.join("amp-framelog.jsonl")
+    }
+
+    /// Count framelog lines whose JSON contains `needle` (a frame `kind`/`method`
+    /// substring). Missing/short framelog reads as 0. Used to detect amp's engine
+    /// connect (`engine-init`) and the user-message submit (`client_append_user_msg`).
+    fn amp_framelog_contains(&self, needle: &str) -> bool {
+        std::fs::read_to_string(self.amp_framelog_path())
+            .map(|s| s.lines().any(|l| l.contains(needle)))
+            .unwrap_or(false)
+    }
+
+    /// RA-Amp: inject the prompt into amp's Ink composer GATED on amp's actual
+    /// composer readiness, using the harness's STANDARD input path
+    /// (`send_pty_input` → `send_recorder_input`), NOT a custom injector.
+    ///
+    /// Root cause of the historical drop (verified first-hand by decoding the
+    /// `.ahr`): amp's Bun/RivetKit bootstrap only connects its engine WS + opens
+    /// its composer several seconds in (longer under host contention), so a single
+    /// blind inject at a fixed offset races the bootstrap and is silently dropped.
+    ///
+    /// Strategy — gate on amp's OWN protocol signals from the proxy framelog:
+    ///   1. Wait for `engine-init` (amp's userActor engine WS connected) with a
+    ///      generous cap — the earliest point the composer can be near-ready.
+    ///   2. A short settle + a few bare Space keystrokes to clear any first-run
+    ///      splash/animation overlay that would otherwise swallow the first line.
+    ///   3. Inject the prompt via the standard path, then poll the framelog for
+    ///      `client_append_user_msg` — the DEFINITIVE proof amp accepted the line
+    ///      and submitted the turn (the backend then leases the tool → Approval
+    ///      dialog). If it does not appear, RE-INJECT (bounded retries) to cover
+    ///      composer-not-ready-yet timing. This readiness-gated retry replaces the
+    ///      blind fixed sleep.
+    async fn send_amp_prompt_readiness_gated(&self, prompt: &str) -> Result<()> {
+        // (1) Wait for amp's engine WS to connect (framelog `engine-init`). Cap
+        // generously: under host contention amp's Bun bootstrap can take well over
+        // a minute; a blind sleep would be either too short (drop) or wastefully
+        // long. Poll cheaply until the signal or the cap.
+        let engine_cap = Duration::from_secs(90);
+        let started = std::time::Instant::now();
+        while !self.amp_framelog_contains("engine-init") && started.elapsed() < engine_cap {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        if self.amp_framelog_contains("engine-init") {
+            info!(
+                "RA-Amp: amp engine connected after {:?}; composer nearing ready",
+                started.elapsed()
+            );
+        } else {
+            warn!(
+                "RA-Amp: amp engine did not connect within {engine_cap:?}; injecting anyway \
+                 (the framelog gate below will retry until the composer accepts the line)"
+            );
+        }
+        // (2) Warm-up: drive bare Space keystrokes CONTINUOUSLY (~every 600ms) for a
+        // POC-matching warm-up window. This mirrors `drive_amp.py`, which spams Space
+        // from ~2-16s: amp's Ink render loop paints its animated first-run splash and
+        // only exposes an interactive composer several seconds in; the continuous
+        // input keeps the loop pumping and clears the splash overlay so the composer
+        // is ready by the time the prompt is typed. amp's composer treats these bare
+        // Spaces as no-ops (they are cleared on submit).
+        let warmup = Duration::from_secs(8);
+        let warmup_started = std::time::Instant::now();
+        while warmup_started.elapsed() < warmup {
+            let _ = self.send_recorder_input_raw(" ");
+            tokio::time::sleep(Duration::from_millis(600)).await;
+        }
+
+        // (3) Inject the prompt via the STANDARD path, then confirm it landed by
+        // watching for amp's `client_append_user_msg` in the framelog. Between
+        // attempts keep driving a Space to keep amp's loop alive, and clear any
+        // partially-typed composer content (Ctrl-U) so retries never accumulate text.
+        // Retry until amp accepts the line (composer ready) or the cap.
+        let submit_cap = Duration::from_secs(60);
+        let submit_started = std::time::Instant::now();
+        let mut attempt = 0u32;
+        loop {
+            attempt += 1;
+            info!("RA-Amp: injecting prompt into amp composer (attempt {attempt})");
+            // Clear any partially-typed composer content from a prior attempt
+            // (Ctrl-U kills the line) so retries never accumulate text.
+            if attempt > 1 {
+                let _ = self.send_recorder_input_raw("\u{15}");
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+            self.send_pty_input(prompt)?;
+            // Wait for amp to submit the turn (framelog `client_append_user_msg`),
+            // polling for a few seconds before re-injecting.
+            let wait_deadline = std::time::Instant::now() + Duration::from_secs(6);
+            while std::time::Instant::now() < wait_deadline {
+                if self.amp_framelog_contains("client_append_user_msg") {
+                    info!(
+                        "RA-Amp: amp accepted the prompt + submitted the turn after \
+                         {attempt} attempt(s), {:?}",
+                        submit_started.elapsed()
+                    );
+                    return Ok(());
+                }
+                tokio::time::sleep(Duration::from_millis(300)).await;
+            }
+            if submit_started.elapsed() >= submit_cap {
+                warn!(
+                    "RA-Amp: amp did not submit a turn (no client_append_user_msg) after \
+                     {attempt} injection attempt(s) in {:?}; proceeding — the .ahr/framelog \
+                     verdict will report the true residual",
+                    submit_started.elapsed()
+                );
+                return Ok(());
+            }
+        }
+    }
+
     /// Send a prompt to Grok using its native non-interactive CLI mode.
     ///
     /// The fully-interactive Grok TUI does not reliably accept a plain newline
@@ -3007,26 +3155,19 @@ impl TestHarness for NativeTuiHarness {
             tokio::time::sleep(Duration::from_millis(1200)).await;
         }
 
-        // RA-Amp: real amp renders a first-run "Welcome to Amp / Space to continue"
-        // splash that BLOCKS the composer until dismissed with Space — and
-        // `amp.showWelcome:false` alone does NOT skip it (confirmed first-hand from
-        // the recording: amp parks on the splash). The standalone POC's driver
-        // handles this by spamming Space; mirror that here by injecting several
-        // Space keystrokes (spread over a few seconds to cover the splash's fade-in
-        // animation) BEFORE the prompt, so amp reaches its composer and the prompt
-        // actually starts a turn (→ tool_lease → the native Approval dialog).
+        // RA-Amp: gate the prompt injection on amp's COMPOSER READINESS instead of a
+        // blind fixed sleep. amp is a Bun/Ink TUI whose composer only accepts input
+        // AFTER its engine WS connects + the executor bootstrap completes (~7-12s
+        // standalone, longer under host contention). A single blind inject at a
+        // fixed offset races that bootstrap and is silently dropped — leaving amp's
+        // composer empty and no turn started (framelog frozen at engine-init, no
+        // `client_append_user_msg`). See `send_amp_prompt_readiness_gated`.
         if matches!(self.agent_type, AgentType::Amp) {
-            for _ in 0..8 {
-                // Raw Space, no trailing Enter (bare keystroke to dismiss the splash).
-                let _ = self.send_recorder_input_raw(" ");
-                tokio::time::sleep(Duration::from_millis(700)).await;
-            }
-            // Let amp settle on the composer before typing the prompt.
-            tokio::time::sleep(Duration::from_millis(1000)).await;
+            self.send_amp_prompt_readiness_gated(prompt).await?;
+        } else {
+            // Send the prompt to the agent via PTY
+            self.send_pty_input(prompt)?;
         }
-
-        // Send the prompt to the agent via PTY
-        self.send_pty_input(prompt)?;
 
         // Wait for the agent to start processing and create a session file.
         // Some agents (like OpenCode 1.1.x) only create session files when they

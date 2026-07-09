@@ -113,6 +113,17 @@ pub struct RecorderOptions {
     /// (`--native-tui-auto-answer`): the Manager answers a rendered question by
     /// injecting the selection keystrokes into the PTY.
     pub native_tui_auto_answer: bool,
+
+    /// Pass `--no-monitoring` to the recorder, which disables request/command
+    /// monitoring — most importantly the LD_PRELOAD command-trace shim
+    /// (`libah_command_trace_shim`) that is otherwise injected into every agent
+    /// child process. For Bun/Ink agents (amp) the shim both floods the PTY with
+    /// its own INFO logging (corrupting the render the question recognizer reads)
+    /// AND hooks every syscall of the runtime, ballooning the RivetKit bootstrap
+    /// far past the composer-ready settle so the injected prompt is dropped. The
+    /// native-TUI question pipe (`--agent-software` + `--native-tui-auto-answer`)
+    /// is INDEPENDENT of monitoring, so it stays fully functional.
+    pub no_monitoring: bool,
 }
 
 /// Response from a snapshot request.
@@ -264,6 +275,9 @@ impl RecorderHandle {
         }
         if options.native_tui_auto_answer {
             cmd.arg("--native-tui-auto-answer");
+        }
+        if options.no_monitoring {
+            cmd.arg("--no-monitoring");
         }
 
         // Add environment variables
