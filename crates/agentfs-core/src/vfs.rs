@@ -364,6 +364,12 @@ pub(crate) struct User {
 pub(crate) enum PathCategory {
     /// Inside the workspace - full overlay semantics
     Workspace,
+    /// Overlay-backed cache (spec §5.2 row 2) — reads pass through to the
+    /// host (surfacing pre-existing cache contents), writes copy-up into
+    /// the session upper layer and are discarded at branch teardown.  The
+    /// host copy is never mutated.  Distinct from [`WritableCarveout`],
+    /// which mutates the host directly and persists past teardown.
+    OverlayBackedCache,
     /// Outside workspace but in writable carve-outs - passthrough writes
     WritableCarveout,
     /// Outside workspace and read-only - passthrough reads, deny writes
@@ -2061,11 +2067,20 @@ impl FsCore {
     /// classes operative across concurrent sandbox sessions served by a
     /// single shared WinFsp host.
     ///
-    /// Categories:
-    /// - Workspace: Inside any of the configured workspace_roots (full overlay semantics)
-    /// - WritableCarveout: Outside workspace but in writable carve-outs list
-    /// - Blacklisted: In the blacklist (all access denied)
-    /// - ReadOnlyPassthrough: Outside workspace, not blacklisted (read-only access)
+    /// Priority order (first match wins):
+    /// 1. `Blacklisted` — path is in (or under) any `blacklisted_paths` entry,
+    ///    including symlink targets that resolve into the blacklist in
+    ///    interpose mode.
+    /// 2. `Workspace` — path is in (or under) any `workspace_roots` entry
+    ///    (or a relative path in interpose mode; or the legacy `lower_root`
+    ///    when `workspace_roots` is empty).
+    /// 3. `OverlayBackedCache` — path is in (or under) any `overlay_paths`
+    ///    entry (spec §5.2 row 2: reads passthrough to host, writes copy-up
+    ///    into session upper).
+    /// 4. `WritableCarveout` — path is in (or under) any `writable_carveouts`
+    ///    entry (writes go directly to host and persist past teardown).
+    /// 5. `ReadOnlyPassthrough` — default for any other path (reads
+    ///    passthrough to host, writes denied).
     fn classify_path(&self, branch_id: BranchId, path: &Path) -> PathCategory {
         let path = Self::lexically_normalize_path(path);
         let host_policy = &self.config.overlay.path_policy;
@@ -2140,6 +2155,18 @@ impl FsCore {
                 if path == lower_root || path.starts_with(&lower_root) {
                     return PathCategory::Workspace;
                 }
+            }
+        }
+
+        // Check overlay-backed cache paths (spec §5.2 row 2).  Priority is
+        // below blacklist + workspace and above writable_carveouts: an
+        // `--overlay` path that also happens to be listed as a workspace
+        // root stays a workspace (full CoW semantics), while an overlay
+        // entry beats a `--mount-rw` carveout at the same prefix.
+        for overlay in &policy.overlay_paths {
+            let overlay = Self::lexically_normalize_path(overlay);
+            if path == overlay || path.starts_with(&overlay) {
+                return PathCategory::OverlayBackedCache;
             }
         }
 
@@ -7110,6 +7137,88 @@ impl FsCore {
                             Err(e) => Err(format!("Failed to open carve-out file: {}", e)),
                         }
                     }
+                    PathCategory::OverlayBackedCache => {
+                        // Spec §5.2 row 2: reads come from the host cache
+                        // (upper checked first, then host), writes copy-up
+                        // into the session upper (backstore) so the host
+                        // cache is never mutated.  We don't have a full
+                        // per-branch backstore-path resolver for arbitrary
+                        // outside-workspace paths in the Unix interpose
+                        // flow yet (the WinFsp adapter is the primary
+                        // consumer of overlay-backed caches — see M3/M4
+                        // of the Windows-Sandbox-Path-Class-Enforcement
+                        // campaign).  Route through the backstore-rooted
+                        // upper if one is configured; otherwise fall
+                        // through to a host-read for non-write intents so
+                        // pre-existing cache files remain visible.
+                        if let Some(backstore) = &self.backstore {
+                            let upper_path = if backstore.root_path().as_os_str().is_empty() {
+                                path.to_path_buf()
+                            } else {
+                                let rel = path
+                                    .strip_prefix(std::path::MAIN_SEPARATOR_STR)
+                                    .unwrap_or(path);
+                                backstore.root_path().join(rel)
+                            };
+                            if let Some(parent) = upper_path.parent() {
+                                let _ = std::fs::create_dir_all(parent);
+                            }
+                            let upper_exists = upper_path.exists();
+                            if write {
+                                let mut open_options = std::fs::OpenOptions::new();
+                                open_options.read(read).write(true);
+                                if truncate {
+                                    open_options.truncate(true);
+                                }
+                                if append {
+                                    open_options.append(true);
+                                }
+                                // Copy-up: seed the upper with host contents
+                                // on first write so the caller observes the
+                                // pre-existing cache data at offset 0
+                                // instead of a fresh empty file.
+                                if !upper_exists && !truncate && !excl {
+                                    if let Ok(bytes) = std::fs::read(path) {
+                                        let _ = std::fs::write(&upper_path, &bytes);
+                                    }
+                                }
+                                if create {
+                                    if excl {
+                                        open_options.create_new(true);
+                                    } else if !upper_path.exists() {
+                                        open_options.create(true);
+                                    }
+                                }
+                                match open_options.open(&upper_path) {
+                                    Ok(file) => {
+                                        use std::os::unix::io::IntoRawFd;
+                                        Ok(file.into_raw_fd() as i64)
+                                    }
+                                    Err(e) => Err(format!(
+                                        "Failed to open overlay-backed cache upper: {}",
+                                        e
+                                    )),
+                                }
+                            } else {
+                                // Read-only intent: prefer session upper if
+                                // present, else fall through to host.
+                                let read_path =
+                                    if upper_exists { upper_path } else { path.to_path_buf() };
+                                match std::fs::File::open(&read_path) {
+                                    Ok(file) => {
+                                        use std::os::unix::io::IntoRawFd;
+                                        Ok(file.into_raw_fd() as i64)
+                                    }
+                                    Err(e) => Err(format!(
+                                        "Failed to open overlay-backed cache read: {}",
+                                        e
+                                    )),
+                                }
+                            }
+                        } else {
+                            Err("No backstore configured for overlay-backed cache".to_string())
+                        }
+                    }
                     PathCategory::Workspace => {
                         // This shouldn't happen since PathOutsideWorkspace was returned
                         Err("Unexpected workspace path in outside-workspace handler".to_string())
@@ -7193,6 +7302,38 @@ impl FsCore {
         //    workspace categories are handled below (passthrough or refusal).
         match category {
             PathCategory::Workspace => {}
+            PathCategory::OverlayBackedCache => {
+                // Spec §5.2 row 2: reads from host, writes copy-up into
+                // session upper.  For reads (no write intent), return the
+                // upper path if it already exists, otherwise pass through
+                // to the host path so pre-existing cache data is visible.
+                // For writes, resolve the same backstore-rooted upper path
+                // the workspace branch would use — the daemon then opens
+                // that path with the write-capable CreateFileW below,
+                // materializing the write into the session upper.  The
+                // caller-facing WinFsp adapter (M3/M4) is responsible for
+                // seeding the upper with host content on first write; this
+                // resolver just names the backstore file.
+                let backstore = self.backstore.as_ref().ok_or(FsError::Unsupported)?;
+                let upper_path = if backstore.root_path().as_os_str().is_empty() {
+                    path.to_path_buf()
+                } else {
+                    let rel = path.strip_prefix(std::path::MAIN_SEPARATOR_STR).unwrap_or(path);
+                    backstore.root_path().join(rel)
+                };
+                if write {
+                    if let Some(parent) = upper_path.parent() {
+                        if let Err(e) = std::fs::create_dir_all(parent) {
+                            return Err(FsError::Io(e));
+                        }
+                    }
+                    return Ok(upper_path);
+                }
+                if upper_path.exists() {
+                    return Ok(upper_path);
+                }
+                return Ok(path.to_path_buf());
+            }
             PathCategory::ReadOnlyPassthrough => {
                 if write {
                     return Err(FsError::ReadOnlyFilesystem);
@@ -8184,6 +8325,45 @@ impl FsCore {
             let branch_id = self.branch_for_process(pid);
             match self.classify_path(branch_id, path) {
                 PathCategory::Blacklisted => return Err(FsError::AccessDenied),
+                PathCategory::OverlayBackedCache => {
+                    // Spec §5.2 row 2: writes copy-up into the session upper
+                    // (backstore) and are NEVER applied to the host cache.
+                    // Materialize the directory in the backstore-rooted
+                    // upper path so subsequent `fd_open` / `stat` calls
+                    // classified as OverlayBackedCache observe it, then
+                    // return.  The host cache directory is untouched.
+                    let backstore = self.backstore.as_ref().ok_or(FsError::Unsupported)?;
+                    let upper_path = if backstore.root_path().as_os_str().is_empty() {
+                        path.to_path_buf()
+                    } else {
+                        let rel = path
+                            .strip_prefix(std::path::MAIN_SEPARATOR_STR)
+                            .unwrap_or(path);
+                        backstore.root_path().join(rel)
+                    };
+                    return match std::fs::create_dir_all(&upper_path) {
+                        Ok(()) => {
+                            #[cfg(unix)]
+                            {
+                                use std::os::unix::fs::PermissionsExt;
+                                let _ = std::fs::set_permissions(
+                                    &upper_path,
+                                    std::fs::Permissions::from_mode(mode & 0o7777),
+                                );
+                            }
+                            #[cfg(not(unix))]
+                            {
+                                let _ = mode;
+                            }
+                            Ok(())
+                        }
+                        Err(e) => match e.kind() {
+                            std::io::ErrorKind::AlreadyExists => Err(FsError::AlreadyExists),
+                            std::io::ErrorKind::PermissionDenied => Err(FsError::AccessDenied),
+                            _ => Err(FsError::Io(e)),
+                        },
+                    };
+                }
                 PathCategory::WritableCarveout => {
                     // POSIX-only ownership/perm setup.  On Windows the
                     // carveout directory inherits its ACL from the
@@ -8528,6 +8708,27 @@ impl FsCore {
                 PathCategory::Blacklisted => return Err(FsError::AccessDenied),
                 PathCategory::ReadOnlyPassthrough => {
                     return Err(FsError::AccessDenied);
+                }
+                PathCategory::OverlayBackedCache => {
+                    // Spec §5.2 row 2: mutate the session upper only, never
+                    // the host cache directory.  If the upper doesn't
+                    // exist, surface NotFound rather than removing the host
+                    // directory — a subsequent read would then still see
+                    // the host copy.
+                    let backstore = self.backstore.as_ref().ok_or(FsError::Unsupported)?;
+                    let upper_path = if backstore.root_path().as_os_str().is_empty() {
+                        path.to_path_buf()
+                    } else {
+                        let rel = path
+                            .strip_prefix(std::path::MAIN_SEPARATOR_STR)
+                            .unwrap_or(path);
+                        backstore.root_path().join(rel)
+                    };
+                    return match std::fs::remove_dir(&upper_path) {
+                        Ok(()) => Ok(()),
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => Err(FsError::NotFound),
+                        Err(e) => Err(FsError::Io(e)),
+                    };
                 }
                 PathCategory::WritableCarveout => {
                     return match std::fs::remove_dir(path) {
@@ -8897,9 +9098,34 @@ impl FsCore {
                 PathCategory::Blacklisted => {
                     return Err(FsError::AccessDenied);
                 }
-                PathCategory::WritableCarveout | PathCategory::ReadOnlyPassthrough => {
-                    // Paths outside workspace - read directory from host filesystem
-                    let entries = self.readdir_from_host_filesystem(path)?;
+                PathCategory::OverlayBackedCache
+                | PathCategory::WritableCarveout
+                | PathCategory::ReadOnlyPassthrough => {
+                    // Read directory from host filesystem.  For
+                    // OverlayBackedCache we prefer the session upper if the
+                    // directory has been materialized there (writes copy-up
+                    // into it), otherwise the host cache directory is
+                    // enumerated so pre-existing entries remain visible.
+                    let entries = if matches!(category, PathCategory::OverlayBackedCache) {
+                        let upper_path = self.backstore.as_ref().and_then(|bs| {
+                            if bs.root_path().as_os_str().is_empty() {
+                                None
+                            } else {
+                                let rel = path
+                                    .strip_prefix(std::path::MAIN_SEPARATOR_STR)
+                                    .unwrap_or(path);
+                                let up = bs.root_path().join(rel);
+                                if up.is_dir() { Some(up) } else { None }
+                            }
+                        });
+                        if let Some(up) = upper_path {
+                            self.readdir_from_host_filesystem(&up)?
+                        } else {
+                            self.readdir_from_host_filesystem(path)?
+                        }
+                    } else {
+                        self.readdir_from_host_filesystem(path)?
+                    };
 
                     // Create a dummy node ID for outside-workspace directories
                     let node_id = NodeId(0);
@@ -9808,6 +10034,32 @@ impl FsCore {
                 PathCategory::ReadOnlyPassthrough => {
                     return Err(FsError::AccessDenied);
                 }
+                PathCategory::OverlayBackedCache => {
+                    // Spec §5.2 row 2: mutate the session upper only, never
+                    // the host cache file.  If the upper doesn't have the
+                    // file, surface NotFound; a subsequent read still sees
+                    // the host copy.  Sibling directory handling matches
+                    // the WritableCarveout arm.
+                    let backstore = self.backstore.as_ref().ok_or(FsError::Unsupported)?;
+                    let upper_path = if backstore.root_path().as_os_str().is_empty() {
+                        path.to_path_buf()
+                    } else {
+                        let rel = path
+                            .strip_prefix(std::path::MAIN_SEPARATOR_STR)
+                            .unwrap_or(path);
+                        backstore.root_path().join(rel)
+                    };
+                    if let Ok(meta) = std::fs::symlink_metadata(&upper_path) {
+                        if meta.is_dir() {
+                            return Err(FsError::IsADirectory);
+                        }
+                    }
+                    return match std::fs::remove_file(&upper_path) {
+                        Ok(()) => Ok(()),
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => Err(FsError::NotFound),
+                        Err(e) => Err(FsError::Io(e)),
+                    };
+                }
                 PathCategory::WritableCarveout => {
                     // A directory here must surface `IsADirectory` so the
                     // daemon's POSIX `remove()` handler falls back to
@@ -10325,6 +10577,22 @@ impl FsCore {
                 PathCategory::Blacklisted => {
                     return Err(FsError::AccessDenied);
                 }
+                PathCategory::OverlayBackedCache => {
+                    // Spec §5.2 row 2: session upper wins if present,
+                    // otherwise fall through to the host cache entry.
+                    if let Some(bs) = &self.backstore {
+                        if !bs.root_path().as_os_str().is_empty() {
+                            let rel = path
+                                .strip_prefix(std::path::MAIN_SEPARATOR_STR)
+                                .unwrap_or(path);
+                            let up = bs.root_path().join(rel);
+                            if up.symlink_metadata().is_ok() {
+                                return self.stat_from_host_filesystem(&up, true);
+                            }
+                        }
+                    }
+                    return self.stat_from_host_filesystem(path, true);
+                }
                 PathCategory::WritableCarveout | PathCategory::ReadOnlyPassthrough => {
                     // Paths outside workspace - passthrough to host filesystem
                     return self.stat_from_host_filesystem(path, true);
@@ -10547,6 +10815,22 @@ impl FsCore {
             match category {
                 PathCategory::Blacklisted => {
                     return Err(FsError::AccessDenied);
+                }
+                PathCategory::OverlayBackedCache => {
+                    // Spec §5.2 row 2: session upper wins if present,
+                    // otherwise fall through to the host cache entry.
+                    if let Some(bs) = &self.backstore {
+                        if !bs.root_path().as_os_str().is_empty() {
+                            let rel = path
+                                .strip_prefix(std::path::MAIN_SEPARATOR_STR)
+                                .unwrap_or(path);
+                            let up = bs.root_path().join(rel);
+                            if up.symlink_metadata().is_ok() {
+                                return self.stat_from_host_filesystem(&up, false);
+                            }
+                        }
+                    }
+                    return self.stat_from_host_filesystem(path, false);
                 }
                 PathCategory::WritableCarveout | PathCategory::ReadOnlyPassthrough => {
                     // Paths outside workspace - passthrough to host filesystem

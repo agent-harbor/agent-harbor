@@ -2969,6 +2969,7 @@ fn test_fd_open_windows_resolve_refuses_blacklisted_path() {
             path_policy: PathPolicyConfig {
                 workspace_roots: vec![workspace_dir.path().to_path_buf()],
                 writable_carveouts: vec![],
+                overlay_paths: vec![],
                 blacklisted_paths: vec![secret_dir.path().to_path_buf()],
                 default_outside_policy: crate::config::OutsideWorkspacePolicy::ReadOnly,
             },
@@ -3033,6 +3034,7 @@ fn windows_interpose_test_core(
             path_policy: PathPolicyConfig {
                 workspace_roots: vec![workspace_dir.path().to_path_buf()],
                 writable_carveouts: vec![],
+                overlay_paths: vec![],
                 blacklisted_paths: vec![],
                 default_outside_policy: crate::config::OutsideWorkspacePolicy::ReadOnly,
             },

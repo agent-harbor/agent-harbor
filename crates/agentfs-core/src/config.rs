@@ -401,6 +401,19 @@ pub struct PathPolicyConfig {
     /// Writes go directly to host filesystem, no overlay.
     #[serde(default)]
     pub writable_carveouts: Vec<PathBuf>,
+    /// Overlay-backed cache paths (spec §5.2 row 2).
+    ///
+    /// Reads pass through to the host filesystem (so pre-existing host cache
+    /// contents remain visible inside the sandbox), but writes copy-up into
+    /// the session upper layer and are discarded at branch teardown — the
+    /// host copy is never mutated.  Distinct from `writable_carveouts`, which
+    /// mutate the host directly and persist past teardown.
+    ///
+    /// Classifier priority (see [`classify_path`]): below `blacklisted_paths`
+    /// and `workspace_roots`, above `writable_carveouts`.  A path that appears
+    /// in both `workspace_roots` and `overlay_paths` classifies as `Workspace`.
+    #[serde(default)]
+    pub overlay_paths: Vec<PathBuf>,
     /// Paths that are completely blocked (sensitive directories)
     #[serde(default)]
     pub blacklisted_paths: Vec<PathBuf>,
@@ -414,6 +427,7 @@ impl Default for PathPolicyConfig {
         Self {
             workspace_roots: vec![],
             writable_carveouts: vec![],
+            overlay_paths: vec![],
             blacklisted_paths: vec![],
             default_outside_policy: OutsideWorkspacePolicy::ReadOnly,
         }
