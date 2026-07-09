@@ -656,6 +656,13 @@ enum ProxyProviderKind {
     OpenRouter,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RemoteApiKeyMaterial {
+    None,
+    PlaceholderOnly,
+    Usable,
+}
+
 impl ProxyProviderKind {
     fn name(self) -> &'static str {
         match self {
@@ -1921,6 +1928,60 @@ impl AgentStartArgs {
         }
     }
 
+    fn placeholder_sensitive_api_key_names_for_agent(
+        agent: AgentSoftware,
+    ) -> &'static [&'static str] {
+        match agent {
+            AgentSoftware::Claude => &["ANTHROPIC_API_KEY", "api_key", "apiKey", "primaryApiKey"],
+            AgentSoftware::Codex => &["OPENAI_API_KEY", "CODEX_API_KEY", "api_key", "apiKey"],
+            AgentSoftware::Gemini => &["GEMINI_API_KEY", "GOOGLE_API_KEY", "api_key", "apiKey"],
+            AgentSoftware::Qwen => &["QWEN_API_KEY", "OPENAI_API_KEY", "api_key", "apiKey"],
+            AgentSoftware::Goose => &[
+                "OPENAI_API_KEY",
+                "ANTHROPIC_API_KEY",
+                "GOOGLE_API_KEY",
+                "GEMINI_API_KEY",
+                "GOOSE_OPENAI_API_KEY",
+                "GOOSE_ANTHROPIC_API_KEY",
+                "GOOSE_GOOGLE_API_KEY",
+                "GOOSE_GEMINI_API_KEY",
+                "api_key",
+                "apiKey",
+            ],
+            AgentSoftware::Opencode => &[
+                "OPENAI_API_KEY",
+                "ANTHROPIC_API_KEY",
+                "GOOGLE_API_KEY",
+                "GEMINI_API_KEY",
+                "OPENCODE_API_KEY",
+                "api_key",
+                "apiKey",
+            ],
+            AgentSoftware::Grok => &["XAI_API_KEY", "GROK_CODE_XAI_API_KEY", "api_key", "apiKey"],
+            AgentSoftware::Copilot => &[
+                "GITHUB_TOKEN",
+                "GITHUB_COPILOT_TOKEN",
+                "githubToken",
+                "oauth_token",
+                "token",
+            ],
+            AgentSoftware::CursorCli => &[
+                "CURSOR_API_KEY",
+                "CURSOR_AUTH_TOKEN",
+                "cursorApiKey",
+                "cursorAuthToken",
+                "api_key",
+                "apiKey",
+                "token",
+            ],
+            _ => &[],
+        }
+    }
+
+    fn remote_api_key_placeholder_allowed(config: &AgentLaunchConfig, value: &str) -> bool {
+        config.api_server.is_some() && value.trim() == CUSTOM_LLM_API_PLACEHOLDER_KEY
+    }
+
     fn push_remote_credential_env(
         env: &mut Vec<AgentCredentialEnv>,
         seen: &mut HashSet<String>,
@@ -1943,14 +2004,16 @@ impl AgentStartArgs {
         name: &str,
         value: &str,
     ) -> bool {
-        if agent == AgentSoftware::Codex
-            && matches!(name, "OPENAI_API_KEY" | "CODEX_API_KEY")
+        if Self::placeholder_sensitive_api_key_names_for_agent(agent).contains(&name)
             && Self::api_key_is_known_placeholder(value)
-            && config.api_server.is_none()
         {
+            if Self::remote_api_key_placeholder_allowed(config, value) {
+                return true;
+            }
             tracing::warn!(
+                agent = %agent.cli_arg(),
                 env = name,
-                "Skipping placeholder Codex API key env for remote executor"
+                "Skipping placeholder API key env for remote executor"
             );
             return false;
         }
@@ -2136,23 +2199,42 @@ impl AgentStartArgs {
                     path,
                 ))
             }
-            _ => Ok(true),
+            _ => {
+                let Ok(credentials) = serde_json::from_str::<serde_json::Value>(contents) else {
+                    return Ok(true);
+                };
+                if Self::json_api_key_material_for_agent(agent, &credentials)
+                    == RemoteApiKeyMaterial::PlaceholderOnly
+                {
+                    tracing::warn!(
+                        path = %path.display(),
+                        agent = %agent.cli_arg(),
+                        "Skipping credential file for remote executor because it contains only a placeholder API key"
+                    );
+                    return Ok(false);
+                }
+                Ok(true)
+            }
         }
     }
 
     fn claude_remote_credentials_are_usable(credentials: &serde_json::Value, path: &Path) -> bool {
-        if Self::json_string_at(credentials, &["api_key"])
-            .or_else(|| Self::json_string_at(credentials, &["apiKey"]))
-            .or_else(|| Self::json_string_at(credentials, &["ANTHROPIC_API_KEY"]))
-            .or_else(|| Self::json_string_at(credentials, &["primaryApiKey"]))
-            .is_some()
-        {
+        let api_key_material =
+            Self::json_api_key_material_for_agent(AgentSoftware::Claude, credentials);
+        if api_key_material == RemoteApiKeyMaterial::Usable {
             return true;
         }
 
         let Some(access_token) =
             Self::json_string_at(credentials, &["claudeAiOauth", "accessToken"])
         else {
+            if api_key_material == RemoteApiKeyMaterial::PlaceholderOnly {
+                tracing::warn!(
+                    path = %path.display(),
+                    "Skipping Claude credential file for remote executor because it contains only a placeholder API key"
+                );
+                return false;
+            }
             tracing::warn!(
                 path = %path.display(),
                 "Skipping Claude credential file for remote executor because it has no supported auth material"
@@ -2214,6 +2296,62 @@ impl AgentStartArgs {
             "Skipping Codex credential file for remote executor because it has no supported auth material"
         );
         false
+    }
+
+    fn json_api_key_material_for_agent(
+        agent: AgentSoftware,
+        credentials: &serde_json::Value,
+    ) -> RemoteApiKeyMaterial {
+        let names = Self::placeholder_sensitive_api_key_names_for_agent(agent);
+        Self::json_api_key_material_for_names(credentials, names)
+    }
+
+    fn json_api_key_material_for_names(
+        value: &serde_json::Value,
+        names: &[&str],
+    ) -> RemoteApiKeyMaterial {
+        let mut material = RemoteApiKeyMaterial::None;
+        Self::collect_json_api_key_material(value, names, &mut material);
+        material
+    }
+
+    fn collect_json_api_key_material(
+        value: &serde_json::Value,
+        names: &[&str],
+        material: &mut RemoteApiKeyMaterial,
+    ) {
+        match value {
+            serde_json::Value::Object(map) => {
+                for (key, nested) in map {
+                    if names.contains(&key.as_str()) {
+                        if let Some(value) = nested.as_str() {
+                            let trimmed = value.trim();
+                            if !trimmed.is_empty() {
+                                if Self::api_key_is_known_placeholder(trimmed) {
+                                    if *material == RemoteApiKeyMaterial::None {
+                                        *material = RemoteApiKeyMaterial::PlaceholderOnly;
+                                    }
+                                } else {
+                                    *material = RemoteApiKeyMaterial::Usable;
+                                }
+                            }
+                        }
+                    }
+                    if *material != RemoteApiKeyMaterial::Usable {
+                        Self::collect_json_api_key_material(nested, names, material);
+                    }
+                }
+            }
+            serde_json::Value::Array(values) => {
+                for nested in values {
+                    if *material == RemoteApiKeyMaterial::Usable {
+                        return;
+                    }
+                    Self::collect_json_api_key_material(nested, names, material);
+                }
+            }
+            _ => {}
+        }
     }
 
     fn api_key_is_known_placeholder(api_key: &str) -> bool {
@@ -10916,6 +11054,50 @@ mod tests {
 
     #[tokio::test]
     #[serial_test::serial(remote_credential_home)]
+    async fn remote_credentials_for_config_rejects_claude_placeholder_env() {
+        let _log = create_test_log("remote-credentials-claude-placeholder-env");
+        let _anthropic_key = EnvVarGuard::set("ANTHROPIC_API_KEY", "test-api-key");
+        let _anthropic_auth = EnvVarGuard::remove("ANTHROPIC_AUTH_TOKEN");
+        let agent_home = tempfile::TempDir::new().expect("temp agent home should be created");
+
+        let config = AgentLaunchConfig::new(agent_home.path())
+            .copy_credentials(false)
+            .interactive(false);
+        let err =
+            AgentStartArgs::checked_remote_credentials_for_config(AgentSoftware::Claude, &config)
+                .await
+                .expect_err("placeholder Claude env must not satisfy remote credential preflight");
+
+        assert!(
+            err.to_string().contains("No usable scoped credentials"),
+            "expected actionable preflight error, got {err:#}"
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(remote_credential_home)]
+    async fn remote_credentials_for_config_rejects_gemini_placeholder_env() {
+        let _log = create_test_log("remote-credentials-gemini-placeholder-env");
+        let _gemini_key = EnvVarGuard::set("GEMINI_API_KEY", "ah-mock-api-key");
+        let _google_key = EnvVarGuard::remove("GOOGLE_API_KEY");
+        let agent_home = tempfile::TempDir::new().expect("temp agent home should be created");
+
+        let config = AgentLaunchConfig::new(agent_home.path())
+            .copy_credentials(false)
+            .interactive(false);
+        let err =
+            AgentStartArgs::checked_remote_credentials_for_config(AgentSoftware::Gemini, &config)
+                .await
+                .expect_err("placeholder Gemini env must not satisfy remote credential preflight");
+
+        assert!(
+            err.to_string().contains("No usable scoped credentials"),
+            "expected actionable preflight error, got {err:#}"
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(remote_credential_home)]
     async fn remote_credentials_for_config_allows_codex_placeholder_for_custom_api() {
         let _log = create_test_log("remote-credentials-codex-placeholder-custom-api");
         let _openai_key = EnvVarGuard::remove("OPENAI_API_KEY");
@@ -10938,6 +11120,60 @@ mod tests {
         assert!(env.iter().any(|entry| {
             entry.name == "OPENAI_API_KEY" && entry.value == CUSTOM_LLM_API_PLACEHOLDER_KEY
         }));
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(remote_credential_home)]
+    async fn remote_credentials_for_config_allows_qwen_custom_api_placeholder() {
+        let _log = create_test_log("remote-credentials-qwen-placeholder-custom-api");
+        let _openai_key = EnvVarGuard::remove("OPENAI_API_KEY");
+        let _qwen_key = EnvVarGuard::remove("QWEN_API_KEY");
+        let _openai_base = EnvVarGuard::remove("OPENAI_BASE_URL");
+        let _openai_api_base = EnvVarGuard::remove("OPENAI_API_BASE");
+        let agent_home = tempfile::TempDir::new().expect("temp agent home should be created");
+
+        let config = AgentLaunchConfig::new(agent_home.path())
+            .api_server("http://127.0.0.1:52795/v1")
+            .api_key(CUSTOM_LLM_API_PLACEHOLDER_KEY)
+            .copy_credentials(false)
+            .interactive(false);
+        let (files, env) =
+            AgentStartArgs::checked_remote_credentials_for_config(AgentSoftware::Qwen, &config)
+                .await
+                .expect("custom LLM API placeholder should satisfy Qwen remote preflight");
+
+        assert!(files.is_empty());
+        assert!(env.iter().any(|entry| {
+            entry.name == "OPENAI_API_KEY" && entry.value == CUSTOM_LLM_API_PLACEHOLDER_KEY
+        }));
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(remote_credential_home)]
+    async fn remote_credentials_for_config_rejects_qwen_generic_placeholder_with_custom_api() {
+        let _log = create_test_log("remote-credentials-qwen-generic-placeholder-custom-api");
+        let _openai_key = EnvVarGuard::remove("OPENAI_API_KEY");
+        let _qwen_key = EnvVarGuard::remove("QWEN_API_KEY");
+        let _openai_base = EnvVarGuard::remove("OPENAI_BASE_URL");
+        let _openai_api_base = EnvVarGuard::remove("OPENAI_API_BASE");
+        let agent_home = tempfile::TempDir::new().expect("temp agent home should be created");
+
+        let config = AgentLaunchConfig::new(agent_home.path())
+            .api_server("http://127.0.0.1:52795/v1")
+            .api_key("test-api-key")
+            .copy_credentials(false)
+            .interactive(false);
+        let err =
+            AgentStartArgs::checked_remote_credentials_for_config(AgentSoftware::Qwen, &config)
+                .await
+                .expect_err(
+                    "generic placeholder must not satisfy Qwen remote preflight with custom API",
+                );
+
+        assert!(
+            err.to_string().contains("No usable scoped credentials"),
+            "expected actionable preflight error, got {err:#}"
+        );
     }
 
     async fn write_placeholder_codex_auth(home: &Path) -> PathBuf {
@@ -11020,6 +11256,38 @@ mod tests {
             .expect_err(
                 "remote devcontainer launch must fail credential preflight before starting-point lookup",
             );
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("No usable scoped credentials"),
+            "expected credential preflight error, got: {message}"
+        );
+        assert!(
+            !message.contains("starting point"),
+            "starting-point resolution should not run before credential preflight, got: {message}"
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(remote_credential_home)]
+    async fn vm_launch_rejects_claude_placeholder_before_starting_point_resolution() {
+        let _log = create_test_log("vm-claude-placeholder-before-starting-point");
+        let _anthropic_key = EnvVarGuard::set("ANTHROPIC_API_KEY", "mock-key");
+        let _anthropic_auth = EnvVarGuard::remove("ANTHROPIC_AUTH_TOKEN");
+        let agent_home = tempfile::TempDir::new().expect("temp agent home should be created");
+        let workspace = tempfile::TempDir::new().expect("temp workspace should be created");
+
+        let mut args = vm_orch_test_args("vm", "qemu", "linux");
+        args.starting_point = Some(StartingPointMode::Specific(
+            ah_domain_types::starting_point::StartingPointId::new("missing-starting-point"),
+        ));
+        let config = AgentLaunchConfig::new(agent_home.path())
+            .working_dir(workspace.path())
+            .copy_credentials(false)
+            .interactive(false);
+
+        let error = args.run_in_vm(config, AgentSoftware::Claude, false).await.expect_err(
+            "remote VM launch must reject Claude placeholder env before starting-point lookup",
+        );
         let message = format!("{error:#}");
         assert!(
             message.contains("No usable scoped credentials"),
