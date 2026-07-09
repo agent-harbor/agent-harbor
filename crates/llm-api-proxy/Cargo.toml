@@ -13,6 +13,11 @@ repository.workspace = true
 [dependencies]
 
 # Additional utilities
+# Reusable amp RivetKit / thread-actor protocol server core (bootstrap +
+# BARE engine + thread-actor driver). Lets the proxy serve the amp approval
+# flow as a first-class backend, sharing the exact code the standalone
+# `amp-poc-backend` POC uses.
+amp-poc-backend = { workspace = true }
 ah-cmdtrace-allowlist = { workspace = true }
 ah-command-trace-proto = { workspace = true }
 ah-command-trace-server = { workspace = true }

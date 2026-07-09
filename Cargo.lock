@@ -11068,6 +11068,7 @@ dependencies = [
  "ah-rest-api-contract",
  "ah-scenario-format",
  "aho-corasick",
+ "amp-poc-backend",
  "anthropic-ai-sdk",
  "anyhow",
  "async-openai",

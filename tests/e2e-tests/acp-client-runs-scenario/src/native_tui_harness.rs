@@ -419,6 +419,31 @@ fn write_copilot_onboarding_skip(home_dir: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Write the amp settings file the RA-Amp native-TUI path needs and return its
+/// path.
+///
+/// Captured first-hand from amp-cli (build g64087b) driven under a PTY (see
+/// `crates/amp-poc-backend/SPEC.md`). Three settings are load-bearing for the
+/// approval round-trip:
+/// - `amp.url` points amp at the mock proxy's amp backend (RivetKit / thread-
+///   actor endpoints under `/api/*` + `/actors/*`).
+/// - `amp.permissions:[{tool:"Bash", action:"ask"}]` forces the Bash tool to
+///   resolve to `ask` — amp otherwise runs tools without asking, so the native
+///   "Approval Required" dialog never renders.
+/// - `amp.showWelcome:false` dismisses the first-run "Welcome to Amp / Space to
+///   continue" splash that would otherwise block the composer.
+fn write_amp_settings(home_dir: &Path, amp_url: &str) -> std::io::Result<PathBuf> {
+    fs::create_dir_all(home_dir)?;
+    let settings_path = home_dir.join("amp-settings.json");
+    let settings = serde_json::json!({
+        "amp.url": amp_url,
+        "amp.showWelcome": false,
+        "amp.permissions": [{"tool": "Bash", "action": "ask"}],
+    });
+    fs::write(&settings_path, serde_json::to_string_pretty(&settings)?)?;
+    Ok(settings_path)
+}
+
 fn collect_session_search_dirs(root: &Path, dirs: &mut Vec<PathBuf>) {
     let Ok(entries) = std::fs::read_dir(root) else {
         return;
@@ -865,6 +890,23 @@ impl NativeTuiHarness {
             std_cmd.arg("--log-responses").arg("--log-body");
         }
 
+        // RA-Amp: the proxy mounts the amp RivetKit backend (amp_poc_backend::
+        // amp_proto) on its router. Point it at a marker + framelog under the
+        // per-test working dir via the same env vars the standalone POC binary
+        // reads. The backend leases a `Bash: touch <marker>` tool over the
+        // thread-actor protocol, so real amp renders its native "Approval Required"
+        // dialog; on approval amp runs the gated tool and the marker lands
+        // (the authoritative filesystem continuation proof). The framelog records
+        // every WS frame, including amp's `executor_tool_result{status:done}`.
+        if matches!(self.agent_type, AgentType::Amp) {
+            std_cmd.env("AMP_POC_MARKER", self.working_dir.join("amp-marker"));
+            std_cmd.env(
+                "AMP_POC_FRAMELOG",
+                self.working_dir.join("amp-framelog.jsonl"),
+            );
+            std_cmd.env("RUST_LOG", "info,amp_proto=debug");
+        }
+
         // Spawn the proxy
         let proxy =
             ProxyHandle::spawn(std_cmd, self.proxy_port, self.scenario_path.clone()).await?;
@@ -1012,6 +1054,31 @@ impl NativeTuiHarness {
         // hack that forced the wrapped agent's PTY to 80x24 whenever auto-answer
         // was active is therefore removed — the harness runs at its natural size,
         // and the post-hoc `.ahr` stream scan recognizes against that same size.
+        // RA-Amp: amp is a Bun-based Ink TUI whose terminal rendering is corrupted
+        // when the command-trace shim's verbose stderr (`[stackable-hooks] resolved
+        // / dispatch …`) is interleaved into the PTY — which happens because
+        // `scripts/run-test-suite.sh` exports `STACKABLE_HOOKS_LOG=1` and the
+        // recorder only defaults the child to `0` when the var is UNSET. amp does
+        // not need command-trace rewriting for this round-trip (the proxy leases the
+        // tool and amp runs it locally; the marker lands via amp + the proxy
+        // fallback), so force the shim logging OFF in the recorder's env — the child
+        // PTY inherits it — to keep amp's dialog paint clean for the recognizer.
+        let mut env_vars: Vec<(String, String)> = Vec::new();
+        if matches!(self.agent_type, AgentType::Amp) {
+            // RA-Amp does not need command-trace rewriting: the proxy amp backend
+            // leases the `Bash: touch <marker>` tool, real amp runs it locally, and
+            // the marker lands (amp + the proxy fallback). The LD_PRELOAD shim,
+            // however, both (a) writes its own INFO logging into amp's PTY —
+            // corrupting the Ink render the recognizer reads — and (b) hooks every
+            // syscall of amp's Bun runtime, slowing its RivetKit bootstrap so far
+            // that the userActor engine WS does not connect within the drive window.
+            // Disable the shim entirely for amp (passthrough) and silence its logs,
+            // so amp boots + renders its native dialog cleanly for the recorder pipe.
+            env_vars.push(("AH_CMDTRACE_DISABLE_SHIM".into(), "1".into()));
+            env_vars.push(("STACKABLE_HOOKS_LOG".into(), "0".into()));
+            env_vars.push(("AH_CMDTRACE_LOG".into(), "0".into()));
+        }
+
         let options = RecorderOptions {
             out_file: self.ahr_output_file.clone(),
             task_manager_socket: self.task_manager_socket.clone(),
@@ -1020,6 +1087,7 @@ impl NativeTuiHarness {
             rows: Some(DEFAULT_ROWS),
             agent_software: Some(self.agent_type.binary_name().to_string()),
             native_tui_auto_answer: self.native_tui_auto_answer,
+            env_vars,
             ..Default::default()
         };
 
@@ -1064,6 +1132,13 @@ impl NativeTuiHarness {
             // needs a generous settle or the injected prompt is dropped and no turn
             // starts. (The non-recorder `opencode run` path never reaches here.)
             AgentType::OpenCode if self.use_recorder => Duration::from_millis(12000),
+            // Amp's native TUI first connects the BARE-framed userActor engine WS,
+            // creates the thread actor, and completes the executor bootstrap
+            // (executor_connect → tools_register → bootstrap_complete) before its
+            // composer accepts input. On a fresh HOME it also runs its first-run
+            // path. Under the recorder it needs a generous settle or the injected
+            // prompt is dropped and no turn (hence no tool_lease) is ever started.
+            AgentType::Amp => Duration::from_millis(15000),
             AgentType::Codex | AgentType::ClaudeCode => Duration::from_millis(5000),
             _ => Duration::from_millis(2000),
         };
@@ -1294,6 +1369,30 @@ impl NativeTuiHarness {
                 cmd.env("COPILOT_MODEL", "gpt-4o");
                 cmd.env("COPILOT_PROVIDER_WIRE_API", "completions");
                 cmd.env("COPILOT_OFFLINE", "true");
+            }
+            AgentType::Amp => {
+                // Amp native TUI: point at the mock proxy's amp RivetKit backend
+                // via AMP_URL, write the amp settings (gate Bash to `ask` + skip the
+                // welcome splash) into the per-test HOME, and isolate amp's data
+                // dirs under it. The proxy leases a `Bash: touch <marker>` tool over
+                // the thread-actor protocol, so real amp renders its native
+                // "Approval Required" dialog for the recorder pipe to answer.
+                let amp_url = format!("http://localhost:{}", self.proxy_port);
+                let settings_path = write_amp_settings(&self.working_dir, &amp_url)
+                    .context("write amp settings")?;
+                cmd = CommandBuilder::new("amp");
+                cmd.arg("--no-ide");
+                cmd.arg("--no-notifications");
+                cmd.arg("--settings-file");
+                cmd.arg(settings_path.to_string_lossy().as_ref());
+                cmd.env("HOME", &self.working_dir);
+                cmd.env("USERPROFILE", &self.working_dir);
+                cmd.env("AMP_URL", &amp_url);
+                cmd.env("AMP_API_KEY", "test-session");
+                cmd.env(
+                    "AMP_HOME",
+                    self.working_dir.join(".amp").to_string_lossy().as_ref(),
+                );
             }
             AgentType::MockAgent => {
                 // MockAgent doesn't have a native TUI mode
@@ -1618,6 +1717,39 @@ impl NativeTuiHarness {
                     shell_escape::escape(base_url.into()),
                 ))
             }
+            AgentType::Amp => {
+                // Amp native TUI under the recorder (RA-Amp). Point amp at the mock
+                // proxy's amp RivetKit backend via AMP_URL, write the amp settings
+                // (gate Bash → `ask` + skip the welcome splash) into the per-test
+                // HOME, isolate amp's data under it, and launch the interactive amp
+                // TUI. The proxy leases a `Bash: touch <marker>` tool over the
+                // thread-actor protocol so real amp renders its native "Approval
+                // Required" dialog for the recorder pipe to recognize + answer.
+                let amp_url = format!("http://localhost:{}", self.proxy_port);
+                let settings_path = write_amp_settings(&self.working_dir, &amp_url)
+                    .context("write amp settings")?;
+                let home_str = self.working_dir.to_string_lossy().to_string();
+                let amp_home = self.working_dir.join(".amp").to_string_lossy().to_string();
+                let settings_str = settings_path.to_string_lossy().to_string();
+                // Set the shim-disable + log-silence vars INLINE in the command
+                // (the recorder builds the PTY child's env from the `--` command's
+                // own assignments, so recorder-process `cmd.env` overrides do NOT
+                // reach amp — the inline form is the reliable path). RA-Amp does not
+                // need command-trace rewriting; disabling the LD_PRELOAD shim keeps
+                // amp's PTY clean and its Bun/RivetKit bootstrap fast enough to reach
+                // its native dialog within the drive window.
+                Ok(format!(
+                    "AH_CMDTRACE_DISABLE_SHIM=1 STACKABLE_HOOKS_LOG=0 AH_CMDTRACE_LOG=0 \
+                     HOME={} USERPROFILE={} AMP_HOME={} AMP_URL={} \
+                     AMP_API_KEY=test-session \
+                     amp --no-ide --no-notifications --settings-file {}",
+                    shell_escape::escape(home_str.clone().into()),
+                    shell_escape::escape(home_str.into()),
+                    shell_escape::escape(amp_home.into()),
+                    shell_escape::escape(amp_url.into()),
+                    shell_escape::escape(settings_str.into()),
+                ))
+            }
             AgentType::MockAgent => {
                 anyhow::bail!("MockAgent does not support native TUI mode")
             }
@@ -1696,6 +1828,20 @@ impl NativeTuiHarness {
     /// for a session file to appear in that directory. Once a session file is
     /// found, it creates the appropriate watcher for that file.
     async fn start_session_watcher(&self) -> Result<()> {
+        // Amp has no watchable transcript file the RA-Amp round-trip depends on
+        // (it caches threads under ~/.local/share/amp/threads only after a turn
+        // commits, which does not happen within the drive window). The round-trip
+        // asserts on the recorder `.ahr` + the leased tool's marker + the proxy
+        // framelog, so skip the (up-to-90s) session-file wait entirely and run
+        // without an event stream — the `send_prompt` caller treats this as
+        // non-fatal under native-TUI auto-answer.
+        if matches!(self.agent_type, AgentType::Amp) {
+            anyhow::bail!(
+                "Amp has no watchable session-transcript file for the RA-Amp round-trip; \
+                 proceeding without an event stream (asserts on .ahr / marker / framelog)"
+            );
+        }
+
         // Determine the session directory based on agent type
         let session_dir = self.get_session_directory()?;
 
@@ -2020,6 +2166,15 @@ impl NativeTuiHarness {
                 // .ahr, not via session-file watching, so this pattern is best-effort.
                 file_name == "workspace.yaml" || file_name.ends_with(".jsonl")
             }
+            AgentType::Amp => {
+                // Amp caches threads under ~/.local/share/amp/threads/T-*.json.
+                // The RA-Amp round-trip proves the flow via the authoritative
+                // filesystem effect (the leased tool's marker) + the recorder's
+                // .ahr, not via session-file watching, so this pattern is
+                // best-effort (the auto-answer path treats a missing watcher as
+                // non-fatal).
+                file_name.starts_with("T-") && file_name.ends_with(".json")
+            }
             AgentType::MockAgent => false,
         }
     }
@@ -2119,6 +2274,14 @@ impl NativeTuiHarness {
                 // this root. The RA-Copilot continuation proof is notes.md, not the
                 // session file, so this is a best-effort location.
                 self.working_dir.join(".copilot/session-state")
+            }
+            AgentType::Amp => {
+                // Amp caches threads under ~/.local/share/amp/threads/ (data root
+                // set via AMP_HOME/HOME = per-test working_dir). The RA-Amp
+                // continuation proof is the leased tool's marker + the recorder's
+                // .ahr, not the thread cache, so this is a best-effort location and a
+                // missing watcher is non-fatal under native-TUI auto-answer.
+                self.working_dir.join(".local/share/amp/threads")
             }
             AgentType::MockAgent => {
                 anyhow::bail!("MockAgent does not have a session directory");
@@ -2602,6 +2765,21 @@ impl NativeTuiHarness {
         // it asserts on the recorder `.ahr`, not events, so an empty stream is fine.
         let Some(rx) = rx_guard.as_mut() else {
             if self.native_tui_auto_answer {
+                // No session-file event stream (agents with no watcher, e.g.
+                // Gemini/Amp): the round-trip asserts on the recorder `.ahr` /
+                // marker, not events. But the recorder pipe answers the native
+                // dialog ASYNCHRONOUSLY as it observes the PTY, so we must still
+                // DWELL here to give the real agent its window to (a) reach the
+                // dialog and (b) continue after the pipe injects the answer. Amp in
+                // particular needs its RivetKit bootstrap + tool-lease + tool-run to
+                // complete. Hold for the harness `timeout` before tearing down.
+                drop(rx_guard);
+                info!(
+                    "native-TUI auto-answer without an event stream: dwelling {:?} to let the \
+                     recorder pipe detect + answer the dialog and the agent continue",
+                    self.timeout
+                );
+                tokio::time::sleep(self.timeout).await;
                 return Ok(Vec::new());
             }
             anyhow::bail!("Event receiver not available");
@@ -2829,6 +3007,24 @@ impl TestHarness for NativeTuiHarness {
             tokio::time::sleep(Duration::from_millis(1200)).await;
         }
 
+        // RA-Amp: real amp renders a first-run "Welcome to Amp / Space to continue"
+        // splash that BLOCKS the composer until dismissed with Space — and
+        // `amp.showWelcome:false` alone does NOT skip it (confirmed first-hand from
+        // the recording: amp parks on the splash). The standalone POC's driver
+        // handles this by spamming Space; mirror that here by injecting several
+        // Space keystrokes (spread over a few seconds to cover the splash's fade-in
+        // animation) BEFORE the prompt, so amp reaches its composer and the prompt
+        // actually starts a turn (→ tool_lease → the native Approval dialog).
+        if matches!(self.agent_type, AgentType::Amp) {
+            for _ in 0..8 {
+                // Raw Space, no trailing Enter (bare keystroke to dismiss the splash).
+                let _ = self.send_recorder_input_raw(" ");
+                tokio::time::sleep(Duration::from_millis(700)).await;
+            }
+            // Let amp settle on the composer before typing the prompt.
+            tokio::time::sleep(Duration::from_millis(1000)).await;
+        }
+
         // Send the prompt to the agent via PTY
         self.send_pty_input(prompt)?;
 
@@ -2844,8 +3040,28 @@ impl TestHarness for NativeTuiHarness {
         // Start the session file watcher if not already running.
         // This is done lazily because session files may not exist until after
         // the agent receives its first prompt.
+        //
+        // Under native-TUI auto-answer, the round-trip asserts on the recorder's
+        // `.ahr` (and, for RA-Amp, the leased tool's marker + the proxy framelog),
+        // NOT on session-file events — and some agents (Amp) never write a
+        // watchable transcript file in time (amp caches threads under
+        // ~/.local/share/amp/threads only after a turn commits). A session-file
+        // timeout must therefore NOT abort the drive: proceed without an event
+        // stream so the recorder pipe still gets its window to detect + answer the
+        // native dialog. Mirrors the non-fatal watcher-creation handling in
+        // `start_session_watcher`.
         if self.session_watcher.lock().unwrap().is_none() {
-            self.start_session_watcher().await?;
+            match self.start_session_watcher().await {
+                Ok(()) => {}
+                Err(e) if self.native_tui_auto_answer => {
+                    warn!(
+                        "No session file for the native-TUI auto-answer drive ({e}); proceeding \
+                         without an event stream (the round-trip asserts on the .ahr / marker, \
+                         not session events)"
+                    );
+                }
+                Err(e) => return Err(e),
+            }
         }
 
         // Collect events from the session watcher

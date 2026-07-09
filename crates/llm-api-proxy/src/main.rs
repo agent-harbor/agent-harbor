@@ -2292,6 +2292,15 @@ async fn run_proxy_server(
         cursor_state,
     );
 
+    // Mount the amp RivetKit / thread-actor backend so that an amp-cli pointed
+    // at AMP_URL=<this proxy> reaches its native "Approval Required" flow. The
+    // amp routes live under /api/* and /actors/* (namespaced away from the
+    // proxy's /v1/*, /responses, cursor, and gemini routes) and carry their own
+    // state, so this is a plain merge that does not disturb the host router.
+    // The marker/framelog paths are taken from the same env vars the standalone
+    // POC backend uses, so the native-TUI recorder harness can drive it.
+    let app = maybe_add_amp_backend(app);
+
     // Bind to address. Port 0 requests dynamic allocation from the OS.
     let bind_host: IpAddr = host.parse::<IpAddr>().map_err(|e| {
         std::io::Error::new(
@@ -2583,6 +2592,15 @@ async fn run_test_server(
         cursor_state,
     );
 
+    // Mount the amp RivetKit / thread-actor backend so that an amp-cli pointed
+    // at AMP_URL=<this proxy> reaches its native "Approval Required" flow. The
+    // amp routes live under /api/* and /actors/* (namespaced away from the
+    // proxy's /v1/*, /responses, cursor, and gemini routes) and carry their own
+    // state, so this is a plain merge that does not disturb the host router.
+    // The marker/framelog paths are taken from the same env vars the standalone
+    // POC backend uses, so the native-TUI recorder harness can drive it.
+    let app = maybe_add_amp_backend(app);
+
     // Bind to address. Port 0 requests dynamic allocation from the OS.
     let bind_host: IpAddr = host.parse::<IpAddr>().map_err(|e| {
         std::io::Error::new(
@@ -2746,6 +2764,31 @@ data: [DONE]\n\n"
         sse_data: None,
         serving_credential_account: None,
     }
+}
+
+/// Mount the amp RivetKit / thread-actor protocol backend onto the proxy router.
+///
+/// Reuses the shared `amp_poc_backend::amp_proto` server core (the exact code
+/// the standalone `amp-poc-backend` POC serves) so an amp-cli pointed at
+/// `AMP_URL=<proxy>` reaches its native "Approval Required" flow: HTTP bootstrap
+/// (`/api/internal`, `/api/thread-actors`, `/actors/metadata`), the BARE-framed
+/// userActor engine WS, and the thread-actor JSON-RPC WS that drives the
+/// tool_lease → approval → executor_tool_result round-trip.
+///
+/// Marker/framelog paths come from the same env vars the POC binary reads
+/// (`AMP_POC_MARKER`, `AMP_POC_FRAMELOG`), so the native-TUI recorder harness
+/// can point real amp at the proxy and observe the leased tool land its marker.
+fn maybe_add_amp_backend(app: Router) -> Router {
+    let config = amp_poc_backend::amp_proto::AmpProtoConfig {
+        marker: std::env::var_os("AMP_POC_MARKER").map(PathBuf::from),
+        framelog: std::env::var_os("AMP_POC_FRAMELOG").map(PathBuf::from),
+    };
+    let state = amp_poc_backend::amp_proto::AmpState::new(config);
+    tracing::info!(
+        thread_id = state.thread_id(),
+        "amp protocol backend mounted (/api/*, /actors/*)"
+    );
+    amp_poc_backend::amp_proto::merge_amp_routes(app, state)
 }
 
 fn add_cursor_routes(app: Router, state: CursorMockState) -> Router {

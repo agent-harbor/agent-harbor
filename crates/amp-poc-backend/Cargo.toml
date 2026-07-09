@@ -4,6 +4,10 @@ version = "0.1.0"
 edition = "2021"
 publish = false
 
+[lib]
+name = "amp_poc_backend"
+path = "src/lib.rs"
+
 [[bin]]
 name = "amp-poc-backend"
 path = "src/main.rs"

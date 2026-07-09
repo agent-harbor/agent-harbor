@@ -208,6 +208,10 @@ impl AgentLauncher {
                 "Copilot is only driven through its native TUI in this harness (RA-Copilot), \
                  not the ACP launcher"
             ),
+            AgentType::Amp => anyhow::bail!(
+                "Amp is only driven through its native TUI in this harness (RA-Amp), \
+                 not the ACP launcher"
+            ),
             AgentType::MockAgent => {
                 anyhow::bail!(
                     "MockAgent requires scenario path. Use spawn_mock_agent() instead of spawn_agent()"
@@ -640,6 +644,9 @@ impl AgentLauncher {
             }
             AgentType::Copilot => {
                 anyhow::bail!("Copilot is native-TUI only in this harness; no ACP resume")
+            }
+            AgentType::Amp => {
+                anyhow::bail!("Amp is native-TUI only in this harness; no ACP resume")
             }
             AgentType::MockAgent => {
                 anyhow::bail!("MockAgent does not support resume mode")
