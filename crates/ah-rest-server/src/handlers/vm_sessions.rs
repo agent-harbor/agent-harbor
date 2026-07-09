@@ -676,7 +676,7 @@ pub async fn launch(
     };
     if vm_session_launch_response_is_terminal(&response) {
         if let Err(detail) =
-            teardown_active_vm_session_launch(&state, &session_id, "terminal VM session response")
+            teardown_terminal_vm_session_launch(&state, &session_id, "terminal VM session response")
                 .await
         {
             warn!(
@@ -707,9 +707,36 @@ pub(crate) async fn teardown_active_vm_session_launch(
     session_id: &str,
     reason: &str,
 ) -> Result<bool, String> {
+    teardown_active_vm_session_launch_with_route_cleanup(state, session_id, reason, true).await
+}
+
+async fn teardown_terminal_vm_session_launch(
+    state: &AppState,
+    session_id: &str,
+    reason: &str,
+) -> Result<bool, String> {
+    teardown_active_vm_session_launch_with_route_cleanup(state, session_id, reason, false).await
+}
+
+async fn teardown_active_vm_session_launch_with_route_cleanup(
+    state: &AppState,
+    session_id: &str,
+    reason: &str,
+    forget_routes: bool,
+) -> Result<bool, String> {
     let spec = state.active_vm_session_launches.lock().await.remove(session_id);
     let expected_executor_id = spec.as_ref().map(|spec| spec.vm_name.clone());
-    forget_executor_session_route(state, session_id, expected_executor_id.as_deref(), reason).await;
+    if forget_routes {
+        forget_executor_session_route(state, session_id, expected_executor_id.as_deref(), reason)
+            .await;
+    } else {
+        tracing::debug!(
+            session_id,
+            expected_executor_id,
+            reason,
+            "preserving executor session route during terminal VM session cleanup"
+        );
+    }
     let Some(spec) = spec else {
         return Ok(false);
     };
@@ -1830,6 +1857,77 @@ mod tests {
             router.route_session(parent_session_id).await.is_none(),
             "terminal launch teardown must forget the parent route alias"
         );
+    }
+
+    #[tokio::test]
+    async fn terminal_vm_session_cleanup_preserves_parent_route_alias_for_inspection() {
+        let deps =
+            crate::mock_dependencies::MockServerDependencies::new(crate::ServerConfig::default())
+                .await
+                .expect("mock deps");
+        let mut state = deps.into_state();
+        let presence = Arc::new(crate::executor_presence::ExecutorPresenceRegistry::new(
+            crate::executor_presence::PresenceConfig::tight_for_tests(),
+        ));
+        let launcher = crate::vm_session_launcher::StubVmSessionLauncher::new(presence);
+        state.vm_session_launcher = launcher.clone();
+
+        let router = Arc::new(crate::executor_routing::StaticExecutorRouter::new());
+        let client: Arc<dyn crate::executor_routing::ExecutorPullClient> =
+            Arc::new(RouteCleanupStubClient);
+        let session_id = "vm-session-terminal-preserve-route";
+        let parent_session_id = "parent-recording-terminal-preserve-route";
+        let executor_id = "vm-terminal-preserve-route";
+        router.set_executor_route(session_id, executor_id, client.clone()).await;
+        router
+            .set_executor_route_alias(parent_session_id, session_id, executor_id, client)
+            .await;
+        state.executor_session_router =
+            Some(router.clone() as Arc<dyn crate::executor_routing::ExecutorSessionRouter>);
+
+        let mut request = sample_request(Some("review focus"));
+        request.parent_session_id = Some(parent_session_id.to_string());
+        record_vm_session_state(
+            &state,
+            &request,
+            session_id,
+            DEFAULT_TENANT_ID,
+            Some(DEFAULT_PROJECT_ID),
+            VmSessionRecordUpdate::new(
+                SessionStatus::Running,
+                &[],
+                VmSessionRecordMode::InsertOrUpdate,
+            ),
+        )
+        .await;
+        remember_active_vm_session_launch(&state, session_id, sample_launch_spec(executor_id))
+            .await;
+
+        let tore_down =
+            teardown_terminal_vm_session_launch(&state, session_id, "terminal VM session response")
+                .await
+                .expect("teardown should succeed");
+
+        assert!(tore_down, "active launch spec should be torn down");
+        assert_eq!(
+            launcher.recorded_teardown_calls().await,
+            vec![executor_id.to_string()],
+            "terminal cleanup must still tear down the VM/container resource"
+        );
+        match router.route_session(parent_session_id).await {
+            Some(crate::executor_routing::ExecutorRoute::Executor {
+                executor_id: routed_executor_id,
+                executor_session_id,
+                ..
+            }) => {
+                assert_eq!(routed_executor_id, executor_id);
+                assert_eq!(
+                    executor_session_id, session_id,
+                    "parent recording alias must keep forwarding inspection RPCs to the VM child session"
+                );
+            }
+            other => panic!("parent route alias should survive terminal cleanup: {other:?}"),
+        }
     }
 
     #[tokio::test]
