@@ -4116,6 +4116,29 @@ impl FsCore {
         self.branches.lock().ok()?.get(&branch_id)?.path_policy.clone()
     }
 
+    /// Public accessor for the immutable host-level [`FsConfig`] used at
+    /// construction time. Adapters (WinFsp host, FUSE host) need this to
+    /// short-circuit the path-class enforcement helpers when no sandbox
+    /// policy is configured — a zero-config mount that a bench harness or
+    /// shared test suite drives directly must fall through to the default
+    /// pass-through behavior rather than gate every write on the
+    /// classifier's `ReadOnlyPassthrough` default-outside category.
+    pub fn config(&self) -> &crate::config::FsConfig {
+        &self.config
+    }
+
+    /// Returns `true` when any branch registered on this `FsCore` has a
+    /// per-branch `PathPolicyConfig` installed. Used by adapters to
+    /// decide whether path-class enforcement is meaningful — a mount
+    /// serving branches that all inherit the host's (empty) default
+    /// policy is a zero-config mount and enforcement must no-op.
+    pub fn any_branch_has_policy(&self) -> bool {
+        let Ok(branches) = self.branches.lock() else {
+            return false;
+        };
+        branches.values().any(|b| b.path_policy.is_some())
+    }
+
     /// Public wrapper around [`FsCore::classify_path`] for downstream
     /// adapters (WinFsp host, FUSE host).  Consults the per-branch
     /// `PathPolicyConfig` and returns the spec §5.2 category of `path`

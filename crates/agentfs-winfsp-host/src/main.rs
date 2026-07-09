@@ -476,6 +476,17 @@ impl AgentFsWinFsp {
     /// paths, which internally resolve the branch via
     /// `branch_for_process`).
     fn deny_if_blacklisted(&self, resolved: &ResolvedPath) -> WinFspResult<()> {
+        // If no sandbox policy is configured (empty host policy AND no
+        // per-branch policies), skip enforcement entirely. The classifier
+        // would still return `ReadOnlyPassthrough` for every path that
+        // isn't under an explicit `workspace_roots` or `lower_root`, and
+        // that's the correct behavior for `ah agent sandbox` invocations,
+        // but zero-config WinFsp mounts driven by the shared test harness
+        // (`agentfs/tests/shared_fs_tests.rs`) create files at the mount
+        // root with a default `PathPolicyConfig` — those must succeed.
+        if self.effective_policy_is_empty() {
+            return Ok(());
+        }
         let category = match resolved {
             ResolvedPath::BranchPath(branch_id, branch_path) => {
                 let logical = Self::reconstruct_logical_path(branch_path);
@@ -505,6 +516,33 @@ impl AgentFsWinFsp {
         }
     }
 
+    /// Returns `true` when no sandbox policy has been configured — no
+    /// per-branch `PathPolicyConfig` on any branch, and the host-level
+    /// `overlay.path_policy` has an empty
+    /// `workspace_roots`/`writable_carveouts`/`overlay_paths`/
+    /// `blacklisted_paths` set. The path-class enforcement helpers
+    /// short-circuit to `Ok(())` in that case so zero-config WinFsp
+    /// consumers (bench harnesses, shared test suites, direct API
+    /// callers) aren't gated by a `ReadOnlyPassthrough` default that
+    /// only makes sense when `ah agent sandbox` explicitly configured
+    /// a workspace.
+    fn effective_policy_is_empty(&self) -> bool {
+        let host = &self.core.config().overlay.path_policy;
+        // Bare `workspace_roots = ["/"]` is the AgentFS-root convention
+        // used by `crates/agentfs/src/modes/winfsp.rs` when a `base_dir`
+        // is configured — it declares "the whole mount is the
+        // workspace", not a sandbox path-class policy. Treat it the
+        // same as an empty policy so the M3/M4 deny helpers skip.
+        let workspace_roots_is_bare_root = host.workspace_roots.len() == 1
+            && host.workspace_roots.first().map(|p| p.as_os_str())
+                == Some(std::ffi::OsStr::new("/"));
+        (host.workspace_roots.is_empty() || workspace_roots_is_bare_root)
+            && host.writable_carveouts.is_empty()
+            && host.overlay_paths.is_empty()
+            && host.blacklisted_paths.is_empty()
+            && !self.core.any_branch_has_policy()
+    }
+
     /// Milestone M4 (spec §5.2 row 3, `ReadOnlyPassthrough`): consult
     /// [`FsCore::classify_path_for_branch`] and return
     /// `STATUS_ACCESS_DENIED` for a WRITE operation whose target is either
@@ -528,6 +566,10 @@ impl AgentFsWinFsp {
     /// check because they have no per-entry policy meaning — same
     /// rationale as [`deny_if_blacklisted`].
     fn deny_if_readonly_write(&self, resolved: &ResolvedPath) -> WinFspResult<()> {
+        // Zero-config bypass — see `deny_if_blacklisted` for why.
+        if self.effective_policy_is_empty() {
+            return Ok(());
+        }
         let category = match resolved {
             ResolvedPath::BranchPath(branch_id, branch_path) => {
                 let logical = Self::reconstruct_logical_path(branch_path);
