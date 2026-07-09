@@ -190,8 +190,9 @@ use ah_cli::remote::{find_remote_session_daemon, remote_agent_env};
 use ah_domain_types::agent::AgentSoftware;
 use ah_recorder::passthrough_recorder::{PassthroughRecorder, PassthroughRecorderConfig};
 use ah_remote_exec::test_support::LocalSshd;
-use ah_remote_exec::{RemoteExecutor, SshRemoteExecutor};
+use ah_remote_exec::{MockRemoteExecutor, RemoteExecutor, ScriptedResponse, SshRemoteExecutor};
 use ah_remote_session::{RemoteSession, RemoteSessionConfig, ServerMode};
+use anyhow::Context;
 use tokio::net::UnixStream;
 
 /// The execution-location dimension of the matrix (Appendix A sketch).
@@ -2140,6 +2141,76 @@ struct RealAgentOutcome {
     exec_nonce: String,
 }
 
+const REMOTE_MARKER_PROBE_ATTEMPTS: usize = 40;
+const REMOTE_MARKER_PROBE_TIMEOUT: Duration = Duration::from_secs(15);
+const REMOTE_MARKER_PROBE_SLEEP: Duration = Duration::from_millis(150);
+
+fn remote_marker_probe_command(remote_path: &str) -> String {
+    format!("cat '{remote_path}' 2>/dev/null || true")
+}
+
+async fn probe_remote_marker_bytes(
+    probe: &dyn RemoteExecutor,
+    remote_path: &str,
+) -> anyhow::Result<String> {
+    let command = remote_marker_probe_command(remote_path);
+    for attempt in 1..=REMOTE_MARKER_PROBE_ATTEMPTS {
+        let out = probe.exec(&command, REMOTE_MARKER_PROBE_TIMEOUT).await.with_context(|| {
+            format!(
+                "probe remote marker {remote_path} on attempt \
+                     {attempt}/{REMOTE_MARKER_PROBE_ATTEMPTS}"
+            )
+        })?;
+        if out.stdout.contains("edit+command marker") {
+            return Ok(out.stdout);
+        }
+        tokio::time::sleep(REMOTE_MARKER_PROBE_SLEEP).await;
+    }
+
+    Ok(String::new())
+}
+
+#[tokio::test]
+async fn remote_marker_probe_returns_marker_bytes() {
+    let remote_path = "/tmp/ah-marker/m12_marker.txt";
+    let marker = "edit+command marker nonce answer=notes.md\n";
+    let mut mock = MockRemoteExecutor::new("test-host", "testuser");
+    mock.script_response(
+        remote_marker_probe_command(remote_path),
+        ScriptedResponse::success(marker),
+    );
+
+    let bytes = probe_remote_marker_bytes(&mock, remote_path)
+        .await
+        .expect("marker probe should succeed");
+
+    assert_eq!(bytes, marker);
+}
+
+#[tokio::test]
+async fn remote_marker_probe_returns_contextual_error_on_timeout() {
+    let remote_path = "/tmp/ah-marker/m12_marker.txt";
+    let mut mock = MockRemoteExecutor::new("test-host", "testuser");
+    mock.script_response(
+        remote_marker_probe_command(remote_path),
+        ScriptedResponse::timeout(),
+    );
+
+    let err = probe_remote_marker_bytes(&mock, remote_path)
+        .await
+        .expect_err("marker probe timeout should be returned, not panic");
+    let msg = format!("{err:#}");
+
+    assert!(
+        msg.contains("probe remote marker /tmp/ah-marker/m12_marker.txt on attempt 1/40"),
+        "error should include probe attempt context; got: {msg}"
+    );
+    assert!(
+        msg.contains("Command timed out after 15s"),
+        "error should preserve the remote-exec timeout source; got: {msg}"
+    );
+}
+
 /// Run ONE real-agent cell: scripted proxy + in-place `RemoteSession` over local
 /// sshd + the agent through `ah agent record`, then probe the real remote disk.
 async fn run_real_agent_cell(agent: AgentType, bin: PathBuf) -> anyhow::Result<RealAgentOutcome> {
@@ -2345,21 +2416,7 @@ async fn run_real_agent_cell_inner(
     // In in-place mode the command's edit must have landed on the real remote
     // filesystem under `--workdir`. Read it back over a SEPARATE ssh session.
     let remote_path = format!("{workdir}/{marker_basename}");
-    let mut remote_marker_bytes = String::new();
-    for _ in 0..40 {
-        let out = probe
-            .exec(
-                &format!("cat '{remote_path}' 2>/dev/null || true"),
-                Duration::from_secs(15),
-            )
-            .await
-            .expect("probe remote disk");
-        if out.stdout.contains("edit+command marker") {
-            remote_marker_bytes = out.stdout;
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(150)).await;
-    }
+    let remote_marker_bytes = probe_remote_marker_bytes(&probe, &remote_path).await?;
 
     session.close().await.expect("close in-place session");
 
