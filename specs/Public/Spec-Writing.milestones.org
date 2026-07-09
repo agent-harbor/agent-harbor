@@ -87,7 +87,7 @@
 
 ** M1: `ah spec new` — generation restructured
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :complexity: medium
    :depends_on: M0
    :END:
@@ -101,10 +101,10 @@
 *** Verification
     - test_name: test_spec_new_quick_generates_core_suite
       description: "Higher-layer, mock LLM only. Script per-document generation responses via the proxy/mock-agent; `ah spec new --quick` writes the core Tier-1/2 doc set to the project dir. Assert the files exist with the expected template sections; the generation pipeline, file writes, and index all run for real, only the model text is scripted."
-      status: done
+      status: passed
     - test_name: test_spec_new_deep_hands_off_to_refine
       description: "Higher-layer, mock LLM only. `ah spec new --deep` generates the suite then invokes refinement. Assert (a) the generated suite exists and (b) a refinement campaign started — the real .spec-refinement/<project>.milestones.org ledger is created / `ah spec refine` is entered — rather than a single un-applied Coherence-Review artifact being written."
-      status: done
+      status: passed
 
 ** M2: `ah spec refine` — the mechanical spine (single round, rigid)
    :PROPERTIES:
