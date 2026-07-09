@@ -435,6 +435,58 @@ impl<'a> ResourceIntentStore<'a> {
         let rows = sqlx::query(&sql).bind(branch_id).fetch_all(self.pool).await?;
         rows.iter().map(map_intent_row).collect()
     }
+
+    /// List every **active** intent for a provider (the M3 reconciler's working
+    /// set): `creating`, `running`, or `terminating` — the states that still
+    /// need reconciling against substrate inventory. `terminated`/`failed` rows
+    /// are excluded (their lifecycle is closed). Oldest first.
+    pub async fn list_active(&self, provider: ResourceProvider) -> Result<Vec<ResourceIntent>> {
+        let sql = portable(
+            self.pool,
+            &format!(
+                "{SELECT_INTENT} WHERE provider = ? \
+                 AND state IN ('creating', 'running', 'terminating') \
+                 ORDER BY created_at ASC, id ASC"
+            ),
+        )
+        .await?;
+        let rows = sqlx::query(&sql).bind(provider.as_db_str()).fetch_all(self.pool).await?;
+        rows.iter().map(map_intent_row).collect()
+    }
+
+    /// Renew an intent row's `last_seen` **without** changing its state — the
+    /// reconciler's "resource present + owner alive → renew last_seen" step
+    /// (§4). This proves the *resource* still exists; it deliberately does NOT
+    /// touch the owning branch's `last_seen` (which reflects session activity,
+    /// not reconcile passes — see [`ensure_branch`](Self::ensure_branch)), so
+    /// the salvage window can still expire for a genuinely abandoned branch.
+    pub async fn renew_last_seen(&self, intent_id: &str) -> Result<()> {
+        let now = db_now(self.pool).await?;
+        let sql = portable(
+            self.pool,
+            "UPDATE resource_intents SET last_seen = ? WHERE id = ?",
+        )
+        .await?;
+        sqlx::query(&sql).bind(&now).bind(intent_id).execute(self.pool).await?;
+        Ok(())
+    }
+
+    /// The owning branch's `last_seen` (RFC-3339 UTC), or `None` if the branch
+    /// row is absent. The reconciler measures the **salvage window** from this:
+    /// an intent whose branch has not been seen for longer than the window has
+    /// an owner that is gone/abandoned, and is reaped (§4).
+    pub async fn branch_last_seen(&self, branch_id: &str) -> Result<Option<String>> {
+        let sql = portable(
+            self.pool,
+            "SELECT last_seen FROM resource_branches WHERE id = ? LIMIT 1",
+        )
+        .await?;
+        let row = sqlx::query(&sql).bind(branch_id).fetch_optional(self.pool).await?;
+        match row {
+            Some(r) => Ok(Some(r.try_get::<String, _>("last_seen")?)),
+            None => Ok(None),
+        }
+    }
 }
 
 const SELECT_INTENT: &str = r#"

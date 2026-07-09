@@ -1840,6 +1840,7 @@ dependencies = [
  "ah-domain-types",
  "ah-fs-snapshots-daemon",
  "ah-fs-snapshots-traits",
+ "ah-local-db",
  "ah-logging",
  "ah-repo",
  "anyhow",

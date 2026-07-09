@@ -1,0 +1,1176 @@
+// Copyright 2025 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The local reconciler / reaper — Task-Resource-Management M3 (§4) and §7.
+//!
+//! A control loop that closes the gap between each resource **intent**'s desired
+//! terminal state (the M1 ledger, `ah-local-db::resource_intents`) and its
+//! **observed** state (M2 provider [`inventory`](ResourceProvider::inventory)).
+//! It runs **on startup** (before the daemon serves new work, so durable state
+//! is re-established after a crash/upgrade/reboot) and **periodically**, per
+//! registered [`ResourceProvider`].
+//!
+//! # Where this lives (and why it is not physically inside the daemon crate)
+//!
+//! Spec §7 assigns this loop to the **local privileged daemon**
+//! (`ah-fs-snapshots-daemon`). It must compose two contracts: the M2
+//! [`ResourceProvider`] trait (this crate, `ah-fs-snapshots`) and the M1
+//! [`ResourceIntentStore`](ah_local_db::resource_intents::ResourceIntentStore)
+//! (`ah-local-db`). Because M2's FSKit `recover()` makes
+//! `ah-fs-snapshots -> ah-fs-snapshots-daemon` a real dependency, the daemon
+//! crate cannot depend back on `ah-fs-snapshots` without a Cargo cycle. So the
+//! engine and its **pure decision core** live here — the one crate that can see
+//! both contracts — and the privileged daemon entry point (which links
+//! `ah-fs-snapshots`, e.g. via `ah-cli`) constructs the providers + pool and
+//! drives [`Reconciler::reconcile_once`] at startup and on a timer.
+//!
+//! # The decision core is pure
+//!
+//! Every branch of the reaper's logic — match vs adopt vs reap vs quarantine,
+//! the quarantine scan-count/age/marker threshold, salvage-window expiry,
+//! degraded→recover, and confirm-before-terminal — is a **pure function** taking
+//! inventory + intents + a clock + config and returning a decision. They are
+//! deterministically unit-tested with fakes (mirroring M0/M2), and the async
+//! [`Reconciler`] engine merely calls them and executes the returned actions
+//! against the real providers and ledger.
+//!
+//! # The five behaviors
+//!
+//! 1. **Startup + periodic pass.** [`Reconciler::reconcile_once`] is one pass
+//!    over all providers; the caller invokes it once at startup and again on a
+//!    timer.
+//! 2. **Inventory-match / adopt.** [`classify`] pairs each discovered resource
+//!    to an intent by recorded identity, planned name, or R3 owning-branch id;
+//!    matched intents renew their `last_seen` (and record identity if the R2
+//!    write-back had not happened).
+//! 3. **Reap past salvage window.** [`decide_reap`] reaps an intent whose owner
+//!    (branch) has not been seen for longer than the salvage window, or whose
+//!    deletion was already requested (`terminating`).
+//! 4. **Quarantine unknowns.** An AH-owned resource with no matching intent is
+//!    NEVER deleted on first sight: [`decide_quarantine`] requires it to persist
+//!    across `>= min_scans` durable inventory scans (tracked by
+//!    [`QuarantineStore`](ah_local_db::quarantine::QuarantineStore)) AND meet a
+//!    minimum creation-time age, honours restore/migration markers, and only
+//!    then — after an operator alert — destroys it.
+//! 5. **Degraded→recover.** [`decide_health_action`] escalates a provider
+//!    reporting [`ProviderHealth::Degraded`] to its `recover()` (the M0 FSKit
+//!    reset) and **skips destruction** that pass, so a wedged control plane
+//!    never causes live branches to be deleted.
+//!
+//! **Confirm-before-terminal** threads through both reap and quarantine-destroy:
+//! after a `destroy`, a single confirming re-inventory
+//! ([`confirm_absent`]) is required before the intent is advanced to
+//! `terminated` via M1's `mark_terminated(confirm_gone)` — terminal state is an
+//! observation, never an intention.
+
+use std::collections::HashSet;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime};
+
+use ah_local_db::AnyPool;
+use ah_local_db::quarantine::{ObservedUnknown, QuarantineStore};
+use ah_local_db::resource_intents::{
+    ResourceIntentState, ResourceIntentStore, ResourceProvider as LedgerProvider,
+};
+
+use crate::resource_provider::{
+    DiscoveredResource, ProviderHealth, RecoverOutcome, ResourceProvider, ResourceProviderKind,
+};
+
+// ---------------------------------------------------------------------------
+// Configuration
+// ---------------------------------------------------------------------------
+
+/// Quarantine thresholds for unknown (AH-owned, intent-less) resources (§4).
+#[derive(Debug, Clone)]
+pub struct QuarantineConfig {
+    /// Minimum number of distinct successful inventory scans a resource must be
+    /// observed in before it may be destroyed (the "never on first sight" rule;
+    /// spec requires `>= 2`).
+    pub min_scans: u32,
+    /// Minimum creation-time age a resource must reach before it may be
+    /// destroyed (protects freshly-created resources whose R2/R3 write-back is
+    /// merely in flight).
+    pub min_age: Duration,
+}
+
+impl Default for QuarantineConfig {
+    fn default() -> Self {
+        Self {
+            min_scans: 2,
+            min_age: Duration::from_secs(3600),
+        }
+    }
+}
+
+/// Configuration for a reconcile pass.
+#[derive(Debug, Clone)]
+pub struct ReconcileConfig {
+    /// The AH deployment id (`ah-owner`) whose resources this reconciler owns.
+    pub deployment_id: String,
+    /// How long an owning branch may go unseen before its intents are reaped.
+    pub salvage_window: Duration,
+    /// Unknown-resource quarantine thresholds.
+    pub quarantine: QuarantineConfig,
+    /// A global restore-in-progress marker: while set, no unknown resource is
+    /// destroyed (the PITR-restore runbook brings the deployment up
+    /// quarantine-only).
+    pub restore_in_progress: bool,
+    /// Per-resource restore/migration markers (by substrate identity): a
+    /// resource whose identity is listed is held even past its thresholds.
+    pub migration_markers: HashSet<String>,
+}
+
+impl ReconcileConfig {
+    /// A config for `deployment_id` with default salvage/quarantine thresholds.
+    pub fn new(deployment_id: impl Into<String>) -> Self {
+        Self {
+            deployment_id: deployment_id.into(),
+            salvage_window: Duration::from_secs(24 * 3600),
+            quarantine: QuarantineConfig::default(),
+            restore_in_progress: false,
+            migration_markers: HashSet::new(),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pure decision core
+// ---------------------------------------------------------------------------
+
+/// A ledger intent projected into the shape the pure decision functions need.
+/// Built by the engine from a [`ResourceIntent`](ah_local_db::resource_intents::ResourceIntent)
+/// plus its owning branch's `last_seen`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IntentView {
+    /// The intent row id.
+    pub intent_id: String,
+    /// The owning branch id (ownership root).
+    pub branch_id: String,
+    /// The recorded substrate identity (R2 write-back), if any.
+    pub identity: Option<String>,
+    /// The planned substrate name/path (chosen at R1, before allocation).
+    pub planned_name: String,
+    /// The idempotency token.
+    pub token: String,
+    /// Whether the R2 identity write-back has happened.
+    pub has_identity: bool,
+    /// The owning branch's last-seen time (drives the salvage window).
+    pub owner_last_seen: SystemTime,
+    /// Whether deletion was already requested (`state == terminating`).
+    pub desired_terminated: bool,
+}
+
+/// Whether `res` is the substrate realization of `intent`: it matches by
+/// recorded identity, by planned name (before the R2 write-back), or by the R3
+/// owning-branch id recovered from the substrate.
+pub fn intent_matches_resource(intent: &IntentView, res: &DiscoveredResource) -> bool {
+    if let Some(id) = &intent.identity {
+        if id == &res.identity {
+            return true;
+        }
+    }
+    if intent.planned_name == res.identity {
+        return true;
+    }
+    if let Some(branch) = &res.owning_branch_id {
+        if branch == &intent.branch_id {
+            return true;
+        }
+    }
+    false
+}
+
+/// The outcome of matching intents against discovered resources.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MatchPlan {
+    /// `(intent index, resource index)` pairs that matched.
+    pub matched: Vec<(usize, usize)>,
+    /// Intent indices with no matching discovered resource.
+    pub unmatched_intents: Vec<usize>,
+    /// Resource indices with no matching intent — quarantine candidates.
+    pub unknown_resources: Vec<usize>,
+}
+
+/// Pair discovered resources to intents (each resource to at most one intent),
+/// classifying the leftovers. Pure and order-deterministic.
+pub fn classify(intents: &[IntentView], discovered: &[DiscoveredResource]) -> MatchPlan {
+    let mut matched = Vec::new();
+    let mut resource_taken = vec![false; discovered.len()];
+    let mut intent_matched = vec![false; intents.len()];
+    for (ii, intent) in intents.iter().enumerate() {
+        for (ri, res) in discovered.iter().enumerate() {
+            if resource_taken[ri] {
+                continue;
+            }
+            if intent_matches_resource(intent, res) {
+                matched.push((ii, ri));
+                resource_taken[ri] = true;
+                intent_matched[ii] = true;
+                break;
+            }
+        }
+    }
+    let unmatched_intents = (0..intents.len()).filter(|i| !intent_matched[*i]).collect::<Vec<_>>();
+    let unknown_resources =
+        (0..discovered.len()).filter(|i| !resource_taken[*i]).collect::<Vec<_>>();
+    MatchPlan {
+        matched,
+        unmatched_intents,
+        unknown_resources,
+    }
+}
+
+/// Why an intent is being reaped.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReapReason {
+    /// Deletion was already requested (`state == terminating`).
+    DesiredTerminated,
+    /// The owning branch has not been seen for longer than the salvage window.
+    OwnerGonePastSalvage {
+        /// How long the owner has been unseen.
+        elapsed: Duration,
+    },
+}
+
+/// The reap decision for one intent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReapDecision {
+    /// Keep the intent: its owner is alive within the salvage window.
+    Keep,
+    /// Reap the intent (destroy its resource, then confirm-before-terminal).
+    Reap(ReapReason),
+}
+
+/// Decide whether an intent should be reaped (§4): `desired=terminated`, or the
+/// owner is gone/abandoned past the salvage window. Pure.
+pub fn decide_reap(intent: &IntentView, now: SystemTime, salvage_window: Duration) -> ReapDecision {
+    if intent.desired_terminated {
+        return ReapDecision::Reap(ReapReason::DesiredTerminated);
+    }
+    let elapsed = now.duration_since(intent.owner_last_seen).unwrap_or(Duration::ZERO);
+    if elapsed > salvage_window {
+        ReapDecision::Reap(ReapReason::OwnerGonePastSalvage { elapsed })
+    } else {
+        ReapDecision::Keep
+    }
+}
+
+/// Why an unknown resource is being held in quarantine rather than destroyed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum QuarantineHold {
+    /// Not yet observed in enough distinct inventory scans.
+    InsufficientScans {
+        /// Distinct scans observed so far.
+        have: u32,
+        /// Distinct scans required.
+        need: u32,
+    },
+    /// Younger than the minimum creation-time age.
+    UnderAge {
+        /// The resource's current age.
+        age: Duration,
+        /// The minimum age required.
+        min: Duration,
+    },
+    /// The resource has no known creation time, so its age cannot be verified.
+    UnknownAge,
+    /// A restore/migration marker is set for this resource (or globally).
+    MarkerSet,
+}
+
+impl std::fmt::Display for QuarantineHold {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InsufficientScans { have, need } => {
+                write!(f, "observed in {have}/{need} required scans")
+            }
+            Self::UnderAge { age, min } => {
+                write!(f, "age {age:?} below minimum {min:?}")
+            }
+            Self::UnknownAge => write!(f, "creation time unknown"),
+            Self::MarkerSet => write!(f, "restore/migration marker set"),
+        }
+    }
+}
+
+/// The quarantine decision for one unknown resource.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum QuarantineDecision {
+    /// Hold: not yet eligible for destruction.
+    Hold(QuarantineHold),
+    /// Eligible: alert an operator, then destroy (confirm-before-terminal).
+    Destroy,
+}
+
+/// Decide whether an unknown (AH-owned, intent-less) resource may be destroyed
+/// (§4): it must persist across `>= min_scans` distinct scans AND meet the
+/// minimum creation-time age, with no restore/migration marker set. Pure — the
+/// scan count is supplied by the durable quarantine store. **Never returns
+/// `Destroy` on first sight** (scan_count starts at 1).
+pub fn decide_quarantine(
+    scan_count: u32,
+    creation_time: Option<SystemTime>,
+    now: SystemTime,
+    marker_set: bool,
+    cfg: &QuarantineConfig,
+) -> QuarantineDecision {
+    if marker_set {
+        return QuarantineDecision::Hold(QuarantineHold::MarkerSet);
+    }
+    if scan_count < cfg.min_scans {
+        return QuarantineDecision::Hold(QuarantineHold::InsufficientScans {
+            have: scan_count,
+            need: cfg.min_scans,
+        });
+    }
+    let age = match creation_time {
+        Some(ct) => now.duration_since(ct).unwrap_or(Duration::ZERO),
+        None => return QuarantineDecision::Hold(QuarantineHold::UnknownAge),
+    };
+    if age < cfg.min_age {
+        return QuarantineDecision::Hold(QuarantineHold::UnderAge {
+            age,
+            min: cfg.min_age,
+        });
+    }
+    QuarantineDecision::Destroy
+}
+
+/// What the reconciler should do about a provider's health this pass.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HealthAction {
+    /// Healthy: proceed with reap + quarantine-destroy.
+    Proceed,
+    /// Degraded: escalate to `recover()` and skip all destruction this pass, so
+    /// a wedged control plane never causes live branches to be deleted (§4).
+    RecoverThenSkipDestruction,
+}
+
+/// Map a provider's health to the reconciler's action. Pure.
+pub fn decide_health_action(health: &ProviderHealth) -> HealthAction {
+    match health {
+        ProviderHealth::Ok => HealthAction::Proceed,
+        ProviderHealth::Degraded(_) => HealthAction::RecoverThenSkipDestruction,
+    }
+}
+
+/// Confirm a destroyed resource is gone: its `identity` is absent from the
+/// post-destroy inventory. This is the evidence M1's `mark_terminated`
+/// requires (confirm-before-terminal). Pure.
+pub fn confirm_absent(identity: &str, post_inventory: &[DiscoveredResource]) -> bool {
+    !post_inventory.iter().any(|r| r.identity == identity)
+}
+
+/// Map a provider kind to its ledger provider tag. ZFS and Btrfs share the
+/// ledger's `Zfs` tag (the ledger enum documents it as "ZFS / Btrfs snapshots
+/// and clones").
+fn ledger_provider(kind: ResourceProviderKind) -> LedgerProvider {
+    match kind {
+        ResourceProviderKind::AgentfsFskit => LedgerProvider::AgentfsFskit,
+        ResourceProviderKind::Zfs | ResourceProviderKind::Btrfs => LedgerProvider::Zfs,
+        ResourceProviderKind::AgentfsFuse => LedgerProvider::AgentfsFuse,
+        ResourceProviderKind::Devcontainer => LedgerProvider::Devcontainer,
+    }
+}
+
+fn parse_rfc3339(ts: &str) -> Option<SystemTime> {
+    chrono::DateTime::parse_from_rfc3339(ts)
+        .ok()
+        .map(|dt| dt.with_timezone(&chrono::Utc).into())
+}
+
+fn system_time_millis(t: SystemTime) -> u128 {
+    t.duration_since(SystemTime::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0)
+}
+
+// ---------------------------------------------------------------------------
+// Report
+// ---------------------------------------------------------------------------
+
+/// The result of reaping one intent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReapedIntent {
+    /// The reaped intent's id.
+    pub intent_id: String,
+    /// Whether the resource was confirmed gone (only then is the intent
+    /// advanced to `terminated`).
+    pub confirmed_gone: bool,
+}
+
+/// An unknown resource held in quarantine this pass (not destroyed).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeldResource {
+    /// The resource's substrate identity.
+    pub identity: String,
+    /// Why it is being held.
+    pub reason: String,
+}
+
+/// An unknown resource destroyed this pass after passing quarantine.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DestroyedResource {
+    /// The resource's substrate identity.
+    pub identity: String,
+    /// Whether it was confirmed gone by the post-destroy inventory.
+    pub confirmed_gone: bool,
+}
+
+/// Per-provider reconcile outcome.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProviderReport {
+    /// Which provider this report is for.
+    pub kind: ResourceProviderKind,
+    /// The degraded reason, if the provider was degraded this pass.
+    pub degraded: Option<String>,
+    /// The recover outcome, if `recover()` was invoked.
+    pub recovered: Option<RecoverOutcome>,
+    /// Intent ids adopted/renewed (resource present + owner alive).
+    pub adopted_intents: Vec<String>,
+    /// Intents reaped past the salvage window (or `desired=terminated`).
+    pub reaped: Vec<ReapedIntent>,
+    /// Unknown resources held in quarantine this pass.
+    pub held: Vec<HeldResource>,
+    /// Unknown resources destroyed this pass after passing quarantine.
+    pub destroyed_unknown: Vec<DestroyedResource>,
+    /// Identities an operator was alerted about before destruction.
+    pub alerted: Vec<String>,
+}
+
+impl ProviderReport {
+    fn new(kind: ResourceProviderKind) -> Self {
+        Self {
+            kind,
+            degraded: None,
+            recovered: None,
+            adopted_intents: Vec::new(),
+            reaped: Vec::new(),
+            held: Vec::new(),
+            destroyed_unknown: Vec::new(),
+            alerted: Vec::new(),
+        }
+    }
+}
+
+/// One reconcile pass's full report, across all providers.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ReconcileReport {
+    /// One entry per provider reconciled.
+    pub providers: Vec<ProviderReport>,
+}
+
+// ---------------------------------------------------------------------------
+// Engine
+// ---------------------------------------------------------------------------
+
+/// The reconcile/reaper engine. Drives the pure decision core against the real
+/// providers and M1 ledger. Hold one and call [`reconcile_once`](Self::reconcile_once)
+/// at startup and on a timer.
+pub struct Reconciler {
+    config: ReconcileConfig,
+    scan_seq: AtomicU64,
+}
+
+impl Reconciler {
+    /// Create a reconciler with the given config.
+    pub fn new(config: ReconcileConfig) -> Self {
+        Self {
+            config,
+            scan_seq: AtomicU64::new(0),
+        }
+    }
+
+    /// The active configuration.
+    pub fn config(&self) -> &ReconcileConfig {
+        &self.config
+    }
+
+    /// Run one reconcile pass over every provider, using `now` as the clock.
+    /// The startup pass and each periodic pass are one call to this.
+    pub async fn reconcile_once(
+        &self,
+        pool: &AnyPool,
+        providers: &[Box<dyn ResourceProvider>],
+        now: SystemTime,
+    ) -> anyhow::Result<ReconcileReport> {
+        // A distinct, monotonic per-pass token so the durable quarantine store
+        // counts each pass once (and never double-counts within a pass).
+        let seq = self.scan_seq.fetch_add(1, Ordering::SeqCst);
+        let scan_id = format!("scan-{seq}-{}", system_time_millis(now));
+
+        let mut report = ReconcileReport::default();
+        for provider in providers {
+            let pr = self.reconcile_provider(pool, provider.as_ref(), now, &scan_id).await?;
+            report.providers.push(pr);
+        }
+        Ok(report)
+    }
+
+    async fn reconcile_provider(
+        &self,
+        pool: &AnyPool,
+        provider: &dyn ResourceProvider,
+        now: SystemTime,
+        scan_id: &str,
+    ) -> anyhow::Result<ProviderReport> {
+        let kind = provider.kind();
+        let mut report = ProviderReport::new(kind);
+
+        // --- 1. Health gate (degraded -> recover, skip destruction). ---------
+        let health = provider.health().await;
+        let allow_destruction = match decide_health_action(&health) {
+            HealthAction::Proceed => true,
+            HealthAction::RecoverThenSkipDestruction => {
+                if let ProviderHealth::Degraded(reason) = &health {
+                    tracing::warn!(
+                        provider = kind.as_tag(),
+                        reason = %reason,
+                        "provider degraded; escalating to recover() and skipping destruction this pass"
+                    );
+                    report.degraded = Some(reason.clone());
+                }
+                let outcome = provider.recover().await.map_err(|e| {
+                    anyhow::anyhow!("provider {} recover() failed: {e}", kind.as_tag())
+                })?;
+                report.recovered = Some(outcome);
+                false
+            }
+        };
+
+        // --- 2. Inventory once (scoped to ah-owner=<deployment>). -------------
+        let discovered = provider
+            .inventory(&self.config.deployment_id)
+            .await
+            .map_err(|e| anyhow::anyhow!("provider {} inventory failed: {e}", kind.as_tag()))?;
+
+        // --- 3. Load the provider's active intents from the ledger. -----------
+        let store = ResourceIntentStore::new(pool);
+        let ledger = ledger_provider(kind);
+        let raw = store.list_active(ledger).await?;
+        let mut intents = Vec::with_capacity(raw.len());
+        for r in &raw {
+            let owner_last_seen = match store.branch_last_seen(&r.branch_id).await? {
+                Some(ts) => parse_rfc3339(&ts).unwrap_or(now),
+                None => parse_rfc3339(&r.last_seen).unwrap_or(now),
+            };
+            intents.push(IntentView {
+                intent_id: r.id.clone(),
+                branch_id: r.branch_id.clone(),
+                identity: r.resource_identity.clone(),
+                planned_name: r.planned_name.clone(),
+                token: r.idempotency_token.clone(),
+                has_identity: r.has_identity(),
+                owner_last_seen,
+                desired_terminated: r.state == ResourceIntentState::Terminating,
+            });
+        }
+
+        // --- 4. Match discovered resources to intents. ------------------------
+        let plan = classify(&intents, &discovered);
+        let matched_resource_for_intent: std::collections::HashMap<usize, usize> =
+            plan.matched.iter().copied().collect();
+
+        // Reap decisions for every active intent.
+        let reap_intents: Vec<usize> = intents
+            .iter()
+            .enumerate()
+            .filter(|(_, intent)| {
+                matches!(
+                    decide_reap(intent, now, self.config.salvage_window),
+                    ReapDecision::Reap(_)
+                )
+            })
+            .map(|(i, _)| i)
+            .collect();
+        let reap_set: HashSet<usize> = reap_intents.iter().copied().collect();
+
+        // --- 5. Adopt matched intents that are NOT being reaped. --------------
+        // Resource present + owner alive: renew last_seen; ensure running (R2
+        // write-back if the identity had not been recorded).
+        for (ii, ri) in &plan.matched {
+            if reap_set.contains(ii) {
+                continue;
+            }
+            let intent = &intents[*ii];
+            let res = &discovered[*ri];
+            if intent.has_identity {
+                store.renew_last_seen(&intent.intent_id).await?;
+            } else {
+                store.record_identity(&intent.intent_id, &res.identity).await?;
+            }
+            report.adopted_intents.push(intent.intent_id.clone());
+        }
+
+        if !allow_destruction {
+            // Degraded: recover() already ran; do not destroy anything.
+            return Ok(report);
+        }
+
+        // --- 6a. Reap intents whose owner is gone past the salvage window. ----
+        // Destroy first; confirm-before-terminal happens in step 7.
+        let mut pending_reap: Vec<(String, Option<String>)> = Vec::new();
+        for ii in &reap_intents {
+            let intent = &intents[*ii];
+            store.mark_terminating(&intent.intent_id).await?;
+            let identity = if let Some(ri) = matched_resource_for_intent.get(ii) {
+                let res = &discovered[*ri];
+                provider.destroy(res).await.map_err(|e| {
+                    anyhow::anyhow!(
+                        "provider {} destroy {} failed: {e}",
+                        kind.as_tag(),
+                        res.identity
+                    )
+                })?;
+                Some(res.identity.clone())
+            } else {
+                // The resource is already absent from inventory; nothing to
+                // destroy — it will confirm gone directly.
+                None
+            };
+            pending_reap.push((intent.intent_id.clone(), identity));
+        }
+
+        // --- 6b. Quarantine unknown (AH-owned, intent-less) resources. --------
+        let qstore = QuarantineStore::new(pool);
+        let mut pending_destroy: Vec<String> = Vec::new();
+        for ri in &plan.unknown_resources {
+            let res = &discovered[*ri];
+            // Record/confirm this observation durably (>= min_scans tracking).
+            let obs = ObservedUnknown {
+                orchestrator: kind.as_tag().to_string(),
+                vm_id: res.identity.clone(),
+                owner: self.config.deployment_id.clone(),
+                lease_id: None,
+                cloud_resource_uri: res.owning_branch_id.clone(),
+                session_group_id: None,
+            };
+            let rec = qstore
+                .record_seen(&obs, scan_id)
+                .await
+                .map_err(|e| anyhow::anyhow!("quarantine record_seen failed: {e}"))?;
+            let marker = self.config.restore_in_progress
+                || self.config.migration_markers.contains(&res.identity);
+            match decide_quarantine(
+                rec.scan_count as u32,
+                res.creation_time,
+                now,
+                marker,
+                &self.config.quarantine,
+            ) {
+                QuarantineDecision::Hold(reason) => {
+                    report.held.push(HeldResource {
+                        identity: res.identity.clone(),
+                        reason: reason.to_string(),
+                    });
+                }
+                QuarantineDecision::Destroy => {
+                    // Alert an operator BEFORE deleting (§4).
+                    qstore
+                        .mark_alerted(kind.as_tag(), &res.identity)
+                        .await
+                        .map_err(|e| anyhow::anyhow!("quarantine mark_alerted failed: {e}"))?;
+                    tracing::warn!(
+                        provider = kind.as_tag(),
+                        identity = %res.identity,
+                        "destroying quarantined unknown resource after scan/age threshold"
+                    );
+                    report.alerted.push(res.identity.clone());
+                    provider.destroy(res).await.map_err(|e| {
+                        anyhow::anyhow!(
+                            "provider {} destroy {} failed: {e}",
+                            kind.as_tag(),
+                            res.identity
+                        )
+                    })?;
+                    pending_destroy.push(res.identity.clone());
+                }
+            }
+        }
+
+        // --- 7. Confirm-before-terminal: one re-inventory confirms gone. ------
+        if !pending_reap.is_empty() || !pending_destroy.is_empty() {
+            let post = provider.inventory(&self.config.deployment_id).await.map_err(|e| {
+                anyhow::anyhow!("provider {} confirm-inventory failed: {e}", kind.as_tag())
+            })?;
+            for (intent_id, identity) in pending_reap {
+                let gone = identity.as_deref().map(|id| confirm_absent(id, &post)).unwrap_or(true);
+                if gone {
+                    // Compose with M1: terminal state only after confirmation.
+                    store.mark_terminated(&intent_id, true).await?;
+                } else {
+                    tracing::warn!(
+                        intent = %intent_id,
+                        "resource not confirmed gone after destroy; leaving intent terminating"
+                    );
+                }
+                report.reaped.push(ReapedIntent {
+                    intent_id,
+                    confirmed_gone: gone,
+                });
+            }
+            for identity in pending_destroy {
+                let gone = confirm_absent(&identity, &post);
+                if gone {
+                    qstore
+                        .mark_deleted(kind.as_tag(), &identity)
+                        .await
+                        .map_err(|e| anyhow::anyhow!("quarantine mark_deleted failed: {e}"))?;
+                }
+                report.destroyed_unknown.push(DestroyedResource {
+                    identity,
+                    confirmed_gone: gone,
+                });
+            }
+        }
+
+        Ok(report)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::resource_provider::{DestroyOutcome, OwnerTags, ResourceHandle, ResourcePlan};
+    use ah_fs_snapshots_traits::Result as ProviderResult;
+    use ah_local_db::Database;
+    use ah_local_db::resource_intents::{
+        ResourceIntentPlan, ResourceIntentStore, ResourceProvider as LedgerProvider,
+    };
+    use std::sync::Arc;
+    use std::sync::Mutex;
+    use std::sync::atomic::AtomicUsize;
+
+    // ------------------------------------------------------------------
+    // Pure-decision unit tests
+    // ------------------------------------------------------------------
+
+    fn res(identity: &str, branch: Option<&str>, ct: Option<SystemTime>) -> DiscoveredResource {
+        DiscoveredResource {
+            kind: ResourceProviderKind::AgentfsFskit,
+            resource_kind: "attachment".to_string(),
+            identity: identity.to_string(),
+            owning_branch_id: branch.map(str::to_string),
+            deployment_id: None,
+            creation_time: ct,
+            teardown_rank: 1,
+        }
+    }
+
+    fn intent(id: &str, branch: &str, identity: Option<&str>, planned: &str) -> IntentView {
+        IntentView {
+            intent_id: id.to_string(),
+            branch_id: branch.to_string(),
+            identity: identity.map(str::to_string),
+            planned_name: planned.to_string(),
+            token: format!("tok-{id}"),
+            has_identity: identity.is_some(),
+            owner_last_seen: SystemTime::now(),
+            desired_terminated: false,
+        }
+    }
+
+    #[test]
+    fn matches_by_identity_planned_name_and_branch() {
+        let i = intent("i1", "b1", Some("disk-1"), "plan-1");
+        assert!(intent_matches_resource(&i, &res("disk-1", None, None)));
+        // planned-name match (before R2 write-back)
+        let i2 = intent("i2", "b2", None, "plan-2");
+        assert!(intent_matches_resource(&i2, &res("plan-2", None, None)));
+        // R3 owning-branch match
+        let i3 = intent("i3", "b3", None, "plan-3");
+        assert!(intent_matches_resource(
+            &i3,
+            &res("disk-x", Some("b3"), None)
+        ));
+        // no match
+        assert!(!intent_matches_resource(
+            &i3,
+            &res("disk-y", Some("other"), None)
+        ));
+    }
+
+    #[test]
+    fn classify_separates_matched_unknown_and_unmatched() {
+        let intents = vec![
+            intent("i1", "b1", Some("disk-1"), "plan-1"),
+            intent("i2", "b2", None, "plan-2"), // no matching resource
+        ];
+        let discovered = vec![
+            res("disk-1", Some("b1"), None), // matches i1
+            res("disk-orphan", None, None),  // unknown
+        ];
+        let plan = classify(&intents, &discovered);
+        assert_eq!(plan.matched, vec![(0, 0)]);
+        assert_eq!(plan.unmatched_intents, vec![1]);
+        assert_eq!(plan.unknown_resources, vec![1]);
+    }
+
+    #[test]
+    fn reap_fires_on_desired_terminated_and_salvage_expiry() {
+        let now = SystemTime::now();
+        let salvage = Duration::from_secs(3600);
+
+        // Fresh owner within the window -> keep.
+        let mut fresh = intent("i", "b", Some("d"), "p");
+        fresh.owner_last_seen = now;
+        assert_eq!(decide_reap(&fresh, now, salvage), ReapDecision::Keep);
+
+        // Owner unseen past the window -> reap.
+        let mut stale = fresh.clone();
+        stale.owner_last_seen = now - Duration::from_secs(7200);
+        assert!(matches!(
+            decide_reap(&stale, now, salvage),
+            ReapDecision::Reap(ReapReason::OwnerGonePastSalvage { .. })
+        ));
+
+        // Deletion already requested -> reap regardless of owner freshness.
+        let mut terminating = fresh.clone();
+        terminating.desired_terminated = true;
+        assert_eq!(
+            decide_reap(&terminating, now, salvage),
+            ReapDecision::Reap(ReapReason::DesiredTerminated)
+        );
+    }
+
+    #[test]
+    fn quarantine_never_destroys_on_first_sight_and_honours_age_and_markers() {
+        let now = SystemTime::now();
+        let cfg = QuarantineConfig {
+            min_scans: 2,
+            min_age: Duration::from_secs(3600),
+        };
+        let old = Some(now - Duration::from_secs(7200));
+        let young = Some(now - Duration::from_secs(60));
+
+        // First sight (scan 1): never destroy.
+        assert!(matches!(
+            decide_quarantine(1, old, now, false, &cfg),
+            QuarantineDecision::Hold(QuarantineHold::InsufficientScans { have: 1, need: 2 })
+        ));
+        // Enough scans + old enough: destroy.
+        assert_eq!(
+            decide_quarantine(2, old, now, false, &cfg),
+            QuarantineDecision::Destroy
+        );
+        // Enough scans but too young: hold.
+        assert!(matches!(
+            decide_quarantine(2, young, now, false, &cfg),
+            QuarantineDecision::Hold(QuarantineHold::UnderAge { .. })
+        ));
+        // Unknown age: hold.
+        assert!(matches!(
+            decide_quarantine(5, None, now, false, &cfg),
+            QuarantineDecision::Hold(QuarantineHold::UnknownAge)
+        ));
+        // Marker set: hold even when otherwise eligible.
+        assert!(matches!(
+            decide_quarantine(9, old, now, true, &cfg),
+            QuarantineDecision::Hold(QuarantineHold::MarkerSet)
+        ));
+    }
+
+    #[test]
+    fn health_action_and_confirm_absent() {
+        assert_eq!(
+            decide_health_action(&ProviderHealth::Ok),
+            HealthAction::Proceed
+        );
+        assert_eq!(
+            decide_health_action(&ProviderHealth::Degraded("x".into())),
+            HealthAction::RecoverThenSkipDestruction
+        );
+        let post = vec![res("still-here", None, None)];
+        assert!(confirm_absent("gone", &post));
+        assert!(!confirm_absent("still-here", &post));
+    }
+
+    // ------------------------------------------------------------------
+    // Fake provider + engine (reconciler) tests
+    // ------------------------------------------------------------------
+
+    /// Shared, cloneable observation handle for a [`FakeProvider`]: the boxed
+    /// trait object and the test both hold a clone, so the test can read the
+    /// recorded calls without downcasting.
+    #[derive(Clone)]
+    struct FakeHandle {
+        inventory: Arc<Mutex<Vec<DiscoveredResource>>>,
+        destroy_calls: Arc<Mutex<Vec<String>>>,
+        recover_calls: Arc<AtomicUsize>,
+    }
+
+    impl FakeHandle {
+        fn new(inv: Vec<DiscoveredResource>) -> Self {
+            Self {
+                inventory: Arc::new(Mutex::new(inv)),
+                destroy_calls: Arc::new(Mutex::new(Vec::new())),
+                recover_calls: Arc::new(AtomicUsize::new(0)),
+            }
+        }
+        fn destroyed(&self) -> Vec<String> {
+            self.destroy_calls.lock().unwrap().clone()
+        }
+        fn recover_count(&self) -> usize {
+            self.recover_calls.load(Ordering::SeqCst)
+        }
+    }
+
+    /// A fake [`ResourceProvider`] whose inventory is an in-memory list,
+    /// `destroy` records the call and removes the resource (so a confirming
+    /// re-inventory sees it gone), and `recover`/`health` are configurable.
+    struct FakeProvider {
+        kind: ResourceProviderKind,
+        health: ProviderHealth,
+        handle: FakeHandle,
+    }
+
+    impl FakeProvider {
+        fn new(kind: ResourceProviderKind, handle: FakeHandle) -> Self {
+            Self {
+                kind,
+                health: ProviderHealth::Ok,
+                handle,
+            }
+        }
+        fn degraded(mut self, reason: &str) -> Self {
+            self.health = ProviderHealth::Degraded(reason.to_string());
+            self
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ResourceProvider for FakeProvider {
+        fn kind(&self) -> ResourceProviderKind {
+            self.kind
+        }
+        fn plan(&self, branch_id: &str) -> ResourcePlan {
+            ResourcePlan {
+                branch_id: branch_id.to_string(),
+                kind: self.kind,
+                resource_kind: "attachment".to_string(),
+                planned_name: format!("fake-{branch_id}"),
+                idempotency_token: format!("fake:{branch_id}"),
+            }
+        }
+        async fn create(
+            &self,
+            plan: &ResourcePlan,
+            owner: &OwnerTags,
+        ) -> ProviderResult<ResourceHandle> {
+            Ok(ResourceHandle {
+                kind: self.kind,
+                resource_kind: "attachment".to_string(),
+                identity: plan.planned_name.clone(),
+                token: plan.idempotency_token.clone(),
+                owning_branch_id: owner.branch_id.clone(),
+                deployment_id: owner.deployment_id.clone(),
+            })
+        }
+        async fn inventory(&self, _deployment_id: &str) -> ProviderResult<Vec<DiscoveredResource>> {
+            Ok(self.handle.inventory.lock().unwrap().clone())
+        }
+        async fn destroy(&self, target: &DiscoveredResource) -> ProviderResult<DestroyOutcome> {
+            self.handle.destroy_calls.lock().unwrap().push(target.identity.clone());
+            let mut inv = self.handle.inventory.lock().unwrap();
+            let before = inv.len();
+            inv.retain(|r| r.identity != target.identity);
+            Ok(if inv.len() < before {
+                DestroyOutcome::Destroyed
+            } else {
+                DestroyOutcome::AlreadyGone
+            })
+        }
+        async fn health(&self) -> ProviderHealth {
+            self.health.clone()
+        }
+        async fn recover(&self) -> ProviderResult<RecoverOutcome> {
+            self.handle.recover_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(RecoverOutcome::Recovered("fake reset".to_string()))
+        }
+    }
+
+    /// Seed a branch + a `running` intent whose recorded identity is `identity`.
+    async fn seed_running_intent(
+        store: &ResourceIntentStore<'_>,
+        branch: &str,
+        token: &str,
+        identity: &str,
+    ) -> String {
+        store.ensure_branch(branch).await.expect("ensure branch");
+        let plan = ResourceIntentPlan {
+            branch_id: branch.to_string(),
+            provider: LedgerProvider::AgentfsFskit,
+            resource_kind: "attachment".to_string(),
+            planned_name: format!("plan-{branch}"),
+            idempotency_token: token.to_string(),
+        };
+        let identity = identity.to_string();
+        let intent = store
+            .provision(&plan, move |_i| {
+                let identity = identity.clone();
+                async move { Ok(identity) }
+            })
+            .await
+            .expect("provision");
+        intent.id
+    }
+
+    fn cfg() -> ReconcileConfig {
+        ReconcileConfig::new("dep-test")
+    }
+
+    /// M3 verification: an FSKit attachment with no intent is inventoried and
+    /// reclaimed on reconcile (after passing quarantine) WITHOUT touching a
+    /// live, intent-backed branch's resource.
+    #[tokio::test]
+    async fn e2e_reaper_reclaims_orphaned_fskit_attachment() {
+        let db = Database::open_in_memory().await.expect("open db");
+        let store = ResourceIntentStore::new(db.pool());
+
+        // A live, intent-backed resource (must be untouched).
+        seed_running_intent(&store, "b-live", "tok-live", "disk-live").await;
+
+        let now = SystemTime::now();
+        let old = Some(now - Duration::from_secs(7200)); // past the age guard
+        let handle = FakeHandle::new(vec![
+            res("disk-live", Some("b-live"), old), // intent-backed
+            res("disk-orphan", None, old),         // leaked, no intent
+        ]);
+        let providers: [Box<dyn ResourceProvider>; 1] = [Box::new(FakeProvider::new(
+            ResourceProviderKind::AgentfsFskit,
+            handle.clone(),
+        ))];
+        let reconciler = Reconciler::new(cfg());
+
+        // Scan 1: the orphan is seen for the FIRST time -> NOT destroyed.
+        reconciler.reconcile_once(db.pool(), &providers, now).await.expect("scan 1");
+        assert!(
+            handle.destroyed().is_empty(),
+            "the orphan must not be destroyed on first sight"
+        );
+
+        // Scan 2: orphan now seen in 2 scans + old enough -> destroyed.
+        reconciler.reconcile_once(db.pool(), &providers, now).await.expect("scan 2");
+        assert_eq!(
+            handle.destroyed(),
+            vec!["disk-orphan".to_string()],
+            "only the orphan is destroyed; the intent-backed resource is untouched"
+        );
+
+        // The intent-backed resource survived; the live intent is still running.
+        let live_intents = store.list_for_branch("b-live").await.expect("list");
+        assert_eq!(live_intents.len(), 1);
+        assert_eq!(live_intents[0].state, ResourceIntentState::Running);
+    }
+
+    /// M3 verification: an unknown AH-owned resource is NOT destroyed on first
+    /// sight; only after `>= 2` scans AND the age guard. An under-age resource
+    /// is protected even once it has enough scans.
+    #[tokio::test]
+    async fn e2e_reaper_quarantines_unknown_resource() {
+        let db = Database::open_in_memory().await.expect("open db");
+        let now = SystemTime::now();
+        let old = Some(now - Duration::from_secs(7200)); // past age guard
+        let young = Some(now - Duration::from_secs(60)); // under age guard
+
+        let handle = FakeHandle::new(vec![
+            res("disk-old", None, old),
+            res("disk-young", None, young),
+        ]);
+        let providers: [Box<dyn ResourceProvider>; 1] = [Box::new(FakeProvider::new(
+            ResourceProviderKind::AgentfsFskit,
+            handle.clone(),
+        ))];
+        let reconciler = Reconciler::new(cfg());
+
+        // Scan 1: NOTHING is destroyed (first sight).
+        let r1 = reconciler.reconcile_once(db.pool(), &providers, now).await.expect("scan 1");
+        assert!(handle.destroyed().is_empty(), "no destroy on first sight");
+        assert_eq!(r1.providers[0].held.len(), 2);
+
+        // Scan 2: the old orphan qualifies (2 scans + age); the young one does
+        // not (under age).
+        reconciler.reconcile_once(db.pool(), &providers, now).await.expect("scan 2");
+        assert_eq!(
+            handle.destroyed(),
+            vec!["disk-old".to_string()],
+            "only the aged orphan is destroyed; the under-age one is protected"
+        );
+
+        // The young orphan is still present after any number of scans.
+        reconciler.reconcile_once(db.pool(), &providers, now).await.expect("scan 3");
+        assert_eq!(
+            handle.destroyed(),
+            vec!["disk-old".to_string()],
+            "the under-age orphan is never destroyed"
+        );
+    }
+
+    /// M3 verification: a degraded provider triggers `recover()` and NOT
+    /// destruction, even for a resource that would otherwise qualify.
+    #[tokio::test]
+    async fn test_reaper_escalates_to_recover_on_degraded_health() {
+        let db = Database::open_in_memory().await.expect("open db");
+        let now = SystemTime::now();
+        let old = Some(now - Duration::from_secs(7200));
+
+        let handle = FakeHandle::new(vec![res("disk-orphan", None, old)]);
+        let providers: [Box<dyn ResourceProvider>; 1] = [Box::new(
+            FakeProvider::new(ResourceProviderKind::AgentfsFskit, handle.clone())
+                .degraded("fskitd descriptor exhaustion"),
+        )];
+        let reconciler = Reconciler::new(cfg());
+
+        // Two full passes: even with enough scans, a degraded control plane
+        // recovers instead of destroying.
+        for _ in 0..2 {
+            let r = reconciler.reconcile_once(db.pool(), &providers, now).await.expect("pass");
+            assert!(r.providers[0].degraded.is_some());
+            assert!(matches!(
+                r.providers[0].recovered,
+                Some(RecoverOutcome::Recovered(_))
+            ));
+        }
+
+        assert!(
+            handle.destroyed().is_empty(),
+            "a degraded provider must never destroy resources"
+        );
+        assert!(
+            handle.recover_count() >= 2,
+            "recover() ran each degraded pass"
+        );
+    }
+
+    /// Reap-past-salvage + confirm-before-terminal: an intent whose owner is
+    /// gone past the salvage window has its resource destroyed and, only after a
+    /// confirming re-inventory, is advanced to `terminated`.
+    #[tokio::test]
+    async fn test_reaper_reaps_intent_past_salvage_and_confirms_gone() {
+        let db = Database::open_in_memory().await.expect("open db");
+        let store = ResourceIntentStore::new(db.pool());
+        let intent_id = seed_running_intent(&store, "b-gone", "tok-gone", "disk-gone").await;
+
+        let handle = FakeHandle::new(vec![res("disk-gone", Some("b-gone"), None)]);
+        let providers: [Box<dyn ResourceProvider>; 1] = [Box::new(FakeProvider::new(
+            ResourceProviderKind::AgentfsFskit,
+            handle.clone(),
+        ))];
+        let reconciler = Reconciler::new(cfg());
+
+        // Drive the clock far past the salvage window so the owner is "gone".
+        let far_future = SystemTime::now() + Duration::from_secs(48 * 3600);
+        reconciler
+            .reconcile_once(db.pool(), &providers, far_future)
+            .await
+            .expect("reap pass");
+
+        // The resource was destroyed and the intent confirmed terminated.
+        assert_eq!(handle.destroyed(), vec!["disk-gone".to_string()]);
+        let intent = store.get(&intent_id).await.expect("get").expect("intent present");
+        assert_eq!(
+            intent.state,
+            ResourceIntentState::Terminated,
+            "intent is terminated only after the resource is confirmed gone"
+        );
+    }
+}

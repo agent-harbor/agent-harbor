@@ -16,6 +16,11 @@ pub mod fs_snapshots_config;
 /// M2, §5) and the four local provider implementations + their R3 discovery.
 pub mod resource_provider;
 
+/// The local reconciler / reaper (Task-Resource-Management M3, §4/§7): the
+/// control loop that closes the gap between each resource intent's desired and
+/// observed state, with quarantine-not-delete and provider `recover` escalation.
+pub mod reconciler;
+
 mod agentfs;
 
 #[cfg(target_os = "windows")]

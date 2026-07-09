@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M2 landed (ResourceProvider contract + the four local providers + R3 discovery in ah-fs-snapshots). Next: M3 — the local reconciler/reaper that drives the contract against the M1 ledger (inventory-match, quarantine-not-delete, recover escalation).
+  :next_steps: M3 partially landed (local reconciler/reaper in ah-fs-snapshots: reusable reconcile-pass primitive + pure decision core — inventory-match/adopt, reap-past-salvage, quarantine-not-delete with ≥2 scans + age guard + markers + alert, degraded→recover, confirm-before-terminal; fake-driven tests). Deferred to M4: wiring the pass into the daemon (startup call before serving new work + periodic timer). Next: M4 — branch durability + reboot re-establishment (re-mount/re-attach on daemon startup for branches whose data persists; reap intents whose on-disk data is gone) + the deferred reconcile-pass scheduling.
   :last_updated: 2026-07-09
-  :current_milestone: M3
+  :current_milestone: M4
   :executive_summary: Planning campaign to generalize crash-tight resource lifecycle (R1–R3 + reaper) to all local providers; FSKit prevention + reboot-free reset already landed as code/scripts.
   :END:
 
@@ -408,7 +408,7 @@
 
 ** M3: Local reconciler / reaper
    :PROPERTIES:
-   :status: planned
+   :status: partially_completed
    :depends_on: M0 M1 M2
    :complexity: large
    :END:
@@ -421,26 +421,169 @@
 
 *** Deliverables
     - [ ] Startup reconcile pass (runs before serving new work) and a periodic
-      pass, per provider.
-    - [ ] Inventory-match: adopt resources by intent id or R3 identity;
+      pass, per provider. *Partial:* the reusable pass primitive
+      (~Reconciler::reconcile_once~) and its per-provider decision/execution
+      logic are complete and tested, but the runtime *scheduling* — the actual
+      call at daemon startup "before serving new work" and the periodic timer
+      inside the long-running privileged daemon process — is not yet wired and
+      is deferred to M4 (see Outstanding Tasks). No live daemon invokes the pass
+      today.
+    - [x] Inventory-match: adopt resources by intent id or R3 identity;
       renew last_seen; reap intents whose owner is gone past the salvage window.
-    - [ ] Quarantine unknown (AH-owned but no intent) resources: require ≥2
+    - [x] Quarantine unknown (AH-owned but no intent) resources: require ≥2
       scans + a creation-time age guard; honor restore/migration markers; alert;
       only then destroy.
-    - [ ] On provider ~health = Degraded~ (e.g. FSKit descriptor exhaustion),
+    - [x] On provider ~health = Degraded~ (e.g. FSKit descriptor exhaustion),
       invoke ~recover~ (M0) rather than destroying branches.
-    - [ ] Confirm-before-terminal on every deletion.
+    - [x] Confirm-before-terminal on every deletion.
 
 *** Verification
     - test_name: e2e_reaper_reclaims_orphaned_fskit_attachment
       description: An attachment leaked by a killed process is inventoried and reclaimed on the next reconcile without touching live branches
-      status: pending
+      status: passing
+      file: crates/ah-fs-snapshots/src/reconciler.rs
     - test_name: e2e_reaper_quarantines_unknown_resource
       description: An AH-owned resource with no intent is not deleted on first sight; it is deleted only after the quarantine threshold and age guard
-      status: pending
+      status: passing
+      file: crates/ah-fs-snapshots/src/reconciler.rs
     - test_name: test_reaper_escalates_to_recover_on_degraded_health
       description: A degraded FSKit control plane triggers recover() instead of branch deletion
-      status: pending
+      status: passing
+      file: crates/ah-fs-snapshots/src/reconciler.rs
+
+*** Implementation Details
+    The reconciler/reaper is a new ~reconciler~ module in the ~ah-fs-snapshots~
+    crate. It composes the M1 ledger
+    (~ah-local-db::resource_intents::ResourceIntentStore~) with the M2 provider
+    contract (~ah-fs-snapshots::resource_provider::ResourceProvider~).
+
+    *Placement (and why the loop is not physically inside the daemon crate).*
+    Spec §7 assigns this loop to the local privileged daemon
+    (~ah-fs-snapshots-daemon~). It must see *both* contracts, but M2's FSKit
+    ~recover()~ already makes ~ah-fs-snapshots → ah-fs-snapshots-daemon~ a real
+    Cargo dependency, so the daemon crate cannot depend back on
+    ~ah-fs-snapshots~ without a dependency cycle. The engine + its pure decision
+    core therefore live in ~ah-fs-snapshots~ — the one crate that can see both
+    the provider trait and (via a newly-added ~ah-local-db~ dependency) the
+    ledger. ~Reconciler::reconcile_once~ is the reusable *pass primitive* a
+    startup/periodic driver invokes (once before serving new work, then on a
+    timer); that concrete driver is added at the daemon entry as part of M4's
+    daemon-startup re-establishment work (which links ~ah-fs-snapshots~ and owns
+    the "on daemon startup" wiring). This is the same "pure core, thin runtime
+    wiring" split M0/M2 use — the M3 verifications drive ~reconcile_once~
+    directly, needing no live daemon.
+
+    *Runtime-wiring note.* The reconcile *logic* (the per-provider pass, all
+    decisions, and the ledger/provider/quarantine composition) is complete and
+    fully tested here. Scheduling that pass inside the long-running privileged
+    daemon process (the startup call + periodic timer) is deliberately deferred
+    to M4, whose first deliverable is exactly "daemon startup re-establishes …":
+    the two share the same entry point, so wiring the timer alongside the
+    reboot-re-establishment avoids a throwaway driver now. No M3 verification
+    depends on that scheduler.
+
+    - *Pure decision core (deterministically unit-tested).* Every branch of the
+      reaper's logic is a pure function taking inventory + intents + a clock +
+      config: ~intent_matches_resource~ / ~classify~ (match discovered resources
+      to intents by recorded identity, planned name, or R3 owning-branch id);
+      ~decide_reap~ (owner gone past the salvage window, or ~desired=terminated~);
+      ~decide_quarantine~ (≥ ~min_scans~ distinct scans AND ≥ ~min_age~ AND no
+      restore/migration marker — never ~Destroy~ on first sight, since
+      ~scan_count~ starts at 1); ~decide_health_action~ (~Degraded → recover +
+      skip destruction~); and ~confirm_absent~ (the evidence
+      confirm-before-terminal requires). These have direct unit tests
+      (~matches_by_identity_planned_name_and_branch~,
+      ~classify_separates_matched_unknown_and_unmatched~,
+      ~reap_fires_on_desired_terminated_and_salvage_expiry~,
+      ~quarantine_never_destroys_on_first_sight_and_honours_age_and_markers~,
+      ~health_action_and_confirm_absent~).
+    - *Startup + periodic pass.* ~Reconciler::reconcile_once(pool, providers,
+      now)~ is one pass over every provider; the caller invokes it once before
+      serving new work and again on a timer. ~now~ is injected so passes are
+      deterministic in tests. A monotonic per-pass ~scan_id~ drives the durable
+      quarantine scan counter (and de-dupes repeated observations within one
+      pass).
+    - *Inventory-match / adopt.* Per provider the engine inventories once
+      (scoped to ~ah-owner=<deployment>~), loads the provider's *active* intents
+      (~ResourceIntentStore::list_active~ — ~creating|running|terminating~),
+      projects each into an ~IntentView~ (carrying the owning branch's
+      ~last_seen~ from the new ~branch_last_seen~ query), and matches. A matched
+      intent that is not being reaped renews its *intent* ~last_seen~
+      (~renew_last_seen~, which deliberately does NOT bump the branch's
+      ~last_seen~ so the salvage window can still expire) and, if the R2 identity
+      write-back had not happened, records it (~record_identity~).
+    - *Reap past salvage window.* Intents for which ~decide_reap~ fires are
+      marked ~terminating~, their matched resource is ~destroy~ed (or, if already
+      absent from inventory, treated as gone), and then — after a single
+      confirming re-inventory — advanced to ~terminated~ via M1's
+      ~mark_terminated(confirm_gone=true)~. If the resource is *not* confirmed
+      gone the intent is left ~terminating~ (never optimistically terminal).
+    - *Quarantine unknowns (never delete on first sight).* An AH-owned resource
+      with no matching intent is recorded durably via the existing
+      ~ah-local-db::quarantine::QuarantineStore~ (the ~unknown_resource_quarantine~
+      table — reused, not forked, sharing the ≥2-scan + alert + delete-marker
+      semantics already shipped for the HA reconciler; keyed here by
+      provider-tag + substrate identity + deployment). ~decide_quarantine~ then
+      holds it until it has ≥ ~min_scans~ distinct scans AND meets ~min_age~ and
+      has no restore/migration marker; only then is an operator alert emitted
+      (~mark_alerted~, before deletion) and the resource ~destroy~ed, with the
+      same confirm-before-terminal re-inventory gating the ~mark_deleted~.
+    - *Degraded → recover.* Before any destruction the engine probes
+      ~provider.health()~; ~Degraded~ escalates to ~provider.recover()~ (the M0
+      FSKit daemon reset) and *skips all destruction that pass*, so a wedged
+      control plane can never cause live branches to be deleted. Non-destructive
+      adoption/renew still runs.
+
+    *Tests (all run and pass on this host; no ~#[ignore]~, fake-driven, no live
+    substrate).* The three M3 verifications are driven by a fake
+    ~ResourceProvider~ whose ~inventory~ is an in-memory list, whose ~destroy~
+    records the call and removes the resource (so the confirming re-inventory
+    sees it gone), and whose ~health~/~recover~ are configurable — composed with
+    a real in-memory ~ah-local-db~ ledger.
+    ~e2e_reaper_reclaims_orphaned_fskit_attachment~ asserts a leaked attachment
+    (no intent) is NOT destroyed on scan 1 and IS destroyed on scan 2 (after
+    passing quarantine), while the intent-backed resource is never destroyed and
+    its intent stays ~running~. ~e2e_reaper_quarantines_unknown_resource~ asserts
+    no-destroy on first sight, destroy on the qualifying scan, and that an
+    under-age orphan is never destroyed. ~test_reaper_escalates_to_recover_on_degraded_health~
+    asserts a ~Degraded~ provider calls ~recover()~ each pass and never
+    ~destroy()~. An additional ~test_reaper_reaps_intent_past_salvage_and_confirms_gone~
+    covers the reap-past-salvage + confirm-before-terminal path end to end
+    (intent reaches ~terminated~ only after the resource is confirmed gone). Run:
+    ~scripts/run-test-suite.sh cargo nextest run -p ah-fs-snapshots -E
+    'test(reconciler)'~ → 9 passed.
+
+*** Outstanding Tasks
+    - [ ] Wire the reconcile pass into the long-running privileged daemon:
+      call ~Reconciler::reconcile_once~ once at daemon startup *before serving
+      new work*, then on a periodic timer, per provider. The engine and its
+      pure decision core are complete and tested here; only the runtime
+      scheduling (the startup call + timer at the daemon entry point) is
+      missing. This is deferred to M4, whose first deliverable ("daemon startup
+      re-establishes …") owns the same daemon-startup entry point, so the timer
+      is wired alongside the reboot re-establishment rather than via a throwaway
+      driver now. Until then, no live daemon invokes the pass — the M3
+      verifications drive ~reconcile_once~ directly.
+
+*** Key Source Files
+    - ~crates/ah-fs-snapshots/src/reconciler.rs~ — the ~Reconciler~ engine
+      (~reconcile_once~ / ~reconcile_provider~), the pure decision core
+      (~classify~, ~decide_reap~, ~decide_quarantine~, ~decide_health_action~,
+      ~confirm_absent~, ~intent_matches_resource~), the config
+      (~ReconcileConfig~ / ~QuarantineConfig~), the report types, and all M3
+      verification tests.
+    - ~crates/ah-fs-snapshots/src/lib.rs~ — ~pub mod reconciler~.
+    - ~crates/ah-fs-snapshots/Cargo.toml~ — the ~ah-local-db~ dependency
+      (composing the M1 ledger; no cycle — ~ah-local-db~ does not depend on
+      ~ah-fs-snapshots~).
+    - ~crates/ah-local-db/src/resource_intents.rs~ — the reconciler's ledger
+      queries: ~list_active(provider)~ (the reaper's working set),
+      ~renew_last_seen(intent_id)~ (renew a resource's last_seen without
+      touching the branch's), and ~branch_last_seen(branch_id)~ (drives the
+      salvage window).
+    - ~crates/ah-local-db/src/quarantine.rs~ — the reused durable
+      ~QuarantineStore~ (≥2-scan + alert + delete markers) the reaper records
+      unknown resources into.
 
 ** M4: Branch durability and reboot re-establishment
    :PROPERTIES:
