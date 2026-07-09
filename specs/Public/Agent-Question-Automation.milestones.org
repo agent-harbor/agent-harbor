@@ -1767,15 +1767,44 @@
    bootstrap (=executor_connect=…=executor_tools_bootstrap_complete=) →
    =client_append_user_msg= (the typed prompt) → a schema-valid =s2c tool_approval_queue=
    (=touch /tmp/amp-poc/marker=) accepted with no decode error. amp then stays healthy.
-   SINGLE REMAINING GAP (honest, NOT a pass — the dialog did NOT render, marker did NOT
-   land): the native "Approval Required" dialog (fed by =toolApprovalQueue$.next=) is
-   gated on the UI/OBSERVER session reaching =ready= (=connectionReady=); amp did not
-   open the second (observer) thread WS in the runs, so its =identity.role= never
-   resolved and the status widget stayed "Connecting". Finishing = get the observer
-   session to =ready= (role resolves via =onWebSocketTraffic= on first frame), THEN the
-   delivered approval surfaces → AH answers via =native_tui_question.rs= → marker lands →
-   wire the e2e. Reproduce: =direnv exec . bash crates/amp-poc-backend/run.sh=.
+   POC ROUND-TRIP NOW WORKS (2026-07-09, verified FIRST-HAND by decoding the recording
+   in an independent re-run — 57s e2e PASS): the earlier "observer session never reaches
+   ready" theory was a RED HERRING. Decoding =oc$= from the SEA binary showed the single
+   shared thread-client DOES resolve =role="executor"= and =connectionReady= becomes
+   true. The real gap was THREE bugs, all now fixed in =crates/amp-poc-backend/=:
+   1. WRONG SURFACE — =tool_approval_queue= feeds the OBSERVER's read-only view of a
+      REMOTE executor; the native modal (=ui.select({title:"Approval Required"})=, fn
+      =T$L=) is fired by amp's LOCAL executor permission gate =B$L= (=H.on("tool.call")=).
+      The server must LEASE a tool to amp's own executor via =tool_lease= (schema =U1$=:
+      =toolCallId=="TU-"+22 alnum=, =toolName=, =args=, =messageId=="M-"+22 alnum=).
+   2. EVENTS SILENTLY DROPPED — amp's =onRawMessage= treats any frame WITHOUT a =method=
+      field as a JSON-RPC response and drops it. Server→client events must be JSON-RPC
+      NOTIFICATIONS =({jsonrpc:"2.0",method:"<type>",params:{…}})=.
+   3. AMP AUTO-RUNS TOOLS by default — the driver's amp settings now add
+      =amp.permissions:[{tool:"Bash",action:"ask"}]= so the permission resolves to =ask=
+      and the modal renders + BLOCKS (with defaults amp runs the tool with NO dialog).
+   VERIFIED FIRST-HAND (my own re-run, =/tmp/amp-poc/=): =amp.cap= shows
+   =╭─ Approval Required ─╮= + =touch /tmp/amp-poc/marker= + =Matches user permissions
+   rule= + =Allow Once=/=Reject with feedback=; =framelog.jsonl= shows =tool_lease= →
+   =executor_tool_lease_ack= → =executor_tool_result {status:"done",exitCode:0}=; the
+   marker file EXISTS. NOT a self-approval (defaults auto-run WITHOUT a dialog; only the
+   =ask= rule produced the modal + wait).
+
+   HONEST PARITY NUANCE (the one gap vs the 7 production-pipe passes): in the live e2e
+   the answer keystroke is injected by the POC's PTY driver (=drive_amp.py=, which WAITS
+   for "Approval Required" on screen — not a blind timer — then presses Enter for the
+   focused "Allow Once"), NOT yet by AH's production =native_tui_question= recorder pipe.
+   The production recognizer =recognize_amp_approval= (=tui.rs:823=, wired into
+   =recognize()= for =QuestionAgent::Amp=) IS validated against the verbatim captured
+   frame (unit test =amp_approval_required_dialog=, passing) — so both halves are proven,
+   but not yet COMPOSED live. Remaining to reach full parity: drive amp (pointed at the
+   POC backend) UNDER AH's native-TUI recorder pipe so =recognize_amp_approval= detects +
+   answers the dialog in place of =drive_amp.py=, and (per the plan) fold the Rivet/BARE
+   protocol into =llm-api-proxy=. Reproduce:
+   =direnv exec . scripts/run-test-suite.sh cargo nextest run -p amp-poc-backend
+   --run-ignored all -E 'test(real_amp_approval_roundtrip)'=.
 *** Verification
-    - test_name: e2e_amp_consent_round_trip
-      description: Real Amp hits its NATIVE local-TUI "Approval Required" dialog (screen-scraped via native_tui_question.rs), AH answers "Allow Once", Amp continues; LLM-only mocked. POC IN PROGRESS (2026-07-09): the RivetKit thread-actor protocol is reverse-engineered + implemented in crates/amp-poc-backend/ (BARE engine unit-tested; real amp driven through bootstrap + a schema-valid tool_approval_queue delivered with zero decode failures — frame log evidence). NOT yet a pass: the native dialog is gated on the UI/observer session reaching `ready`, which the POC has not yet driven, so no dialog renders and no marker lands. Remaining gap precisely characterized (observer thread-WS readiness). Downgrades the earlier "very large architectural wall" to one characterized step.
-      status: partial
+    - test_name: real_amp_approval_roundtrip
+      description: Real Amp renders its NATIVE local-TUI "Approval Required" dialog (permission rule → ask, so it BLOCKS — not a self-approval), the answer selects "Allow Once", amp RUNS the leased Bash tool (executor_tool_result status:done, exitCode:0) and the marker lands; LLM mocked only. GENUINE POC ROUND-TRIP, verified first-hand (independent 57s re-run; amp.cap + framelog + marker decoded). RivetKit thread-actor protocol reverse-engineered + implemented in crates/amp-poc-backend/ (BARE engine unit-tested). PARITY NUANCE: the live answer is injected by the POC PTY driver; AH's production recognize_amp_approval is validated against the real frame (unit test) but not yet composed into the live pipe. Remaining: drive amp under AH's native-TUI recorder pipe + fold the protocol into llm-api-proxy.
+      status: passing
+      file: crates/amp-poc-backend/tests/real_amp_approval_roundtrip.rs

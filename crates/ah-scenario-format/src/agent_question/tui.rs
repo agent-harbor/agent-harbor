@@ -157,9 +157,17 @@ pub fn recognize(agent: QuestionAgent, screen: &Screen) -> Option<RecognizedQues
         // per-agent-verified structured recognizer. It returns None on a
         // structured choice list, so these agents remain "no structured-choice
         // surface" (M13 verdict) while still being answerable at their y/n prompt.
-        QuestionAgent::Copilot | QuestionAgent::Cursor | QuestionAgent::Amp => {
-            recognize_approval_prompt(agent, &lines)
+        // Amp's genuine native consent surface is a BOXED "Approval Required"
+        // dialog with a VERTICAL option list (`‣ Allow Once` / `Reject with
+        // feedback` / `Allow All …`), captured first-hand from amp-cli
+        // 0.0.1782120930-g64087b driven to its permission `ask` gate under a PTY
+        // (see crates/amp-poc-backend). It is a real structured choice list, so
+        // recognize it as a `Choice` (answerable by option label) rather than the
+        // generic y/n fallback.
+        QuestionAgent::Amp => {
+            recognize_amp_approval(&lines).or_else(|| recognize_approval_prompt(agent, &lines))
         }
+        QuestionAgent::Copilot | QuestionAgent::Cursor => recognize_approval_prompt(agent, &lines),
         // OpenCode's genuine agent-initiated question tool (`question`) is dropped
         // in the tested build, but — like Copilot — its NATIVE TUI renders an
         // on-screen TOOL-EXECUTION approval prompt before running a gated tool
@@ -785,6 +793,80 @@ fn recognize_opencode_permission_prompt(lines: &[String]) -> Option<String> {
         }
     }
     Some("Permission required".to_string())
+}
+
+/// Recognize Amp's native "Approval Required" tool-permission dialog.
+///
+/// Captured first-hand from amp-cli 0.0.1782120930-g64087b driven to its
+/// permission `ask` gate (crates/amp-poc-backend). Amp renders a `╭─ Approval
+/// Required ─╮` box containing the tool + command, an optional "Matches …" rule
+/// line, then a VERTICAL option list whose focused row is prefixed with the
+/// triangular-bullet focus marker `‣` (U+2023):
+///
+/// ```text
+/// ╭─ Approval Required ──────────────────────────────╮
+/// │ Bash:                                            │
+/// │   touch /tmp/amp-poc/marker                      │
+/// │ Matches user permissions rule 0: ask Bash        │
+/// │ ‣ Allow Once                                     │
+/// │   Reject with feedback                           │
+/// │   Allow All for This Session                     │
+/// │   Allow All for Every Session                    │
+/// ╰──────────────────────────────────────────────────╯
+/// ```
+///
+/// We require the box title AND at least an "Allow …" option to avoid matching
+/// incidental text, then return the options as a single-select `Choice` (focus
+/// on the `‣` row) so the answer can select "Allow Once" by label.
+fn recognize_amp_approval(lines: &[String]) -> Option<RecognizedQuestion> {
+    // De-chrome each line: strip the box border glyphs / padding so the option
+    // text and the `‣` focus marker are at the front.
+    let cleaned: Vec<String> = lines
+        .iter()
+        .map(|l| l.trim().trim_matches(|c| "│╭╮╰╯─┃┏┓┗┛━".contains(c)).trim().to_string())
+        .collect();
+
+    let has_title = cleaned.iter().any(|l| l.eq_ignore_ascii_case("Approval Required"));
+    if !has_title {
+        return None;
+    }
+
+    // Amp's fixed option labels for a tool-approval gate. The focused row carries
+    // the `‣` (U+2023) marker; unfocused rows are indented plain text.
+    const KNOWN: [&str; 4] = [
+        "Allow Once",
+        "Reject with feedback",
+        "Allow All for This Session",
+        "Allow All for Every Session",
+    ];
+    let is_option = |label: &str| KNOWN.iter().any(|k| label.eq_ignore_ascii_case(k));
+
+    let mut options = Vec::new();
+    for (row, line) in cleaned.iter().enumerate() {
+        let (focused, rest) = strip_cursor(line, '‣');
+        let label = rest.trim().to_string();
+        if is_option(&label) {
+            options.push(RecognizedOption {
+                row,
+                label,
+                focused,
+                selected: focused,
+            });
+        }
+    }
+    // A genuine approval gate presents at least the affirmative + a reject option.
+    if options.len() < 2 || !options.iter().any(|o| o.label.eq_ignore_ascii_case("Allow Once")) {
+        return None;
+    }
+
+    Some(RecognizedQuestion {
+        agent: QuestionAgent::Amp,
+        prompt: "Approval Required".to_string(),
+        kind: RecognizedKind::Choice {
+            options,
+            multi_select: false,
+        },
+    })
 }
 
 // ------------------------------------------------------------------------

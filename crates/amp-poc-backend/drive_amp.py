@@ -22,7 +22,15 @@ os.makedirs(env["HOME"], exist_ok=True)
 import json
 settings_path = "/tmp/amp-poc/amp-settings.json"
 with open(settings_path, "w") as sf:
-    json.dump({"amp.url": AMP_URL, "amp.showWelcome": False}, sf)
+    # amp runs tools "without asking for confirmation" by DEFAULT. To make the
+    # native "Approval Required" dialog render we must add a permission rule
+    # that resolves the Bash tool to action:"ask" (schema:
+    # {tool, matches?, action:"allow"|"reject"|"ask"|"delegate", context?}).
+    json.dump({
+        "amp.url": AMP_URL,
+        "amp.showWelcome": False,
+        "amp.permissions": [{"tool": "Bash", "action": "ask"}],
+    }, sf)
 
 pid, fd = pty.fork()
 if pid == 0:

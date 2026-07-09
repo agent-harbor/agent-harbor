@@ -79,6 +79,72 @@ fn test_tui_question_recognizer_detects_and_drives() {
     no_native_tui_surface_agents_have_no_recognizer();
     copilot_numbered_tool_approval();
     opencode_permission_dialog_approval();
+    amp_approval_required_dialog();
+}
+
+/// RA-Amp: Amp's genuine tool-approval consent surface is a boxed
+/// "Approval Required" dialog with a VERTICAL option list whose focused row is
+/// prefixed with the triangular-bullet focus marker `‣` (U+2023). Captured
+/// first-hand from amp-cli 0.0.1782120930-g64087b driven to its permission `ask`
+/// gate under a PTY (crates/amp-poc-backend: real amp received a server
+/// `tool_lease` for `Bash: touch <marker>`, its permission rule resolved to
+/// `ask`, and it rendered this dialog; answering "Allow Once" made the SAME amp
+/// run the gated tool and the marker landed). Unlike a plain numbered choice this
+/// carries the "Approval Required" title + amp's fixed option labels, so the
+/// recognizer keys on those and returns a structured single-select `Choice`.
+fn amp_approval_required_dialog() {
+    // The real approval layout, verbatim from the captured amp.cap screen.
+    let frame = "\
+╭─ Approval Required ──────────────────────────────────────────────────────╮
+│                                                                          │
+│ Bash:                                                                    │
+│   touch /tmp/amp-poc/marker                                              │
+│                                                                          │
+│ Matches user permissions rule 0: ask Bash                                │
+│                                                                          │
+│ ‣ Allow Once                                                             │
+│   Reject with feedback                                                   │
+│   Allow All for This Session                                             │
+│   Allow All for Every Session                                            │
+╰──────────────────────────────────────────────────────────────────────────╯
+";
+    let parser = render_sized(frame, 100, 30);
+    let recognized = recognize(QuestionAgent::Amp, parser.screen())
+        .expect("Amp must recognize its Approval Required dialog");
+    assert_eq!(recognized.agent, QuestionAgent::Amp);
+    match &recognized.kind {
+        RecognizedKind::Choice {
+            options,
+            multi_select,
+        } => {
+            assert!(!multi_select, "the approval gate is single-select");
+            assert_eq!(options.len(), 4, "four fixed amp approval options");
+            assert_eq!(options[0].label, "Allow Once");
+            assert_eq!(options[1].label, "Reject with feedback");
+            // Default focus is the affirmative "Allow Once".
+            assert_eq!(recognized.focused_index(), Some(0));
+        }
+        other => panic!("expected a structured choice, got {other:?}"),
+    }
+
+    // The DRIVER answers "Allow Once": it is already focused, so a bare Enter
+    // confirms (no navigation). This matches how the live dialog was answered.
+    let question = parse_question(
+        r#"  - agentQuestion:
+      questions:
+        - id: amp_approval
+          prompt: "Approval Required"
+          kind: single_choice
+          options:
+            - id: allow
+              label: "Allow Once"
+            - id: reject
+              label: "Reject with feedback"
+          expectedAnswer:
+            optionLabels: ["Allow Once"]"#,
+    );
+    let keystrokes = drive(&recognized, &question.questions[0]);
+    assert_eq!(keystrokes, vec![Keystroke::Enter]);
 }
 
 /// RA-OpenCode: opencode's genuine tool-approval consent surface is a boxed

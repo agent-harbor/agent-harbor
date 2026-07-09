@@ -174,14 +174,40 @@ This amp build is NEWER than the earlier probe and adds a **userActor** gate:
    silently drops the whole frame (Zod). We got this accepted with zero decode
    failures.
 
-### Remaining gap (the ONE thing left to render the native dialog)
+### RESOLVED — how the native dialog is actually rendered (verified first-hand)
 
-The native "Approval Required" TUI is gated on the **UI/observer session becoming
-`ready`** (`connectionReady`). In this build the observer session's transport stays
-`disconnected` and `identity.role` never resolves, so the status widget stays
-"Connecting" and the approval dialog (fed by `toolApprovalQueue$.next(approvals)`)
-does not surface even though the schema-valid `tool_approval_queue` was delivered.
-To finish: make the observer session reach `ready` — i.e. resolve its role via an
-`observers` event / the observer handshake response (`oc$`: transport connected AND
-`role===requiredRole`). The executor side is fully working (bootstrap completes, user
-message accepted). See `run.sh` for the exact reproduce.
+The earlier "observer-readiness" theory was a RED HERRING. The single shared
+thread-client resolves `role="executor"` and `oc$` (`transport.state==="connected"
+&& role===requiredRole`) → `ready=true`; the `[observer]` logger is just the UI's
+`Kg` callbacks subscribed to that ONE session — there is no second observer WS, and
+`connectionReady` does become true. The dialog never rendered for THREE separate
+reasons, each fixed:
+
+1. **Wrong surface.** `tool_approval_queue`→`toolApprovalQueue$`/`pendingApprovals`
+   feeds the OBSERVER's read-only view of a *remote* executor's approvals; it does
+   NOT drive the native modal. The native `ui.select({title:"Approval Required",
+   options:["Allow Once",…]})` (`T$L`) is fired by amp's LOCAL executor permission
+   gate `B$L`, registered as `H.on("tool.call", …)`. So the server must make amp's
+   executor RUN a tool. The correct server→client event is **`tool_lease`** (schema
+   `U1$`: `type`, `toolCallId`=`TU-`+22 alnum, `toolName`, `args`, `messageId`=`M-`+
+   22 alnum). amp then `handleToolLease`→`invokeTool`→`tool.call`→permission gate.
+
+2. **Events were dropped by the inbound parser.** amp's `onRawMessage` runs `cc$`
+   FIRST: any frame WITHOUT a `method` field is treated as a JSON-RPC *response* and
+   dropped (no matching pending id). Raw `{type:…}` events therefore never reach
+   `handleServerMessage`. Server→client events MUST be JSON-RPC **notifications**
+   `{jsonrpc:"2.0", method:"<type>", params:{…}}` so `Sc$` routes them through
+   `Nl.safeParse({type:method, …params})`.
+
+3. **amp auto-runs tools by default.** "Amp runs tools and commands without asking."
+   The permission must resolve to `ask`, so the driver's amp settings add
+   `amp.permissions:[{tool:"Bash", action:"ask"}]`.
+
+With all three fixed, real amp (build g64087b) renders the native
+`╭─ Approval Required ─╮` box (`Bash: touch <marker>`, options `‣ Allow Once` /
+`Reject with feedback` / `Allow All …`); answering "Allow Once" makes amp RUN the
+gated Bash tool itself (the marker lands) and send `executor_tool_result
+{status:"done"}`. Reproduce: `direnv exec . bash crates/amp-poc-backend/run.sh`
+(then inspect `/tmp/amp-poc/amp.cap` + `framelog.jsonl`). The e2e that asserts the
+whole round-trip from the decoded recording is
+`crates/amp-poc-backend/tests/real_amp_approval_roundtrip.rs`.
