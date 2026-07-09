@@ -1522,6 +1522,22 @@ fn is_known_llm_inference_endpoint(origin_host: &str, method: &str, target: &str
     ) {
         return true;
     }
+    // OpenAI-compatible providers that mount the standard routes under a vendor
+    // prefix. qwen-code's default provider is Alibaba DashScope, whose
+    // OpenAI-compatible endpoint is `/compatible-mode/v1/chat/completions` (host
+    // `dashscope.aliyuncs.com` / `coding[-intl].dashscope.aliyuncs.com`). Match the
+    // OpenAI-compatible suffix so the MITM treats it as an inference endpoint
+    // (routes to the scripted backend AND runs the tool_use allowlist populator);
+    // otherwise qwen-native's declared shell command is never inserted into the
+    // per-command allowlist and its self-exec'd marker runs local instead of
+    // routing to the remote command-exec service.
+    // @spec specs/Public/Proxy-Driven-Command-Routing.md
+    if path.ends_with("/compatible-mode/v1/chat/completions")
+        || path.ends_with("/compatible-mode/v1/completions")
+        || path.ends_with("/compatible-mode/v1/responses")
+    {
+        return true;
+    }
     if grok_inference_host && grok_openai_compatible_inference_path(&path) {
         return true;
     }
@@ -2082,6 +2098,16 @@ fn tool_commands_from_response(body: &[u8]) -> Vec<String> {
                 collect_tool_commands_from_json(&json, &mut out);
             }
         }
+        // Streaming tool calls: providers that emit the tool arguments
+        // INCREMENTALLY across many SSE frames (OpenAI chat
+        // `choices[].delta.tool_calls[].function.arguments` fragments — the shape
+        // qwen-code's DashScope OpenAI-compatible endpoint uses — and OpenAI
+        // Responses `response.function_call_arguments.delta`) never present a
+        // complete tool call in any single frame, so the per-frame scan above
+        // extracts nothing. Reassemble the fragments across the whole buffer, then
+        // extract the command once the concatenated arguments parse as complete
+        // JSON. @spec specs/Public/Proxy-Driven-Command-Routing.md
+        collect_tool_commands_from_sse_stream(text, &mut out);
     }
     // Cursor CLI: the shell tool is delivered as a Connect/protobuf
     // `ExecServerMessage` (`shell_args`), not a JSON/SSE tool-call, so the scans
@@ -2169,6 +2195,88 @@ fn collect_tool_commands_from_json(payload: &serde_json::Value, out: &mut Vec<St
                     push_command_from_args(input, out);
                 }
             }
+        }
+    }
+}
+
+/// Reassemble a shell command from streaming SSE tool-call frames whose tool
+/// arguments arrive INCREMENTALLY across frames, then extract it once the
+/// concatenated arguments parse as complete JSON.
+///
+/// Two streaming wires need this (their per-frame arguments are partial, so
+/// [`collect_tool_commands_from_json`] extracts nothing from any single frame):
+///   * OpenAI chat completions: `choices[].delta.tool_calls[]` carry
+///     `function.arguments` FRAGMENTS keyed by `index`. qwen-code's DashScope
+///     OpenAI-compatible endpoint streams exactly this shape.
+///   * OpenAI Responses: `response.function_call_arguments.delta` frames carry an
+///     argument `delta` keyed by `item_id` (the `response.output_item.done`
+///     terminal frame is already handled non-incrementally above, but a stream
+///     may end before it, so reassemble the deltas too).
+///
+/// Fragments are concatenated per key; a key's command is emitted only once its
+/// buffered arguments parse as complete JSON (partial buffers yield nothing,
+/// matching the happens-before contract — a command is registered only when
+/// complete). Idempotency at the caller ([`AllowlistPopulator`]) dedups against
+/// any command the per-frame scan already produced.
+fn collect_tool_commands_from_sse_stream(text: &str, out: &mut Vec<String>) {
+    use std::collections::BTreeMap;
+    // key → concatenated raw arguments JSON string.
+    let mut chat_args: BTreeMap<i64, String> = BTreeMap::new();
+    let mut responses_args: BTreeMap<String, String> = BTreeMap::new();
+
+    for line in text.lines() {
+        let Some(data) = line.trim_start().strip_prefix("data:") else {
+            continue;
+        };
+        let data = data.trim();
+        if data.is_empty() || data == "[DONE]" {
+            continue;
+        }
+        let Ok(json) = serde_json::from_str::<serde_json::Value>(data) else {
+            continue;
+        };
+
+        // OpenAI chat completions streaming deltas.
+        if let Some(choices) = json.get("choices").and_then(|v| v.as_array()) {
+            for choice in choices {
+                let Some(tool_calls) =
+                    choice.get("delta").and_then(|d| d.get("tool_calls")).and_then(|t| t.as_array())
+                else {
+                    continue;
+                };
+                for (pos, call) in tool_calls.iter().enumerate() {
+                    // Fragments are keyed by the tool call's `index` (stable across
+                    // frames); fall back to positional order if absent.
+                    let key = call.get("index").and_then(|i| i.as_i64()).unwrap_or(pos as i64);
+                    if let Some(fragment) = call
+                        .get("function")
+                        .and_then(|f| f.get("arguments"))
+                        .and_then(|a| a.as_str())
+                    {
+                        chat_args.entry(key).or_default().push_str(fragment);
+                    }
+                }
+            }
+        }
+
+        // OpenAI Responses streaming argument deltas.
+        if json.get("type").and_then(|t| t.as_str()) == Some("response.function_call_arguments.delta")
+        {
+            if let Some(delta) = json.get("delta").and_then(|d| d.as_str()) {
+                let key = json
+                    .get("item_id")
+                    .or_else(|| json.get("call_id"))
+                    .and_then(|i| i.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                responses_args.entry(key).or_default().push_str(delta);
+            }
+        }
+    }
+
+    for raw in chat_args.values().chain(responses_args.values()) {
+        if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(raw) {
+            push_command_from_args(&parsed, out);
         }
     }
 }
@@ -3400,6 +3508,36 @@ mod tests {
             tool_commands_from_response(body),
             vec!["ls -la /tmp".to_string()]
         );
+    }
+
+    /// OpenAI chat completions STREAMING SSE: `choices[].delta.tool_calls[]` carry
+    /// `function.arguments` FRAGMENTS across many frames (the shape qwen-code's
+    /// DashScope OpenAI-compatible endpoint streams). The fragments must be
+    /// reassembled by `index` and the command extracted once complete — no single
+    /// frame contains the whole tool call.
+    #[test]
+    fn tool_commands_extract_openai_streaming_delta_tool_calls() {
+        let body = concat!(
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":null}}]}\n\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"run_shell_command\",\"arguments\":\"\"}}]}}]}\n\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"{\\\"comm\"}}]}}]}\n\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"and\\\":\\\"echo hi > out.txt\\\"}\"}}]}}]}\n\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n",
+            "data: [DONE]\n"
+        );
+        assert_eq!(
+            tool_commands_from_response(body.as_bytes()),
+            vec!["echo hi > out.txt".to_string()]
+        );
+    }
+
+    /// A PARTIAL streaming buffer (arguments not yet complete) must yield NO
+    /// command — the happens-before contract registers a command only once its
+    /// tool_use is complete.
+    #[test]
+    fn tool_commands_streaming_partial_arguments_yield_nothing() {
+        let body = "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"name\":\"run_shell_command\",\"arguments\":\"{\\\"comm\"}}]}}]}\n\n";
+        assert!(tool_commands_from_response(body.as_bytes()).is_empty());
     }
 
     /// Anthropic: `content[].tool_use.input.command` is extracted.

@@ -520,30 +520,19 @@ pub struct AcpAgentSession {
     /// so an unset redirect leaves today's behavior unchanged.
     command_redirect: Arc<std::sync::Mutex<CommandRedirect>>,
 
-    /// SSH-Remote-Sessions per-command allowlist file (M12). When `Some`, this
-    /// session's agent runs in command-trace *allowlist mode*: the same path is
-    /// exported to the agent as `AH_CMDTRACE_ALLOWLIST_FILE` so its command-trace
-    /// shim rewrite-routes ONLY the declared tool commands the client appends
-    /// here (from the agent's `session/update` `tool_call`), leaving the agent's
-    /// internal helper execs local. Set for self-exec agents that also fork many
-    /// helpers (claude-agent-acp) under a remote session; `None` otherwise, so
-    /// local sessions and always-route agents (codex) are unaffected.
-    ///
-    /// Retained as a legacy fallback transport; the authoritative allowlist now
-    /// lives in [`allowlist_service`](Self::allowlist_service) (M20 step 2).
-    allowlist_file: Arc<Option<PathBuf>>,
-
-    /// SSH-Remote-Sessions per-command allowlist SERVICE (M20 step 2). When
-    /// `Some`, this session owns an in-process, server-owned allowlist: a small
-    /// unix-socket `CommandTraceServer` (bound to `AH_CMDTRACE_ALLOWLIST_SOCKET`,
-    /// exported to the agent) answers the agent shim's atomic
-    /// `AllowlistMatchConsume` RPCs with consume-on-match. The ACP client (this
-    /// process) is an in-process writer of the SAME shared allowlist: it inserts
-    /// each declared tool command (learned from `session/update` `tool_call`)
-    /// BEFORE the agent self-execs it. Holding the service here keeps its socket
-    /// server task alive for the session (dropped on session teardown). `None`
-    /// when allowlist mode is off or the service could not be started (the file
-    /// fallback then applies). @spec specs/Public/Proxy-Driven-Command-Routing.md
+    /// SSH-Remote-Sessions per-command allowlist SERVICE (M20). When `Some`, this
+    /// session owns an in-process, server-owned allowlist: a small unix-socket
+    /// `CommandTraceServer` (bound to `AH_CMDTRACE_ALLOWLIST_SOCKET`, exported to
+    /// the agent) answers the agent shim's atomic `AllowlistMatchConsume` RPCs with
+    /// consume-on-match. The ACP client (this process) is an in-process writer of
+    /// the SAME shared allowlist: it inserts each declared tool command (learned
+    /// from `session/update` `tool_call`) BEFORE the agent self-execs it. Holding
+    /// the service here keeps its socket server task alive for the session (dropped
+    /// on session teardown). `None` when allowlist mode is off or the service could
+    /// not be started (routing then fails safe to Local, matching the shim's
+    /// no-match-runs-local semantics). This is the SOLE allowlist transport (the
+    /// legacy `AH_CMDTRACE_ALLOWLIST_FILE` file transport was retired in M20).
+    /// @spec specs/Public/Proxy-Driven-Command-Routing.md
     allowlist_service: Arc<Option<AllowlistService>>,
 }
 
@@ -612,7 +601,6 @@ impl AcpAgentSession {
             ended: Arc::new(Mutex::new(false)),
             shared_process: None,
             command_redirect,
-            allowlist_file: Arc::new(None),
             allowlist_service: Arc::new(None),
         })
     }
@@ -679,7 +667,6 @@ impl AcpAgentSession {
             ended: Arc::new(Mutex::new(false)),
             shared_process: Some(shared_process),
             command_redirect,
-            allowlist_file: Arc::new(None),
             allowlist_service: Arc::new(None),
         })
     }
@@ -797,15 +784,14 @@ impl AcpAgentSession {
             "Spawning ACP agent subprocess"
         );
 
-        // SSH-Remote-Sessions per-command allowlist (M12): for a self-exec agent
-        // that also forks many internal helpers (claude-agent-acp) under a remote
-        // session, we cannot route ALL of its execs to the remote (its helpers
-        // must stay local or ACP init breaks). Instead we hand the agent's
-        // command-trace shim a per-command allowlist file: it rewrite-routes ONLY
-        // the tool commands we append here (learned from the agent's
-        // `session/update` `tool_call`), leaving helpers local. Create the (empty)
-        // file now and export its path to the agent as `AH_CMDTRACE_ALLOWLIST_FILE`
-        // so its shim consults it; the client-side writer lives in
+        // SSH-Remote-Sessions per-command allowlist (M12/M20): for a self-exec
+        // agent that also forks many internal helpers (claude-agent-acp) under a
+        // remote session, we cannot route ALL of its execs to the remote (its
+        // helpers must stay local or ACP init breaks). Instead we stand up a
+        // server-owned per-command allowlist and export its socket to the agent as
+        // `AH_CMDTRACE_ALLOWLIST_SOCKET`: the shim rewrite-routes ONLY the tool
+        // commands we insert here (learned from the agent's `session/update`
+        // `tool_call`), leaving helpers local. The client-side writer lives in
         // `process_agent_line_static`. Gated on a real remote session so local
         // behavior is byte-for-byte unchanged.
         let mut agent_env_vars = self.config.agent_env_vars.clone();
@@ -825,19 +811,6 @@ impl AcpAgentSession {
         if remote_session
             && crate::agent_init::agent_uses_command_allowlist(&self.config.agent_command.binary)
         {
-            let path = std::env::temp_dir().join(format!(
-                "ah-cmdtrace-allowlist-{}-{}.list",
-                std::process::id(),
-                self.entry.session_id()
-            ));
-            // Truncate/create so a stale file from a crashed prior run cannot
-            // pre-authorize an unrelated command.
-            let _ = std::fs::write(&path, b"");
-            agent_env_vars.retain(|(k, _)| k != "AH_CMDTRACE_ALLOWLIST_FILE");
-            agent_env_vars.push((
-                "AH_CMDTRACE_ALLOWLIST_FILE".to_string(),
-                path.display().to_string(),
-            ));
             let real_shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_string());
             agent_env_vars.retain(|(k, _)| k != "AH_CMDTRACE_REAL_SHELL");
             agent_env_vars.push(("AH_CMDTRACE_REAL_SHELL".to_string(), real_shell));
@@ -868,16 +841,8 @@ impl AcpAgentSession {
                     }
                 }
             }
-            debug!(
-                session_id = %self.entry.session_id(),
-                allowlist_file = %path.display(),
-                "Enabled ACP agent command allowlist"
-            );
-            self.allowlist_file = Arc::new(Some(path));
-
-            // M20 step 2: stand up the server-owned allowlist SERVICE. This is
-            // the authoritative transport (consume-on-match); the file above
-            // stays as a legacy fallback. Bind a small unix-socket
+            // M20: stand up the server-owned allowlist SERVICE — the SOLE
+            // allowlist transport (consume-on-match). Bind a small unix-socket
             // CommandTraceServer holding a shared Allowlist, export its path to
             // the agent as `AH_CMDTRACE_ALLOWLIST_SOCKET`, and keep the shared
             // handle so the ACP client can insert declared tool commands
@@ -897,12 +862,13 @@ impl AcpAgentSession {
                     self.allowlist_service = Arc::new(Some(service));
                 }
                 Err(err) => {
-                    // Fail safe to the legacy file transport (already configured
-                    // above) rather than losing routing entirely.
+                    // No file fallback: routing then fails safe to Local (the
+                    // shim runs every exec locally when no allowlist socket is
+                    // configured), which is preferable to losing hermeticity.
                     warn!(
                         session_id = %self.entry.session_id(),
                         error = %err,
-                        "Failed to start allowlist service; falling back to file transport"
+                        "Failed to start allowlist service; commands run local (no routing)"
                     );
                 }
             }
@@ -1194,7 +1160,6 @@ impl AcpAgentSession {
                     &self.entry,
                     &self.agent_process,
                     &init_end_turn,
-                    &self.allowlist_file,
                     &self.allowlist_service,
                 )
                 .await;
@@ -1539,7 +1504,6 @@ impl AcpAgentSession {
         let workspace_dir = self.config.workspace_dir.clone();
         let shared_stdout_receiver = self.shared_stdout_receiver.clone();
         let entry = self.entry.clone();
-        let allowlist_file = self.allowlist_file.clone();
         let allowlist_service = self.allowlist_service.clone();
         // In shared mode, we don't have direct access to agent stdin.
         // Terminal/create responses are handled by the access point's message routing.
@@ -1581,7 +1545,6 @@ impl AcpAgentSession {
                     &entry,
                     &agent_process,
                     &end_turn_received,
-                    &allowlist_file,
                     &allowlist_service,
                 )
                 .await;
@@ -1663,7 +1626,6 @@ impl AcpAgentSession {
         let agent_process = self.agent_process.clone();
         let workspace_dir = self.config.workspace_dir.clone();
         let entry = self.entry.clone();
-        let allowlist_file = self.allowlist_file.clone();
         let allowlist_service = self.allowlist_service.clone();
 
         // Track whether the agent was intentionally killed after receiving an EndTurn
@@ -1700,7 +1662,6 @@ impl AcpAgentSession {
                     &entry,
                     &agent_process,
                     &end_turn_received,
-                    &allowlist_file,
                     &allowlist_service,
                 )
                 .await;
@@ -1878,17 +1839,16 @@ impl AcpAgentSession {
     }
 
     /// If `line` is a `session/update` `tool_call` / `tool_call_update` carrying
-    /// a shell command, append that command string to the per-command allowlist
-    /// `path` so the agent's command-trace shim will rewrite-route it to the
-    /// remote command-exec service (see the `allowlist_file` field). Extracts the
-    /// command from either `params.update.rawInput.command` (the structured tool
-    /// input) or `params.update.title` (which the claude-agent-acp Bash tool sets
-    /// verbatim to the command). Best-effort and idempotent: a command already
-    /// present is not re-appended, so repeated `tool_call_update`s for the same
-    /// tool-use don't bloat the file. Fails open (never blocks message
-    /// processing).
+    /// a shell command, insert that command string into the server-owned
+    /// per-command allowlist `authority` so the agent's command-trace shim will
+    /// rewrite-route it to the remote command-exec service (see the
+    /// `allowlist_service` field). Extracts the command from either
+    /// `params.update.rawInput.command` (the structured tool input) or
+    /// `params.update.title` (which the claude-agent-acp Bash tool sets verbatim to
+    /// the command). Best-effort and idempotent: a command already present is not
+    /// re-inserted, so repeated `tool_call_update`s for the same tool-use don't
+    /// grow the set. Fails open (never blocks message processing).
     fn maybe_append_allowlisted_command(
-        path: Option<&std::path::Path>,
         authority: Option<&ah_command_trace_server::SharedAllowlist>,
         line: &str,
     ) {
@@ -1936,12 +1896,12 @@ impl AcpAgentSession {
         if cmd == "Terminal" {
             return;
         }
-        // Primary transport (M20 step 2): insert into the server-owned allowlist
-        // authority IN-PROCESS. This is the same shared `Allowlist` the socket
-        // server hands to the agent shim's `AllowlistMatchConsume` RPCs, so the
-        // entry is authoritative and consumed exactly once on the tool command's
-        // exec. Insert is idempotent by signature (repeated `tool_call_update`s
-        // for the same tool-use don't grow the set).
+        // Insert into the server-owned allowlist authority IN-PROCESS (M20, sole
+        // transport). This is the same shared `Allowlist` the socket server hands
+        // to the agent shim's `AllowlistMatchConsume` RPCs, so the entry is
+        // authoritative and consumed exactly once on the tool command's exec.
+        // Insert is idempotent by signature (repeated `tool_call_update`s for the
+        // same tool-use don't grow the set).
         if let Some(authority) = authority {
             if let Ok(mut list) = authority.lock() {
                 if list.insert(ah_cmdtrace_allowlist::AllowlistEntry::new(cmd)) {
@@ -1950,28 +1910,6 @@ impl AcpAgentSession {
                         "Inserted ACP agent command into allowlist service"
                     );
                 }
-            }
-        }
-
-        // Legacy fallback transport: the newline-separated allowlist file. Build
-        // the shared allowlist model from the current file and append only when
-        // newly inserted (dedup by signature). The shared crate owns the entry
-        // model + idempotency so the write format and the shim's match logic
-        // cannot drift.
-        if let Some(path) = path {
-            let existing = std::fs::read_to_string(path).unwrap_or_default();
-            let mut allowlist = ah_cmdtrace_allowlist::Allowlist::from_lines(&existing);
-            if !allowlist.insert(ah_cmdtrace_allowlist::AllowlistEntry::new(cmd)) {
-                return;
-            }
-            use std::io::Write as _;
-            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
-                let _ = writeln!(f, "{cmd}");
-                debug!(
-                    allowlist_file = %path.display(),
-                    command_len = cmd.len(),
-                    "Appended ACP agent command to allowlist file"
-                );
             }
         }
     }
@@ -2020,7 +1958,6 @@ impl AcpAgentSession {
         entry: &UnifiedSessionEntry,
         agent_process: &Arc<Mutex<Option<AgentProcessHandle>>>,
         end_turn_received: &Arc<AtomicBool>,
-        allowlist_file: &Arc<Option<PathBuf>>,
         allowlist_service: &Arc<Option<AllowlistService>>,
     ) {
         // SSH-Remote-Sessions per-command allowlist (M12): when this session runs
@@ -2031,17 +1968,12 @@ impl AcpAgentSession {
         // service; its internal helper execs stay local. The `tool_call`
         // notification is emitted when the tool-use content block starts streaming
         // — well before the embedded CLI runs the command — so the entry is in
-        // place in time. Populates BOTH the authoritative allowlist service (M20
-        // step 2, primary) and the legacy file (fallback). No-op when neither is
-        // configured (local sessions / always-route agents), keeping their
-        // behavior unchanged.
+        // place in time. Populates the authoritative allowlist service (M20, sole
+        // transport). No-op when it is not configured (local sessions /
+        // always-route agents), keeping their behavior unchanged.
         let allowlist_authority = allowlist_service.as_ref().as_ref().map(|s| &s.allowlist);
-        if allowlist_file.as_ref().is_some() || allowlist_authority.is_some() {
-            Self::maybe_append_allowlisted_command(
-                allowlist_file.as_ref().as_ref().map(|p| p.as_path()),
-                allowlist_authority,
-                line,
-            );
+        if allowlist_authority.is_some() {
+            Self::maybe_append_allowlisted_command(allowlist_authority, line);
         }
 
         // Parse method for logging and later processing
@@ -3664,7 +3596,6 @@ done
             &agent_process,
             &end_turn_flag,
             &Arc::new(None),
-            &Arc::new(None),
         )
         .await;
 
@@ -3757,7 +3688,6 @@ done
             &entry,
             &agent_process,
             &end_turn_flag,
-            &Arc::new(None),
             &Arc::new(None),
         )
         .await;
@@ -3925,7 +3855,6 @@ done
             entry,
             agent_process,
             &end_turn_flag,
-            &Arc::new(None),
             &Arc::new(None),
         )
         .await;

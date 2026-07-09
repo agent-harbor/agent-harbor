@@ -22,15 +22,16 @@
 //! `LD_PRELOAD`'d `cdylib` with strict dependency constraints, so nothing heavy
 //! (tokio, serde_json, …) may leak into it through here.
 //!
-//! # Step scope (M20 step 1)
+//! # Transport (M20)
 //!
-//! This is a pure extraction of TODAY's behavior. The matching algorithm is
-//! moved verbatim from `ah-command-trace-shim/src/passthrough.rs` and the entry
-//! model + idempotent insert replace the ad-hoc file append/dedup in
-//! `ah-agents/src/acp_session.rs`. The file-based transport
-//! (`AH_CMDTRACE_ALLOWLIST_FILE`) and route-everything-when-unset semantics are
-//! unchanged. Consume-on-match, a server transport, and GC of `expires_at` are
-//! later steps and are NOT implemented here.
+//! The authoritative allowlist lives in the command-trace service (server-owned).
+//! Writers — the ACP client and the LLM API proxy — [`insert`](Allowlist::insert)
+//! declared tool commands; the shim consumes matches per exec via the service's
+//! atomic match-and-consume RPC ([`take_match`](Allowlist::take_match)). The
+//! legacy newline-separated file transport (`AH_CMDTRACE_ALLOWLIST_FILE`) was
+//! retired; the socket service is the sole transport. Route-everything (allowlist
+//! mode OFF) is the caller's decision when no service is configured — this crate
+//! only speaks for the entries it holds.
 
 use std::path::PathBuf;
 use std::time::Instant;
@@ -82,9 +83,10 @@ impl AllowlistEntry {
 /// An in-memory set of allowlist entries with idempotent insert and the shared
 /// matcher.
 ///
-/// The set is the parsed form of today's newline-separated allowlist file: the
-/// shim builds one per exec via [`Allowlist::from_lines`] (reader) and the ACP
-/// client builds one from the current file to dedup before appending (writer).
+/// The authoritative set lives in the command-trace service (the ACP client and
+/// the LLM API proxy insert declared tool commands; the shim consumes matches via
+/// RPC). Both writers and the reader link this crate, so the insert/match logic
+/// cannot drift.
 #[derive(Debug, Clone, Default)]
 pub struct Allowlist {
     entries: Vec<AllowlistEntry>,
@@ -94,23 +96,6 @@ impl Allowlist {
     /// An empty allowlist.
     pub fn new() -> Self {
         Self::default()
-    }
-
-    /// Parse an allowlist from newline-separated command signatures (the
-    /// on-disk file format used by `AH_CMDTRACE_ALLOWLIST_FILE`). Blank / all-
-    /// whitespace lines are dropped and each line is trimmed, matching the
-    /// shim's historical file parse exactly. Duplicate lines collapse via the
-    /// idempotent [`insert`](Allowlist::insert).
-    pub fn from_lines(content: &str) -> Self {
-        let mut list = Self::new();
-        for line in content.lines() {
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            list.insert(AllowlistEntry::new(trimmed));
-        }
-        list
     }
 
     /// Insert `entry`, idempotent by signature (the exact `command` string).
@@ -154,7 +139,7 @@ impl Allowlist {
     /// quote/space-normalized form contains an entry's normalized form as a
     /// substring. An empty allowlist matches nothing (fail-safe: internal
     /// helpers stay local). The caller owns the "allowlist mode OFF ⇒ route
-    /// everything" decision (when the `AH_CMDTRACE_ALLOWLIST_FILE` env is unset);
+    /// everything" decision (when the `AH_CMDTRACE_ALLOWLIST_SOCKET` env is unset);
     /// this method only speaks for the entries it holds.
     ///
     /// Normalization strips shell quoting (`'`, `"`, backslash) and all ASCII
@@ -265,7 +250,8 @@ mod tests {
     fn matches_claude_eval_wrapped_command() {
         let declared = "printf 'edit+command marker %s\\n' \"$AH_REMOTE_EXEC_NONCE\" > \
                         'm12_marker.txt'; printf 'READBACK '; cat 'm12_marker.txt'; printf 'DONE\\n'";
-        let list = Allowlist::from_lines(declared);
+        let mut list = Allowlist::new();
+        list.insert(AllowlistEntry::new(declared));
 
         // Reproduce claude's wrapping: each `'` in the declared command becomes
         // `'"'"'` inside the outer `eval '…'`.
@@ -373,15 +359,5 @@ mod tests {
         assert!(!list.take_match("anything at all"));
         assert!(!list.take_match(""));
         assert!(list.is_empty());
-    }
-
-    /// `from_lines` mirrors the historical file parse: trim, drop blank lines,
-    /// dedup.
-    #[test]
-    fn from_lines_trims_drops_blanks_and_dedups() {
-        let list = Allowlist::from_lines("  printf hi  \n\n\t\nprintf hi\ngit status\n");
-        assert_eq!(list.len(), 2);
-        assert!(list.contains_signature("printf hi"));
-        assert!(list.contains_signature("git status"));
     }
 }

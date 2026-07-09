@@ -924,36 +924,50 @@ pub(crate) fn wrap_command_with_transparent_request_capture(
     if !matches!(agent, AgentSoftware::Acp) {
         wrapper_args.push("--strip-cmdtrace-skip-guard".to_string());
     }
-    // Proxy-Driven-Command-Routing (M20 steps 3-4): for native agents whose launch
-    // machinery re-execs a runtime and forks local-only helper probes,
-    // route-everything is wrong — those must run LOCAL while only the declared tool
-    // command routes to the remote. Ask the wrapped proxy to OWN a per-command
-    // allowlist and populate it from the model's `tool_use` (happens-before the
-    // response reaching the agent), exporting `AH_CMDTRACE_ALLOWLIST_SOCKET` so the
-    // agent's shim runs in allowlist mode instead. gemini-cli is exactly this shape
-    // (Node runtime self-relaunch + hardware-probe helpers).
+    // Proxy-Driven-Command-Routing (M20): the proxy-sourced per-command allowlist
+    // is the SINGLE native routing mechanism (route-everything is retired). For a
+    // native agent whose launch machinery re-execs a runtime and forks local-only
+    // helper probes, route-everything was wrong — those must run LOCAL while only
+    // the declared tool command routes to the remote. The wrapped proxy OWNS a
+    // per-command allowlist and populates it from the model's `tool_use`
+    // (happens-before the response reaching the agent), exporting
+    // `AH_CMDTRACE_ALLOWLIST_SOCKET` so the agent's shim runs in allowlist mode: its
+    // runtime relaunch / launch helpers match NOTHING → run LOCAL, and only the
+    // declared tool command matches → routes remote and is consumed once. With the
+    // socket set, an exec whose command was never inserted correctly runs LOCAL
+    // (fail-safe) instead of route-everything.
     //
-    // M20 step 5: grok-native and cursor-native join gemini. Both were previously
-    // "architectural limits" of route-everything:
-    //   - grok-native: static-pie binary whose WHOLE process got remoted, so the
-    //     provider env never propagated and it hung. Under the allowlist its
-    //     launcher/relaunch are NOT tool commands → they run LOCAL, so grok's
-    //     HTTP(S)_PROXY env reaches the local MITM directly (no remote-spawn env
-    //     propagation needed). Only grok's shell tool command routes remote. This
-    //     is orthogonal/additive to grok's static-pie HTTP(S)_PROXY + HTTP/1.1
-    //     provider redirect below — keep both.
-    //   - cursor-native: its launch helpers (`$(realpath …)` / `$(dirname …)`)
-    //     had their stdout eaten by the remote PTY, collapsing the launch. Under
-    //     the allowlist those helpers run LOCAL → their stdout returns to the
-    //     wrapper's `$(…)` → cursor launches; only cursor's self-exec shell tool
-    //     command routes remote. This is additive to cursor's connect-redirect +
-    //     CA injection (M19).
-    // Other native agents (qwen, codex) remain on route-everything for now
-    // (migrated in a later step); ACP agents own their own allowlist in the ACP
-    // client. @spec specs/Public/Proxy-Driven-Command-Routing.md
+    // Shapes this covers (steps 4-6):
+    //   - gemini-cli: Node runtime self-relaunch + hardware-probe helpers.
+    //   - grok-native: static-pie binary whose WHOLE process got remoted under
+    //     route-everything, so the provider env never propagated and it hung. Under
+    //     the allowlist its launcher/relaunch are NOT tool commands → they run
+    //     LOCAL, so grok's HTTP(S)_PROXY env reaches the local MITM directly (no
+    //     remote-spawn env propagation needed). Orthogonal/additive to grok's
+    //     static-pie HTTP(S)_PROXY + HTTP/1.1 provider redirect below — keep both.
+    //   - cursor-native: its launch helpers (`$(realpath …)` / `$(dirname …)`) had
+    //     their stdout eaten by the remote PTY, collapsing the launch. Under the
+    //     allowlist those helpers run LOCAL → their stdout returns to the wrapper's
+    //     `$(…)` → cursor launches; only cursor's self-exec shell tool command
+    //     routes remote. Additive to cursor's connect-redirect + CA injection (M19).
+    //   - qwen-native (step 6): DashScope is OpenAI-compatible, so the MITM extracts
+    //     qwen's `run_shell_command` from the response `tool_calls[].function
+    //     .arguments`. qwen's Node/git/ripgrep startup probes match NOTHING → run
+    //     LOCAL; only its declared shell tool command routes remote.
+    //   - codex-native (step 6): the Responses wire delivers codex's shell tool as a
+    //     `function_call`, extracted the same way. codex's startup probes run LOCAL;
+    //     only the declared tool command routes remote.
+    // ACP agents own their own allowlist in the ACP client (populated from
+    // `session/update` frames), so the native gate does not fire for `Acp`.
+    // @spec specs/Public/Proxy-Driven-Command-Routing.md
     if matches!(
         agent,
-        AgentSoftware::Gemini | AgentSoftware::Grok | AgentSoftware::CursorCli
+        AgentSoftware::Gemini
+            | AgentSoftware::Grok
+            | AgentSoftware::CursorCli
+            | AgentSoftware::Qwen
+            | AgentSoftware::Codex
+            | AgentSoftware::CloudCodex
     ) {
         wrapper_args.push("--populate-command-allowlist".to_string());
     }

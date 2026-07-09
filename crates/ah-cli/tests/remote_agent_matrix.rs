@@ -2440,8 +2440,9 @@ async fn assert_real_agent_lands_marker_on_remote(agent: AgentType) {
 /// `terminal/create`; the embedded Claude Code CLI reports the Bash command via
 /// `session/update` and then executes it internally. Routing all Claude helper
 /// execs to the remote breaks ACP init, so remote Claude sessions use two narrow
-/// controls: the ACP client records declared commands in
-/// `AH_CMDTRACE_ALLOWLIST_FILE`, and `AcpAgentSession` injects a Claude Code
+/// controls: the ACP client records declared commands in the server-owned
+/// allowlist service (`AH_CMDTRACE_ALLOWLIST_SOCKET`), and `AcpAgentSession`
+/// injects a Claude Code
 /// `PreToolUse` Bash hook through `session/new` metadata. That hook rewrites only
 /// the Bash tool command into `ah agent record --headless --passthrough`, leaving
 /// Claude's Node/git/ripgrep/persistent-shell helpers local while the actual
@@ -2546,10 +2547,11 @@ async fn remote_agent_matrix_opencode_real_agent_over_ssh() {
 /// The fix: qwen is the SAME class as claude-agent-acp (self-execs its tool AND
 /// forks many internal helpers), so `agent_uses_command_allowlist`
 /// (`crates/ah-agents/src/agent_init.rs`) now returns `true` for qwen. That keeps
-/// the routing env on qwen AND creates the per-command allowlist file; the ACP
-/// client appends qwen's declared `run_shell_command` command (learned from its
-/// `session/update` `tool_call`) to `AH_CMDTRACE_ALLOWLIST_FILE` before qwen
-/// self-execs it, so the command-trace shim rewrite-routes ONLY the marker command
+/// the routing env on qwen AND stands up the per-command allowlist service; the
+/// ACP client inserts qwen's declared `run_shell_command` command (learned from its
+/// `session/update` `tool_call`) into the allowlist service
+/// (`AH_CMDTRACE_ALLOWLIST_SOCKET`) before qwen self-execs it, so the command-trace
+/// shim rewrite-routes ONLY the marker command
 /// (`bash -c 'printf … m12_marker.txt …'`) to the remote command-exec daemon while
 /// qwen's Node/git/ripgrep helpers stay local. Verified via the shim decision log:
 /// exactly one `allowed:true` rewrite (the marker) among 36 `allowed:false`

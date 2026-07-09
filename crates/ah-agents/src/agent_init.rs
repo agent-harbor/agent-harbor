@@ -251,9 +251,10 @@ pub async fn spawn_and_initialize(
     //     env; the shim routes its one self-exec'd command to the remote.
     //   * SELF-EXEC but ALSO forks many internal helpers (claude-agent-acp):
     //     keep the rewrite-route env AND rely on the per-command ALLOWLIST
-    //     (`AH_CMDTRACE_ALLOWLIST_FILE`, set by the ACP client on `config.env_vars`)
-    //     so the shim routes ONLY the declared tool command and leaves the
-    //     helpers local — routing all of them would break ACP init.
+    //     (`AH_CMDTRACE_ALLOWLIST_SOCKET`, the server-owned allowlist service the
+    //     ACP client stands up and exports on `config.env_vars`) so the shim
+    //     routes ONLY the declared tool command and leaves the helpers local —
+    //     routing all of them would break ACP init.
     //   * DELEGATING (goose/opencode): deliver tool commands via ACP
     //     `terminal/create` (routed by the acp-client) and fork many helpers that
     //     must NOT be forced through the remote — so drop the rewrite-route env,
@@ -361,8 +362,9 @@ fn agent_self_execs_commands(binary: &std::path::Path) -> bool {
 /// breaks ACP init (the helpers can't run remotely), yet the tool command still
 /// must reach the remote. They use a per-command ALLOWLIST instead: the ACP
 /// client learns each declared tool command from the agent's `session/update`
-/// `tool_call` and appends it to `AH_CMDTRACE_ALLOWLIST_FILE`; the command-trace
-/// shim rewrite-routes ONLY allowlisted commands, leaving helpers local.
+/// `tool_call` and inserts it into the server-owned allowlist service
+/// (`AH_CMDTRACE_ALLOWLIST_SOCKET`); the command-trace shim rewrite-routes ONLY
+/// allowlisted commands (consume-on-match), leaving helpers local.
 ///
 /// Two agents are in this class:
 ///   * **claude-agent-acp** (an embedded Claude Code CLI): self-execs its Bash
