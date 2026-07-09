@@ -1885,6 +1885,41 @@ impl AgentStartArgs {
         });
     }
 
+    fn remote_credential_env_entry_is_usable(
+        agent: AgentSoftware,
+        config: &AgentLaunchConfig,
+        name: &str,
+        value: &str,
+    ) -> bool {
+        if agent == AgentSoftware::Codex
+            && matches!(name, "OPENAI_API_KEY" | "CODEX_API_KEY")
+            && Self::api_key_is_known_placeholder(value)
+            && config.api_server.is_none()
+        {
+            tracing::warn!(
+                env = name,
+                "Skipping placeholder Codex API key env for remote executor"
+            );
+            return false;
+        }
+        true
+    }
+
+    fn push_usable_remote_credential_env(
+        agent: AgentSoftware,
+        config: &AgentLaunchConfig,
+        env: &mut Vec<AgentCredentialEnv>,
+        seen: &mut HashSet<String>,
+        name: &str,
+        value: impl Into<String>,
+    ) {
+        let value = value.into();
+        if !Self::remote_credential_env_entry_is_usable(agent, config, name, &value) {
+            return;
+        }
+        Self::push_remote_credential_env(env, seen, name, value);
+    }
+
     fn remote_credential_env_for_config(
         agent: AgentSoftware,
         config: &AgentLaunchConfig,
@@ -1897,7 +1932,14 @@ impl AgentStartArgs {
         if let (Some(name), Some(key)) =
             (Self::primary_api_key_env_for_agent(agent), &config.api_key)
         {
-            Self::push_remote_credential_env(&mut env, &mut seen, name, key.clone());
+            Self::push_usable_remote_credential_env(
+                agent,
+                config,
+                &mut env,
+                &mut seen,
+                name,
+                key.clone(),
+            );
         }
 
         if let Some(api_server) = &config.api_server {
@@ -1910,7 +1952,14 @@ impl AgentStartArgs {
 
         for (name, value) in &config.env_vars {
             if allowlist.contains(name.as_str()) {
-                Self::push_remote_credential_env(&mut env, &mut seen, name, value.clone());
+                Self::push_usable_remote_credential_env(
+                    agent,
+                    config,
+                    &mut env,
+                    &mut seen,
+                    name,
+                    value.clone(),
+                );
             }
         }
 
@@ -1919,7 +1968,9 @@ impl AgentStartArgs {
                 continue;
             }
             if let Ok(value) = std::env::var(name) {
-                Self::push_remote_credential_env(&mut env, &mut seen, name, value);
+                Self::push_usable_remote_credential_env(
+                    agent, config, &mut env, &mut seen, name, value,
+                );
             }
         }
 
@@ -2004,21 +2055,37 @@ impl AgentStartArgs {
         path: &Path,
         contents: &str,
     ) -> anyhow::Result<bool> {
-        if agent != AgentSoftware::Claude {
-            return Ok(true);
+        match agent {
+            AgentSoftware::Claude => {
+                let credentials: serde_json::Value =
+                    serde_json::from_str(contents).with_context(|| {
+                        format!(
+                            "Claude credential file '{}' exists but does not contain valid JSON",
+                            path.display()
+                        )
+                    })?;
+
+                Ok(Self::claude_remote_credentials_are_usable(
+                    &credentials,
+                    path,
+                ))
+            }
+            AgentSoftware::Codex => {
+                let credentials: serde_json::Value =
+                    serde_json::from_str(contents).with_context(|| {
+                        format!(
+                            "Codex credential file '{}' exists but does not contain valid JSON",
+                            path.display()
+                        )
+                    })?;
+
+                Ok(Self::codex_remote_credentials_are_usable(
+                    &credentials,
+                    path,
+                ))
+            }
+            _ => Ok(true),
         }
-
-        let credentials: serde_json::Value = serde_json::from_str(contents).with_context(|| {
-            format!(
-                "Claude credential file '{}' exists but does not contain valid JSON",
-                path.display()
-            )
-        })?;
-
-        Ok(Self::claude_remote_credentials_are_usable(
-            &credentials,
-            path,
-        ))
     }
 
     fn claude_remote_credentials_are_usable(credentials: &serde_json::Value, path: &Path) -> bool {
@@ -2064,8 +2131,49 @@ impl AgentStartArgs {
         true
     }
 
+    fn codex_remote_credentials_are_usable(credentials: &serde_json::Value, path: &Path) -> bool {
+        let api_key = Self::json_string_at(credentials, &["OPENAI_API_KEY"])
+            .or_else(|| Self::json_string_at(credentials, &["api_key"]))
+            .or_else(|| Self::json_string_at(credentials, &["apiKey"]));
+
+        if api_key.as_deref().is_some_and(|key| !Self::api_key_is_known_placeholder(key)) {
+            return true;
+        }
+
+        if Self::json_string_at(credentials, &["oauth", "access_token"])
+            .or_else(|| Self::json_string_at(credentials, &["tokens", "access_token"]))
+            .or_else(|| Self::json_string_at(credentials, &["access_token"]))
+            .or_else(|| Self::json_string_at(credentials, &["accessToken"]))
+            .is_some()
+        {
+            return true;
+        }
+
+        if api_key.as_deref().is_some_and(Self::api_key_is_known_placeholder) {
+            tracing::warn!(
+                path = %path.display(),
+                "Skipping Codex credential file for remote executor because it contains only a placeholder API key"
+            );
+            return false;
+        }
+
+        tracing::warn!(
+            path = %path.display(),
+            "Skipping Codex credential file for remote executor because it has no supported auth material"
+        );
+        false
+    }
+
+    fn api_key_is_known_placeholder(api_key: &str) -> bool {
+        matches!(
+            api_key.trim(),
+            "test-api-key" | "ah-mock-api-key" | "mock-key" | CUSTOM_LLM_API_PLACEHOLDER_KEY
+        )
+    }
+
     fn remote_credential_env_has_agent_auth(
         agent: AgentSoftware,
+        config: &AgentLaunchConfig,
         credential_env: &[AgentCredentialEnv],
     ) -> bool {
         let auth_names: &[&str] = match agent {
@@ -2103,7 +2211,18 @@ impl AgentStartArgs {
             _ => &[],
         };
         credential_env.iter().any(|entry| {
-            auth_names.contains(&entry.name.as_str()) && !entry.value.trim().is_empty()
+            if !auth_names.contains(&entry.name.as_str()) || entry.value.trim().is_empty() {
+                return false;
+            }
+            if !Self::remote_credential_env_entry_is_usable(
+                agent,
+                config,
+                &entry.name,
+                &entry.value,
+            ) {
+                return false;
+            }
+            true
         })
     }
 
@@ -2131,7 +2250,7 @@ impl AgentStartArgs {
         );
         if !needs_scoped_auth
             || !credential_files.is_empty()
-            || Self::remote_credential_env_has_agent_auth(agent, credential_env)
+            || Self::remote_credential_env_has_agent_auth(agent, config, credential_env)
         {
             return Ok(());
         }
@@ -2151,6 +2270,21 @@ impl AgentStartArgs {
     ) -> anyhow::Result<(Vec<AgentCredentialFile>, Vec<AgentCredentialEnv>)> {
         let credential_files = Self::remote_credential_files_for_config(agent, config).await?;
         let credential_env = Self::remote_credential_env_for_config(agent, config);
+        Ok((credential_files, credential_env))
+    }
+
+    async fn checked_remote_credentials_for_config(
+        agent: AgentSoftware,
+        config: &AgentLaunchConfig,
+    ) -> anyhow::Result<(Vec<AgentCredentialFile>, Vec<AgentCredentialEnv>)> {
+        let (credential_files, credential_env) =
+            Self::remote_credentials_for_config(agent, config).await?;
+        Self::ensure_remote_noninteractive_credentials(
+            agent,
+            config,
+            &credential_files,
+            &credential_env,
+        )?;
         Ok((credential_files, credential_env))
     }
 
@@ -6252,6 +6386,8 @@ impl AgentStartArgs {
                 // explicitly.
                 "mcr.microsoft.com/devcontainers/base:ubuntu-24.04".to_string()
             });
+        let remote_credentials =
+            Self::checked_remote_credentials_for_config(agent_software, &config).await?;
         let image_ref = self
             .resolve_devcontainer_starting_point_image(
                 image_ref,
@@ -6273,7 +6409,15 @@ impl AgentStartArgs {
         // reference as the `vm_id` argument so the REST request body's
         // `vm_name` field carries the OCI reference.
         let vm_id: ah_vm::VmId = image_ref.clone();
-        Self::run_vm_task(&vm_id, None, &config, agent_software, &overridden).await
+        Self::run_vm_task(
+            &vm_id,
+            None,
+            &config,
+            agent_software,
+            &overridden,
+            Some(remote_credentials),
+        )
+        .await
     }
 
     async fn resolve_devcontainer_starting_point_image(
@@ -6520,6 +6664,8 @@ impl AgentStartArgs {
         agent_software: AgentSoftware,
         emit_recorder_lifecycle: bool,
     ) -> anyhow::Result<()> {
+        let remote_credentials =
+            Self::checked_remote_credentials_for_config(agent_software, &config).await?;
         let starting_point_image = self
             .resolve_vm_starting_point_image(&config.working_dir, emit_recorder_lifecycle)
             .await?;
@@ -6545,6 +6691,7 @@ impl AgentStartArgs {
                 &config,
                 agent_software,
                 self,
+                Some(remote_credentials),
             )
             .await;
         }
@@ -6625,7 +6772,15 @@ impl AgentStartArgs {
 
         // Run the main VM execution flow, capturing any error so we can
         // clean up the temporary VM regardless of success or failure.
-        let result = Self::run_vm_task(&vm_id, None, &config, agent_software, self).await;
+        let result = Self::run_vm_task(
+            &vm_id,
+            None,
+            &config,
+            agent_software,
+            self,
+            Some(remote_credentials),
+        )
+        .await;
 
         // Step 6: Clean up the temporary VM if we created one. Cloud
         // orchestrator teardown is also blocking, so reconstruct the
@@ -6673,6 +6828,7 @@ impl AgentStartArgs {
         config: &AgentLaunchConfig,
         agent_software: AgentSoftware,
         args: &AgentStartArgs,
+        remote_credentials: Option<(Vec<AgentCredentialFile>, Vec<AgentCredentialEnv>)>,
     ) -> anyhow::Result<()> {
         // LR3: try the daemon's REST endpoint first.  If we can discover
         // the daemon and POST to it, the response carries the verdict
@@ -6692,14 +6848,10 @@ impl AgentStartArgs {
             };
             let cwd_owned = args.cwd_for_vm_session_rest(image_workdir_owned.as_deref());
             let runtime_env = args.vm_session_runtime_env(&config.working_dir);
-            let (credential_files, credential_env) =
-                Self::remote_credentials_for_config(agent_software, config).await?;
-            Self::ensure_remote_noninteractive_credentials(
-                agent_software,
-                config,
-                &credential_files,
-                &credential_env,
-            )?;
+            let (credential_files, credential_env) = match remote_credentials {
+                Some(remote_credentials) => remote_credentials,
+                None => Self::checked_remote_credentials_for_config(agent_software, config).await?,
+            };
             let remote_model = Self::remote_model_for_config(agent_software, config).await?;
             let acp_agent_cmd_fallback =
                 config.acp_stdio_command.as_ref().map(|command| command.to_command_string());
@@ -10448,6 +10600,332 @@ mod tests {
         assert!(
             !format!("{:?}", env).contains("sk-config-key"),
             "Debug output must redact credential env values"
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(remote_credential_home)]
+    async fn remote_credentials_for_config_skips_placeholder_codex_host_auth_file() {
+        let _log = create_test_log("remote-credentials-placeholder-codex-auth");
+        let _openai_key = EnvVarGuard::remove("OPENAI_API_KEY");
+        let _codex_key = EnvVarGuard::remove("CODEX_API_KEY");
+        let _openai_file = EnvVarGuard::remove("OPENAI_API_KEY_FILE");
+        let _codex_home = EnvVarGuard::remove("CODEX_HOME");
+        let host_home = tempfile::TempDir::new().expect("temp host home should be created");
+        let agent_home = tempfile::TempDir::new().expect("temp agent home should be created");
+        let _test_home = EnvVarGuard::set_path("_AH_TEST_HOME", host_home.path());
+
+        let host_auth = host_home.path().join(".codex/auth.json");
+        tokio::fs::create_dir_all(host_auth.parent().unwrap())
+            .await
+            .expect("host Codex auth parent should be created");
+        tokio::fs::write(
+            &host_auth,
+            r#"{"auth_mode":"api_key","OPENAI_API_KEY":"test-api-key"}"#,
+        )
+        .await
+        .expect("placeholder host Codex auth should be written");
+
+        let config = AgentLaunchConfig::new(agent_home.path())
+            .copy_credentials(true)
+            .interactive(false);
+        let (files, env) =
+            AgentStartArgs::remote_credentials_for_config(AgentSoftware::Codex, &config)
+                .await
+                .expect("remote credentials should build");
+
+        assert!(
+            files.is_empty(),
+            "placeholder-only Codex auth.json must not be sent to a remote executor"
+        );
+        assert!(
+            !AgentStartArgs::remote_credential_env_has_agent_auth(
+                AgentSoftware::Codex,
+                &config,
+                &env,
+            ),
+            "test must prove the placeholder file is not masked by env auth"
+        );
+        let err = AgentStartArgs::ensure_remote_noninteractive_credentials(
+            AgentSoftware::Codex,
+            &config,
+            &files,
+            &env,
+        )
+        .expect_err("remote non-interactive Codex launch should fail before VM boot");
+        assert!(
+            err.to_string().contains("No usable scoped credentials"),
+            "expected actionable preflight error, got {err:#}"
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(remote_credential_home)]
+    async fn remote_credentials_for_config_keeps_non_placeholder_codex_host_auth_file() {
+        let _log = create_test_log("remote-credentials-real-codex-auth");
+        let _openai_key = EnvVarGuard::remove("OPENAI_API_KEY");
+        let _codex_key = EnvVarGuard::remove("CODEX_API_KEY");
+        let _openai_file = EnvVarGuard::remove("OPENAI_API_KEY_FILE");
+        let _codex_home = EnvVarGuard::remove("CODEX_HOME");
+        let host_home = tempfile::TempDir::new().expect("temp host home should be created");
+        let agent_home = tempfile::TempDir::new().expect("temp agent home should be created");
+        let _test_home = EnvVarGuard::set_path("_AH_TEST_HOME", host_home.path());
+
+        let host_auth = host_home.path().join(".codex/auth.json");
+        tokio::fs::create_dir_all(host_auth.parent().unwrap())
+            .await
+            .expect("host Codex auth parent should be created");
+        tokio::fs::write(
+            &host_auth,
+            r#"{"auth_mode":"api_key","OPENAI_API_KEY":"sk-live-testable-remote-key"}"#,
+        )
+        .await
+        .expect("host Codex auth should be written");
+
+        let config = AgentLaunchConfig::new(agent_home.path())
+            .copy_credentials(true)
+            .interactive(false);
+        let (files, env) =
+            AgentStartArgs::remote_credentials_for_config(AgentSoftware::Codex, &config)
+                .await
+                .expect("remote credentials should build");
+
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].relative_path, ".codex/auth.json");
+        assert!(files[0].contents_utf8.contains("sk-live-testable-remote-key"));
+        AgentStartArgs::ensure_remote_noninteractive_credentials(
+            AgentSoftware::Codex,
+            &config,
+            &files,
+            &env,
+        )
+        .expect("non-placeholder Codex auth file should satisfy remote preflight");
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(remote_credential_home)]
+    async fn remote_credentials_for_config_keeps_codex_oauth_when_api_key_placeholder() {
+        let _log = create_test_log("remote-credentials-codex-placeholder-plus-oauth");
+        let _openai_key = EnvVarGuard::remove("OPENAI_API_KEY");
+        let _codex_key = EnvVarGuard::remove("CODEX_API_KEY");
+        let _openai_file = EnvVarGuard::remove("OPENAI_API_KEY_FILE");
+        let _codex_home = EnvVarGuard::remove("CODEX_HOME");
+        let host_home = tempfile::TempDir::new().expect("temp host home should be created");
+        let agent_home = tempfile::TempDir::new().expect("temp agent home should be created");
+        let _test_home = EnvVarGuard::set_path("_AH_TEST_HOME", host_home.path());
+
+        let host_auth = host_home.path().join(".codex/auth.json");
+        tokio::fs::create_dir_all(host_auth.parent().unwrap())
+            .await
+            .expect("host Codex auth parent should be created");
+        tokio::fs::write(
+            &host_auth,
+            r#"{"auth_mode":"chatgpt","OPENAI_API_KEY":"test-api-key","tokens":{"access_token":"oauth-access-token"}}"#,
+        )
+        .await
+        .expect("host Codex OAuth auth should be written");
+
+        let config = AgentLaunchConfig::new(agent_home.path())
+            .copy_credentials(true)
+            .interactive(false);
+        let (files, env) =
+            AgentStartArgs::checked_remote_credentials_for_config(AgentSoftware::Codex, &config)
+                .await
+                .expect("OAuth material should satisfy remote credential preflight");
+
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].relative_path, ".codex/auth.json");
+        assert!(files[0].contents_utf8.contains("oauth-access-token"));
+        assert!(
+            !AgentStartArgs::remote_credential_env_has_agent_auth(
+                AgentSoftware::Codex,
+                &config,
+                &env,
+            ),
+            "test should prove the file, not env fallback, satisfies preflight"
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(remote_credential_home)]
+    async fn remote_credentials_for_config_drops_placeholder_env_when_file_is_usable() {
+        let _log = create_test_log("remote-credentials-drop-placeholder-env-with-file");
+        let _openai_key = EnvVarGuard::set("OPENAI_API_KEY", "test-api-key");
+        let _codex_key = EnvVarGuard::set("CODEX_API_KEY", "test-api-key");
+        let _openai_file = EnvVarGuard::remove("OPENAI_API_KEY_FILE");
+        let _codex_home = EnvVarGuard::remove("CODEX_HOME");
+        let host_home = tempfile::TempDir::new().expect("temp host home should be created");
+        let agent_home = tempfile::TempDir::new().expect("temp agent home should be created");
+        let _test_home = EnvVarGuard::set_path("_AH_TEST_HOME", host_home.path());
+
+        let host_auth = host_home.path().join(".codex/auth.json");
+        tokio::fs::create_dir_all(host_auth.parent().unwrap())
+            .await
+            .expect("host Codex auth parent should be created");
+        tokio::fs::write(
+            &host_auth,
+            r#"{"auth_mode":"chatgpt","tokens":{"access_token":"usable-oauth-token"}}"#,
+        )
+        .await
+        .expect("host Codex OAuth auth should be written");
+
+        let config = AgentLaunchConfig::new(agent_home.path())
+            .copy_credentials(true)
+            .interactive(false);
+        let (files, env) =
+            AgentStartArgs::checked_remote_credentials_for_config(AgentSoftware::Codex, &config)
+                .await
+                .expect("usable file credentials should satisfy preflight");
+
+        assert_eq!(files.len(), 1);
+        assert!(files[0].contents_utf8.contains("usable-oauth-token"));
+        assert!(
+            env.iter()
+                .all(|entry| entry.name != "OPENAI_API_KEY" && entry.name != "CODEX_API_KEY"),
+            "placeholder Codex env must not override copied auth files in the remote payload: {env:?}"
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(remote_credential_home)]
+    async fn remote_credentials_for_config_rejects_codex_placeholder_env_without_custom_api() {
+        let _log = create_test_log("remote-credentials-codex-placeholder-env");
+        let _openai_key = EnvVarGuard::set("OPENAI_API_KEY", "test-api-key");
+        let _codex_key = EnvVarGuard::remove("CODEX_API_KEY");
+        let _openai_file = EnvVarGuard::remove("OPENAI_API_KEY_FILE");
+        let _codex_home = EnvVarGuard::remove("CODEX_HOME");
+        let agent_home = tempfile::TempDir::new().expect("temp agent home should be created");
+
+        let config = AgentLaunchConfig::new(agent_home.path())
+            .copy_credentials(false)
+            .interactive(false);
+        let err =
+            AgentStartArgs::checked_remote_credentials_for_config(AgentSoftware::Codex, &config)
+                .await
+                .expect_err(
+                    "placeholder Codex env must not satisfy real-provider remote preflight",
+                );
+
+        assert!(
+            err.to_string().contains("No usable scoped credentials"),
+            "expected actionable preflight error, got {err:#}"
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(remote_credential_home)]
+    async fn remote_credentials_for_config_allows_codex_placeholder_for_custom_api() {
+        let _log = create_test_log("remote-credentials-codex-placeholder-custom-api");
+        let _openai_key = EnvVarGuard::remove("OPENAI_API_KEY");
+        let _codex_key = EnvVarGuard::remove("CODEX_API_KEY");
+        let _openai_file = EnvVarGuard::remove("OPENAI_API_KEY_FILE");
+        let _codex_home = EnvVarGuard::remove("CODEX_HOME");
+        let agent_home = tempfile::TempDir::new().expect("temp agent home should be created");
+
+        let config = AgentLaunchConfig::new(agent_home.path())
+            .api_server("http://127.0.0.1:52795/v1")
+            .api_key(CUSTOM_LLM_API_PLACEHOLDER_KEY)
+            .copy_credentials(false)
+            .interactive(false);
+        let (files, env) =
+            AgentStartArgs::checked_remote_credentials_for_config(AgentSoftware::Codex, &config)
+                .await
+                .expect("custom LLM API placeholder should satisfy remote preflight");
+
+        assert!(files.is_empty());
+        assert!(env.iter().any(|entry| {
+            entry.name == "OPENAI_API_KEY" && entry.value == CUSTOM_LLM_API_PLACEHOLDER_KEY
+        }));
+    }
+
+    async fn write_placeholder_codex_auth(home: &Path) -> PathBuf {
+        let auth = home.join(".codex/auth.json");
+        tokio::fs::create_dir_all(auth.parent().unwrap())
+            .await
+            .expect("host Codex auth parent should be created");
+        tokio::fs::write(
+            &auth,
+            r#"{"auth_mode":"api_key","OPENAI_API_KEY":"test-api-key"}"#,
+        )
+        .await
+        .expect("placeholder host Codex auth should be written");
+        auth
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(remote_credential_home)]
+    async fn vm_launch_checks_credentials_before_starting_point_resolution() {
+        let _log = create_test_log("vm-credential-preflight-before-starting-point");
+        let _openai_key = EnvVarGuard::remove("OPENAI_API_KEY");
+        let _codex_key = EnvVarGuard::remove("CODEX_API_KEY");
+        let _openai_file = EnvVarGuard::remove("OPENAI_API_KEY_FILE");
+        let _codex_home = EnvVarGuard::remove("CODEX_HOME");
+        let host_home = tempfile::TempDir::new().expect("temp host home should be created");
+        let agent_home = tempfile::TempDir::new().expect("temp agent home should be created");
+        let workspace = tempfile::TempDir::new().expect("temp workspace should be created");
+        let _test_home = EnvVarGuard::set_path("_AH_TEST_HOME", host_home.path());
+        write_placeholder_codex_auth(host_home.path()).await;
+
+        let mut args = vm_orch_test_args("vm", "qemu", "linux");
+        args.starting_point = Some(StartingPointMode::Specific(
+            ah_domain_types::starting_point::StartingPointId::new("missing-starting-point"),
+        ));
+        let config = AgentLaunchConfig::new(agent_home.path())
+            .working_dir(workspace.path())
+            .copy_credentials(true)
+            .interactive(false);
+
+        let error = args.run_in_vm(config, AgentSoftware::Codex, false).await.expect_err(
+            "remote VM launch must fail credential preflight before starting-point lookup",
+        );
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("No usable scoped credentials"),
+            "expected credential preflight error, got: {message}"
+        );
+        assert!(
+            !message.contains("starting point"),
+            "starting-point resolution should not run before credential preflight, got: {message}"
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(remote_credential_home)]
+    async fn devcontainer_launch_checks_credentials_before_starting_point_resolution() {
+        let _log = create_test_log("devcontainer-credential-preflight-before-starting-point");
+        let _openai_key = EnvVarGuard::remove("OPENAI_API_KEY");
+        let _codex_key = EnvVarGuard::remove("CODEX_API_KEY");
+        let _openai_file = EnvVarGuard::remove("OPENAI_API_KEY_FILE");
+        let _codex_home = EnvVarGuard::remove("CODEX_HOME");
+        let host_home = tempfile::TempDir::new().expect("temp host home should be created");
+        let agent_home = tempfile::TempDir::new().expect("temp agent home should be created");
+        let workspace = tempfile::TempDir::new().expect("temp workspace should be created");
+        let _test_home = EnvVarGuard::set_path("_AH_TEST_HOME", host_home.path());
+        write_placeholder_codex_auth(host_home.path()).await;
+
+        let mut args = vm_orch_test_args("devcontainer", "devcontainer", "linux");
+        args.starting_point = Some(StartingPointMode::Specific(
+            ah_domain_types::starting_point::StartingPointId::new("missing-starting-point"),
+        ));
+        let config = AgentLaunchConfig::new(agent_home.path())
+            .working_dir(workspace.path())
+            .copy_credentials(true)
+            .interactive(false);
+
+        let error = args
+            .run_in_devcontainer_via_unified_launcher(config, AgentSoftware::Codex, false)
+            .await
+            .expect_err(
+                "remote devcontainer launch must fail credential preflight before starting-point lookup",
+            );
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("No usable scoped credentials"),
+            "expected credential preflight error, got: {message}"
+        );
+        assert!(
+            !message.contains("starting point"),
+            "starting-point resolution should not run before credential preflight, got: {message}"
         );
     }
 
