@@ -119,6 +119,38 @@ round, the coordinator must have read (not skimmed):
     artifact/product-fact demands. Once a page's remaining objections
     all require artifacts or product decisions, further copy-only
     rounds measure noise — stop and promote per the stage ladder.
+18. **The round-1 payoff is usually a strategic mis-frame, not copy
+    polish** (observed identically across four product portfolios).
+    A hostile outsider sees, in one skim, that the page is aimed at
+    _lost ground_ while the real wedge sits buried — a framework
+    selling adoption when the bet is agent-maintenance; a workspace
+    selling data-custody (a graveyard category) when the wedge is
+    safe-agent-edits; a debugger selling agent-autofix when the buyers
+    want the autopsy. In every case the product was fine and the
+    positioning was wrong. So the synthesis question is not "which
+    sentences to fix" but **"is this page fighting on the wrong
+    ground, and what did every persona name as the buried real
+    thing?"** — that finding is worth more than all the copy edits
+    combined, and it is exactly what one-time pre-launch simulation is
+    for. Corollary: when 2+ personas independently quote the _same_
+    buried element as most-compelling, that element is the new
+    headline.
+19. **Voice is per-buyer, and the wrong voice reads as a lie.** The
+    same honest product needs a different register per audience: a
+    non-technical founder rewards a narrative and a scar named back to
+    them; a systems programmer / SRE / infra director treats narrative
+    as evasion and wants **the spec — mechanism and measured numbers**
+    ("lead with the spec, not my scar"; "'every language' is a
+    marketing lie by construction"). Match the voice to the persona's
+    world, and route a per-product "voice" rule into the product's
+    marketing knowledge base (see the `marketing-operations` skill).
+20. **Usage/metered pricing without a stated ceiling fails, every
+    time** (found in every metered offer across the portfolio). Buyers
+    love "no per-seat / pay for what you use" and then immediately
+    demand a hard cap, a worst-case worked example, and the scary base
+    unit named (GB-per-million-requests, CPU-hours on an emergency
+    workflow). "Every rate is printed" is necessary but not
+    sufficient; a meter with no cap is a liability, not a feature.
 
 ### Standard persona-agent prompt template
 
