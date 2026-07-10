@@ -94,10 +94,28 @@ static BLACKLIST_ROOTS: OnceCell<Vec<String>> = OnceCell::new();
 /// call_next!/passthrough branch to reach the host filesystem.
 static CARVEOUT_ROOTS: OnceCell<Vec<String>> = OnceCell::new();
 
+/// Spec §5.2 row 2, `OverlayBackedCache`: normalized absolute overlay-
+/// cache root prefixes, populated from `AGENTFS_INTERPOSE_OVERLAY` at
+/// shim init.  Same normalization shape as `BLACKLIST_ROOTS` /
+/// `CARVEOUT_ROOTS` above.
+///
+/// Purpose: reroute I/O to `--overlay` targets through the AgentFS
+/// daemon so that reads passthrough to the host cache but writes
+/// materialize into the session backstore (never touching the host
+/// cache).  The daemon's `fd_open_windows_resolve` implements the
+/// per-category read/write policy — the shim only needs to identify
+/// overlay-cache paths and route them through `nt_fd_open_via_daemon`
+/// instead of denying (M4 write-deny) or passing through (M3 read-only
+/// passthrough).  See
+/// `specs/Public/Sandboxing/Windows-Sandbox-Path-Class-Enforcement.milestones.org`
+/// M2.
+static OVERLAY_ROOTS: OnceCell<Vec<String>> = OnceCell::new();
+
 pub(crate) const ENV_INTERPOSE_BACKSTORE: &str = "AGENTFS_INTERPOSE_BACKSTORE";
 pub(crate) const ENV_INTERPOSE_LOGICAL_CWD: &str = "AGENTFS_INTERPOSE_LOGICAL_CWD";
 pub(crate) const ENV_INTERPOSE_BLACKLIST: &str = "AGENTFS_INTERPOSE_BLACKLIST";
 pub(crate) const ENV_INTERPOSE_CARVEOUT: &str = "AGENTFS_INTERPOSE_CARVEOUT";
+pub(crate) const ENV_INTERPOSE_OVERLAY: &str = "AGENTFS_INTERPOSE_OVERLAY";
 
 /// PID for which daemon initialization has been attempted.
 ///
@@ -290,6 +308,27 @@ pub fn init() {
             .collect();
         if !normalized.is_empty() {
             let _ = CARVEOUT_ROOTS.set(normalized);
+        }
+    }
+
+    // Spec §5.2 row 2 (`OverlayBackedCache`): populate the overlay-cache
+    // list from the sandbox launcher's `AGENTFS_INTERPOSE_OVERLAY` env
+    // var.  Enforcement (rerouting reads + writes through the daemon
+    // instead of denying or passing through) happens in the NT-API
+    // hooks BEFORE the M4 outside-workspace write-deny.  Unlike
+    // blacklist/carveout, this classifier ONLY has effect when the
+    // daemon is reachable — the hooks fall through to standard
+    // M3/M4 behavior otherwise.
+    if let Ok(list) = std::env::var(ENV_INTERPOSE_OVERLAY) {
+        let normalized: Vec<String> = list
+            .split(';')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(blacklist_normalized)
+            .filter(|s| !s.is_empty())
+            .collect();
+        if !normalized.is_empty() {
+            let _ = OVERLAY_ROOTS.set(normalized);
         }
     }
 
@@ -666,6 +705,32 @@ pub fn is_blacklisted(input: &str) -> bool {
 /// row).
 pub fn is_carveout(input: &str) -> bool {
     let roots = match CARVEOUT_ROOTS.get() {
+        Some(r) => r,
+        None => return false,
+    };
+    if input.is_empty() {
+        return false;
+    }
+    let normalized = blacklist_normalized(input);
+    let with_slash = format!("{}/", normalized);
+    roots.iter().any(|root| {
+        let root_slash = format!("{}/", root);
+        normalized == *root || with_slash.starts_with(&root_slash)
+    })
+}
+
+/// Spec §5.2 row 2 (`OverlayBackedCache`): mirror of [`is_blacklisted`]
+/// / [`is_carveout`] but keyed on [`OVERLAY_ROOTS`].  Returns true when
+/// `input` resolves under any configured `--overlay` root, meaning the
+/// hook should reroute the open through the daemon rather than applying
+/// the M4 outside-workspace write-deny (which would refuse writes) or
+/// the M3 read-only-passthrough (which would leak writes to the host
+/// cache).  Daemon-side, `fd_open_windows_resolve` implements the
+/// per-category read/write policy: reads land in the backstore upper
+/// if present, else the host cache; writes copy-up into the backstore
+/// so the host cache is never mutated.
+pub fn is_overlay_cache(input: &str) -> bool {
+    let roots = match OVERLAY_ROOTS.get() {
         Some(r) => r,
         None => return false,
     };

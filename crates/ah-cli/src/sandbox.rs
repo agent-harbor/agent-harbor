@@ -1844,6 +1844,17 @@ impl SandboxRunArgs {
             // would silently leak writes, violating
             // `AgentFS.md`:127-134's no-passthrough invariant.
             let mut _interpose_daemon: Option<WindowsInterposeDaemon> = None;
+            // Overlay-cache list forwarded to the interpose daemon (via
+            // `--overlay-path` CLI args) and the shim
+            // (`AGENTFS_INTERPOSE_OVERLAY` env var).  Both consumers
+            // need the same absolute paths so `classify_path` in the
+            // daemon returns `OverlayBackedCache` for exactly the
+            // paths the shim reroutes through
+            // `nt_fd_open_via_daemon`.  See
+            // `specs/Public/Sandboxing/Windows-Sandbox-Path-Class-Enforcement.milestones.org`
+            // M2.
+            let overlay_paths_for_shim: Vec<String> =
+                effective_config.overlay_paths.clone();
             // The interpose daemon + AGENTFS_INTERPOSE_* env vars must be
             // set up for BOTH `--fs-snapshots agentfs` and
             // `--fs-snapshots agentfs-interpose` whenever the workspace is
@@ -1863,7 +1874,11 @@ impl SandboxRunArgs {
                 )
                 && workspace_path != prepared_workspace.exec_path;
             if needs_interpose_plumbing {
-                let daemon = match spawn_windows_interpose_daemon(&workspace_path, &cleanup_token) {
+                let daemon = match spawn_windows_interpose_daemon(
+                    &workspace_path,
+                    &cleanup_token,
+                    &overlay_paths_for_shim,
+                ) {
                     Ok(d) => d,
                     Err(e) => {
                         prepared_workspace.cleanup(&workspace_path);
@@ -1899,6 +1914,7 @@ impl SandboxRunArgs {
                         && k != "AGENTFS_INTERPOSE_FAIL_FAST"
                         && k != "AGENTFS_INTERPOSE_BLACKLIST"
                         && k != "AGENTFS_INTERPOSE_CARVEOUT"
+                        && k != "AGENTFS_INTERPOSE_OVERLAY"
                 });
                 env_vars.push(("AGENTFS_INTERPOSE_PIPE".to_string(), pipe_name.clone()));
                 env_vars.push((
@@ -1938,6 +1954,21 @@ impl SandboxRunArgs {
                 if !effective_config.rw_paths.is_empty() {
                     let joined = effective_config.rw_paths.join(";");
                     env_vars.push(("AGENTFS_INTERPOSE_CARVEOUT".to_string(), joined));
+                }
+
+                // Milestone M2 (spec §5.2 row 2, `OverlayBackedCache`):
+                // forward the effective `--overlay` list to the shim
+                // so its NT-API hooks REROUTE reads and writes to
+                // those paths through the daemon.  The daemon has
+                // already been spawned with matching `--overlay-path`
+                // arguments so its `classify_path` returns
+                // `OverlayBackedCache` for these paths; the shim's
+                // `is_overlay_cache` predicate short-circuits the M4
+                // write-deny AND the passthrough branch so overlay
+                // opens always land in `nt_fd_open_via_daemon`.
+                if !effective_config.overlay_paths.is_empty() {
+                    let joined = effective_config.overlay_paths.join(";");
+                    env_vars.push(("AGENTFS_INTERPOSE_OVERLAY".to_string(), joined));
                 }
 
                 tracing::info!(
@@ -4627,6 +4658,7 @@ fn spawn_stderr_drain(
 fn spawn_windows_interpose_daemon(
     workspace_path: &std::path::Path,
     cleanup_token: &str,
+    overlay_paths: &[String],
 ) -> anyhow::Result<WindowsInterposeDaemon> {
     let daemon_path = find_agentfs_daemon_binary().ok_or_else(|| {
         anyhow::anyhow!(
@@ -4680,6 +4712,15 @@ fn spawn_windows_interpose_daemon(
         .arg("HostFs")
         .arg("--backstore-root")
         .arg(backstore_root);
+    // Forward the sandbox launcher's `--overlay` set so the daemon's
+    // `classify_path` returns `OverlayBackedCache` for reads/writes to
+    // those paths — the shim's `is_overlay_cache` predicate reroutes
+    // them through `nt_fd_open_via_daemon`, which relies on this
+    // classification for the read (host) / write (backstore) split
+    // per spec §5.2 row 2.
+    for overlay in overlay_paths {
+        cmd.arg("--overlay-path").arg(overlay);
+    }
     // When AH_AGENTFS_DAEMON_DEBUG_LOG is set to a directory path, enable
     // verbose daemon logging into that directory.  This is a diagnostic-only
     // knob — production runs leave it unset and the daemon stays quiet.

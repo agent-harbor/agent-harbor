@@ -7370,7 +7370,31 @@ impl FsCore {
                 let upper_path = if backstore.root_path().as_os_str().is_empty() {
                     path.to_path_buf()
                 } else {
-                    let rel = path.strip_prefix(std::path::MAIN_SEPARATOR_STR).unwrap_or(path);
+                    // Windows note: `Path::join` with an absolute right-
+                    // hand side REPLACES the left-hand side (per Rust
+                    // stdlib docs).  For an input like
+                    // `C:\Users\…\Temp\XXXX\file.txt`, a naive
+                    // `strip_prefix(MAIN_SEPARATOR_STR)` fails (there
+                    // is no leading `\` — the path starts with the
+                    // drive-letter prefix) and `backstore_root.join(path)`
+                    // yields the ORIGINAL host path.  A write would then
+                    // land on the host cache — a spec violation.  Walk
+                    // components explicitly and drop the Prefix (drive
+                    // letter / UNC) plus RootDir so the resulting
+                    // relative path always resolves under the backstore
+                    // root, regardless of platform.
+                    let mut rel = std::path::PathBuf::new();
+                    for comp in path.components() {
+                        match comp {
+                            std::path::Component::Prefix(_)
+                            | std::path::Component::RootDir => {}
+                            std::path::Component::CurDir => {}
+                            std::path::Component::ParentDir => {
+                                rel.pop();
+                            }
+                            std::path::Component::Normal(name) => rel.push(name),
+                        }
+                    }
                     backstore.root_path().join(rel)
                 };
                 if write {
