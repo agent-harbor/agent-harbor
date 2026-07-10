@@ -1812,15 +1812,20 @@
      =pty.fork()= completes the FULL round-trip (prompt lands, "Approval Required", "Allow
      Once", marker), but under =ah agent record='s headless PTS amp's Ink TUI STALLS ON ITS
      STARTUP SPLASH and never exposes a composer (decoded =.ahr= is splash-only), so the
-     prompt is dropped → no =client_append_user_msg= → no =tool_lease= → no dialog. The
-     recorder answers DSR-CPR (=record.rs:5327= write_reply) but amp's Ink evidently awaits
-     another terminal capability/device response the headless emulator doesn't provide.
-     The e2e is an HONEST tracked-skip; =recognize_amp_approval= + the backend + the answer
-     path are all proven. NEXT STEP to close parity: make the recorder's vt100
-     =TerminalState= answer amp's outstanding startup query (capture amp's emitted
-     CSI/OSC queries under the recorder, add the missing responder — likely Primary Device
-     Attributes =ESC[c= and/or an OSC color query — alongside the existing DSR-CPR reply);
-     this hardens the recorder for other Ink TUIs too.
+     prompt is dropped → no =client_append_user_msg= → no =tool_lease= → no dialog.
+     ROOT CAUSE NOT YET PINNED (honest — an earlier "amp awaits a terminal query the
+     recorder doesn't answer" guess is REFUTED first-hand: =drive_amp.py='s bare
+     =pty.fork()= answers ZERO terminal queries — it writes only Space, the prompt, =\r=,
+     =^C= — yet amp works fully there, so amp needs no query reply to advance). The real
+     differentiator is a RECORDER-PTY-specific behavior, candidates not yet isolated:
+     (a) amp's welcome/"Orb" splash is dismissed by CONTINUOUS Space warmup in
+     =drive_amp.py=, and the recorder's Space injection may not be landing/timed the same;
+     (b) the recorder's DSR-CPR reply or vt100 processing may desync amp's Ink input parser
+     (the bare PTY replies to nothing and works); (c) PTY termios/size differences. The
+     e2e is an HONEST tracked-skip; =recognize_amp_approval= + the backend + the answer
+     path are all proven. NEXT STEP: a careful recorder-PTY diagnosis (diff the recorder
+     PTY setup + input path vs the bare =pty.fork()= that works) — core-recorder work that
+     also affects other Ink TUIs; NOT a missing-query-responder change.
 *** Verification
     - test_name: real_amp_approval_roundtrip
       description: Real Amp renders its NATIVE local-TUI "Approval Required" dialog (permission rule → ask, so it BLOCKS — not a self-approval), the answer selects "Allow Once", amp RUNS the leased Bash tool (executor_tool_result status:done, exitCode:0) and the marker lands; LLM mocked only. GENUINE POC ROUND-TRIP, verified first-hand (independent 57s re-run; amp.cap + framelog + marker decoded). RivetKit thread-actor protocol reverse-engineered + implemented in crates/amp-poc-backend/ (BARE engine unit-tested). PARITY NUANCE: the live answer is injected by the POC PTY driver; AH's production recognize_amp_approval is validated against the real frame (unit test) but not yet composed into the live pipe. Remaining: drive amp under AH's native-TUI recorder pipe + fold the protocol into llm-api-proxy.
@@ -1831,6 +1836,6 @@
       status: passing
       file: crates/llm-api-proxy/tests/amp_backend.rs
     - test_name: e2e_native_tui_amp_approval_real_agent
-      description: Deliverable 2 — drive real amp UNDER AH's production native-TUI recorder pipe (AMP_URL→proxy amp backend, permissions:[{Bash,ask}]) so recognize_amp_approval answers the live "Approval Required" dialog in place of drive_amp.py. Infrastructure + fixes landed (--no-monitoring eliminates the LD_PRELOAD command-trace shim flood that AH_CMDTRACE_DISABLE_SHIM=1 does NOT stop; readiness-gated prompt injection via the standard send_pty_input path; update-check skipped). HONEST TRACKED-SKIP: amp's Ink TUI stalls on its startup splash under `ah agent record`'s headless PTS and never exposes a composer (decoded .ahr is splash-only), so the prompt is dropped → no tool_lease → no dialog. Decisive control: the SAME binary+backend+drive_amp.py under a bare pty.fork() completes the full round-trip. Residual = a recorder vt100 TerminalState terminal-emulation gap (answers DSR-CPR but not amp's other startup query — likely Primary Device Attributes ESC[c / an OSC color query). NOT a fake pass.
+      description: Deliverable 2 — drive real amp UNDER AH's production native-TUI recorder pipe (AMP_URL→proxy amp backend, permissions:[{Bash,ask}]) so recognize_amp_approval answers the live "Approval Required" dialog in place of drive_amp.py. Infrastructure + fixes landed (--no-monitoring eliminates the LD_PRELOAD command-trace shim flood that AH_CMDTRACE_DISABLE_SHIM=1 does NOT stop; readiness-gated prompt injection via the standard send_pty_input path; update-check skipped). HONEST TRACKED-SKIP: amp's Ink TUI stalls on its startup splash under `ah agent record`'s headless PTS and never exposes a composer (decoded .ahr is splash-only), so the prompt is dropped → no tool_lease → no dialog. Decisive control: the SAME binary+backend+drive_amp.py under a bare pty.fork() (which answers ZERO terminal queries — only Space/prompt/CR/^C) completes the full round-trip. So the residual is a recorder-PTY-specific behavior, NOT a missing terminal-query responder (that guess is refuted). Candidates not yet isolated: Space-warmup injection not landing/timed via the recorder, the recorder's DSR reply desyncing amp's Ink parser, or PTY termios/size differences. Needs a careful recorder-PTY diagnosis. NOT a fake pass.
       status: partial
       file: tests/e2e-tests/acp-client-runs-scenario/tests/matrix_native_tui.rs
