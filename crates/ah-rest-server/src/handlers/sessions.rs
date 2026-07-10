@@ -1004,11 +1004,14 @@ fn reconcile_session_with_event_summary(
         session.started_at =
             Some(session.started_at.map_or(started_at, |current| current.min(started_at)));
     }
-    if let Some(status) = summary.status.clone() {
-        session.status = status;
+    let persisted_status_was_terminal = session_status_is_terminal(&session.status);
+    if !persisted_status_was_terminal {
+        if let Some(status) = summary.status.clone() {
+            session.status = status;
+        }
     }
     if session_status_is_terminal(&session.status) {
-        session.ended_at = summary.latest_event_at.or(session.ended_at).or(session.started_at);
+        session.ended_at = session.ended_at.or(summary.latest_event_at).or(session.started_at);
     } else {
         session.ended_at = None;
     }
@@ -7756,6 +7759,51 @@ mod tests {
                 logs: format!("/api/v1/sessions/{id}/logs"),
             },
         }
+    }
+
+    #[test]
+    fn persisted_terminal_session_status_wins_over_stale_ahr_status() {
+        let started_at = DateTime::parse_from_rfc3339("2026-07-10T16:56:25Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let completed_at = DateTime::parse_from_rfc3339("2026-07-10T16:57:54Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let mut session = test_session(
+            "vm-session-devcontainer-completed",
+            SessionStatus::Completed,
+            started_at,
+        );
+        session.ended_at = Some(completed_at);
+        let internal = InternalSession {
+            session,
+            created_at: started_at,
+            updated_at: completed_at,
+            logs: Vec::new(),
+            events: Vec::new(),
+            observed_timeline: None,
+            fleet_assignment: None,
+        };
+
+        let reconciled = reconcile_internal_session_with_events(
+            internal,
+            vec![
+                SessionEvent::status(SessionStatus::Provisioning, 1_783_702_585_222),
+                SessionEvent::status(SessionStatus::Running, 1_783_702_585_739),
+                SessionEvent::status(SessionStatus::Stopped, 1_783_702_591_739),
+            ],
+        );
+
+        assert_eq!(
+            reconciled.session.status,
+            SessionStatus::Completed,
+            "persisted VM/devcontainer terminal status must not be downgraded by stale AHR status"
+        );
+        assert_eq!(
+            reconciled.session.ended_at,
+            Some(completed_at),
+            "persisted terminal timestamp should remain authoritative"
+        );
     }
 
     #[test]

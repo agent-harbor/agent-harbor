@@ -646,6 +646,13 @@ struct VmSessionDaemonEndpoints {
     fleet_required: bool,
 }
 
+#[derive(Debug, Clone)]
+struct VmSessionDaemonContext {
+    pid_file_path: PathBuf,
+    control_sock_path: PathBuf,
+    spawn_env: Vec<(OsString, OsString)>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ProxyProviderKind {
     OpenAi,
@@ -3044,6 +3051,12 @@ impl AgentStartArgs {
 
         let agent_home_cleanup =
             self.agent_home_session_cleanup_target(agent_software, &config.home_dir);
+        let vm_session_daemon_context =
+            if self.sandbox && matches!(self.sandbox_type.as_str(), "devcontainer" | "vm") {
+                Some(vm_session_daemon_context_from_current_env())
+            } else {
+                None
+            };
 
         scrub_internal_env_vars();
 
@@ -3175,8 +3188,14 @@ impl AgentStartArgs {
             tracing::info!("Devcontainer sandbox mode enabled");
             let agent_home_cleanup =
                 self.agent_home_session_cleanup_target(agent_software, &config.home_dir);
-            let result =
-                self.run_in_devcontainer(config, agent_software, socket_from_recorder_env).await;
+            let result = self
+                .run_in_devcontainer(
+                    config,
+                    agent_software,
+                    socket_from_recorder_env,
+                    vm_session_daemon_context.clone(),
+                )
+                .await;
             // Clean up the prepared workspace after devcontainer execution completes
             if let Some(workspace) = prepared_workspace {
                 cleanup_prepared_workspace(&workspace);
@@ -3198,7 +3217,14 @@ impl AgentStartArgs {
             tracing::info!("VM sandbox mode enabled");
             let agent_home_cleanup =
                 self.agent_home_session_cleanup_target(agent_software, &config.home_dir);
-            let result = self.run_in_vm(config, agent_software, socket_from_recorder_env).await;
+            let result = self
+                .run_in_vm(
+                    config,
+                    agent_software,
+                    socket_from_recorder_env,
+                    vm_session_daemon_context.clone(),
+                )
+                .await;
             // Clean up the prepared workspace after VM execution completes
             if let Some(workspace) = prepared_workspace {
                 cleanup_prepared_workspace(&workspace);
@@ -6490,6 +6516,7 @@ impl AgentStartArgs {
         config: AgentLaunchConfig,
         agent_software: AgentSoftware,
         emit_recorder_lifecycle: bool,
+        daemon_context: Option<VmSessionDaemonContext>,
     ) -> anyhow::Result<()> {
         // SC22 D4: the SC10 legacy dual-REST-hop devcontainer path
         // (host daemon → in-container `ah webui` → in-container
@@ -6505,6 +6532,7 @@ impl AgentStartArgs {
             config,
             agent_software,
             emit_recorder_lifecycle,
+            daemon_context,
         )
         .await
     }
@@ -6555,6 +6583,7 @@ impl AgentStartArgs {
         config: AgentLaunchConfig,
         agent_software: AgentSoftware,
         emit_recorder_lifecycle: bool,
+        daemon_context: Option<VmSessionDaemonContext>,
     ) -> anyhow::Result<()> {
         // The "vm_name" we pass into the unified launcher IS the
         // project image's OCI reference. The VM-side code interprets
@@ -6606,6 +6635,7 @@ impl AgentStartArgs {
             agent_software,
             &overridden,
             Some(remote_credentials),
+            daemon_context.as_ref(),
         )
         .await
     }
@@ -6895,6 +6925,7 @@ impl AgentStartArgs {
         config: AgentLaunchConfig,
         agent_software: AgentSoftware,
         emit_recorder_lifecycle: bool,
+        daemon_context: Option<VmSessionDaemonContext>,
     ) -> anyhow::Result<()> {
         let remote_credentials =
             Self::checked_remote_credentials_for_config(agent_software, &config).await?;
@@ -6908,7 +6939,9 @@ impl AgentStartArgs {
         // REST handler polls, while the backend boots from the Layer-4
         // starting-point image.
         if self.vm_name.is_none()
-            && Self::discover_daemon_endpoints_for_vm_session().await.is_some()
+            && Self::discover_daemon_endpoints_for_vm_session(daemon_context.as_ref())
+                .await
+                .is_some()
         {
             let vm_id = format!("ah-agent-{}", uuid::Uuid::new_v4().as_simple());
             let base_image = starting_point_image.unwrap_or_else(|| "default".to_string());
@@ -6924,6 +6957,7 @@ impl AgentStartArgs {
                 agent_software,
                 self,
                 Some(remote_credentials),
+                daemon_context.as_ref(),
             )
             .await;
         }
@@ -7011,6 +7045,7 @@ impl AgentStartArgs {
             agent_software,
             self,
             Some(remote_credentials),
+            daemon_context.as_ref(),
         )
         .await;
 
@@ -7061,11 +7096,14 @@ impl AgentStartArgs {
         agent_software: AgentSoftware,
         args: &AgentStartArgs,
         remote_credentials: Option<(Vec<AgentCredentialFile>, Vec<AgentCredentialEnv>)>,
+        daemon_context: Option<&VmSessionDaemonContext>,
     ) -> anyhow::Result<()> {
         // LR3: try the daemon's REST endpoint first.  If we can discover
         // the daemon and POST to it, the response carries the verdict
         // (`ready` | `timeout` | `error`) and we return accordingly.
-        if let Some(endpoints) = Self::discover_daemon_endpoints_for_vm_session().await {
+        if let Some(endpoints) =
+            Self::discover_daemon_endpoints_for_vm_session(daemon_context).await
+        {
             let base_url = endpoints.base_url;
             tracing::info!(
                 vm_id = %vm_id,
@@ -7340,7 +7378,9 @@ impl AgentStartArgs {
     /// `AH_VM_SESSION_LAUNCH_URL` lets tests point the CLI at an
     /// in-process REST server without depending on the per-user
     /// `current_port()` discovery path.
-    async fn discover_daemon_endpoints_for_vm_session() -> Option<VmSessionDaemonEndpoints> {
+    async fn discover_daemon_endpoints_for_vm_session(
+        daemon_context: Option<&VmSessionDaemonContext>,
+    ) -> Option<VmSessionDaemonEndpoints> {
         if let Ok(override_url) = std::env::var("AH_VM_SESSION_LAUNCH_URL") {
             let trimmed = override_url.trim();
             if !trimmed.is_empty() {
@@ -7355,7 +7395,7 @@ impl AgentStartArgs {
                 });
             }
         }
-        match Self::ensure_vm_session_daemon_endpoints().await {
+        match Self::ensure_vm_session_daemon_endpoints(daemon_context).await {
             Ok(endpoints) => Some(endpoints),
             Err(err) => {
                 tracing::debug!(
@@ -7367,7 +7407,9 @@ impl AgentStartArgs {
         }
     }
 
-    async fn ensure_vm_session_daemon_endpoints() -> anyhow::Result<VmSessionDaemonEndpoints> {
+    async fn ensure_vm_session_daemon_endpoints(
+        daemon_context: Option<&VmSessionDaemonContext>,
+    ) -> anyhow::Result<VmSessionDaemonEndpoints> {
         let executable = std::env::var_os("AH_BIN")
             .map(PathBuf::from)
             .map(Ok)
@@ -7378,17 +7420,20 @@ impl AgentStartArgs {
                 .with_context(|| format!("creating daemon log directory {}", parent.display()))?;
         }
 
-        let pid_file_path = crate::daemon::resolve_active_pid_file_path();
-        let control_sock_path = vm_session_daemon_control_socket_path(
-            &pid_file_path,
-            crate::daemon::resolve_control_socket_path(None),
-        );
+        let captured_context;
+        let daemon_context = match daemon_context {
+            Some(daemon_context) => daemon_context,
+            None => {
+                captured_context = vm_session_daemon_context_from_current_env();
+                &captured_context
+            }
+        };
         let opts = vm_session_daemon_options_for(
             executable,
             log_file,
-            pid_file_path.clone(),
-            control_sock_path,
-            std::env::vars_os().collect(),
+            daemon_context.pid_file_path.clone(),
+            daemon_context.control_sock_path.clone(),
+            daemon_context.spawn_env.clone(),
         );
 
         match ensure_vm_session_daemon_endpoints_once(opts.clone()).await {
@@ -8069,6 +8114,36 @@ fn daemon_endpoints_from_pid_file(
     }
 }
 
+fn vm_session_daemon_context_from_current_env() -> VmSessionDaemonContext {
+    let pid_file_path = crate::daemon::resolve_active_pid_file_path();
+    let control_sock_path = vm_session_daemon_control_socket_path(
+        &pid_file_path,
+        crate::daemon::resolve_control_socket_path(None),
+    );
+    VmSessionDaemonContext {
+        pid_file_path,
+        control_sock_path,
+        spawn_env: vm_session_daemon_spawn_env_from_current_env(),
+    }
+}
+
+fn vm_session_daemon_spawn_env_from_current_env() -> Vec<(OsString, OsString)> {
+    std::env::vars_os()
+        .filter(|(key, _)| should_preserve_env_for_vm_session_daemon(key))
+        .collect()
+}
+
+fn should_preserve_env_for_vm_session_daemon(key: &OsStr) -> bool {
+    if !INTERNAL_ENV_VARS.iter().any(|internal| key == OsStr::new(internal)) {
+        return true;
+    }
+
+    matches!(
+        key.to_str(),
+        Some("AH_DAEMON_CONTROL_SOCK" | "AH_DAEMON_DB_PATH" | "AH_DAEMON_PID_FILE" | "AH_HOME")
+    )
+}
+
 fn vm_session_daemon_options_for(
     executable: PathBuf,
     log_file: PathBuf,
@@ -8078,10 +8153,30 @@ fn vm_session_daemon_options_for(
 ) -> ah_daemon::client::EnsureDaemonOptions {
     let payload_version = crate::daemon::payload_version_for_executable(&executable);
     let mut spawn_env = spawn_env;
+    let socket_dir = control_sock_path
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."));
+    let acp_sock_path = control_sock_path.with_file_name("acp.sock");
     set_vm_session_daemon_spawn_env_override(
         &mut spawn_env,
         "AH_DAEMON_PAYLOAD_VERSION",
         OsStr::new(&payload_version),
+    );
+    set_vm_session_daemon_spawn_env_override(
+        &mut spawn_env,
+        "AH_DAEMON_PID_FILE",
+        pid_file_path.as_os_str(),
+    );
+    set_vm_session_daemon_spawn_env_override(
+        &mut spawn_env,
+        "AH_DAEMON_CONTROL_SOCK",
+        control_sock_path.as_os_str(),
+    );
+    set_vm_session_daemon_spawn_env_override(
+        &mut spawn_env,
+        "AH_SOCKET_DIR",
+        socket_dir.as_os_str(),
     );
 
     ah_daemon::client::EnsureDaemonOptions {
@@ -8098,6 +8193,8 @@ fn vm_session_daemon_options_for(
             "127.0.0.1:0".into(),
             "--rest-port".into(),
             "0".into(),
+            "--acp-uds".into(),
+            acp_sock_path.into_os_string(),
         ],
         spawn_env,
         expected_version: Some(payload_version),
@@ -9401,7 +9498,17 @@ mod tests {
             PathBuf::from("/tmp/ah-daemon.log"),
             PathBuf::from("/tmp/server.pid"),
             PathBuf::from("/tmp/control.sock"),
-            vec![(OsString::from("AH_TEST_ENV"), OsString::from("1"))],
+            vec![
+                (OsString::from("AH_TEST_ENV"), OsString::from("1")),
+                (
+                    OsString::from("AH_DAEMON_PID_FILE"),
+                    OsString::from("/tmp/stale.pid"),
+                ),
+                (
+                    OsString::from("AH_DAEMON_CONTROL_SOCK"),
+                    OsString::from("/tmp/stale.sock"),
+                ),
+            ],
         );
 
         let expected_args: Vec<OsString> = [
@@ -9415,6 +9522,8 @@ mod tests {
             "127.0.0.1:0",
             "--rest-port",
             "0",
+            "--acp-uds",
+            "/tmp/acp.sock",
         ]
         .into_iter()
         .map(OsString::from)
@@ -9428,6 +9537,20 @@ mod tests {
             ah_daemon::client::DEFAULT_DAEMON_DISCOVERY_TIMEOUT
         );
         assert!(opts.spawn_env.contains(&(OsString::from("AH_TEST_ENV"), OsString::from("1"))));
+        assert!(opts.spawn_env.contains(&(
+            OsString::from("AH_DAEMON_PID_FILE"),
+            OsString::from("/tmp/server.pid")
+        )));
+        assert!(opts.spawn_env.contains(&(
+            OsString::from("AH_DAEMON_CONTROL_SOCK"),
+            OsString::from("/tmp/control.sock")
+        )));
+        assert!(
+            opts.spawn_env
+                .contains(&(OsString::from("AH_SOCKET_DIR"), OsString::from("/tmp")))
+        );
+        assert!(!opts.spawn_env.iter().any(|(_, value)| value == OsStr::new("/tmp/stale.pid")));
+        assert!(!opts.spawn_env.iter().any(|(_, value)| value == OsStr::new("/tmp/stale.sock")));
         assert!(opts.expected_version.is_some());
         assert!(opts.expected_version.as_deref().is_some_and(|version| {
             version.contains("|runtime-tools:") && version.contains("cloud-localds=")
@@ -9436,6 +9559,40 @@ mod tests {
             key == OsStr::new("AH_DAEMON_PAYLOAD_VERSION")
                 && value == OsStr::new(opts.expected_version.as_deref().unwrap())
         }));
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn vm_session_daemon_context_preserves_ah_home_paths_across_internal_env_scrub() {
+        let ah_home = tempfile::TempDir::new().expect("temp AH_HOME");
+        let _home = EnvVarGuard::set_path("AH_HOME", ah_home.path());
+        let _pid = EnvVarGuard::remove("AH_DAEMON_PID_FILE");
+        let _control = EnvVarGuard::remove("AH_DAEMON_CONTROL_SOCK");
+        let _task_socket = EnvVarGuard::set("AH_TASK_MANAGER_SOCKET", "/tmp/leaked-task.sock");
+
+        let context = vm_session_daemon_context_from_current_env();
+        scrub_internal_env_vars();
+
+        assert_eq!(std::env::var_os("AH_HOME"), None);
+        assert_eq!(context.pid_file_path, ah_home.path().join("server.pid"));
+        assert_eq!(
+            context.control_sock_path,
+            ah_home.path().join("daemon.sock")
+        );
+        assert!(
+            context.spawn_env.contains(&(
+                OsString::from("AH_HOME"),
+                ah_home.path().as_os_str().to_os_string()
+            )),
+            "daemon spawn env should retain AH_HOME for DB/state isolation"
+        );
+        assert!(
+            !context
+                .spawn_env
+                .iter()
+                .any(|(key, _)| key == OsStr::new("AH_TASK_MANAGER_SOCKET")),
+            "daemon spawn env must not leak task-manager session env"
+        );
     }
 
     #[tokio::test]
@@ -11213,7 +11370,7 @@ mod tests {
             .copy_credentials(true)
             .interactive(false);
 
-        let error = args.run_in_vm(config, AgentSoftware::Codex, false).await.expect_err(
+        let error = args.run_in_vm(config, AgentSoftware::Codex, false, None).await.expect_err(
             "remote VM launch must fail credential preflight before starting-point lookup",
         );
         let message = format!("{error:#}");
@@ -11251,7 +11408,7 @@ mod tests {
             .interactive(false);
 
         let error = args
-            .run_in_devcontainer_via_unified_launcher(config, AgentSoftware::Codex, false)
+            .run_in_devcontainer_via_unified_launcher(config, AgentSoftware::Codex, false, None)
             .await
             .expect_err(
                 "remote devcontainer launch must fail credential preflight before starting-point lookup",
@@ -11285,7 +11442,7 @@ mod tests {
             .copy_credentials(false)
             .interactive(false);
 
-        let error = args.run_in_vm(config, AgentSoftware::Claude, false).await.expect_err(
+        let error = args.run_in_vm(config, AgentSoftware::Claude, false, None).await.expect_err(
             "remote VM launch must reject Claude placeholder env before starting-point lookup",
         );
         let message = format!("{error:#}");

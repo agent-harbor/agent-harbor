@@ -730,11 +730,18 @@ async fn teardown_active_vm_session_launch_with_route_cleanup(
         forget_executor_session_route(state, session_id, expected_executor_id.as_deref(), reason)
             .await;
     } else {
+        forget_own_executor_session_route(
+            state,
+            session_id,
+            expected_executor_id.as_deref(),
+            reason,
+        )
+        .await;
         tracing::debug!(
             session_id,
             expected_executor_id,
             reason,
-            "preserving executor session route during terminal VM session cleanup"
+            "preserving executor parent-alias routes during terminal VM session cleanup"
         );
     }
     let Some(spec) = spec else {
@@ -744,6 +751,25 @@ async fn teardown_active_vm_session_launch_with_route_cleanup(
         format!("teardown active VM session '{session_id}' during {reason} failed: {detail}")
     })?;
     Ok(true)
+}
+
+async fn forget_own_executor_session_route(
+    state: &AppState,
+    session_id: &str,
+    expected_executor_id: Option<&str>,
+    reason: &str,
+) {
+    let Some(router) = state.executor_session_router.as_ref() else {
+        return;
+    };
+    router.forget_session_route(session_id).await;
+    tracing::debug!(
+        session_id,
+        launch_session_id = %session_id,
+        expected_executor_id,
+        reason,
+        "forgot own executor session route during VM session launch teardown"
+    );
 }
 
 async fn forget_executor_session_route(
@@ -1913,6 +1939,10 @@ mod tests {
             launcher.recorded_teardown_calls().await,
             vec![executor_id.to_string()],
             "terminal cleanup must still tear down the VM/container resource"
+        );
+        assert!(
+            router.route_session(session_id).await.is_none(),
+            "terminal cleanup must remove the child route because the VM/container was torn down"
         );
         match router.route_session(parent_session_id).await {
             Some(crate::executor_routing::ExecutorRoute::Executor {

@@ -119,11 +119,19 @@ fn legacy_platform_default_pid_path() -> PathBuf {
 
 /// Returns the default path for the unified daemon control socket.
 ///
+/// Honors the `AH_HOME` override by placing the socket at
+/// `$AH_HOME/daemon.sock`. This keeps isolated daemon identities from sharing
+/// the normal per-user socket namespace.
+///
 /// Linux prefers `${XDG_RUNTIME_DIR}/agentharbor/daemon.sock`, with
 /// `dirs::data_local_dir()` as fallback. macOS uses
 /// `~/Library/Caches/io.agentharbor/daemon.sock`. Windows uses
 /// `%LOCALAPPDATA%/AgentHarbor/daemon.sock`.
 pub fn default_control_socket_path() -> PathBuf {
+    if let Ok(ah_home) = std::env::var("AH_HOME") {
+        return PathBuf::from(ah_home).join("daemon.sock");
+    }
+
     #[cfg(target_os = "macos")]
     {
         dirs::home_dir()
@@ -200,6 +208,35 @@ mod tests {
         match prev_pid {
             Some(v) => std::env::set_var("AH_DAEMON_PID_FILE", v),
             None => std::env::remove_var("AH_DAEMON_PID_FILE"),
+        }
+    }
+
+    /// AH_HOME isolates the daemon socket namespace as well as the PID file.
+    #[test]
+    #[serial_test::serial]
+    fn ah_home_overrides_control_socket_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let prev_home = std::env::var("AH_HOME").ok();
+        let prev_control = std::env::var("AH_DAEMON_CONTROL_SOCK").ok();
+        std::env::remove_var("AH_DAEMON_CONTROL_SOCK");
+        std::env::set_var("AH_HOME", dir.path());
+
+        assert_eq!(
+            default_control_socket_path(),
+            dir.path().join("daemon.sock")
+        );
+        assert_eq!(
+            control_socket_path_from_env_or_default(),
+            dir.path().join("daemon.sock")
+        );
+
+        match prev_home {
+            Some(v) => std::env::set_var("AH_HOME", v),
+            None => std::env::remove_var("AH_HOME"),
+        }
+        match prev_control {
+            Some(v) => std::env::set_var("AH_DAEMON_CONTROL_SOCK", v),
+            None => std::env::remove_var("AH_DAEMON_CONTROL_SOCK"),
         }
     }
 

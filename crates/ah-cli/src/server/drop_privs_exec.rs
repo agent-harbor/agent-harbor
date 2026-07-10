@@ -42,7 +42,7 @@
 
 use std::ffi::{CString, OsStr};
 use std::os::unix::ffi::OsStrExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use clap::Args;
@@ -136,17 +136,7 @@ impl DropPrivsExecArgs {
         // Reset the env vars that carry the previous user's identity.
         // The recorder-provided env (LD_PRELOAD, OPENAI_API_BASE, …)
         // stays intact because we set, not clear.
-        // Safety: setting env vars from a single-threaded context is
-        // safe; this binary is invoked as a fresh process every time
-        // and has not spawned any threads.
-        unsafe {
-            std::env::set_var("HOME", &home_path);
-            std::env::set_var("USER", &self.user);
-            std::env::set_var("LOGNAME", &self.user);
-            if !shell_path.as_os_str().is_empty() {
-                std::env::set_var("SHELL", &shell_path);
-            }
-        }
+        apply_target_identity_env(&self.user, &home_path, &shell_path);
 
         // execve the target. We use `nix::unistd::execvp` so PATH
         // resolution applies — the recorder passes `/usr/local/bin/codex`
@@ -172,6 +162,30 @@ impl DropPrivsExecArgs {
             self.command[0],
             err.map(|e| e.to_string()).unwrap_or_else(|| "(no error)".to_string())
         );
+    }
+}
+
+fn apply_target_identity_env(user: &str, home_path: &Path, shell_path: &Path) {
+    // Safety: setting env vars from a single-threaded context is safe; this
+    // binary is invoked as a fresh process every time and has not spawned any
+    // threads. Tests that call this helper directly serialize env mutation.
+    unsafe {
+        std::env::set_var("HOME", home_path);
+        std::env::set_var("USER", user);
+        std::env::set_var("LOGNAME", user);
+        if !shell_path.as_os_str().is_empty() {
+            std::env::set_var("SHELL", shell_path);
+        }
+
+        // `sudo -E` intentionally preserves recorder and credential variables
+        // for the ah-enroll -> root -> agent bridge. It also preserves the
+        // enrollment daemon's XDG directories unless we replace them here; if
+        // they remain under `/var/lib/ah/enrollment-daemon`, the dropped
+        // `agent` process hits EACCES while creating ACP/Cargo/session state.
+        std::env::set_var("XDG_CONFIG_HOME", home_path.join(".config"));
+        std::env::set_var("XDG_CACHE_HOME", home_path.join(".cache"));
+        std::env::set_var("XDG_DATA_HOME", home_path.join(".local").join("share"));
+        std::env::set_var("XDG_STATE_HOME", home_path.join(".local").join("state"));
     }
 }
 
@@ -236,6 +250,32 @@ fn supplementary_group_ids(user: &str, primary_gid: u32) -> Result<Vec<nix::unis
 mod tests {
     use super::*;
 
+    struct EnvGuard {
+        key: &'static str,
+        previous: Option<std::ffi::OsString>,
+    }
+
+    impl EnvGuard {
+        fn set(key: &'static str, value: &str) -> Self {
+            let previous = std::env::var_os(key);
+            unsafe {
+                std::env::set_var(key, value);
+            }
+            Self { key, previous }
+        }
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            unsafe {
+                match self.previous.as_ref() {
+                    Some(value) => std::env::set_var(self.key, value),
+                    None => std::env::remove_var(self.key),
+                }
+            }
+        }
+    }
+
     /// `supplementary_group_ids` must include the primary GID. The
     /// test runs against the current user so we don't depend on a
     /// specific passwd entry being present.
@@ -251,6 +291,48 @@ mod tests {
         assert!(
             groups.iter().any(|g| g.as_raw() == primary),
             "primary gid {primary} must be included in getgrouplist; got {groups:?}"
+        );
+    }
+
+    #[test]
+    #[serial_test::serial(env)]
+    fn target_identity_env_resets_xdg_dirs_to_target_home() {
+        let _home = EnvGuard::set("HOME", "/var/lib/ah/enrollment-daemon");
+        let _user = EnvGuard::set("USER", "ah-enroll");
+        let _logname = EnvGuard::set("LOGNAME", "ah-enroll");
+        let _shell = EnvGuard::set("SHELL", "/sbin/nologin");
+        let _xdg_config = EnvGuard::set("XDG_CONFIG_HOME", "/var/lib/ah/enrollment-daemon/.config");
+        let _xdg_cache = EnvGuard::set("XDG_CACHE_HOME", "/var/lib/ah/enrollment-daemon/.cache");
+        let _xdg_data = EnvGuard::set(
+            "XDG_DATA_HOME",
+            "/var/lib/ah/enrollment-daemon/.local/share",
+        );
+        let _xdg_state = EnvGuard::set(
+            "XDG_STATE_HOME",
+            "/var/lib/ah/enrollment-daemon/.local/state",
+        );
+
+        apply_target_identity_env("agent", Path::new("/home/agent"), Path::new("/bin/bash"));
+
+        assert_eq!(std::env::var("HOME").as_deref(), Ok("/home/agent"));
+        assert_eq!(std::env::var("USER").as_deref(), Ok("agent"));
+        assert_eq!(std::env::var("LOGNAME").as_deref(), Ok("agent"));
+        assert_eq!(std::env::var("SHELL").as_deref(), Ok("/bin/bash"));
+        assert_eq!(
+            std::env::var("XDG_CONFIG_HOME").as_deref(),
+            Ok("/home/agent/.config")
+        );
+        assert_eq!(
+            std::env::var("XDG_CACHE_HOME").as_deref(),
+            Ok("/home/agent/.cache")
+        );
+        assert_eq!(
+            std::env::var("XDG_DATA_HOME").as_deref(),
+            Ok("/home/agent/.local/share")
+        );
+        assert_eq!(
+            std::env::var("XDG_STATE_HOME").as_deref(),
+            Ok("/home/agent/.local/state")
         );
     }
 }
