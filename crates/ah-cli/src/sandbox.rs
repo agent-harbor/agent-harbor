@@ -1948,6 +1948,55 @@ impl SandboxRunArgs {
                     "Configured AGENTFS_INTERPOSE_PIPE / WORKDIR / BACKSTORE for sandbox child"
                 );
 
+                // Milestone M4 follow-up: scope TMPDIR/TEMP/TMP into a
+                // workspace subdirectory so tools like gcc — which spool
+                // intermediate assembler files (e.g. `ccBmzHIe.s`) into
+                // `%TEMP%` — land INSIDE the workspace and pass the M4
+                // outside-workspace write-deny.  Mirrors the macOS block
+                // at ~line 1157-1181.
+                //
+                // Guard 1: only set the env vars when `create_dir_all`
+                // actually succeeded — otherwise MSYS bash, gcc, etc.
+                // would see a TMP that doesn't exist and fail in unrelated
+                // ways (this is what broke the M3/M4/M5 sandbox_path_classes
+                // tests in a prior attempt).
+                //
+                // Guard 2: use `workspace_path` (the logical host path the
+                // child sees through the shim), NOT `exec_dir` (the WinFsp
+                // backstore path).  Writes under `workspace_path` are
+                // routed through the shim to the AgentFS branch — same as
+                // any other in-workspace file — and are therefore exempt
+                // from the M4 outside-workspace deny.  A path under
+                // `exec_dir` would be OUTSIDE `AGENTFS_INTERPOSE_WORKDIR`
+                // as far as the shim is concerned, which would defeat the
+                // whole point of this scoping.
+                let scoped_tmp =
+                    workspace_path.join(format!(".ah-tmp-{}", std::process::id()));
+                match std::fs::create_dir_all(&scoped_tmp) {
+                    Ok(()) => {
+                        let tmp_value = scoped_tmp.to_string_lossy().into_owned();
+                        for key in ["TMPDIR", "TEMP", "TMP"] {
+                            env_vars.retain(|(k, _)| k != key);
+                            env_vars.push((key.to_string(), tmp_value.clone()));
+                        }
+                        tracing::debug!(
+                            target: "ah::sandbox::agentfs",
+                            tmp = %tmp_value,
+                            "Scoped TMPDIR/TEMP/TMP into workspace subdir for interpose child"
+                        );
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            path = %scoped_tmp.display(),
+                            error = %err,
+                            "failed to create workspace-scoped temp directory; \
+                             leaving TMPDIR/TEMP/TMP inherited from parent \
+                             (may trigger M4 outside-workspace write-deny for \
+                             tools that spool into %TEMP%)"
+                        );
+                    }
+                }
+
                 _interpose_daemon = Some(daemon);
             }
 
