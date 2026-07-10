@@ -269,7 +269,18 @@ fn is_absolute_or_namespaced_path(path: &str) -> bool {
         || (bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':')
 }
 
-fn lexical_normalize_path(path: std::path::PathBuf) -> std::path::PathBuf {
+/// Collapse `.` and `..` segments in `path` without touching the filesystem.
+/// `GetFullPathNameW`-style semantics: leading `..` above the root are
+/// preserved verbatim (not resolved to an absolute anchor).  Empty input
+/// yields `"."`.
+///
+/// Exposed at module scope (not just to this file's callers) so that the
+/// Win32 CreateFileW code path in `mod.rs::canonicalize_for_daemon` can
+/// apply the same collapse for cwd-joined relative paths — otherwise a
+/// process running in `<ws>/sub` that opens `../bin/target` ships
+/// `<ws>/sub/../bin/target` to the daemon, which does not match the
+/// backstore key later probes look up as `<ws>/bin/target`.
+pub(super) fn lexical_normalize_path(path: std::path::PathBuf) -> std::path::PathBuf {
     use std::path::{Component, PathBuf};
 
     let mut normalized = PathBuf::new();

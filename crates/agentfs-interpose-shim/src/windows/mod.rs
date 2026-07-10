@@ -559,8 +559,20 @@ pub fn canonicalize_for_daemon(input: &str) -> Option<String> {
         p.to_string()
     };
 
+    // Collapse `.` and `..` segments before shipping the path to the daemon.
+    // `GetLongPathNameW` cannot do this — it only resolves 8.3 short names,
+    // and fails outright for non-existent leaves (which is the case for every
+    // fresh CREATE).  Without this pass, a process running in `<ws>/sub` that
+    // opens `../bin/target` ships `<ws>/sub/../bin/target` to the daemon, and
+    // the file materialises at a phantom key that no follow-up lookup
+    // (which will resolve to `<ws>/bin/target`) can reach.  This is the exact
+    // shape gcc's `-o ../bin/nim` link takes from the csources build.
+    let normalized = self::nt_hooks::lexical_normalize_path(std::path::PathBuf::from(&abs))
+        .to_string_lossy()
+        .to_string();
+
     // Try GetLongPathNameW to resolve 8.3 names.
-    let resolved = get_long_path_name(&abs).unwrap_or(abs);
+    let resolved = get_long_path_name(&normalized).unwrap_or(normalized);
     Some(resolved)
 }
 
