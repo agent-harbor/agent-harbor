@@ -187,6 +187,57 @@ fn write_sandbox_capture_log(test_name: &str, stdout: &str, stderr: &str) -> Pat
     path
 }
 
+/// Resolve an explicit path to Git Bash (MSYS) so the sandboxed child
+/// runs in a Win32 process — the AgentFS interpose DLL and the WinFsp
+/// overlay device map both apply only to Win32 processes.  Without an
+/// explicit path, PATH lookup on a modern Windows install typically picks
+/// `C:\Windows\System32\bash.exe` (the WSL launcher registered as an App
+/// Execution Alias); WSL bash executes inside the Linux VM where the
+/// interpose DLL is not loaded AND the WinFsp mount is bypassed by the
+/// /mnt/c automount — every isolation contract this suite pins is silently
+/// voided.  See `sandbox_path_classes::resolve_test_bash` for the sibling
+/// suite's identical guard.
+fn resolve_test_bash() -> String {
+    let system_root = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".to_string());
+    let wsl_bash = PathBuf::from(&system_root).join("System32").join("bash.exe");
+    if let Ok(git_out) = Command::new("git").arg("--exec-path").output() {
+        if git_out.status.success() {
+            if let Ok(exec_path) = String::from_utf8(git_out.stdout) {
+                let git_libexec = PathBuf::from(exec_path.trim());
+                if let Some(mingw) = git_libexec.parent().and_then(|p| p.parent()) {
+                    if let Some(git_root) = mingw.parent() {
+                        for cand in [
+                            git_root.join("bin").join("bash.exe"),
+                            git_root.join("usr").join("bin").join("bash.exe"),
+                        ] {
+                            if cand.exists() {
+                                return cand.to_string_lossy().into_owned();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if let Ok(out) = Command::new("where").arg("bash.exe").output() {
+        if out.status.success() {
+            for line in String::from_utf8_lossy(&out.stdout).lines() {
+                let cand = PathBuf::from(line.trim());
+                if cand
+                    .to_string_lossy()
+                    .eq_ignore_ascii_case(&*wsl_bash.to_string_lossy())
+                {
+                    continue;
+                }
+                if cand.exists() {
+                    return cand.to_string_lossy().into_owned();
+                }
+            }
+        }
+    }
+    "bash".to_string()
+}
+
 /// Run `ah agent sandbox --fs-snapshots <provider> -- bash -c '<cmd>'` and
 /// return (exit_code, stdout, stderr). Inherits `AGENTFS_CONTROL_PATH`.
 fn run_sandbox(
@@ -196,6 +247,7 @@ fn run_sandbox(
     bash_cmd: &str,
     control_path: &std::path::Path,
 ) -> (i32, String, String) {
+    let bash = resolve_test_bash();
     let output = Command::new(ah)
         .args([
             "agent",
@@ -203,7 +255,7 @@ fn run_sandbox(
             "--fs-snapshots",
             provider,
             "--",
-            "bash",
+            &bash,
             "-c",
             bash_cmd,
         ])
@@ -1358,6 +1410,7 @@ fn run_sandbox_with_log(
     bash_cmd: &str,
     control_path: &std::path::Path,
 ) -> (i32, String, String) {
+    let bash = resolve_test_bash();
     let output = Command::new(ah)
         .args([
             "agent",
@@ -1365,7 +1418,7 @@ fn run_sandbox_with_log(
             "--fs-snapshots",
             provider,
             "--",
-            "bash",
+            &bash,
             "-c",
             bash_cmd,
         ])
