@@ -2288,7 +2288,7 @@ pub(super) fn deferred_unlink_via_daemon(
                 api,
                 None,
                 Some(&path),
-                "FileDispositionInfo[deferred-delete]",
+                "FileDispositionInfo[deferred-unlink]",
                 Outcome::Ok,
             );
         }
@@ -2298,7 +2298,7 @@ pub(super) fn deferred_unlink_via_daemon(
                 api,
                 None,
                 Some(&path),
-                "FileDispositionInfo[deferred-delete]",
+                "FileDispositionInfo[deferred-unlink]",
                 Outcome::Error(code),
             );
         }
@@ -2307,7 +2307,7 @@ pub(super) fn deferred_unlink_via_daemon(
                 api,
                 None,
                 Some(&path),
-                "FileDispositionInfo[deferred-delete]",
+                "FileDispositionInfo[deferred-unlink]",
                 Outcome::Error(ERROR_GEN_FAILURE),
             );
         }
@@ -2316,7 +2316,7 @@ pub(super) fn deferred_unlink_via_daemon(
                 api,
                 None,
                 Some(&path),
-                "FileDispositionInfo[deferred-delete]",
+                "FileDispositionInfo[deferred-unlink]",
                 Outcome::Error(ERROR_GEN_FAILURE),
             );
         }
