@@ -649,6 +649,19 @@ detours-rs = { git = "https://github.com/blocksense-network/detours-rs.git", rev
 # parallel load. Building just these crates with opt-level 3 keeps the debug
 # experience for our own code while letting the KDF run at native speed. This is
 # purely a build-speed knob — it changes no security parameter and no assertion.
+
+# Unify the dev-profile debug level with what the test harness forces via
+# `CARGO_PROFILE_DEV_DEBUG=0` (Justfile `CARGO_DEBUG_ENV`). Without this, a plain
+# `cargo build` uses the default `debug = 2` while `just test-*` builds use
+# `debug = 0`; the SAME `dev` profile then has two fingerprints, so every switch
+# between building/running a binary (e.g. `ah`) and building/running the test
+# binaries recompiles the entire dev dependency graph from scratch — rebuilding
+# artifacts that are not source-stale, only profile-mismatched. Pinning
+# `debug = 0` here makes both paths share one fingerprint and reuse the cache.
+# (Set `AH_CARGO_DEBUG_ENV=CARGO_PROFILE_DEV_DEBUG=2` for a one-off debuggable build.)
+[profile.dev]
+debug = 0
+
 [profile.dev.package.argon2]
 opt-level = 3
 

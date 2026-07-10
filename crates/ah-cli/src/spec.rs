@@ -1834,11 +1834,7 @@ mod tests {
             .filter(|(_, _, prompt)| prompt.contains("# External Design Review"))
             .collect::<Vec<_>>();
         assert_eq!(review_calls.len(), 2);
-        assert!(
-            review_calls
-                .iter()
-                .all(|(count, incognito, _)| *count == 1 && *incognito)
-        );
+        assert!(review_calls.iter().all(|(count, incognito, _)| *count == 1 && *incognito));
         let review_prompts =
             review_calls.iter().map(|(_, _, prompt)| prompt.clone()).collect::<Vec<_>>();
         assert!(review_prompts[0].contains("security"));
@@ -2296,12 +2292,5 @@ mod tests {
         let output = Command::new("git").args(args).current_dir(repo).output().unwrap();
         assert!(output.status.success(), "git {:?} failed", args);
         String::from_utf8(output.stdout).unwrap().trim().to_string()
-    }
-
-    fn ledger_commit(ledger: &str) -> String {
-        ledger
-            .lines()
-            .find_map(|line| line.strip_prefix("- commit: ").map(str::to_string))
-            .unwrap()
     }
 }

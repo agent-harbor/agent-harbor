@@ -11,9 +11,8 @@
 use std::process::Command;
 
 fn main() {
-    // Re-run if git state changes
-    println!("cargo:rerun-if-changed=.git/HEAD");
-    println!("cargo:rerun-if-changed=.git/index");
+    // Re-run when HEAD moves (branch switch or new commit).
+    emit_git_rerun();
 
     // Re-run if the embedded webui bundle changes. `rust_embed` (see
     // `src/webui_assets.rs`, `#[folder = "../../webui/app/dist/client/"]`)
@@ -71,6 +70,30 @@ fn main() {
     let fuse_feature = std::env::var("CARGO_FEATURE_AGENTFS_IMPORT_FUSE").is_ok();
     if target_os == "linux" || (target_os == "macos" && fuse_feature) {
         println!("cargo:rustc-cfg=agentfs_fuse");
+    }
+}
+
+/// Emit `rerun-if-changed` for the files that move when HEAD changes.
+///
+/// This is a workspace where `.git` is a symlink/pointer at the repo root, NOT
+/// inside the crate directory. The naive crate-relative `.git/HEAD` therefore
+/// resolves to a perpetually-MISSING `crates/<crate>/.git/HEAD`, and Cargo treats
+/// a missing `rerun-if-changed` target as always-stale — forcing a full rebuild
+/// of this crate (and everything downstream) on EVERY invocation. Resolve the
+/// real git dir with `git rev-parse` and watch its `HEAD` (branch switch) and
+/// `logs/HEAD` (new commits). Only emit paths that actually exist, so a missing
+/// reflog can never reintroduce the always-rebuild. Note: we intentionally do NOT
+/// watch `.git/index` — the build script's own `git status` call refreshes the
+/// index stat cache, which would churn its mtime every build; the resulting
+/// `GIT_DIRTY` staleness only affects a cosmetic version string.
+fn emit_git_rerun() {
+    if let Some(git_dir) = run_git(&["rev-parse", "--absolute-git-dir"]) {
+        for rel in ["HEAD", "logs/HEAD"] {
+            let path = format!("{}/{}", git_dir, rel);
+            if std::path::Path::new(&path).exists() {
+                println!("cargo:rerun-if-changed={}", path);
+            }
+        }
     }
 }
 
