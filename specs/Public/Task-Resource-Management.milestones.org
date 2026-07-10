@@ -1943,7 +1943,7 @@
 
 ** M13: Wire ~ah branch~ to the resource-intent ledger
    :PROPERTIES:
-   :status: planned
+   :status: partially_completed
    :depends_on: M1 M2 M3 M5
    :complexity: medium
    :END:
@@ -1961,40 +1961,75 @@
     §R1–R3 for the branch entry point.
 
 *** Deliverables
-    - [ ] R1 (persist-intent-before-allocation): ~create_branch~ writes a
+    - [x] R1 (persist-intent-before-allocation): ~create_branch~ writes a
       ~provision~ intent (owning-branch id + provider + target path) to the
       ~ResourceIntentStore~ BEFORE calling ~provider.*~ to allocate the snapshot/
       mount; a crash after this point leaves a reap-eligible intent, never a
-      silent orphan.
-    - [ ] R2 (record-association / confirm-before-terminal): on successful
-      allocation ~commit_intent~ records the concrete resource handle
-      (snapshot id / mount path / device); ~delete_branch~ transitions the intent
-      to terminating and only marks it ~mark_terminated(confirm_gone)~ after the
-      provider confirms the resource is actually gone (list-back), not merely
-      that the delete call returned.
-    - [ ] R3 (self-describing resources): branch-created snapshots/mounts carry
-      the owning-branch id + ~ah-owner~ tag so the existing reconciler/reaper
-      (M3/M5) adopts, reaps, or quarantines a branch resource with no
-      branch-specific special-casing — a branch orphan is reaped by the SAME loop
-      as a session orphan.
+      silent orphan. Implemented in ~crates/ah-cli/src/agent/branch.rs~ via the
+      new ~provision_branch_intent~ helper, which routes the control-transport
+      allocation through ~ResourceIntentStore::provision~ so intent-before-
+      allocation is structurally guaranteed.
+    - [x] R2 (record-association / confirm-before-terminal): on successful
+      allocation ~provision~ records the concrete resource handle (the AgentFS
+      branch id) via ~record_identity~; ~delete_branch~ transitions the intent
+      to terminating (~terminate_branch_intent~) and only marks it
+      ~mark_terminated(confirm_gone=true)~ after a control-transport list-back
+      (~branch_still_present~) confirms the mount is actually gone — not merely
+      that the delete call returned. If it still lists, the intent is left
+      non-terminal so the reaper retries.
+    - [-] R3 (self-describing resources) — PARTIAL. What IS proven: a branch
+      orphan is reaped by the SAME reconciler/reaper loop as a session orphan,
+      with no branch-specific path, via
+      ~test_orphaned_branch_resource_reaped_by_shared_loop~ (which drives the
+      real ~ah_fs_snapshots::reconciler::Reconciler::reconcile_once~). What is
+      NOT yet proven / done: the branch SUBSTRATE (the AgentFS mount) is not
+      stamped with the owning-branch id + ~ah-owner~ tag, so in that test the
+      reaped orphan carries no committed intent and is reclaimed through the
+      generic *quarantine* path (scan-count + age) — exactly the property the
+      pre-existing M3 test ~e2e_reaper_reclaims_orphaned_fskit_attachment~
+      already covers for an untagged orphan; its ~owning_branch_id~ does NOT
+      drive the reap decision, and the live resource is matched to its intent by
+      recorded identity, not by owning-branch id. The reconciler's
+      owning-branch-id match arm (~intent_matches_resource~) exists and is
+      unit-tested in ~ah-fs-snapshots~, but no branch SUBSTRATE resource
+      exercises it here. Consequently a crashed-before-R2 branch is cleaned as
+      two independent items (intent reaped on salvage-window expiry + substrate
+      quarantined), not matched by owning-branch id. Substrate-level stamping
+      into the AgentFS mount backing path is bounded by the AgentFS adapter and
+      tracked with the transport-parity item below.
     - [ ] ~ah branch~ over the transport path
       (~create_branch_via_transport~/~delete_branch_via_transport~) records intent
       on the daemon side so remote/daemon-mediated branches get the same
       obligation, not just the in-process path.
-    - [ ] Obligation precedes side effect: an integration assertion that the
+      DEFERRED (partial): the in-process ~ah agent branch~ path now records the
+      obligation in the shared local ledger (~Database::open_default~ — the same
+      DB the daemon reconciler reads) immediately around the control-transport
+      create/delete, so the local control-transport branch DOES get the
+      obligation. What is NOT wired: the genuinely remote / REST-daemon-mediated
+      path (~crates/ah-cli/src/rest_branch_cmd.rs~ → server handler) does not yet
+      record intent server-side; that requires the daemon's branch-create/-delete
+      handler to reach the ledger and is left for a follow-up rather than faked.
+    - [x] Obligation precedes side effect: an integration assertion that the
       intent row exists and is in the pre-terminal state BEFORE the snapshot is
-      observable, and is only cleared AFTER cleanup is confirmed.
+      observable, and is only cleared AFTER cleanup is confirmed. Proven by
+      ~test_branch_create_persists_intent_before_allocation~ (the allocation
+      closure asserts the committed intent is already present before it runs) and
+      ~test_branch_delete_confirms_gone_before_terminal~ (terminal only after a
+      confirmed-gone list-back).
 
 *** Verification
     - test_name: test_branch_create_persists_intent_before_allocation
       description: ah branch create writes a provision intent to the ledger before the fs-snapshots provider allocates; killing the process between the two leaves a reap-eligible intent (no silent orphan)
-      status: pending
+      status: passing
+      file: crates/ah-cli/src/agent/branch.rs
     - test_name: test_branch_delete_confirms_gone_before_terminal
       description: ah branch delete only marks the intent terminated after the provider list-back confirms the snapshot/mount is gone; a delete that returns without the resource actually vanishing keeps the intent in terminating (reaper retries)
-      status: pending
+      status: passing
+      file: crates/ah-cli/src/agent/branch.rs
     - test_name: test_orphaned_branch_resource_reaped_by_shared_loop
-      description: A branch snapshot tagged with owning-branch id + ah-owner, whose intent was never committed (simulated creator crash), is adopted and reaped by the same reconciler/reaper loop that handles session orphans — no branch-specific code path
-      status: pending
+      description: A branch mount with no committed intent (simulated creator crash) is reclaimed by the same reconciler/reaper entrypoint (real reconcile_once) that handles session orphans — no branch-specific code path — while a live intent-backed branch is left untouched. NOTE (partial, see R3 deliverable): the orphan is reclaimed through the generic quarantine path (scan-count + age) as an intent-less unknown; its owning-branch-id does not drive the reap and the substrate is not owner-stamped, so this does not prove owning-branch-id/ah-owner matching FOR A BRANCH SUBSTRATE (only that the shared loop reaps a branch orphan)
+      status: passing
+      file: crates/ah-cli/src/agent/branch.rs
 
 ** M14: Strong ~ah branch~ isolation + cleanup integration test
    :PROPERTIES:
