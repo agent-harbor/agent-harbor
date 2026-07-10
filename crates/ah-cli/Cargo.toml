@@ -393,6 +393,9 @@ ah-credentials-tests = { path = "../ah-credentials-tests" }
 # AR M0: validate the emitted Authoritative-Requirements.md / feature `:origin:`
 # provenance against the Manager-side reader built in MDM M0.
 ah-manager-agent = { workspace = true }
+# Task-Resource-Management M12: the live Tart+Incus container substrate for the
+# two-replica non-cooperative-crash cell gate (macOS-via-Tart / Linux-direct).
+ah-m15-substrate = { workspace = true }
 # SSH-Remote-Sessions M4 e2e: the local sshd loopback fixture
 # (`ah_remote_exec::test_support::LocalSshd`) and the deployable daemon binary
 # (`ah-remote-session-daemon`, located in target/ at test time).

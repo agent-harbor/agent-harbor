@@ -381,6 +381,7 @@ ah-lib-loader = { path = "./crates/ah-lib-loader" }
 ah-local-db = { path = "./crates/ah-local-db" }
 ah-logging = { path = "./crates/ah-logging" }
 ah-loop-detector = { path = "./crates/ah-loop-detector" }
+ah-m15-substrate = { path = "./crates/ah-m15-substrate" }
 ah-macos-launcher = { path = "./crates/ah-macos-launcher" }
 ah-manager-agent = { path = "./crates/ah-manager-agent" }
 ah-mutagen-sync = { path = "./crates/ah-mutagen-sync" }

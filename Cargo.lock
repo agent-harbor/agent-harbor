@@ -1113,6 +1113,7 @@ dependencies = [
  "ah-lib-loader",
  "ah-local-db",
  "ah-logging",
+ "ah-m15-substrate",
  "ah-macos-launcher",
  "ah-manager-agent",
  "ah-mux",
