@@ -290,17 +290,39 @@ impl DevcontainerManager {
     ///
     /// Returns `Ok(true)` after a matching runtime container is found and
     /// cleanup is attempted. Returns `Ok(false)` when Docker/Podman reports no
-    /// matching container by that name. The underlying Docker/Podman lifecycle
-    /// stop operation is idempotent for already-stopped containers.
+    /// matching container by that name, or when neither Docker nor Podman is
+    /// installed on this host (in which case no matching container could
+    /// possibly exist to clean up — the launch that would have created it
+    /// could not have succeeded without a runtime). The underlying
+    /// Docker/Podman lifecycle stop operation is idempotent for
+    /// already-stopped containers.
     ///
     /// # Errors
     ///
-    /// Returns an error if the name is invalid, Docker/Podman cannot be
-    /// detected, or invoking the runtime lifecycle fails.
+    /// Returns an error if the name is invalid, or if invoking the runtime
+    /// lifecycle fails after runtime detection has succeeded.
     pub async fn cleanup_container_by_name(container_name: &str) -> Result<bool> {
         validate_container_name(container_name)?;
-        let container_manager = DockerContainerManager::detect()
-            .context("failed to detect Docker/Podman for devcontainer cleanup")?;
+        // Runtime detection failing (e.g. no Docker/Podman installed on this
+        // host) is NOT proof of a leaked container — the launch that would
+        // have created it could not have started either. Treat missing
+        // runtime as "nothing to clean up" so crash-recovery cleanup on a
+        // host that isn't a devcontainer target (a Windows workstation
+        // driving a LocalHost session, for example) doesn't fail the whole
+        // stop path. Real cleanup failures (`stop` returning an error after
+        // successful detection) still surface below.
+        let container_manager = match DockerContainerManager::detect() {
+            Ok(mgr) => mgr,
+            Err(err) => {
+                debug!(
+                    container = %container_name,
+                    error = %format!("{err:#}"),
+                    "no container runtime available for devcontainer cleanup; \
+                     treating as no-op since no matching container can exist"
+                );
+                return Ok(false);
+            }
+        };
         let runtime_bin = runtime_binary_for(container_manager.runtime_kind());
 
         let inspect_output = tokio::process::Command::new(runtime_bin)
