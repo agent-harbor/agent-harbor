@@ -2290,11 +2290,7 @@ async fn run_real_agent_question_cell(
         AgentType::Qwen | AgentType::Gemini => "qwen_question_round_trip.yaml",
         _ => "grok_question_round_trip.yaml",
     };
-    let scenario = workspace_root()
-        .join("tests")
-        .join("scenarios")
-        .join("e2e")
-        .join(scenario_file);
+    let scenario = workspace_root().join("tests").join("scenarios").join("e2e").join(scenario_file);
     run_real_agent_cell_inner(agent, bin, true, Some(scenario)).await
 }
 
@@ -4635,26 +4631,26 @@ async fn remote_agent_matrix_grok_native_tui_lands_on_real_remote_fs() {
 /// FS. The supervisor cell above stays green (default), proving the hybrid is a
 /// SELECTABLE parallel, not a replacement.
 ///
-/// Same environment gating as the supervisor cell; ADDITIONALLY skips silently
-/// when the host forbids ptrace/seccomp injection (yama `ptrace_scope > 1`, no
-/// `CAP_SYS_PTRACE`) — the hybrid subcommand falls back loudly in production, but
-/// the test treats a genuinely-injection-hostile host as a skip, not a failure.
+/// Same environment gating as the supervisor cell, with an additional hard
+/// precondition that the host permits ptrace/seccomp injection
+/// (yama `ptrace_scope <= 1` or equivalent `CAP_SYS_PTRACE`). The hybrid
+/// subcommand falls back loudly in production; this test requires a host capable
+/// of validating the injection path.
 ///
 /// @tag ah-cli ssh-remote-sessions sbi sbi-h4 native-tui loopback layer3
 /// @spec specs/Public/Static-Binary-Command-Interception.md (SBI-H4)
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn remote_agent_matrix_grok_native_tui_lands_on_real_remote_fs_hybrid() {
-    // Host gate: the hybrid injects via ptrace; skip on a host that forbids it
-    // (mirrors the ah-static-inject fixture tests) rather than reporting a
-    // failure the host cannot satisfy.
+    // Host gate: the hybrid injects via ptrace, so the test environment must
+    // provide a kernel policy that allows it.
     let scope = std::fs::read_to_string("/proc/sys/kernel/yama/ptrace_scope")
         .ok()
         .and_then(|s| s.trim().parse::<i32>().ok())
         .unwrap_or(0);
-    if scope >= 2 {
-        eprintln!("SKIP: kernel.yama.ptrace_scope >= 2 — hybrid injection needs <= 1.");
-        return;
-    }
+    assert!(
+        scope < 2,
+        "kernel.yama.ptrace_scope={scope}; hybrid injection test requires <= 1"
+    );
     // SBI-H4c: capture the inner static-hybrid mechanism breadcrumb so we can
     // prove the PURE INJECT path ran (patched>=1, backstop armed, detached) and
     // did NOT fall back to the supervisor — the whole point of the H4c fixes.
@@ -4662,7 +4658,6 @@ async fn remote_agent_matrix_grok_native_tui_lands_on_real_remote_fs_hybrid() {
     let _ = std::fs::remove_file(&mech);
     // SAFETY: single-threaded test setup before the async work spawns.
     unsafe { std::env::set_var("AH_SBI_MECHANISM_LOG", &mech) };
-
     assert_native_real_agent_lands_marker_on_remote_mode(AgentType::Grok, Some("hybrid")).await;
 
     // Read the breadcrumb the innermost `ah agent static-hybrid` wrote. It must
@@ -4670,7 +4665,6 @@ async fn remote_agent_matrix_grok_native_tui_lands_on_real_remote_fs_hybrid() {
     let log = std::fs::read_to_string(&mech).unwrap_or_default();
     let _ = std::fs::remove_file(&mech);
     unsafe { std::env::remove_var("AH_SBI_MECHANISM_LOG") };
-    eprintln!("SBI-H4c mechanism breadcrumb:\n{log}");
     assert!(
         !log.is_empty(),
         "no static-hybrid mechanism breadcrumb was written — the hybrid launcher \

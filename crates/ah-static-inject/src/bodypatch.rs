@@ -184,7 +184,11 @@ mod tests {
         // SAFETY: `code` is a readable byte buffer >= max_scan; the decoder only
         // reads, never executes it.
         let res = unsafe { measure_trampoline(code.as_ptr() as usize, 14, 64) };
-        assert_eq!(res.diagnostic, diag::OK, "decoder rejected a relocatable prefix");
+        assert_eq!(
+            res.diagnostic,
+            diag::OK,
+            "decoder rejected a relocatable prefix"
+        );
         assert!(res.copied_len >= 14, "copied_len {} < 14", res.copied_len);
         assert_eq!(res.unsupported_offset, -1);
     }

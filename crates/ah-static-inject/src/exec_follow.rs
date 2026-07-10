@@ -94,7 +94,10 @@ struct KillTree {
 
 impl KillTree {
     fn new() -> Self {
-        Self { pids: HashSet::new(), disarmed: false }
+        Self {
+            pids: HashSet::new(),
+            disarmed: false,
+        }
     }
     fn track(&mut self, pid: i32) {
         self.pids.insert(pid);

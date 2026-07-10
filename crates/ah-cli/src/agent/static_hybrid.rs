@@ -109,9 +109,7 @@ impl StaticHybridArgs {
                 "static-hybrid: injectable hybrid shim `.so` unavailable (no AH_HYBRID_SHIM_SO \
                  and no build-time artifact) — falling back to the ptrace supervisor"
             );
-            return self.fall_back_to_supervisor(
-                "hybrid shim `.so` unavailable",
-            );
+            return self.fall_back_to_supervisor("hybrid shim `.so` unavailable");
         };
 
         let target = PathBuf::from(&self.agent_argv[0]);
@@ -133,8 +131,8 @@ impl StaticHybridArgs {
 
         // A short, unique notifier socket path (under sun_path) for the
         // USER_NOTIF listener-fd handoff.
-        let notify_sock = std::env::temp_dir()
-            .join(format!("ah-sbi-hybrid-{}.sock", std::process::id()));
+        let notify_sock =
+            std::env::temp_dir().join(format!("ah-sbi-hybrid-{}.sock", std::process::id()));
         let _ = std::fs::remove_file(&notify_sock);
 
         let outcome =
@@ -228,9 +226,7 @@ impl StaticHybridArgs {
     fn mechanism_log(line: &str) {
         if let Ok(path) = std::env::var("AH_SBI_MECHANISM_LOG") {
             use std::io::Write as _;
-            if let Ok(mut f) =
-                std::fs::OpenOptions::new().create(true).append(true).open(&path)
-            {
+            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
                 let _ = writeln!(f, "{line}");
             }
         }

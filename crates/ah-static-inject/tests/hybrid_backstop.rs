@@ -669,7 +669,10 @@ fn h3_user_notif_backstop_observes_unpatched_execve() {
                 return;
             }
         };
-        eprintln!("notifier: received seccomp listener fd = {}", listener_fd.as_raw_fd());
+        eprintln!(
+            "notifier: received seccomp listener fd = {}",
+            listener_fd.as_raw_fd()
+        );
         // 2. Block until the missed execve fires (post-detach), observe it.
         match notifier::recv_one(listener_fd.as_raw_fd()) {
             Ok(obs) => {
@@ -692,13 +695,8 @@ fn h3_user_notif_backstop_observes_unpatched_execve() {
 
     // ARM with USER_NOTIF + export the listener fd to the notifier socket. The
     // shim connects to the socket and sends the fd during this call.
-    let arm = hybrid::arm_backstop(
-        &session,
-        arm_child,
-        true,
-        Some(sock_path.to_str().unwrap()),
-    )
-    .expect("arm backstop (notif)");
+    let arm = hybrid::arm_backstop(&session, arm_child, true, Some(sock_path.to_str().unwrap()))
+        .expect("arm backstop (notif)");
     eprintln!(
         "arm(notif): rc={} listener_fd={} send_rc={} last_stage={} last_errno={}",
         arm.rc, arm.listener_fd, arm.send_rc, arm.last_stage, arm.last_errno

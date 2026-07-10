@@ -431,7 +431,11 @@ fn h1_multi_site_scan_patch_trampoline_survives_detach() {
         captured.contains("FIXTURE opened"),
         "openat trampoline passthrough failed (fixture did not proceed): {captured:?}"
     );
-    assert_eq!(code, Some(0), "fixture must exit cleanly post-detach: {captured:?}");
+    assert_eq!(
+        code,
+        Some(0),
+        "fixture must exit cleanly post-detach: {captured:?}"
+    );
 }
 
 /// Extract the concatenation of every executable (`PF_X`) `PT_LOAD` segment's

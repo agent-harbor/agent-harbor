@@ -57,14 +57,24 @@ fn build_static_leaf(dir: &Path, name: &str) -> Option<PathBuf> {
     fs::write(&src, full).ok()?;
     let cc = std::env::var("CC").unwrap_or_else(|_| "cc".to_string());
     let out = Command::new(&cc)
-        .args(["-static", "-nostdlib", "-no-pie", "-fno-stack-protector", "-O0", "-o"])
+        .args([
+            "-static",
+            "-nostdlib",
+            "-no-pie",
+            "-fno-stack-protector",
+            "-O0",
+            "-o",
+        ])
         .arg(&bin)
         .arg(&src)
         .output();
     match out {
         Ok(o) if o.status.success() => Some(bin),
         Ok(o) => {
-            eprintln!("SKIP: could not build static leaf: {}", String::from_utf8_lossy(&o.stderr));
+            eprintln!(
+                "SKIP: could not build static leaf: {}",
+                String::from_utf8_lossy(&o.stderr)
+            );
             None
         }
         Err(e) => {
@@ -78,11 +88,7 @@ fn build_static_leaf(dir: &Path, name: &str) -> Option<PathBuf> {
 fn write_wrapper(path: &Path, next: &Path) {
     // `exec -- <next>` so the follower's `--`/first-token parse is exercised the
     // same way grok's bwrap `-- launcher` line is; args are forwarded via "$@".
-    fs::write(
-        path,
-        format!("#!/bin/sh\nexec {} \"$@\"\n", next.display()),
-    )
-    .expect("write wrapper");
+    fs::write(path, format!("#!/bin/sh\nexec {} \"$@\"\n", next.display())).expect("write wrapper");
     let mut perms = fs::metadata(path).unwrap().permissions();
     perms.set_mode(0o755);
     fs::set_permissions(path, perms).unwrap();
@@ -150,7 +156,10 @@ fn follows_shell_wrapper_chain_to_static_terminal() {
     followed.session.detach().expect("detach adopted terminal");
     let code = ah_static_inject::TraceeSession::wait_child_exit(gp)
         .expect("terminal leaf reaped after detach");
-    assert_eq!(code, 17, "static terminal leaf should exit 17 after detach-resume");
+    assert_eq!(
+        code, 17,
+        "static terminal leaf should exit 17 after detach-resume"
+    );
 }
 
 /// A bare static agent with NO wrapper chain must be adopted at its FIRST exec
@@ -175,7 +184,10 @@ fn bare_static_target_adopted_at_first_exec() {
         }
         Err(e) => panic!("follow failed: {e}"),
     };
-    assert_eq!(followed.wrapper_execs, 0, "bare static should be the first exec");
+    assert_eq!(
+        followed.wrapper_execs, 0,
+        "bare static should be the first exec"
+    );
     let gp = followed.global_pid;
     followed.session.detach().expect("detach");
     let code = ah_static_inject::TraceeSession::wait_child_exit(gp).expect("reap");

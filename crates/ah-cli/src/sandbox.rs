@@ -1853,8 +1853,7 @@ impl SandboxRunArgs {
             // `nt_fd_open_via_daemon`.  See
             // `specs/Public/Sandboxing/Windows-Sandbox-Path-Class-Enforcement.milestones.org`
             // M2.
-            let overlay_paths_for_shim: Vec<String> =
-                effective_config.overlay_paths.clone();
+            let overlay_paths_for_shim: Vec<String> = effective_config.overlay_paths.clone();
             // The interpose daemon + AGENTFS_INTERPOSE_* env vars must be
             // set up for BOTH `--fs-snapshots agentfs` and
             // `--fs-snapshots agentfs-interpose` whenever the workspace is

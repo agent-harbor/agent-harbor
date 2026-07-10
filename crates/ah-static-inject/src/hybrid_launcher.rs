@@ -186,12 +186,10 @@ pub fn run_hybrid_launch(
     let shim_bytes = std::fs::read(shim).map_err(|e| {
         StaticInjectError::ElfParse(format!("read hybrid shim {}: {e}", shim.display()))
     })?;
-    let install_vaddr = hybrid::resolve_dynsym_vaddr(&shim_bytes, "ah_h1_install").ok_or_else(
-        || StaticInjectError::ElfParse("hybrid shim missing ah_h1_install".into()),
-    )?;
-    let arm_vaddr = hybrid::resolve_dynsym_vaddr(&shim_bytes, "ah_h3_arm_req").ok_or_else(|| {
-        StaticInjectError::ElfParse("hybrid shim missing ah_h3_arm_req".into())
-    })?;
+    let install_vaddr = hybrid::resolve_dynsym_vaddr(&shim_bytes, "ah_h1_install")
+        .ok_or_else(|| StaticInjectError::ElfParse("hybrid shim missing ah_h1_install".into()))?;
+    let arm_vaddr = hybrid::resolve_dynsym_vaddr(&shim_bytes, "ah_h3_arm_req")
+        .ok_or_else(|| StaticInjectError::ElfParse("hybrid shim missing ah_h3_arm_req".into()))?;
     let install_child = loaded.base + install_vaddr;
     let arm_child = loaded.base + arm_vaddr;
 
@@ -269,12 +267,7 @@ pub fn run_hybrid_launch(
     //    exporting the listener fd to the notifier socket. want_notif=true so a
     //    missed exec reaches the external observer (a rewritten execve resets an
     //    in-process SIGSYS handler — the SBI-M4a failure).
-    let arm = hybrid::arm_backstop(
-        &session,
-        arm_child,
-        true,
-        notify_sock.to_str(),
-    )?;
+    let arm = hybrid::arm_backstop(&session, arm_child, true, notify_sock.to_str())?;
     let backstop_armed = arm.rc == 0;
     if !backstop_armed {
         tracing::error!(

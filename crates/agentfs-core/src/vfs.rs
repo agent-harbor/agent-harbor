@@ -7386,8 +7386,7 @@ impl FsCore {
                     let mut rel = std::path::PathBuf::new();
                     for comp in path.components() {
                         match comp {
-                            std::path::Component::Prefix(_)
-                            | std::path::Component::RootDir => {}
+                            std::path::Component::Prefix(_) | std::path::Component::RootDir => {}
                             std::path::Component::CurDir => {}
                             std::path::Component::ParentDir => {
                                 rel.pop();

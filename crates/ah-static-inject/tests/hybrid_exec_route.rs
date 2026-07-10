@@ -177,7 +177,10 @@ int main(void){{
     match out {
         Ok(o) if o.status.success() => Some(bin),
         Ok(o) => {
-            eprintln!("SKIP: musl build failed:\n{}", String::from_utf8_lossy(&o.stderr));
+            eprintln!(
+                "SKIP: musl build failed:\n{}",
+                String::from_utf8_lossy(&o.stderr)
+            );
             None
         }
         Err(e) => {
@@ -212,7 +215,10 @@ fn build_shim(dir: &Path) -> Option<PathBuf> {
     match out {
         Ok(o) if o.status.success() => Some(so),
         Ok(o) => {
-            eprintln!("SKIP: H2 shim build failed:\n{}", String::from_utf8_lossy(&o.stderr));
+            eprintln!(
+                "SKIP: H2 shim build failed:\n{}",
+                String::from_utf8_lossy(&o.stderr)
+            );
             None
         }
         Err(e) => {
@@ -234,7 +240,11 @@ fn assert_shim_self_contained(so: &Path) {
             .lines()
             .filter(|l| l.contains(" UND ") && !l.trim_end().ends_with(" UND"))
             .collect();
-        assert!(undef.is_empty(), "H2 shim has undefined dynsyms:\n{}", undef.join("\n"));
+        assert!(
+            undef.is_empty(),
+            "H2 shim has undefined dynsyms:\n{}",
+            undef.join("\n")
+        );
     }
 }
 
@@ -242,8 +252,11 @@ fn assert_shim_self_contained(so: &Path) {
 /// the Route rewrite happened without a real recorder daemon.
 fn write_stub_ah(dir: &Path) -> PathBuf {
     let ah = dir.join("stub-ah");
-    fs::write(&ah, "#!/bin/sh\nprintf 'ROUTED'\nfor a in \"$@\"; do printf ' %s' \"$a\"; done\nprintf '\\n'\n")
-        .expect("write stub ah");
+    fs::write(
+        &ah,
+        "#!/bin/sh\nprintf 'ROUTED'\nfor a in \"$@\"; do printf ' %s' \"$a\"; done\nprintf '\\n'\n",
+    )
+    .expect("write stub ah");
     let mut perm = fs::metadata(&ah).unwrap().permissions();
     perm.set_mode(0o755);
     fs::set_permissions(&ah, perm).unwrap();
@@ -316,18 +329,21 @@ fn spawn_mock_allowlist(
             if stream.read_exact(&mut buf).is_err() {
                 continue;
             }
-            let req: ah_command_trace_proto::Request = match ah_command_trace_proto::decode_ssz(&buf)
-            {
-                Ok(r) => r,
-                Err(_) => continue,
-            };
+            let req: ah_command_trace_proto::Request =
+                match ah_command_trace_proto::decode_ssz(&buf) {
+                    Ok(r) => r,
+                    Err(_) => continue,
+                };
             let command = match &req {
                 ah_command_trace_proto::Request::AllowlistMatchConsume(r) => r.command.clone(),
                 _ => continue,
             };
             // Route iff the rendered command contains the TOOL needle.
             let routed = contains(&command, &route_needle);
-            let _ = tx.send(RpcSeen { command: command.clone(), routed });
+            let _ = tx.send(RpcSeen {
+                command: command.clone(),
+                routed,
+            });
             let resp = ah_command_trace_proto::Response::AllowlistMatchConsume(
                 ah_command_trace_proto::AllowlistMatchConsumeResponse { route: routed },
             );
@@ -378,7 +394,9 @@ fn run_patched(fixture: &Path, shim: &Path, env: &[String], capture_fd: i32) -> 
     // The tracee still has write_fd open at the same number as our process only
     // if inherited; instead, dup2 fd 2 -> fd 1 in the tracee (fd 2 is already
     // the pipe), so stdout and stderr share the capture pipe.
-    session.inject_syscall_checked(33, [2, 1, 0, 0, 0, 0]).expect("dup2(2,1) in tracee");
+    session
+        .inject_syscall_checked(33, [2, 1, 0, 0, 0, 0])
+        .expect("dup2(2,1) in tracee");
 
     drop(write_fd);
 
@@ -426,7 +444,14 @@ fn h2_exec_route_selectively_rewrites_tool_and_passes_probe_post_detach() {
         }
     };
     let sh = resolve_bin("sh", &["/bin/sh", "/run/current-system/sw/bin/sh"]);
-    let echo = resolve_bin("echo", &["/bin/echo", "/run/current-system/sw/bin/echo", "/usr/bin/echo"]);
+    let echo = resolve_bin(
+        "echo",
+        &[
+            "/bin/echo",
+            "/run/current-system/sw/bin/echo",
+            "/usr/bin/echo",
+        ],
+    );
     eprintln!("musl-gcc: {musl}; sh: {sh}; echo: {echo}");
 
     let dir = tempfile::tempdir().expect("tempdir");

@@ -26,8 +26,8 @@ use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixListener;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// `_IOC(dir, type, nr, size)` classic ioctl encoding (asm-generic).
 const fn ioc(dir: u32, typ: u32, nr: u32, size: u32) -> u64 {
@@ -80,7 +80,10 @@ pub fn bind(path: &Path) -> io::Result<UnixListener> {
 /// Accept the shim's handoff connection within `deadline` (bounded so a failed
 /// arm — where the shim never connects — does not wedge the caller forever),
 /// then receive the seccomp listener fd via `SCM_RIGHTS`.
-fn accept_with_deadline(listener: &UnixListener, deadline: std::time::Duration) -> io::Result<OwnedFd> {
+fn accept_with_deadline(
+    listener: &UnixListener,
+    deadline: std::time::Duration,
+) -> io::Result<OwnedFd> {
     listener.set_nonblocking(true)?;
     let until = std::time::Instant::now() + deadline;
     let stream = loop {
@@ -140,9 +143,7 @@ fn recv_scm_rights_fd(stream: &std::os::unix::net::UnixStream) -> io::Result<Own
     unsafe {
         let mut cmsg = libc::CMSG_FIRSTHDR(&msg);
         while !cmsg.is_null() {
-            if (*cmsg).cmsg_level == libc::SOL_SOCKET
-                && (*cmsg).cmsg_type == libc::SCM_RIGHTS
-            {
+            if (*cmsg).cmsg_level == libc::SOL_SOCKET && (*cmsg).cmsg_type == libc::SCM_RIGHTS {
                 let fd_ptr = libc::CMSG_DATA(cmsg).cast::<RawFd>();
                 let fd = std::ptr::read_unaligned(fd_ptr);
                 return Ok(OwnedFd::from_raw_fd(fd));
@@ -270,10 +271,8 @@ pub fn spawn_missed_exec_notifier(listener: UnixListener, agent_pid: i32) -> Mis
         //    starts), so bound the accept: if arming FAILED the shim never
         //    connects, and a blocking `accept` would wedge the launcher's
         //    `join()` at agent-exit. Poll with a deadline instead.
-        let listener_fd = match accept_with_deadline(
-            &listener,
-            std::time::Duration::from_secs(30),
-        ) {
+        let listener_fd = match accept_with_deadline(&listener, std::time::Duration::from_secs(30))
+        {
             Ok(fd) => fd,
             Err(e) => {
                 tracing::error!(
@@ -285,7 +284,10 @@ pub fn spawn_missed_exec_notifier(listener: UnixListener, agent_pid: i32) -> Mis
             }
         };
         let raw = listener_fd.as_raw_fd();
-        tracing::debug!(fd = raw, "static-hybrid notifier: received seccomp listener fd");
+        tracing::debug!(
+            fd = raw,
+            "static-hybrid notifier: received seccomp listener fd"
+        );
 
         // 2. Service missed execs until the fd dies (agent exit) — a NOTIF_RECV
         //    error (ENOENT/ENODEV/EPIPE) means the target is gone; stop cleanly.
@@ -328,7 +330,11 @@ pub struct ObservedExec {
 pub fn recv_one_exec(listener_fd: RawFd) -> io::Result<ObservedExec> {
     let mut notif: libc::seccomp_notif = unsafe { std::mem::zeroed() };
     let rc = unsafe {
-        libc::ioctl(listener_fd, ioctl_notif_recv() as _, std::ptr::addr_of_mut!(notif))
+        libc::ioctl(
+            listener_fd,
+            ioctl_notif_recv() as _,
+            std::ptr::addr_of_mut!(notif),
+        )
     };
     if rc < 0 {
         return Err(io::Error::last_os_error());
@@ -355,7 +361,12 @@ pub fn recv_one_exec(listener_fd: RawFd) -> io::Result<ObservedExec> {
 ///     miss is observable + auditable) and respond `CONTINUE`. The load-bearing
 ///     routing is the in-process patch; this branch essentially never fires.
 fn service_missed_exec(listener_fd: RawFd, agent_pid: i32, obs: &ObservedExecCompat) -> bool {
-    let ObservedExecCompat { nr, pid: _, id, args } = *obs;
+    let ObservedExecCompat {
+        nr,
+        pid: _,
+        id,
+        args,
+    } = *obs;
     if nr != NR_EXECVE && nr != NR_EXECVEAT {
         // Only exec is routed to USER_NOTIF; anything else is a misconfiguration.
         let _ = respond_continue(listener_fd, id);
@@ -416,7 +427,12 @@ pub struct ObservedExecCompat {
 
 impl From<ObservedExec> for ObservedExecCompat {
     fn from(o: ObservedExec) -> Self {
-        Self { nr: o.nr, pid: o.pid, id: o.id, args: o.args }
+        Self {
+            nr: o.nr,
+            pid: o.pid,
+            id: o.id,
+            args: o.args,
+        }
     }
 }
 
@@ -515,82 +531,6 @@ fn build_missed_exec_decision(
     MissedExecDecision::Route { cmd, route_argv }
 }
 
-#[cfg(test)]
-mod missed_exec_tests {
-    use super::*;
-
-    fn env(pairs: &[(&str, &str)]) -> Vec<String> {
-        pairs.iter().map(|(k, v)| format!("{k}={v}")).collect()
-    }
-
-    /// A routable missed exec builds the byte-identical supervisor/shim Route
-    /// argv: real program = the exec PATHNAME (not the spoofed argv[0]),
-    /// `--headless` present under remote routing, original argv[1..] preserved.
-    #[test]
-    fn missed_exec_routes_like_the_supervisor() {
-        let path = "/usr/bin/bash";
-        let argv = vec!["sh".to_string(), "-c".to_string(), "printf x > m; cat m".to_string()];
-        let e = env(&[
-            ("AH_CMDTRACE_ALLOWLIST_SOCKET", "/tmp/allow.sock"),
-            ("AH_CMDTRACE_SESSION_SOCKET", "/tmp/sess.sock"),
-            ("AH_CMDTRACE_AH_PATH", "/opt/ah"),
-            ("AH_REMOTE_COMMAND_EXEC_SOCKET", "/tmp/cmd.sock"),
-        ]);
-        let d = build_missed_exec_decision(path, &argv, &e, |_, _| true);
-        let MissedExecDecision::Route { cmd, route_argv } = d else {
-            panic!("expected Route");
-        };
-        assert_eq!(
-            route_argv,
-            vec![
-                "/opt/ah",
-                "agent",
-                "record",
-                "--passthrough",
-                "--cmd",
-                &cmd,
-                "--session-socket",
-                "/tmp/sess.sock",
-                "--headless",
-                "--",
-                "/usr/bin/bash", // real program, not "sh"
-                "-c",
-                "printf x > m; cat m",
-            ]
-        );
-    }
-
-    /// No allowlist socket ⇒ fail-safe Local (never route-everything).
-    #[test]
-    fn missed_exec_without_allowlist_is_local() {
-        let e = env(&[("AH_CMDTRACE_SESSION_SOCKET", "/tmp/sess.sock")]);
-        let d = build_missed_exec_decision("/bin/true", &["true".into()], &e, |_, _| true);
-        assert!(matches!(d, MissedExecDecision::Local));
-    }
-
-    /// Allowlist present but the check returns false ⇒ Local (the exec runs
-    /// unchanged, exactly like the supervisor/shim on a non-match).
-    #[test]
-    fn missed_exec_non_match_is_local() {
-        let e = env(&[
-            ("AH_CMDTRACE_ALLOWLIST_SOCKET", "/tmp/allow.sock"),
-            ("AH_CMDTRACE_SESSION_SOCKET", "/tmp/sess.sock"),
-        ]);
-        let d = build_missed_exec_decision("/bin/echo", &["echo".into(), "hi".into()], &e, |_, _| {
-            false
-        });
-        assert!(matches!(d, MissedExecDecision::Local));
-    }
-
-    /// A match but no session socket ⇒ Local (the Route cannot report without it).
-    #[test]
-    fn missed_exec_match_without_session_is_local() {
-        let e = env(&[("AH_CMDTRACE_ALLOWLIST_SOCKET", "/tmp/allow.sock")]);
-        let d = build_missed_exec_decision("/bin/echo", &["echo".into()], &e, |_, _| true);
-        assert!(matches!(d, MissedExecDecision::Local));
-    }
-}
-
 /// Read a NUL-terminated C string from the tracee at `addr` via a positioned
 /// read on `/proc/<pid>/mem`. Bounded to 4 KiB (path/arg length sanity).
 fn read_c_string(mem: &std::fs::File, addr: u64) -> Option<String> {
@@ -667,4 +607,85 @@ fn allowlist_match_consume(socket: &str, cmd: &str) -> bool {
         }
     };
     attempt().unwrap_or(false)
+}
+
+#[cfg(test)]
+mod missed_exec_tests {
+    use super::*;
+
+    fn env(pairs: &[(&str, &str)]) -> Vec<String> {
+        pairs.iter().map(|(k, v)| format!("{k}={v}")).collect()
+    }
+
+    /// A routable missed exec builds the byte-identical supervisor/shim Route
+    /// argv: real program = the exec PATHNAME (not the spoofed argv[0]),
+    /// `--headless` present under remote routing, original argv[1..] preserved.
+    #[test]
+    fn missed_exec_routes_like_the_supervisor() {
+        let path = "/usr/bin/bash";
+        let argv = vec![
+            "sh".to_string(),
+            "-c".to_string(),
+            "printf x > m; cat m".to_string(),
+        ];
+        let e = env(&[
+            ("AH_CMDTRACE_ALLOWLIST_SOCKET", "/tmp/allow.sock"),
+            ("AH_CMDTRACE_SESSION_SOCKET", "/tmp/sess.sock"),
+            ("AH_CMDTRACE_AH_PATH", "/opt/ah"),
+            ("AH_REMOTE_COMMAND_EXEC_SOCKET", "/tmp/cmd.sock"),
+        ]);
+        let d = build_missed_exec_decision(path, &argv, &e, |_, _| true);
+        let MissedExecDecision::Route { cmd, route_argv } = d else {
+            panic!("expected Route");
+        };
+        assert_eq!(
+            route_argv,
+            vec![
+                "/opt/ah",
+                "agent",
+                "record",
+                "--passthrough",
+                "--cmd",
+                &cmd,
+                "--session-socket",
+                "/tmp/sess.sock",
+                "--headless",
+                "--",
+                "/usr/bin/bash", // real program, not "sh"
+                "-c",
+                "printf x > m; cat m",
+            ]
+        );
+    }
+
+    /// No allowlist socket ⇒ fail-safe Local (never route-everything).
+    #[test]
+    fn missed_exec_without_allowlist_is_local() {
+        let e = env(&[("AH_CMDTRACE_SESSION_SOCKET", "/tmp/sess.sock")]);
+        let d = build_missed_exec_decision("/bin/true", &["true".into()], &e, |_, _| true);
+        assert!(matches!(d, MissedExecDecision::Local));
+    }
+
+    /// Allowlist present but the check returns false ⇒ Local (the exec runs
+    /// unchanged, exactly like the supervisor/shim on a non-match).
+    #[test]
+    fn missed_exec_non_match_is_local() {
+        let e = env(&[
+            ("AH_CMDTRACE_ALLOWLIST_SOCKET", "/tmp/allow.sock"),
+            ("AH_CMDTRACE_SESSION_SOCKET", "/tmp/sess.sock"),
+        ]);
+        let d =
+            build_missed_exec_decision("/bin/echo", &["echo".into(), "hi".into()], &e, |_, _| {
+                false
+            });
+        assert!(matches!(d, MissedExecDecision::Local));
+    }
+
+    /// A match but no session socket ⇒ Local (the Route cannot report without it).
+    #[test]
+    fn missed_exec_match_without_session_is_local() {
+        let e = env(&[("AH_CMDTRACE_ALLOWLIST_SOCKET", "/tmp/allow.sock")]);
+        let d = build_missed_exec_decision("/bin/echo", &["echo".into()], &e, |_, _| true);
+        assert!(matches!(d, MissedExecDecision::Local));
+    }
 }
