@@ -271,6 +271,145 @@ pub fn install_patches(
     })
 }
 
+/// Layout mirror of `struct ah_h3_arm_request` in `csrc/h3_backstop.c`.
+///
+/// The driver writes this into a tracee scratch page and calls `ah_h3_arm_req`
+/// (via [`TraceeSession::call_fn_with_trap`]) to arm the SBI-H3 seccomp
+/// PC-range backstop after scan+patch, before detach.
+#[repr(C)]
+struct AhH3ArmRequest {
+    want_notif: i32,
+    auto_hook: i32,
+    hook_start: u64,
+    hook_end: u64,
+    notify_sock: u64,
+    rc: i64,
+    listener_fd: i64,
+    send_rc: i64,
+    last_stage: i32,
+    last_errno: i32,
+    text_start: u64,
+    text_end: u64,
+}
+
+/// Outcome of arming the SBI-H3 seccomp backstop in the tracee.
+#[derive(Debug, Clone)]
+pub struct BackstopArmOutcome {
+    /// Child address of the resolved `ah_h3_arm_req` entry.
+    pub arm_fn: u64,
+    /// Whether `execve`/`execveat` were routed to `SECCOMP_RET_USER_NOTIF`.
+    pub want_notif: bool,
+    /// `ah_h3_arm` return code (0 = armed).
+    pub rc: i64,
+    /// The listener fd (child-side) when `want_notif`, else `-1`. This is the
+    /// fd inside the TRACEE; a real notifier would receive it over `SCM_RIGHTS`.
+    pub listener_fd: i64,
+    /// Result of exporting the listener fd via `SCM_RIGHTS` to a notifier
+    /// socket (0 = sent OK; non-zero / negative = not requested or failed).
+    pub send_rc: i64,
+    /// Install stage on failure (see `ah_h3_last_stage`), or 0.
+    pub last_stage: i32,
+    /// `errno` on failure, or 0.
+    pub last_errno: i32,
+    /// Discovered shim `.text` allowlist bounds `[start, end)` (diagnostics).
+    pub text_start: u64,
+    pub text_end: u64,
+}
+
+/// Drive the in-tracee SBI-H3 backstop arming.
+///
+/// * `arm_fn_child` — child address of `ah_h3_arm_req` (resolve via
+///   [`resolve_dynsym_vaddr`] + load base).
+/// * `want_notif` — when `true`, `execve`/`execveat` are routed to
+///   `SECCOMP_RET_USER_NOTIF` and the filter is installed with
+///   `SECCOMP_FILTER_FLAG_NEW_LISTENER`; the returned listener fd (child-side)
+///   is reported in [`BackstopArmOutcome::listener_fd`]. When `false`, ALL
+///   non-allowlisted syscalls (including exec) route to `SECCOMP_RET_TRAP` →
+///   the in-process SIGSYS handler (the pure in-process mode used by the
+///   non-exec proof).
+///
+/// The H1 hook-pool PC range is auto-discovered in-tracee (so a body-patched
+/// site's re-issued syscall is allowlisted and does not double-trap). Must be
+/// called AFTER `install_patches` (so the pool exists) and BEFORE detach.
+///
+/// When `want_notif` is set and `notify_sock` is `Some(path)`, the captured
+/// USER_NOTIF listener fd is exported (in-tracee, via `SCM_RIGHTS`) to a
+/// notifier listening on that AF_UNIX path — so an external process can service
+/// `SECCOMP_IOCTL_NOTIF_RECV` on missed execs after detach.
+pub fn arm_backstop(
+    session: &TraceeSession,
+    arm_fn_child: u64,
+    want_notif: bool,
+    notify_sock: Option<&str>,
+) -> Result<BackstopArmOutcome> {
+    // If a notifier socket path is given, stage it in a tracee scratch page and
+    // pass its child address to the shim.
+    let notify_sock_child = if let Some(path) = notify_sock {
+        let mut bytes = path.as_bytes().to_vec();
+        bytes.push(0); // NUL-terminate for the C side.
+        let page = session.mmap_scratch(
+            bytes.len().max(4096) as u64,
+            crate::PROT_READ | crate::PROT_WRITE,
+        )?;
+        session.write_mem_all(page, &bytes)?;
+        page
+    } else {
+        0
+    };
+
+    // Serialise to the exact C layout.
+    let mut req_bytes = Vec::with_capacity(std::mem::size_of::<AhH3ArmRequest>());
+    req_bytes.extend_from_slice(&i32::from(want_notif).to_le_bytes()); // want_notif
+    req_bytes.extend_from_slice(&1i32.to_le_bytes()); // auto_hook
+    req_bytes.extend_from_slice(&0u64.to_le_bytes()); // hook_start
+    req_bytes.extend_from_slice(&0u64.to_le_bytes()); // hook_end
+    req_bytes.extend_from_slice(&notify_sock_child.to_le_bytes()); // notify_sock
+    req_bytes.extend_from_slice(&0i64.to_le_bytes()); // rc
+    req_bytes.extend_from_slice(&(-1i64).to_le_bytes()); // listener_fd
+    req_bytes.extend_from_slice(&0i64.to_le_bytes()); // send_rc
+    req_bytes.extend_from_slice(&0i32.to_le_bytes()); // last_stage
+    req_bytes.extend_from_slice(&0i32.to_le_bytes()); // last_errno
+    req_bytes.extend_from_slice(&0u64.to_le_bytes()); // text_start
+    req_bytes.extend_from_slice(&0u64.to_le_bytes()); // text_end
+    debug_assert_eq!(req_bytes.len(), std::mem::size_of::<AhH3ArmRequest>());
+
+    let req_page = session.mmap_scratch(
+        req_bytes.len().max(4096) as u64,
+        crate::PROT_READ | crate::PROT_WRITE,
+    )?;
+    session.write_mem_all(req_page, &req_bytes)?;
+
+    let trap_page = session.mmap_scratch(
+        4096,
+        crate::PROT_READ | crate::PROT_WRITE | crate::PROT_EXEC,
+    )?;
+
+    let _rc = session.call_fn_with_trap(arm_fn_child, req_page, trap_page)?;
+
+    // Read the full request back to recover all out-fields.
+    let mut out = vec![0u8; req_bytes.len()];
+    session.read_mem(req_page, &mut out)?;
+    let rd_i64 = |o: usize| i64::from_le_bytes(out[o..o + 8].try_into().unwrap());
+    let rd_u64 = |o: usize| u64::from_le_bytes(out[o..o + 8].try_into().unwrap());
+    let rd_i32 = |o: usize| i32::from_le_bytes(out[o..o + 4].try_into().unwrap());
+
+    // Offsets per the #[repr(C)] layout (8-byte aligned for the u64/i64s):
+    //   want_notif @0, auto_hook @4, hook_start @8, hook_end @16,
+    //   notify_sock @24, rc @32, listener_fd @40, send_rc @48,
+    //   last_stage @56, last_errno @60, text_start @64, text_end @72.
+    Ok(BackstopArmOutcome {
+        arm_fn: arm_fn_child,
+        want_notif,
+        rc: rd_i64(32),
+        listener_fd: rd_i64(40),
+        send_rc: rd_i64(48),
+        last_stage: rd_i32(56),
+        last_errno: rd_i32(60),
+        text_start: rd_u64(64),
+        text_end: rd_u64(72),
+    })
+}
+
 /// Filter classified [`SyscallSite`]s to those patchable via the 14-byte
 /// absolute jump: a decodable `nr` and the `b8 <imm32>; 0f 05` window
 /// (`window_len >= 7`, which affords the 14-byte patch when combined with

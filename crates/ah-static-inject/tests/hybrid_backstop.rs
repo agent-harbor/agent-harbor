@@ -1,0 +1,659 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! SBI-H3 proof — seccomp PC-range backstop catches a scan-MISSED syscall site.
+//!
+//! Hybrid mode's primary interception is body-patching (SBI-H1/H2). But a
+//! stripped / inlined binary can hide a `0f 05` site the scan misses — that raw
+//! syscall would run un-intercepted. SBI-H3 arms a **seccomp-BPF filter with a
+//! PC-range allowlist**: the injected shim's own `.text` (hooks + trampolines +
+//! the untraced re-issue stub) and the emitted hook-page pool are `RET_ALLOW`;
+//! every OTHER syscall (a missed site, whose `syscall` is still in the TARGET's
+//! `.text`) routes by nr — non-exec → `RET_TRAP` → in-process `SIGSYS` handler;
+//! exec → `RET_USER_NOTIF` (proven separately, see the notif test below).
+//!
+//! ## In-process non-exec backstop proof
+//!
+//! A static-pie musl fixture issues **TWO** `openat` sites. We PATCH one (H1)
+//! and DELIBERATELY LEAVE THE OTHER UNPATCHED, then arm the RET_TRAP PC-range
+//! filter and DETACH. Assertions (real captured stderr, post-detach, no
+//! tracer):
+//!   * the PATCHED openat fires the H1 hook (`nr=257 caught`) and its original
+//!     runs via the emitted allowlisted re-issue (`FIXTURE opened A`);
+//!   * the UNPATCHED openat is caught by the **SIGSYS backstop**
+//!     (`backstop caught nr=257`) and re-issued so it still succeeds
+//!     (`FIXTURE opened B`);
+//!   * the program exits 0.
+//!
+//! This proves the scan's misses are still caught at the kernel boundary.
+//!
+//! The fixture's own marker `write`s also trap the backstop (they are raw
+//! syscalls in the target `.text`) — that is expected and harmless: they are
+//! re-issued and succeed. The proof keys on the openat-specific markers.
+//!
+//! Host-gated exactly like the H1/H2 tests (needs `yama/ptrace_scope <= 1`, a
+//! musl toolchain, and a kernel with seccomp filter support; skips otherwise).
+
+#![cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#![allow(clippy::disallowed_methods)]
+
+use std::ffi::CString;
+use std::fs;
+use std::io::Read;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use ah_static_inject::{TraceeSession, hybrid, notifier, scan_syscall_sites, spawn_and_inject};
+
+fn ptrace_scope() -> i32 {
+    fs::read_to_string("/proc/sys/kernel/yama/ptrace_scope")
+        .ok()
+        .and_then(|s| s.trim().parse::<i32>().ok())
+        .unwrap_or(0)
+}
+
+/// A musl-gcc that can produce a `-static-pie` ET_DYN, or `None`.
+fn find_musl_gcc() -> Option<String> {
+    if let Ok(cc) = std::env::var("MUSL_CC") {
+        if Command::new(&cc).arg("--version").output().is_ok() {
+            return Some(cc);
+        }
+    }
+    for cand in ["x86_64-unknown-linux-musl-gcc", "musl-gcc"] {
+        if Command::new(cand)
+            .arg("--version")
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+        {
+            return Some(cand.to_string());
+        }
+    }
+    if let Ok(rd) = glob_nix_musl_wrapper() {
+        return Some(rd);
+    }
+    None
+}
+
+fn glob_nix_musl_wrapper() -> Result<String, ()> {
+    let out = Command::new("sh")
+        .arg("-c")
+        .arg("ls /nix/store/*x86_64-unknown-linux-musl-gcc-wrapper*/bin/x86_64-unknown-linux-musl-gcc 2>/dev/null")
+        .output()
+        .map_err(|_| ())?;
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        let p = line.trim();
+        if !p.is_empty()
+            && Command::new(p)
+                .arg("--version")
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false)
+        {
+            return Ok(p.to_string());
+        }
+    }
+    Err(())
+}
+
+/// Build a static-pie musl fixture that issues TWO openat sites (A and B) and
+/// exits 0. Distinct markers per open so the proof can tell them apart.
+fn build_fixture(dir: &Path, musl: &str) -> Option<PathBuf> {
+    let src = dir.join("h3_fixture.c");
+    let bin = dir.join("h3_fixture");
+    // Two openat stubs at distinct call sites (the scanner finds both). Each is
+    // padded with >= 7 NOP bytes so the 14-byte absolute-jump patch has a
+    // relocatable window (mirrors the H1 fixture).
+    let source = r#"
+static long stub_openat_A(long dirfd, const char *path, long flags, long mode){
+  long r;
+  __asm__ volatile("mov $257,%%eax\n\t syscall\n\t"
+    ".byte 0x90,0x90,0x90,0x90,0x90,0x90,0x90,0x90\n\t"
+    : "=a"(r) : "D"(dirfd),"S"(path),"d"(flags),"r"(mode) : "rcx","r11","memory");
+  return r;
+}
+static long stub_openat_B(long dirfd, const char *path, long flags, long mode){
+  long r;
+  __asm__ volatile("mov $257,%%eax\n\t syscall\n\t"
+    ".byte 0x90,0x90,0x90,0x90,0x90,0x90,0x90,0x90\n\t"
+    : "=a"(r) : "D"(dirfd),"S"(path),"d"(flags),"r"(mode) : "rcx","r11","memory");
+  return r;
+}
+static long stub_write(long fd, const char *b, long n){
+  long r;
+  __asm__ volatile("mov $1,%%eax\n\t syscall"
+    : "=a"(r) : "D"(fd),"S"(b),"d"(n): "rcx","r11","memory");
+  return r;
+}
+static long stub_exit(long code){
+  long r;
+  __asm__ volatile("mov $231,%%eax\n\t syscall"
+    : "=a"(r) : "D"(code): "rcx","r11","memory");
+  return r;
+}
+int main(void){
+  stub_write(2, "FIXTURE start\n", 14);
+  long a = stub_openat_A(-100, "/dev/null", 0, 0);
+  if (a >= 0) stub_write(2, "FIXTURE opened A\n", 17);
+  else        stub_write(2, "FIXTURE failA\n", 14);
+  long b = stub_openat_B(-100, "/dev/null", 0, 0);
+  if (b >= 0) stub_write(2, "FIXTURE opened B\n", 17);
+  else        stub_write(2, "FIXTURE failB\n", 14);
+  stub_write(2, "FIXTURE done\n", 13);
+  stub_exit(0);
+  return 0;
+}
+"#;
+    fs::write(&src, source).expect("write fixture source");
+
+    let out = Command::new(musl)
+        .args(["-static-pie", "-fPIE", "-O0", "-fno-stack-protector", "-o"])
+        .arg(&bin)
+        .arg(&src)
+        .output();
+    match out {
+        Ok(o) if o.status.success() => Some(bin),
+        Ok(o) => {
+            eprintln!(
+                "SKIP: musl build failed:\n{}",
+                String::from_utf8_lossy(&o.stderr)
+            );
+            None
+        }
+        Err(e) => {
+            eprintln!("SKIP: musl gcc {musl} not runnable: {e}");
+            None
+        }
+    }
+}
+
+fn assert_static_pie(bin: &Path) {
+    if let Ok(out) = Command::new("readelf").arg("-l").arg(bin).output() {
+        let t = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            !t.contains("INTERP"),
+            "fixture unexpectedly has PT_INTERP:\n{t}"
+        );
+    }
+}
+
+/// Build the H1+H3 shim `.so`: h1_installer.c + h3_backstop.c + the vendored
+/// bodypatch.c + freestanding libc shims, `-nostdlib` → zero DT_NEEDED / zero
+/// undefined dynsym, ET_DYN.
+fn build_shim(dir: &Path) -> Option<PathBuf> {
+    let csrc = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("csrc");
+    let so = dir.join("libah_h1h3_shim.so");
+    let cc = std::env::var("CC").unwrap_or_else(|_| "cc".to_string());
+    let out = Command::new(&cc)
+        .args([
+            "-shared",
+            "-fPIC",
+            "-nostdlib",
+            "-ffreestanding",
+            "-O2",
+            "-fno-stack-protector",
+            "-fno-builtin",
+            "-o",
+        ])
+        .arg(&so)
+        .arg(csrc.join("h1_installer.c"))
+        .arg(csrc.join("h3_backstop.c"))
+        .arg(csrc.join("stackable_linux_bodypatch.c"))
+        .arg(csrc.join("h1_freestanding.c"))
+        .output();
+    match out {
+        Ok(o) if o.status.success() => Some(so),
+        Ok(o) => {
+            eprintln!(
+                "SKIP: H1+H3 shim build failed:\n{}",
+                String::from_utf8_lossy(&o.stderr)
+            );
+            None
+        }
+        Err(e) => {
+            eprintln!("SKIP: cc {cc} not runnable for shim: {e}");
+            None
+        }
+    }
+}
+
+/// Assert the shim is a zero-DT_NEEDED / zero-undefined-dynsym ET_DYN.
+fn assert_shim_self_contained(so: &Path) {
+    if let Ok(out) = Command::new("readelf").arg("-d").arg(so).output() {
+        let t = String::from_utf8_lossy(&out.stdout);
+        assert!(!t.contains("(NEEDED)"), "shim has DT_NEEDED:\n{t}");
+    }
+    if let Ok(out) = Command::new("readelf").arg("--dyn-syms").arg(so).output() {
+        let t = String::from_utf8_lossy(&out.stdout);
+        let undef: Vec<&str> = t
+            .lines()
+            .filter(|l| l.contains(" UND ") && !l.trim_end().ends_with(" UND"))
+            .collect();
+        assert!(
+            undef.is_empty(),
+            "shim has undefined dynsyms:\n{}",
+            undef.join("\n")
+        );
+    }
+    eprintln!("H1+H3 shim confirmed zero-DT_NEEDED / zero-undefined-dynsym");
+}
+
+fn tracee_text_range(pid: i32, fixture: &Path) -> Option<(u64, u64)> {
+    let maps = fs::read_to_string(format!("/proc/{pid}/maps")).ok()?;
+    let base = fixture.file_name()?.to_str()?;
+    for line in maps.lines() {
+        if !line.contains(base) {
+            continue;
+        }
+        let mut parts = line.split_whitespace();
+        let range = parts.next()?;
+        let perms = parts.next()?;
+        if !perms.starts_with("r-x") {
+            continue;
+        }
+        let (s, e) = range.split_once('-')?;
+        let start = u64::from_str_radix(s, 16).ok()?;
+        let end = u64::from_str_radix(e, 16).ok()?;
+        return Some((start, end));
+    }
+    None
+}
+
+fn pipe() -> (OwnedFd, OwnedFd) {
+    let mut fds = [0i32; 2];
+    let rc = unsafe { libc::pipe(fds.as_mut_ptr()) };
+    assert_eq!(rc, 0, "pipe() failed");
+    unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) }
+}
+
+#[test]
+fn h3_seccomp_backstop_catches_unpatched_openat_in_process() {
+    if ptrace_scope() >= 2 {
+        eprintln!("SKIP: kernel.yama.ptrace_scope >= 2 (admin-only); needs <= 1.");
+        return;
+    }
+    let musl = match find_musl_gcc() {
+        Some(m) => m,
+        None => {
+            eprintln!("SKIP: no musl-gcc to build the static-pie fixture.");
+            return;
+        }
+    };
+    eprintln!("using musl-gcc: {musl}");
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let fixture = match build_fixture(dir.path(), &musl) {
+        Some(f) => f,
+        None => return,
+    };
+    assert_static_pie(&fixture);
+
+    let shim = match build_shim(dir.path()) {
+        Some(s) => s,
+        None => return,
+    };
+    assert_shim_self_contained(&shim);
+
+    let (read_fd, write_fd) = pipe();
+
+    let argv = vec![CString::new(fixture.to_str().unwrap()).unwrap()];
+    let envp: Vec<CString> = Vec::new();
+
+    let (session, loaded) =
+        match spawn_and_inject(&fixture, &argv, &envp, &shim, Some(write_fd.as_raw_fd())) {
+            Ok(pair) => pair,
+            Err(e) if e.is_permission_denied() => {
+                eprintln!("SKIP: ptrace injection denied on this host: {e}");
+                return;
+            }
+            Err(e) => panic!("spawn_and_inject failed: {e}"),
+        };
+    drop(write_fd);
+    let pid = session.pid();
+    eprintln!(
+        "shim loaded at base=0x{:x} span=0x{:x}",
+        loaded.base, loaded.span
+    );
+
+    let shim_bytes = fs::read(&shim).expect("read shim bytes");
+    let install_vaddr =
+        hybrid::resolve_dynsym_vaddr(&shim_bytes, "ah_h1_install").expect("resolve ah_h1_install");
+    let install_child = loaded.base + install_vaddr;
+    let arm_vaddr =
+        hybrid::resolve_dynsym_vaddr(&shim_bytes, "ah_h3_arm_req").expect("resolve ah_h3_arm_req");
+    let arm_child = loaded.base + arm_vaddr;
+    eprintln!("ah_h1_install child=0x{install_child:x}; ah_h3_arm_req child=0x{arm_child:x}");
+
+    // SCAN the fixture's .text for the two openat sites.
+    let (text_start, text_end) = tracee_text_range(pid, &fixture).expect("fixture .text mapping");
+    let image = hybrid::read_tracee_range(&session, text_start, text_end).expect("read .text");
+    let sites = scan_syscall_sites(&image, text_start);
+    let openat: Vec<_> = sites.iter().filter(|s| s.nr == Some(257)).collect();
+    eprintln!(
+        "scan: {} total 0f 05 sites; openat(257)={:?}",
+        sites.len(),
+        openat.iter().map(|s| format!("0x{:x}", s.addr)).collect::<Vec<_>>(),
+    );
+    assert!(
+        openat.len() >= 2,
+        "expected >= 2 openat(257) sites (A + B), got {}",
+        openat.len()
+    );
+
+    // PATCH ONLY the FIRST openat site; DELIBERATELY LEAVE THE SECOND unpatched
+    // (that is the scan "miss" the backstop must catch).
+    let patched_site = openat[0].addr;
+    let unpatched_site = openat[1].addr;
+    eprintln!(
+        "patching openat @0x{patched_site:x}; LEAVING openat @0x{unpatched_site:x} UNPATCHED"
+    );
+    let want: Vec<(u64, i64)> = vec![(patched_site, 257)];
+    let outcome = hybrid::install_patches(&session, install_child, &want).expect("install patches");
+    eprintln!(
+        "install: requested={:?} patched={} last_diagnostic={}",
+        outcome.requested, outcome.patched, outcome.last_diagnostic
+    );
+    assert_eq!(
+        outcome.patched, 1,
+        "expected exactly ONE site patched; diagnostic={}",
+        outcome.last_diagnostic
+    );
+
+    // ARM the SBI-H3 backstop in PURE IN-PROCESS mode (want_notif=false → ALL
+    // non-allowlisted syscalls, including the unpatched openat, RET_TRAP →
+    // SIGSYS handler). The H1 hook-pool range is auto-allowlisted so the
+    // patched site's re-issue does not double-trap.
+    let arm = hybrid::arm_backstop(&session, arm_child, false, None).expect("arm backstop");
+    eprintln!(
+        "arm: rc={} listener_fd={} last_stage={} last_errno={} shim.text=[0x{:x},0x{:x})",
+        arm.rc, arm.listener_fd, arm.last_stage, arm.last_errno, arm.text_start, arm.text_end
+    );
+    assert_eq!(
+        arm.rc, 0,
+        "backstop arm failed: stage={} errno={}",
+        arm.last_stage, arm.last_errno
+    );
+    assert!(
+        arm.text_start != 0 && arm.text_end > arm.text_start,
+        "backstop did not discover a shim .text range"
+    );
+
+    // DETACH — the fixture now runs patched + armed with NO tracer.
+    session.detach().expect("detach");
+
+    let code = TraceeSession::wait_child_exit(pid).ok();
+    let mut captured = String::new();
+    {
+        let mut f = std::fs::File::from(read_fd);
+        let _ = f.read_to_string(&mut captured);
+    }
+    eprintln!("child exit={code:?}\ncaptured child stderr:\n{captured}");
+
+    // The PATCHED openat fires the H1 hook log and its original runs (A opened).
+    assert!(
+        captured.contains("nr=257 caught"),
+        "patched openat H1 hook did not fire: {captured:?}"
+    );
+    assert!(
+        captured.contains("FIXTURE opened A"),
+        "patched openat did not proceed (A): {captured:?}"
+    );
+    // The UNPATCHED openat is caught by the SIGSYS backstop and re-issued.
+    assert!(
+        captured.contains("backstop caught nr=257"),
+        "unpatched openat was NOT caught by the seccomp backstop: {captured:?}"
+    );
+    assert!(
+        captured.contains("FIXTURE opened B"),
+        "unpatched openat did not succeed after backstop re-issue (B): {captured:?}"
+    );
+    assert!(
+        captured.contains("FIXTURE done"),
+        "fixture did not run to completion: {captured:?}"
+    );
+    assert_eq!(
+        code,
+        Some(0),
+        "fixture must exit cleanly post-detach + armed: {captured:?}"
+    );
+}
+
+/// Resolve a real `echo` binary path (NixOS has no `/bin/echo`).
+fn echo_path() -> String {
+    for cand in [
+        "/bin/echo",
+        "/run/current-system/sw/bin/echo",
+        "/usr/bin/echo",
+    ] {
+        if Path::new(cand).exists() {
+            return cand.to_string();
+        }
+    }
+    if let Ok(o) = Command::new("sh").arg("-c").arg("command -v echo").output() {
+        let p = String::from_utf8_lossy(&o.stdout).trim().to_string();
+        if !p.is_empty() && Path::new(&p).exists() {
+            return p;
+        }
+    }
+    "/bin/echo".to_string()
+}
+
+/// Build a static-pie musl fixture whose `main` issues a single `execve` site
+/// (of `echo EXECED`) that we leave UNPATCHED — the seccomp USER_NOTIF backstop
+/// must observe it.
+fn build_exec_fixture(dir: &Path, musl: &str, echo: &str) -> Option<PathBuf> {
+    let src = dir.join("h3_exec_fixture.c");
+    let bin = dir.join("h3_exec_fixture");
+    let source = format!(
+        r#"
+static long stub_execve(const char *p, char *const *a, char *const *e){{
+  long r;
+  __asm__ volatile("mov $59,%%eax\n\t syscall\n\t"
+    ".byte 0x90,0x90,0x90,0x90,0x90,0x90,0x90,0x90\n\t"
+    : "=a"(r) : "D"(p),"S"(a),"d"(e) : "rcx","r11","memory");
+  return r;
+}}
+static long stub_write(long fd, const char *b, long n){{
+  long r;
+  __asm__ volatile("mov $1,%%eax\n\t syscall"
+    : "=a"(r) : "D"(fd),"S"(b),"d"(n): "rcx","r11","memory");
+  return r;
+}}
+int main(void){{
+  stub_write(2, "FIXTURE pre-exec\n", 17);
+  char *argv[] = {{(char*)"echo", (char*)"EXECED", 0}};
+  char *envp[] = {{0}};
+  stub_execve("{echo}", argv, envp);
+  stub_write(2, "FIXTURE post-execve\n", 20);
+  return 0;
+}}
+"#
+    );
+    fs::write(&src, source).expect("write exec fixture source");
+    let out = Command::new(musl)
+        .args(["-static-pie", "-fPIE", "-O0", "-fno-stack-protector", "-o"])
+        .arg(&bin)
+        .arg(&src)
+        .output();
+    match out {
+        Ok(o) if o.status.success() => Some(bin),
+        Ok(o) => {
+            eprintln!(
+                "SKIP: exec fixture build failed:\n{}",
+                String::from_utf8_lossy(&o.stderr)
+            );
+            None
+        }
+        Err(e) => {
+            eprintln!("SKIP: musl gcc {musl} not runnable: {e}");
+            None
+        }
+    }
+}
+
+/// SBI-H3 — USER_NOTIF exec backstop proof.
+///
+/// A static-pie musl fixture with an execve site LEFT UNPATCHED; the backstop is
+/// armed with `SECCOMP_FILTER_FLAG_NEW_LISTENER` (execve → RET_USER_NOTIF), and
+/// the listener fd is exported (via `SCM_RIGHTS`) to a Rust notifier. After
+/// DETACH, the fixture hits the unpatched execve; the kernel routes it to
+/// USER_NOTIF and BLOCKS until the notifier services it. We assert the notifier
+/// OBSERVES the missed execve at the kernel boundary (`nr == 59`), then respond
+/// CONTINUE so the exec proceeds — proving the exec tail is backstopped even
+/// though an in-process handler could not survive the exec.
+#[test]
+fn h3_user_notif_backstop_observes_unpatched_execve() {
+    if ptrace_scope() >= 2 {
+        eprintln!("SKIP: kernel.yama.ptrace_scope >= 2 (admin-only); needs <= 1.");
+        return;
+    }
+    let musl = match find_musl_gcc() {
+        Some(m) => m,
+        None => {
+            eprintln!("SKIP: no musl-gcc to build the static-pie fixture.");
+            return;
+        }
+    };
+    let echo = echo_path();
+    eprintln!("using musl-gcc: {musl}; echo: {echo}");
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let fixture = match build_exec_fixture(dir.path(), &musl, &echo) {
+        Some(f) => f,
+        None => return,
+    };
+    assert_static_pie(&fixture);
+
+    let shim = match build_shim(dir.path()) {
+        Some(s) => s,
+        None => return,
+    };
+
+    let (read_fd, write_fd) = pipe();
+    let argv = vec![CString::new(fixture.to_str().unwrap()).unwrap()];
+    let envp: Vec<CString> = Vec::new();
+
+    let (session, loaded) =
+        match spawn_and_inject(&fixture, &argv, &envp, &shim, Some(write_fd.as_raw_fd())) {
+            Ok(pair) => pair,
+            Err(e) if e.is_permission_denied() => {
+                eprintln!("SKIP: ptrace injection denied on this host: {e}");
+                return;
+            }
+            Err(e) => panic!("spawn_and_inject failed: {e}"),
+        };
+    drop(write_fd);
+    let pid = session.pid();
+
+    let shim_bytes = fs::read(&shim).expect("read shim bytes");
+    let arm_vaddr =
+        hybrid::resolve_dynsym_vaddr(&shim_bytes, "ah_h3_arm_req").expect("resolve ah_h3_arm_req");
+    let arm_child = loaded.base + arm_vaddr;
+
+    // We do NOT patch the execve site — it is the deliberate scan "miss" the
+    // USER_NOTIF backstop must catch. (No install_patches call; the hook pool
+    // is empty, which is fine — arm auto-discovers it as absent.)
+
+    // Set up the notifier socket + a thread that (1) receives the exported
+    // listener fd, then (2) blocks on NOTIF_RECV until the missed execve fires
+    // post-detach, records its nr, and responds CONTINUE.
+    let sock_path = dir.path().join("h3_notify.sock");
+    let listener = notifier::bind(&sock_path).expect("bind notifier socket");
+
+    let (tx, rx) = std::sync::mpsc::channel::<i32>();
+    let notifier_thread = std::thread::spawn(move || {
+        use std::os::fd::AsRawFd;
+        // 1. Receive the seccomp listener fd from the shim (sent during arm).
+        let listener_fd = match notifier::receive_listener_fd(&listener) {
+            Ok(fd) => fd,
+            Err(e) => {
+                eprintln!("notifier: receive_listener_fd failed: {e}");
+                let _ = tx.send(-1);
+                return;
+            }
+        };
+        eprintln!("notifier: received seccomp listener fd = {}", listener_fd.as_raw_fd());
+        // 2. Block until the missed execve fires (post-detach), observe it.
+        match notifier::recv_one(listener_fd.as_raw_fd()) {
+            Ok(obs) => {
+                eprintln!(
+                    "notifier: OBSERVED missed syscall nr={} pid={} id={}",
+                    obs.nr, obs.pid, obs.id
+                );
+                let _ = tx.send(obs.nr);
+                // Respond CONTINUE so the kernel runs the original exec.
+                if let Err(e) = notifier::respond_continue(listener_fd.as_raw_fd(), obs.id) {
+                    eprintln!("notifier: respond_continue failed: {e}");
+                }
+            }
+            Err(e) => {
+                eprintln!("notifier: recv_one failed: {e}");
+                let _ = tx.send(-1);
+            }
+        }
+    });
+
+    // ARM with USER_NOTIF + export the listener fd to the notifier socket. The
+    // shim connects to the socket and sends the fd during this call.
+    let arm = hybrid::arm_backstop(
+        &session,
+        arm_child,
+        true,
+        Some(sock_path.to_str().unwrap()),
+    )
+    .expect("arm backstop (notif)");
+    eprintln!(
+        "arm(notif): rc={} listener_fd={} send_rc={} last_stage={} last_errno={}",
+        arm.rc, arm.listener_fd, arm.send_rc, arm.last_stage, arm.last_errno
+    );
+    assert_eq!(
+        arm.rc, 0,
+        "USER_NOTIF backstop arm failed: stage={} errno={}",
+        arm.last_stage, arm.last_errno
+    );
+    assert!(
+        arm.listener_fd >= 0,
+        "arm with NEW_LISTENER did not return a valid listener fd"
+    );
+    assert_eq!(
+        arm.send_rc, 0,
+        "listener fd was not exported to the notifier via SCM_RIGHTS"
+    );
+
+    // DETACH — the fixture runs, hits the unpatched execve → USER_NOTIF blocks
+    // until the notifier responds.
+    session.detach().expect("detach");
+
+    // The notifier must observe the missed execve (nr == 59).
+    let observed_nr = rx
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("notifier did not observe the missed execve within 10s");
+    assert_eq!(
+        observed_nr, 59,
+        "notifier observed the wrong syscall nr (expected execve=59)"
+    );
+
+    let code = TraceeSession::wait_child_exit(pid).ok();
+    let _ = notifier_thread.join();
+
+    let mut captured = String::new();
+    {
+        let mut f = std::fs::File::from(read_fd);
+        let _ = f.read_to_string(&mut captured);
+    }
+    eprintln!("child exit={code:?}\ncaptured child stderr:\n{captured}");
+
+    // The load-bearing proof: the notifier OBSERVED the missed execve at the
+    // kernel boundary (asserted above). The fixture reached the exec point.
+    assert!(
+        captured.contains("FIXTURE pre-exec"),
+        "fixture did not reach the exec site: {captured:?}"
+    );
+    // After CONTINUE the real `echo EXECED` runs (stdout, not on this fd-2
+    // pipe); the fixture must NOT fall through to post-execve (exec succeeded).
+    assert!(
+        !captured.contains("FIXTURE post-execve"),
+        "execve unexpectedly returned (should have exec'd echo): {captured:?}"
+    );
+}

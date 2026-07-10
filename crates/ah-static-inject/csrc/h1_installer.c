@@ -546,17 +546,59 @@ extern int stackable_linux_measure_original_trampoline(
  * The message bytes live near the end of the same page. Returns the hook entry
  * or NULL.
  */
+/* Shared hook-page pool.
+ *
+ * SBI-H3's seccomp backstop needs a SINGLE contiguous PC range to allowlist for
+ * the emitted per-site hook stubs (a patched site re-issues its ORIGINAL
+ * syscall from inside its emitted hook page; that `syscall` PC must be
+ * allowlisted or it would trap the backstop). Rather than one independent mmap
+ * per site (non-contiguous, un-allowlistable as a range), all hook stubs are
+ * carved from ONE up-front RWX region so their PCs form a single [start,end)
+ * that `ah_h1_hook_pool_start/end` export for the backstop's PC-range filter.
+ *
+ * Sized for AH_H1_MAX_SITES stubs at up to 4 KiB each. The pool is mapped RWX
+ * (not flipped to RX) because stubs are written then executed and we keep it
+ * simple; the page range is still a tight allowlist for the backstop. */
+static unsigned char *ah_h1_hook_pool = (unsigned char *)0;
+static unsigned long  ah_h1_hook_pool_off = 0;
+static unsigned long  ah_h1_hook_pool_cap = 0;
+
+unsigned long ah_h1_hook_pool_start(void);
+unsigned long ah_h1_hook_pool_end(void);
+unsigned long ah_h1_hook_pool_start(void) {
+  return (unsigned long)(uintptr_t)ah_h1_hook_pool;
+}
+unsigned long ah_h1_hook_pool_end(void) {
+  if (!ah_h1_hook_pool) return 0;
+  return (unsigned long)(uintptr_t)ah_h1_hook_pool + ah_h1_hook_pool_cap;
+}
+
+/* Carve one page-aligned 4 KiB slot from the pool (lazily mapped). */
+static unsigned char *ah_h1_hook_pool_alloc(void) {
+  if (!ah_h1_hook_pool) {
+    ah_h1_hook_pool_cap = (unsigned long)AH_H1_MAX_SITES * 4096UL;
+    long mapped = stackable_linux_raw_syscall6(
+        SYS_mmap, 0, (long)ah_h1_hook_pool_cap,
+        PROT_READ | PROT_WRITE | PROT_EXEC,
+        MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (mapped < 0) return (unsigned char *)0;
+    ah_h1_hook_pool = (unsigned char *)(uintptr_t)mapped;
+    ah_h1_hook_pool_off = 0;
+  }
+  if (ah_h1_hook_pool_off + 4096 > ah_h1_hook_pool_cap) return (unsigned char *)0;
+  unsigned char *slot = ah_h1_hook_pool + ah_h1_hook_pool_off;
+  ah_h1_hook_pool_off += 4096;
+  return slot;
+}
+
 static unsigned char *ah_h1_emit_stub_hook(unsigned long site,
                                            long nr,
                                            const unsigned char *tail,
                                            unsigned long tail_len,
                                            unsigned long patch_len,
                                            unsigned long policy_fn) {
-  long mapped = stackable_linux_raw_syscall6(
-      SYS_mmap, 0, 4096, PROT_READ | PROT_WRITE,
-      MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-  if (mapped < 0) return (unsigned char *)0;
-  unsigned char *page = (unsigned char *)(uintptr_t)mapped;
+  unsigned char *page = ah_h1_hook_pool_alloc();
+  if (page == (unsigned char *)0) return (unsigned char *)0;
 
   char *msg = (char *)(page + 4096 - 64);
   long msglen = ah_h1_fmt_nr(msg, nr);
@@ -644,8 +686,8 @@ static unsigned char *ah_h1_emit_stub_hook(unsigned long site,
   { uint64_t back = (uint64_t)(site + patch_len); memcpy(p, &back, 8); p += 8; }
   *p++ = 0xff; *p++ = 0xe0;             /* jmp rax */
 
-  (void)stackable_linux_raw_syscall6(SYS_mprotect, (long)(uintptr_t)page,
-                                     4096, PROT_READ | PROT_EXEC, 0, 0, 0);
+  /* The pool is mapped RWX up front (see ah_h1_hook_pool_alloc), so no
+   * per-stub mprotect is needed — the bytes just written are executable. */
   return page;
 }
 

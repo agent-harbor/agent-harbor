@@ -99,7 +99,17 @@ pub use supervisor::{ExecDecision, ExecEvent, ExecPolicy, ExecSupervisor, Superv
 pub mod hybrid;
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-pub use hybrid::{HybridInstallOutcome, install_patches, patchable_sites, resolve_dynsym_vaddr};
+pub use hybrid::{
+    BackstopArmOutcome, HybridInstallOutcome, arm_backstop, install_patches, patchable_sites,
+    resolve_dynsym_vaddr,
+};
+
+/// SBI-H3 external USER_NOTIF notifier: receive the seccomp listener fd the
+/// injected shim exports via `SCM_RIGHTS`, then service
+/// `SECCOMP_IOCTL_NOTIF_RECV` to OBSERVE a missed `execve`/`execveat` at the
+/// kernel boundary (the exec tail the in-process SIGSYS handler cannot survive).
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub mod notifier;
 
 // x86_64 syscall numbers used by the driver's convenience helpers. Kept here
 // (not behind cfg) so callers can reference them in tests regardless of host.
