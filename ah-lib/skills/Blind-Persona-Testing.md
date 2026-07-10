@@ -151,13 +151,28 @@ round, the coordinator must have read (not skimmed):
     unit named (GB-per-million-requests, CPU-hours on an emergency
     workflow). "Every rate is printed" is necessary but not
     sufficient; a meter with no cap is a liability, not a feature.
+21. **Test pagers sequentially within a portfolio; propagate
+    cross-cutting fixes before the next test.** Portfolio pagers share
+    doctrine (trust footers, pricing model, voice, the lead-with-the-
+    fresh-thing lesson). Running them in parallel makes every test
+    independently re-discover the _same_ cross-cutting defect —
+    wasted signal and duplicated findings (the metering-ceiling
+    defect was re-reported four times this way). Instead: test one
+    pager, apply its findings, then **before testing the next,
+    pre-apply every already-known cross-cutting fix to it** (print
+    the price, cap the meter, de-risk the trust footer, match the
+    per-buyer voice, lead with the differentiated wedge). Each test
+    then surfaces what is genuinely new to _that_ pager. Parallel
+    testing is still fine for the very first pass of a fresh portfolio
+    (to discover the cross-cutting set); after that, go sequential.
 
 ### Standard persona-agent prompt template
 
 The canonical template is `ah-lib/workflows/persona-blind-test.md`
 (placeholders: `PERSONA_BIO`, `EXTRA_ITEMS`, `ONE_PAGER_TEXT`) — use
-it rather than re-deriving the prompt. Launch all pairings in
-parallel as background sub-agents. For reference, the template body:
+it rather than re-deriving the prompt. For a fresh portfolio's first
+pass, launch pairings in parallel; thereafter test sequentially
+(rule 21). For reference, the template body:
 
 ```
 Role-play exercise. Do NOT read any files. React purely as the
