@@ -235,10 +235,7 @@ fn resolve_test_bash() -> String {
         if out.status.success() {
             for line in String::from_utf8_lossy(&out.stdout).lines() {
                 let cand = PathBuf::from(line.trim());
-                if cand
-                    .to_string_lossy()
-                    .eq_ignore_ascii_case(&*wsl_bash.to_string_lossy())
-                {
+                if cand.to_string_lossy().eq_ignore_ascii_case(&*wsl_bash.to_string_lossy()) {
                     continue;
                 }
                 if cand.exists() {

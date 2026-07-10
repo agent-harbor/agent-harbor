@@ -68,11 +68,11 @@ use std::path::{Path, PathBuf};
 use nix::errno::Errno;
 use nix::sys::ptrace;
 use nix::sys::signal::Signal;
-use nix::sys::wait::{waitpid, WaitPidFlag, WaitStatus};
+use nix::sys::wait::{WaitPidFlag, WaitStatus, waitpid};
 use nix::unistd::Pid;
 
 use crate::error::StaticInjectError;
-use crate::{TraceeSession, PROT_READ, PROT_WRITE};
+use crate::{PROT_READ, PROT_WRITE, TraceeSession};
 
 /// `execve(2)` syscall number on x86_64-linux.
 const SYS_EXECVE: u64 = 59;
@@ -239,7 +239,10 @@ impl ExecSupervisor {
     /// substitute) execs, the tracer stays attached and the *next* exec is
     /// caught again. Children from clone/fork/vfork are tracked and continued so
     /// the supervisor never deadlocks waiting on a task it forgot to resume.
-    pub fn run<P: ExecPolicy>(&mut self, policy: &mut P) -> Result<SuperviseOutcome, StaticInjectError> {
+    pub fn run<P: ExecPolicy>(
+        &mut self,
+        policy: &mut P,
+    ) -> Result<SuperviseOutcome, StaticInjectError> {
         // Kick off the root: PTRACE_SYSCALL to its first syscall-entry stop. The
         // root_session left it stopped at the post-exec SIGTRAP with entry regs.
         // We drop the session's ownership of teardown (we manage the loop now)
@@ -265,7 +268,7 @@ impl ExecSupervisor {
                     return Err(StaticInjectError::Ptrace {
                         op: "waitpid",
                         source: e,
-                    })
+                    });
                 }
             };
 
@@ -287,11 +290,8 @@ impl ExecSupervisor {
                     // an mmap at an execve syscall-ENTRY stop instead would
                     // corrupt the pending execve, so children must get their
                     // scratch here — before they reach execve.
-                    let needs_scratch = self
-                        .tracees
-                        .get(&pid)
-                        .map(|t| t.scratch.is_none())
-                        .unwrap_or(false);
+                    let needs_scratch =
+                        self.tracees.get(&pid).map(|t| t.scratch.is_none()).unwrap_or(false);
                     if needs_scratch && sig == Signal::SIGSTOP {
                         match self.inject_mmap(pid, PAGE, PROT_READ | PROT_WRITE) {
                             Ok(base) => {
@@ -338,9 +338,7 @@ impl ExecSupervisor {
         }
 
         let exit_code = root_exit.ok_or_else(|| {
-            StaticInjectError::ChildAbnormalExit(
-                "root tracee never reported an exit status".into(),
-            )
+            StaticInjectError::ChildAbnormalExit("root tracee never reported an exit status".into())
         })?;
 
         Ok(SuperviseOutcome {
@@ -676,9 +674,7 @@ impl ExecSupervisor {
                 t.scratch_len = 0;
                 ptrace::syscall(pid, None).map_err(|e| classify("PTRACE_SYSCALL", e))?;
             }
-            libc::PTRACE_EVENT_CLONE
-            | libc::PTRACE_EVENT_FORK
-            | libc::PTRACE_EVENT_VFORK => {
+            libc::PTRACE_EVENT_CLONE | libc::PTRACE_EVENT_FORK | libc::PTRACE_EVENT_VFORK => {
                 // The new child's pid is available via PTRACE_GETEVENTMSG. The
                 // child is auto-traced (inherited options) and will report its
                 // own initial stop; we pre-track it so its memory fd is ready.

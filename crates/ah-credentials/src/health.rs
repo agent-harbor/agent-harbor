@@ -57,18 +57,10 @@ pub struct HealthCheckOptions {
 /// This is intentionally part of the public health API so production callers
 /// can later supply enterprise gateways or test-compatible provider endpoints
 /// without changing the health-check contract.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct ProviderProbeConfig {
     /// Claude/Anthropic-compatible API probe configuration.
     pub claude: ClaudeProbeConfig,
-}
-
-impl Default for ProviderProbeConfig {
-    fn default() -> Self {
-        Self {
-            claude: ClaudeProbeConfig::default(),
-        }
-    }
 }
 
 /// Claude/Anthropic-compatible API probe configuration.

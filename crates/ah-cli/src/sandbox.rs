@@ -1970,8 +1970,7 @@ impl SandboxRunArgs {
                 // `exec_dir` would be OUTSIDE `AGENTFS_INTERPOSE_WORKDIR`
                 // as far as the shim is concerned, which would defeat the
                 // whole point of this scoping.
-                let scoped_tmp =
-                    workspace_path.join(format!(".ah-tmp-{}", std::process::id()));
+                let scoped_tmp = workspace_path.join(format!(".ah-tmp-{}", std::process::id()));
                 match std::fs::create_dir_all(&scoped_tmp) {
                     Ok(()) => {
                         let tmp_value = scoped_tmp.to_string_lossy().into_owned();

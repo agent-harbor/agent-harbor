@@ -43,9 +43,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex};
 
-use ah_static_inject::{
-    ExecDecision, ExecEvent, ExecSupervisor, StaticInjectError,
-};
+use ah_static_inject::{ExecDecision, ExecEvent, ExecSupervisor, StaticInjectError};
 
 // ---------------------------------------------------------------------------
 // Fixtures (freestanding, static, no PT_INTERP). Kept in-test so the proof is
@@ -426,7 +424,10 @@ fn local_lets_original_run() {
         !captured.contains("[substitute]"),
         "substitute ran despite Local; captured: {captured:?}"
     );
-    assert_eq!(code, 7, "ORIGINAL exit code (7) not propagated (got {code})");
+    assert_eq!(
+        code, 7,
+        "ORIGINAL exit code (7) not propagated (got {code})"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -546,9 +547,7 @@ fn forked_child_exec_is_supervised() {
     // The forked child performed the exec (argv0 "CHILD"); the supervisor must
     // have caught it and routed it.
     assert!(
-        events
-            .iter()
-            .any(|e| e.argv.first().map(|s| s.as_str()) == Some("CHILD")),
+        events.iter().any(|e| e.argv.first().map(|s| s.as_str()) == Some("CHILD")),
         "the forked child's exec was not caught (supervisor missed the clone/fork \
          task); events: {:?}",
         events.iter().map(|e| &e.argv).collect::<Vec<_>>()
@@ -563,7 +562,10 @@ fn forked_child_exec_is_supervised() {
         "ORIGINAL ran in the forked child despite Route; captured: {captured:?}"
     );
     // The forker propagates the child's exit code; the substitute exits 0.
-    assert_eq!(code, 0, "forker did not exit with the child's code 0 (got {code})");
+    assert_eq!(
+        code, 0,
+        "forker did not exit with the child's code 0 (got {code})"
+    );
 }
 
 // ---------------------------------------------------------------------------

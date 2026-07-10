@@ -1755,7 +1755,8 @@ impl NativeTuiHarness {
                 // a drive failure. `--no-monitoring` (RecorderOptions) already
                 // suppresses the LD_PRELOAD command-trace shim, so these are purely
                 // diagnostic.
-                let amp_log = self.working_dir.join("amp-internal.log").to_string_lossy().to_string();
+                let amp_log =
+                    self.working_dir.join("amp-internal.log").to_string_lossy().to_string();
                 // AMP_SKIP_UPDATE_CHECK=1 matches the standalone POC's env (its
                 // `/bin/amp` Nix wrapper sets it): the test amp binary lives at a
                 // "non-standard binary path" (a Nix store libexec), so amp's first-run
