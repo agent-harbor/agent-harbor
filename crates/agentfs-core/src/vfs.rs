@@ -7407,12 +7407,28 @@ impl FsCore {
         let upper_path =
             backstore.root_path().join(vfs_path.strip_prefix("/").unwrap_or(&vfs_path));
 
-        // 7. If parent directories don't exist in the backstore, create them.
-        if let Some(parent) = upper_path.parent() {
-            if let Err(e) = std::fs::create_dir_all(parent) {
-                return Err(FsError::Io(e));
+        // 7. Materialize the parent directory chain in the backstore ONLY when
+        //    we are about to create a file / directory there.  Deferring the
+        //    `create_dir_all(parent)` call into the create branches prevents
+        //    a read-only open of a non-existent workspace path from
+        //    persistently materialising parent directories in the backstore
+        //    (bench-nim reproducer: Cygwin/MSYS bash on Windows can issue
+        //    NtCreateFile with a workspace-prefixed path whose tail is the
+        //    entire bash `-c` script text with embedded `\` separators;
+        //    unconditional `create_dir_all(parent)` would then create the
+        //    script-text-derived directory chain in the backstore, and the
+        //    top-level entry would leak into every subsequent readdir of
+        //    the workspace root as a phantom entry).  The materialization
+        //    below is a closure to avoid duplicating the same three lines
+        //    at every actual-create site.
+        let ensure_parent = |target: &Path| -> Result<(), FsError> {
+            if let Some(parent) = target.parent() {
+                if let Err(e) = std::fs::create_dir_all(parent) {
+                    return Err(FsError::Io(e));
+                }
             }
-        }
+            Ok(())
+        };
 
         let pid_struct = PID(pid);
 
@@ -7431,6 +7447,7 @@ impl FsCore {
                     matches!(node.kind, NodeKind::Directory { .. })
                 };
                 if is_dir {
+                    ensure_parent(&upper_path)?;
                     std::fs::create_dir_all(&upper_path).map_err(FsError::Io)?;
                 } else if write
                     || (flags & platform::O_APPEND) != 0
@@ -7461,6 +7478,7 @@ impl FsCore {
                             // initially empty; readdir merges upper +
                             // lower minus whiteouts at enumeration time.
                             if attrs.is_dir {
+                                ensure_parent(&upper_path)?;
                                 std::fs::create_dir_all(&upper_path).map_err(FsError::Io)?;
                                 let _ = self.register_fd_copyup_node(
                                     &pid_struct,
@@ -7481,6 +7499,7 @@ impl FsCore {
                                 .ok_or(FsError::InvalidArgument)?;
                             let lower_path =
                                 lower_root.join(vfs_rel.strip_prefix("/").unwrap_or(vfs_rel));
+                            ensure_parent(&upper_path)?;
                             std::fs::copy(&lower_path, &upper_path).map_err(FsError::Io)?;
                             // Register the new upper node so subsequent
                             // resolve_path() calls see it as an upper entry
@@ -7503,6 +7522,7 @@ impl FsCore {
                             // the backstore.
                             if create {
                                 let want_dir = (flags & platform::O_DIRECTORY) != 0;
+                                ensure_parent(&upper_path)?;
                                 if want_dir {
                                     std::fs::create_dir_all(&upper_path).map_err(FsError::Io)?;
                                 } else {
@@ -7528,6 +7548,7 @@ impl FsCore {
                     }
                 } else if create {
                     let want_dir = (flags & platform::O_DIRECTORY) != 0;
+                    ensure_parent(&upper_path)?;
                     if want_dir {
                         std::fs::create_dir_all(&upper_path).map_err(FsError::Io)?;
                     } else {
@@ -8985,7 +9006,15 @@ impl FsCore {
         // Add lower entries first (if any), skipping whiteouts
         if let Some(lower_fs) = &self.lower_fs {
             if let Ok(lower_dir_entries) = lower_fs.readdir(path) {
+                let mut long_lower = 0;
+                for entry in &lower_dir_entries {
+                    if entry.name.len() > 60 { long_lower += 1; }
+                }
+                eprintln!("[TRACE] readdir_plus_overlay lower path={:?} n_lower={} n_lower_long={}", path, lower_dir_entries.len(), long_lower);
                 for entry in lower_dir_entries {
+                    if entry.name.len() > 60 {
+                        eprintln!("[TRACE]   lower long name.len={} first60={:?}", entry.name.len(), &entry.name.as_bytes()[..60]);
+                    }
                     let entry_path = path.join(&entry.name);
                     // Skip entries that have been deleted (whiteout)
                     if self.is_whiteout(pid, &entry_path) {
@@ -8995,10 +9024,22 @@ impl FsCore {
                         entries.insert(entry.name.clone(), (entry, attrs));
                     }
                 }
+            } else {
+                eprintln!("[TRACE] readdir_plus_overlay lower readdir failed path={:?}", path);
             }
         }
 
+        let before_backstore = entries.len();
         self.merge_backstore_dir_entries(pid, path, &mut entries);
+        let after_backstore = entries.len();
+        if after_backstore != before_backstore {
+            eprintln!("[TRACE] readdir_plus_overlay backstore added {} entries", after_backstore - before_backstore);
+        }
+        for k in entries.keys() {
+            if k.len() > 60 {
+                eprintln!("[TRACE] readdir_plus_overlay FINAL long name.len={} first60={:?}", k.len(), &k.as_bytes()[..60]);
+            }
+        }
 
         // Add/override with upper entries
         for (name, child_id) in upper_children {
