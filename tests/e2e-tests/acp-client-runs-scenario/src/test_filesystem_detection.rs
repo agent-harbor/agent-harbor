@@ -32,10 +32,13 @@
 
 use crate::agent_types::AgentType;
 use ah_cli::test_config;
+use ah_domain_types::WorkingCopyMode;
+use ah_fs_snapshots::FsSnapshotProvider;
 #[cfg(unix)]
 use ah_fs_snapshots_daemon::client::DaemonClient;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::OnceLock;
 use tracing::{debug, info};
 
 #[cfg(unix)]
@@ -101,6 +104,14 @@ pub struct TestFilesystemCapabilities {
     /// Detected via `ah_domain_types::get_default_mount_point()` and validated
     /// by checking for the `.agentfs/control` file.
     pub agentfs_mount: Option<PathBuf>,
+
+    /// Whether AgentFS FUSE overlay branch directories can be used as a process cwd.
+    ///
+    /// A visible mount is not enough for REST/ACP overlay execution: the agent
+    /// subprocess is launched with the prepared `/branches/<id>/...` directory
+    /// as its current directory, so detection must prove that path can actually
+    /// be used for process launch.
+    pub agentfs_overlay_cwd_ready: bool,
 
     /// Whether the sandbox provider is available.
     ///
@@ -270,6 +281,26 @@ impl TestFilesystemCapabilities {
             None
         };
 
+        let agentfs_overlay_cwd_ready = agentfs_mount.as_deref().is_some_and(|mount| {
+            match Self::probe_agentfs_overlay_process_cwd(mount) {
+                Ok(()) => {
+                    status_messages.push(format!(
+                        "AgentFS overlay cwd: {} (available)",
+                        mount.display()
+                    ));
+                    true
+                }
+                Err(reason) => {
+                    status_messages.push(format!(
+                        "AgentFS overlay cwd: {} (not available: {})",
+                        mount.display(),
+                        reason
+                    ));
+                    false
+                }
+            }
+        });
+
         // Detect FSKit availability (macOS 15.4+ native overlay)
         #[cfg(target_os = "macos")]
         let fskit_ready = agentfs::modes::supports_fskit();
@@ -361,6 +392,7 @@ impl TestFilesystemCapabilities {
             git_ready,
             agentfs_ready,
             agentfs_mount,
+            agentfs_overlay_cwd_ready,
             fskit_ready,
             interpose_ready,
             sandbox_ready,
@@ -377,6 +409,72 @@ impl TestFilesystemCapabilities {
         debug!("Detected filesystem capabilities: {:?}", caps);
 
         caps
+    }
+
+    fn probe_agentfs_overlay_process_cwd(mount_point: &Path) -> Result<(), String> {
+        static PROBE: OnceLock<(PathBuf, Result<(), String>)> = OnceLock::new();
+
+        if let Some((cached_mount, cached_result)) = PROBE.get() {
+            if cached_mount == mount_point {
+                return cached_result.clone();
+            }
+        }
+
+        let result = Self::run_agentfs_overlay_process_cwd_probe(mount_point);
+        let _ = PROBE.set((mount_point.to_path_buf(), result.clone()));
+        result
+    }
+
+    fn run_agentfs_overlay_process_cwd_probe(mount_point: &Path) -> Result<(), String> {
+        let repo = tempfile::Builder::new()
+            .prefix(".agentfs-overlay-cwd-probe.")
+            .tempdir_in(mount_point)
+            .map_err(|err| format!("create probe workspace: {err}"))?;
+
+        let provider =
+            ah_fs_snapshots::AgentFsProvider::with_mode(ah_fs_snapshots::AgentFsMode::Fuse);
+        let workspace = provider
+            .prepare_writable_workspace(repo.path(), WorkingCopyMode::CowOverlay)
+            .map_err(|err| format!("prepare AgentFS branch workspace: {err}"))?;
+
+        let spawn_result = Self::spawn_success_in_current_dir(&workspace.exec_path);
+        if let Err(err) = provider.cleanup(&workspace.cleanup_token) {
+            debug!(
+                cleanup_token = %workspace.cleanup_token,
+                error = %err,
+                "AgentFS overlay cwd probe cleanup failed"
+            );
+        }
+
+        spawn_result.map_err(|err| {
+            format!(
+                "spawn probe failed in prepared branch cwd {}: {}",
+                workspace.exec_path.display(),
+                err
+            )
+        })
+    }
+
+    fn spawn_success_in_current_dir(path: &Path) -> Result<(), String> {
+        let mut command = Self::success_command();
+        let status = command.current_dir(path).status().map_err(|err| err.to_string())?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err(format!("probe command exited with {status}"))
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    fn success_command() -> Command {
+        let mut command = Command::new("cmd");
+        command.args(["/C", "exit", "0"]);
+        command
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    fn success_command() -> Command {
+        Command::new("true")
     }
 
     /// Check if the AgentFS daemon socket exists and is connectable, spawning
@@ -871,11 +969,11 @@ impl TestFilesystemCapabilities {
             // harness. A daemon socket alone is not sufficient: the source path
             // must live under a mount with `.agentfs/control` for preparation to
             // work. ZFS/Btrfs coverage uses the explicit `cow-overlay` mode.
-            "overlay" => self.agentfs_mount.is_some(),
+            "overlay" => self.agentfs_overlay_cwd_ready,
             "cow_overlay" | "cow-overlay" => {
                 self.fskit_ready
                     || self.interpose_ready
-                    || self.agentfs_mount.is_some()
+                    || self.agentfs_overlay_cwd_ready
                     || self.zfs_ready
                     || self.btrfs_ready
             }
@@ -1289,6 +1387,10 @@ mod tests {
         eprintln!("interpose_ready: {}", caps.interpose_ready);
         eprintln!("agentfs_ready: {}", caps.agentfs_ready);
         eprintln!("agentfs_mount: {:?}", caps.agentfs_mount);
+        eprintln!(
+            "agentfs_overlay_cwd_ready: {}",
+            caps.agentfs_overlay_cwd_ready
+        );
         eprintln!("summary: {}", caps.summary());
         eprintln!("available modes: {:?}", modes);
         for msg in &caps.status_messages {
@@ -1317,11 +1419,17 @@ mod tests {
             );
         }
 
-        // Generic overlay should work only for the AgentFS FUSE mount transport.
-        if caps.agentfs_mount.is_some() {
+        // Generic overlay should work only when AgentFS FUSE branch directories
+        // can be used as process working directories.
+        if caps.agentfs_overlay_cwd_ready {
             assert!(
                 caps.is_mode_available("overlay"),
-                "generic overlay should be available when the AgentFS mount is ready"
+                "generic overlay should be available when AgentFS branch cwd launch is ready"
+            );
+        } else {
+            assert!(
+                !caps.is_mode_available("overlay"),
+                "generic overlay must not be available without AgentFS branch cwd launch"
             );
         }
     }
@@ -1336,6 +1444,7 @@ mod tests {
             fskit_ready: false,
             interpose_ready: false,
             agentfs_mount: None,
+            agentfs_overlay_cwd_ready: false,
             sandbox_ready: true,
             test_root: None,
             opencode_available: false,
@@ -1358,6 +1467,72 @@ mod tests {
         assert_eq!(
             caps.available_working_copy_modes(),
             vec!["in_place", "git_worktree"]
+        );
+    }
+
+    #[test]
+    fn generic_overlay_requires_agentfs_branch_cwd_launch_not_just_mount() {
+        let mount = tempfile::tempdir().expect("temp mount placeholder");
+        let caps = TestFilesystemCapabilities {
+            zfs_ready: false,
+            btrfs_ready: false,
+            git_ready: true,
+            agentfs_ready: true,
+            fskit_ready: false,
+            interpose_ready: false,
+            agentfs_mount: Some(mount.path().to_path_buf()),
+            agentfs_overlay_cwd_ready: false,
+            sandbox_ready: true,
+            test_root: None,
+            opencode_available: false,
+            codex_available: false,
+            claude_code_available: false,
+            goose_available: false,
+            grok_available: false,
+            llm_proxy_available: false,
+            status_messages: Vec::new(),
+        };
+
+        assert!(
+            !caps.is_mode_available("overlay"),
+            "generic overlay needs a branch cwd launch probe, not just a mount"
+        );
+        assert!(
+            !caps.is_mode_available("cow-overlay"),
+            "AgentFS must not make cow-overlay available when branch cwd launch fails"
+        );
+    }
+
+    #[test]
+    fn generic_overlay_available_when_agentfs_branch_cwd_launch_is_ready() {
+        let mount = tempfile::tempdir().expect("temp mount placeholder");
+        let caps = TestFilesystemCapabilities {
+            zfs_ready: false,
+            btrfs_ready: false,
+            git_ready: true,
+            agentfs_ready: true,
+            fskit_ready: false,
+            interpose_ready: false,
+            agentfs_mount: Some(mount.path().to_path_buf()),
+            agentfs_overlay_cwd_ready: true,
+            sandbox_ready: true,
+            test_root: None,
+            opencode_available: false,
+            codex_available: false,
+            claude_code_available: false,
+            goose_available: false,
+            grok_available: false,
+            llm_proxy_available: false,
+            status_messages: Vec::new(),
+        };
+
+        assert!(
+            caps.is_mode_available("overlay"),
+            "generic overlay should be available once branch cwd launch is ready"
+        );
+        assert!(
+            caps.is_mode_available("cow-overlay"),
+            "AgentFS should make cow-overlay available once branch cwd launch is ready"
         );
     }
 

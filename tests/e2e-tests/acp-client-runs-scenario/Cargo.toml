@@ -422,6 +422,9 @@ ah-cli = { workspace = true }
 # Filesystem snapshots daemon client for privileged ZFS/Btrfs operations
 ah-fs-snapshots-daemon = { workspace = true }
 
+# Filesystem snapshot provider probes for AgentFS overlay launchability
+ah-fs-snapshots = { workspace = true }
+
 # Stuck binaries for anti-halting E2E tests (M33)
 stuck-binaries = { workspace = true }
 

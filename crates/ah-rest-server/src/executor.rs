@@ -12250,11 +12250,12 @@ mod tests {
         let executor = TaskExecutor::new(Arc::clone(&db), Arc::clone(&session_store), None)
             .with_launch_layer4_build_service(service);
         let session_ids = session_store
-            .create_session(&m64_request(
+            .create_session(&m64_request_with_runtime(
                 repo_url,
                 "main",
                 commit,
                 Some("clean".to_string()),
+                RuntimeType::Devcontainer,
             ))
             .await?;
         let mut internal =
@@ -12345,11 +12346,12 @@ mod tests {
         );
 
         let first_session_ids = session_store
-            .create_session(&m64_request(
+            .create_session(&m64_request_with_runtime(
                 repo_url,
                 "main",
                 commit,
                 Some("clean".to_string()),
+                RuntimeType::Devcontainer,
             ))
             .await?;
         let mut first_internal = session_store
@@ -12374,11 +12376,12 @@ mod tests {
         );
 
         let second_session_ids = session_store
-            .create_session(&m64_request(
+            .create_session(&m64_request_with_runtime(
                 repo_url,
                 "main",
                 commit,
                 Some("clean".to_string()),
+                RuntimeType::Devcontainer,
             ))
             .await?;
         let mut second_internal = session_store
@@ -12509,11 +12512,12 @@ mod tests {
         let executor = TaskExecutor::new(Arc::clone(&db), Arc::clone(&session_store), None)
             .with_launch_layer4_build_service(service);
         let session_ids = session_store
-            .create_session(&m64_request(
+            .create_session(&m64_request_with_runtime(
                 repo_url,
                 "main",
                 commit,
                 Some("clean".to_string()),
+                RuntimeType::Devcontainer,
             ))
             .await?;
         let mut internal =

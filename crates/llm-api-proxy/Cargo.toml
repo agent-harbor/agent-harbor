@@ -17,7 +17,6 @@ repository.workspace = true
 # BARE engine + thread-actor driver). Lets the proxy serve the amp approval
 # flow as a first-class backend, sharing the exact code the standalone
 # `amp-poc-backend` POC uses.
-amp-poc-backend = { workspace = true }
 ah-cmdtrace-allowlist = { workspace = true }
 ah-command-trace-proto = { workspace = true }
 ah-command-trace-server = { workspace = true }
@@ -31,6 +30,7 @@ ah-scenario-format = { workspace = true }
 # SBI-M4b: LD_PRELOAD-immunity ELF sniff to gate the ptrace execve-supervisor
 # for static-pie agents (grok) launched under this wrapper.
 ah-static-inject = { workspace = true }
+amp-poc-backend = { workspace = true }
 
 # Multi-pattern exact-match tokenization for outbound secret shielding.
 aho-corasick = "1.1"
