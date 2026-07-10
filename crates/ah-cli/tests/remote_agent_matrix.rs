@@ -4227,6 +4227,7 @@ fn run_native_real_agent_recorded(
     interpose_env: &[(String, String)],
     provider_env: &[(String, String)],
     disable_shim: bool,
+    static_intercept: Option<&str>,
 ) -> anyhow::Result<usize> {
     let ah = ah_bin();
     let Some(native_token) = agent.native_cli_token() else {
@@ -4262,6 +4263,14 @@ fn run_native_real_agent_recorded(
     }
     if disable_shim {
         child_env.push(("AH_CMDTRACE_DISABLE_SHIM".into(), "1".into()));
+    }
+    // SBI-H4: select the static-interception mechanism for a static agent
+    // (grok). Threaded down the whole chain via the recorder's `--env`, so the
+    // proxy gate (`maybe_wrap_static_supervise`) wraps the launch in
+    // `ah agent static-hybrid` instead of `static-supervise` when
+    // `AH_STATIC_INTERCEPT=hybrid`. Absent ⇒ the shipped default supervisor.
+    if let Some(mode) = static_intercept {
+        child_env.push(("AH_STATIC_INTERCEPT".into(), mode.to_string()));
     }
     // M19: engage the PRODUCTION transparent request-capture path on the native
     // `ah agent start --agent <token>` process. Because agent_software is the
@@ -4355,9 +4364,23 @@ fn run_native_real_agent_recorded(
 /// `LocalSshd` fixture, then probe the REAL remote disk. Mirrors
 /// [`run_real_agent_cell_inner`] but launches the agent NATIVELY (its own TUI)
 /// instead of over ACP.
+#[allow(dead_code)] // retained as the mode-free convenience wrapper / doc anchor
 async fn run_native_real_agent_cell_inner(
     agent: AgentType,
     expect_routing: bool,
+) -> anyhow::Result<NativeTuiOutcome> {
+    run_native_real_agent_cell_inner_mode(agent, expect_routing, None).await
+}
+
+/// As [`run_native_real_agent_cell_inner`] but with an explicit SBI static-
+/// interception `mode` (`Some("hybrid")` selects the SBI-H4 inject+body-patch
+/// launcher; `None` keeps the shipped default supervisor). Threaded to
+/// `AH_STATIC_INTERCEPT` on the inner launcher chain so a single grok cell can
+/// run under EITHER mechanism without touching process-global env.
+async fn run_native_real_agent_cell_inner_mode(
+    agent: AgentType,
+    expect_routing: bool,
+    static_intercept: Option<&'static str>,
 ) -> anyhow::Result<NativeTuiOutcome> {
     use_short_socket_tmpdir();
     let tmp = tempfile::tempdir().expect("tempdir");
@@ -4457,6 +4480,7 @@ async fn run_native_real_agent_cell_inner(
             &env_c,
             &prov_c,
             !expect_routing,
+            static_intercept,
         )
     })
     .await
@@ -4502,6 +4526,17 @@ async fn run_native_real_agent_cell_inner(
 /// `llm-api-proxy`, or the daemon is absent this helper skips silently; each
 /// per-agent cell documents its skip condition in its doc comment.
 async fn assert_native_real_agent_lands_marker_on_remote(agent: AgentType) {
+    assert_native_real_agent_lands_marker_on_remote_mode(agent, None).await;
+}
+
+/// As [`assert_native_real_agent_lands_marker_on_remote`] but with an explicit
+/// SBI static-interception `mode` for static (LD_PRELOAD-immune) agents:
+/// `Some("hybrid")` selects the SBI-H4 inject+body-patch launcher,
+/// `Some("supervisor")` / `None` keeps the shipped default supervisor.
+async fn assert_native_real_agent_lands_marker_on_remote_mode(
+    agent: AgentType,
+    static_intercept: Option<&'static str>,
+) {
     use_short_socket_tmpdir();
 
     if agent.resolve_binary().is_none() {
@@ -4514,7 +4549,7 @@ async fn assert_native_real_agent_lands_marker_on_remote(agent: AgentType) {
         return;
     }
 
-    let outcome = run_native_real_agent_cell_inner(agent, true)
+    let outcome = run_native_real_agent_cell_inner_mode(agent, true, static_intercept)
         .await
         .unwrap_or_else(|e| panic!("M12 native-TUI cell for {agent:?} failed: {e:#}"));
 
@@ -4575,6 +4610,45 @@ async fn assert_native_real_agent_lands_marker_on_remote(agent: AgentType) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn remote_agent_matrix_grok_native_tui_lands_on_real_remote_fs() {
     assert_native_real_agent_lands_marker_on_remote(AgentType::Grok).await;
+}
+
+/// `remote_agent_matrix_grok_native_tui_lands_on_real_remote_fs_hybrid`
+/// (SBI-H4): the SAME real grok native-TUI cell, but driven through the HYBRID
+/// static-interception mechanism (`AH_STATIC_INTERCEPT=hybrid`) instead of the
+/// shipped default supervisor.
+///
+/// Instead of a persistent `PTRACE_SYSCALL` supervisor, the launch is wrapped in
+/// `ah agent static-hybrid`, which INJECTS the freestanding hybrid shim into the
+/// static grok, SCANS + BODY-PATCHES grok's own `execve` stub in-process (so
+/// grok's `run_terminal_command` shell exec is rewritten IN-PROCESS to the
+/// byte-identical `ah agent record --passthrough --headless … -- <shell> -c
+/// '<compound>'` route), ARMS a seccomp PC-range backstop (USER_NOTIF for the
+/// rare missed exec), then `PTRACE_DETACH`es — so grok runs patched + armed with
+/// NO persistent tracer. The marker + daemon nonce still land on the REAL remote
+/// FS. The supervisor cell above stays green (default), proving the hybrid is a
+/// SELECTABLE parallel, not a replacement.
+///
+/// Same environment gating as the supervisor cell; ADDITIONALLY skips silently
+/// when the host forbids ptrace/seccomp injection (yama `ptrace_scope > 1`, no
+/// `CAP_SYS_PTRACE`) — the hybrid subcommand falls back loudly in production, but
+/// the test treats a genuinely-injection-hostile host as a skip, not a failure.
+///
+/// @tag ah-cli ssh-remote-sessions sbi sbi-h4 native-tui loopback layer3
+/// @spec specs/Public/Static-Binary-Command-Interception.md (SBI-H4)
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn remote_agent_matrix_grok_native_tui_lands_on_real_remote_fs_hybrid() {
+    // Host gate: the hybrid injects via ptrace; skip on a host that forbids it
+    // (mirrors the ah-static-inject fixture tests) rather than reporting a
+    // failure the host cannot satisfy.
+    let scope = std::fs::read_to_string("/proc/sys/kernel/yama/ptrace_scope")
+        .ok()
+        .and_then(|s| s.trim().parse::<i32>().ok())
+        .unwrap_or(0);
+    if scope >= 2 {
+        eprintln!("SKIP: kernel.yama.ptrace_scope >= 2 — hybrid injection needs <= 1.");
+        return;
+    }
+    assert_native_real_agent_lands_marker_on_remote_mode(AgentType::Grok, Some("hybrid")).await;
 }
 
 /// `remote_agent_matrix_qwen_native_tui_lands_on_real_remote_fs` (M12 / native

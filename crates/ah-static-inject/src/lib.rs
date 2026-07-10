@@ -111,6 +111,15 @@ pub use hybrid::{
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub mod notifier;
 
+/// SBI-H4 hybrid launcher: the production inject → scan+patch → arm backstop →
+/// DETACH sequence (parallel to [`ExecSupervisor`]) plus the thin external
+/// missed-exec notifier. Behind the hidden `ah agent static-hybrid` subcommand.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub mod hybrid_launcher;
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub use hybrid_launcher::{HybridLaunchOutcome, hybrid_shim_path, run_hybrid_launch};
+
 // x86_64 syscall numbers used by the driver's convenience helpers. Kept here
 // (not behind cfg) so callers can reference them in tests regardless of host.
 /// `mmap(2)` syscall number on x86_64-linux.

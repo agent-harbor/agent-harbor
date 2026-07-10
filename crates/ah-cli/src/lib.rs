@@ -478,6 +478,14 @@ CONFIGURATION:
     /// caught and routed to the remote command-exec daemon.
     #[command(hide = true)]
     StaticSupervise(agent::static_supervise::StaticSuperviseArgs),
+    /// (Hidden, internal — SBI-H4) hybrid inject+body-patch+seccomp-backstop
+    /// launcher for a static (LD_PRELOAD-immune) agent. Parallel to
+    /// `static-supervise` but selected only when `AH_STATIC_INTERCEPT=hybrid`:
+    /// it injects the hybrid shim, body-patches the agent's execve sites
+    /// in-process, arms a seccomp PC-range backstop, then DETACHES — so there is
+    /// no persistent tracer on the agent's syscall path.
+    #[command(hide = true)]
+    StaticHybrid(agent::static_hybrid::StaticHybridArgs),
 }
 
 impl ToJsonOverrides for Cli {

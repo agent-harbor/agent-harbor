@@ -104,6 +104,7 @@ async fn main() -> Result<()> {
             AgentCommands::Record(_)
                 | AgentCommands::Start(_)
                 | AgentCommands::StaticSupervise(_)
+                | AgentCommands::StaticHybrid(_)
                 | AgentCommands::Replay(_)
                 | AgentCommands::BranchPoints(_)
                 | AgentCommands::Workspace(_)
@@ -384,6 +385,7 @@ async fn main() -> Result<()> {
             },
             AgentCommands::Status(ref args) => args.clone().run().await,
             AgentCommands::StaticSupervise(ref args) => args.clone().run(),
+            AgentCommands::StaticHybrid(ref args) => args.clone().run(),
         },
         Some(Commands::Bundle(args)) => args.run(&config_result.config).await,
         Some(Commands::Ask(mut args)) => {

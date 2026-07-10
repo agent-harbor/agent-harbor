@@ -24,6 +24,7 @@ pub mod request_sudo;
 pub mod session_isolation;
 pub mod session_restart;
 pub mod start;
+pub mod static_hybrid;
 pub mod static_supervise;
 pub mod status;
 pub mod sudo;

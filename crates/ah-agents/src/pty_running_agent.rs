@@ -915,9 +915,15 @@ fn static_supervise_wrap(
         .or_else(|| std::env::current_exe().ok().map(|p| p.to_string_lossy().into_owned()))
         .unwrap_or_else(|| "ah".to_string());
 
+    // SBI-H4 selection: `AH_STATIC_INTERCEPT=hybrid` opts into the hybrid
+    // inject+body-patch+backstop launcher (`static-hybrid`); anything else
+    // (incl. unset) keeps the SHIPPED, DEFAULT external ptrace supervisor
+    // (`static-supervise`). Loud fallback to the supervisor / ACP happens INSIDE
+    // the hybrid subcommand if arming fails.
+    let subcommand = static_intercept_subcommand();
     let mut supervise_args = vec![
         "agent".to_string(),
-        "static-supervise".to_string(),
+        subcommand.to_string(),
         "--pty-slave-fd".to_string(),
         slave_fd.to_string(),
         "--".to_string(),
@@ -925,6 +931,20 @@ fn static_supervise_wrap(
     ];
     supervise_args.extend(args.iter().cloned());
     Some((ah_bin, supervise_args))
+}
+
+/// SBI-H4: pick the static-interception subcommand from `AH_STATIC_INTERCEPT`.
+///
+/// `hybrid` ⇒ the inject+body-patch+seccomp-backstop launcher (`static-hybrid`);
+/// `supervisor` / unset / anything else ⇒ the SHIPPED, DEFAULT external ptrace
+/// execve-supervisor (`static-supervise`). Keeping the default at the supervisor
+/// is the regression guarantee: dynamic agents never reach here at all, and
+/// static agents keep the proven supervisor unless hybrid is explicitly opted in.
+fn static_intercept_subcommand() -> &'static str {
+    match std::env::var("AH_STATIC_INTERCEPT").ok().as_deref() {
+        Some("hybrid") => "static-hybrid",
+        _ => "static-supervise",
+    }
 }
 
 /// Prepend `entry` to a `:`-separated path-list value (LD_PRELOAD style),

@@ -23,6 +23,12 @@ cc = "1.0"
 [dependencies]
 libc.workspace = true
 thiserror.workspace = true
+tracing.workspace = true
+# SBI-H4: the missed-exec notifier renders the caught command with the SHARED
+# renderer and issues the SAME atomic AllowlistMatchConsume RPC the supervisor
+# and the LD_PRELOAD shim use, so its route decision is byte-identical.
+ah-cmdtrace-allowlist.workspace = true
+ah-command-trace-proto.workspace = true
 
 [dev-dependencies]
 libc.workspace = true

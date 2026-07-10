@@ -1712,17 +1712,29 @@ fn maybe_wrap_static_supervise(command: Vec<String>, allowlist_mode: bool) -> Ve
         .or_else(|| std::env::var("AH_CLI_BIN").ok().filter(|v| !v.trim().is_empty()))
         .unwrap_or_else(|| "ah".to_string());
 
+    // SBI-H4 selection: `AH_STATIC_INTERCEPT=hybrid` opts into the hybrid
+    // inject+body-patch+backstop launcher (`static-hybrid`); anything else
+    // (incl. unset) keeps the SHIPPED, DEFAULT external ptrace supervisor
+    // (`static-supervise`). The hybrid subcommand falls back loudly to the
+    // supervisor / ACP internally if arming fails, so the default path is never
+    // silently replaced.
+    let subcommand = match std::env::var("AH_STATIC_INTERCEPT").ok().as_deref() {
+        Some("hybrid") => "static-hybrid",
+        _ => "static-supervise",
+    };
+
     tracing::info!(
         agent = %command[0],
         ah = %ah_bin,
-        "SBI-M4b: agent is LD_PRELOAD-immune under remote+allowlist routing — \
-         wrapping launch in `ah agent static-supervise` (ptrace execve-supervisor)"
+        mode = subcommand,
+        "SBI-M4b/H4: agent is LD_PRELOAD-immune under remote+allowlist routing — \
+         wrapping launch in `ah agent {subcommand}`"
     );
 
     let mut wrapped = Vec::with_capacity(command.len() + 4);
     wrapped.push(ah_bin);
     wrapped.push("agent".to_string());
-    wrapped.push("static-supervise".to_string());
+    wrapped.push(subcommand.to_string());
     wrapped.push("--".to_string());
     wrapped.extend(command);
     wrapped
