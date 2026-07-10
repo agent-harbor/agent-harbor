@@ -295,7 +295,6 @@ repository = "https://github.com/agent-harbor/agent-harbor"
 
 # Own packages, re-imported for easier cross-use throughout the workspace
 agent-browser-profiles = { path = "./crates/agent-browser-profiles" }
-amp-poc-backend = { path = "./crates/amp-poc-backend" }
 agent-browser-profiles-utils = { path = "./crates/agent-browser-profiles-utils" }
 agentfs = { path = "./crates/agentfs" }
 agentfs-backstore-macos = { path = "./crates/agentfs-backstore-macos" }
@@ -435,6 +434,7 @@ ah-vm-recipe = { path = "./crates/ah-vm-recipe" }
 ah-voice = { path = "./crates/ah-voice", default-features = false }
 ah-workflows = { path = "./crates/ah-workflows" }
 ah-workspace-delta = { path = "./crates/ah-workspace-delta" }
+amp-poc-backend = { path = "./crates/amp-poc-backend" }
 # Anti-halting v1 acceptance validation (M37)
 anti-halting-v1-acceptance = { path = "./tests/anti-halting-v1-acceptance" }
 ask-expert-integration = { path = "./tests/e2e-tests/ask-expert-integration" }
