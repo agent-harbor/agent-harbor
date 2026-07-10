@@ -136,9 +136,28 @@ fn upstream_authority() -> Option<String> {
 ///
 /// Everything else — public IPs, link-local addresses like the cloud metadata
 /// endpoint (`169.254.169.254`), and arbitrary hostnames — is rejected.
+///
+/// Also rejects authorities that contain URL structural characters (`@`, `/`,
+/// `?`, `#`, whitespace) or a non-numeric port. Without the `@` guard an
+/// authority like `"127.0.0.1:6080@169.254.169.254"` splits at the last colon
+/// with host=`"127.0.0.1"` (loopback) but is parsed by reqwest as
+/// `userinfo=127.0.0.1:6080` + `host=169.254.169.254`, turning the same-origin
+/// proxy into an SSRF gadget for the cloud metadata endpoint. The check has to
+/// happen here because a maliciously-planted `web_client_url` in the state
+/// file is a filesystem trust boundary independent of the REST auth layer.
 pub(crate) fn is_local_authority(authority: &str) -> bool {
     let trimmed = authority.trim();
     if trimmed.is_empty() {
+        return false;
+    }
+    // Reject characters that would let a URL parser reinterpret the string as
+    // `userinfo@host`, a path segment, or a query, all of which flip the
+    // effective destination away from what the host check below verified.
+    if trimmed
+        .as_bytes()
+        .iter()
+        .any(|b| matches!(*b, b'@' | b'/' | b'?' | b'#') || b.is_ascii_whitespace())
+    {
         return false;
     }
     // Try the whole thing as a bare IPv6 first (`::1`, `::`) — otherwise
@@ -146,9 +165,19 @@ pub(crate) fn is_local_authority(authority: &str) -> bool {
     if let Ok(ip) = trimmed.parse::<IpAddr>() {
         return ip.is_loopback() || ip.is_unspecified();
     }
-    let host = host_from_authority(trimmed);
+    let (host, port) = match split_host_port(trimmed) {
+        Some(pair) => pair,
+        None => return false,
+    };
     if host.is_empty() {
         return false;
+    }
+    // A port, when present, must parse as a numeric u16 so `port@target` and
+    // similar smuggling patterns cannot slip past the host check.
+    if let Some(port_str) = port {
+        if port_str.parse::<u16>().is_err() {
+            return false;
+        }
     }
     if let Ok(ip) = host.parse::<IpAddr>() {
         return ip.is_loopback() || ip.is_unspecified();
@@ -157,18 +186,28 @@ pub(crate) fn is_local_authority(authority: &str) -> bool {
 }
 
 /// Split a `host:port` (or bracketed `[ipv6]:port`) authority into its host
-/// component. Returns the trimmed host string, or an empty string if the input
-/// is malformed.
-fn host_from_authority(authority: &str) -> &str {
+/// and optional port components. Returns `None` if the input is structurally
+/// invalid (e.g. an unmatched IPv6 bracket, or unexpected content after `]`).
+fn split_host_port(authority: &str) -> Option<(&str, Option<&str>)> {
     let s = authority.trim();
     if let Some(rest) = s.strip_prefix('[') {
-        // IPv6 in URL form: `[::1]:6080` or `[::1]`.
-        return rest.split(']').next().unwrap_or("");
+        // IPv6 in URL form: `[::1]:6080` or `[::1]`. Require a matching `]`
+        // and either end-of-string or exactly `:<port>` after it.
+        let (host, after) = rest.split_once(']')?;
+        if after.is_empty() {
+            return Some((host, None));
+        }
+        let port = after.strip_prefix(':')?;
+        return Some((host, Some(port)));
+    }
+    // A stray `]` in a non-bracketed authority is malformed.
+    if s.contains(']') {
+        return None;
     }
     // `host:port` — take everything before the LAST colon.
     match s.rsplit_once(':') {
-        Some((host, _port)) => host,
-        None => s,
+        Some((host, port)) => Some((host, Some(port))),
+        None => Some((s, None)),
     }
 }
 
@@ -528,5 +567,41 @@ mod tests {
         // Empty / malformed.
         assert!(!is_local_authority(""));
         assert!(!is_local_authority("   "));
+    }
+
+    /// SSRF regression: an authority that "looks loopback" up to the last
+    /// colon but hides a `userinfo@target` payload must be rejected. Without
+    /// this guard, `reqwest`/`url` parses `http://<authority>/...` per
+    /// RFC 3986 as `userinfo="127.0.0.1:6080"` + `host="169.254.169.254"`,
+    /// turning the same-origin proxy into an SSRF gadget for the cloud
+    /// metadata endpoint. A file-level attacker that planted a malicious
+    /// `web_client_url` in the remote-view state file would otherwise ride
+    /// that path.
+    #[test]
+    fn rejects_userinfo_smuggling_bypass() {
+        // Canonical bypass: loopback-looking host, real destination hidden
+        // in what looks like a port.
+        assert!(!is_local_authority("127.0.0.1:6080@169.254.169.254"));
+        assert!(!is_local_authority("127.0.0.1:80@evil.com"));
+        assert!(!is_local_authority("localhost:80@evil.com"));
+        assert!(!is_local_authority("0.0.0.0:6080@169.254.169.254"));
+        // Bracketed IPv6 with userinfo smuggling.
+        assert!(!is_local_authority("[::1]:6080@evil.com"));
+        // Bare `@` in an otherwise loopback-shaped host is also refused.
+        assert!(!is_local_authority("127.0.0.1@evil.com"));
+        assert!(!is_local_authority("localhost@evil.com"));
+        // Path/query/fragment characters inside the authority slot are
+        // structurally invalid for an authority and must be refused so
+        // `format!("http://{authority}/...")` cannot be redirected via a
+        // reinterpreted URL structure.
+        assert!(!is_local_authority("127.0.0.1:6080/../attacker"));
+        assert!(!is_local_authority("127.0.0.1:6080?redir=evil"));
+        assert!(!is_local_authority("127.0.0.1:6080#evil"));
+        assert!(!is_local_authority("127.0.0.1 evil.com"));
+        // A non-numeric port must also be rejected (the loopback host check
+        // would otherwise pass) so callers cannot smuggle intent into the
+        // port component.
+        assert!(!is_local_authority("127.0.0.1:notaport"));
+        assert!(!is_local_authority("localhost:port"));
     }
 }
