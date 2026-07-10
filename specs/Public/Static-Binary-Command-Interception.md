@@ -115,6 +115,34 @@ Raw file-mutating syscalls grok issues *without* a shell remain out of v1 scope
 (they are caught for free by mechanism (a)/(b) once the exec is routed to a shell on
 the remote).
 
+### Alternative evaluated (2026-07-10): inject shim + in-process body-patch + detach
+
+A third mechanism was prototyped: ptrace-inject the shim (SBI-M1..M3), then have it
+**body-patch the target's own `execve` prologue** in-process (a ptrace-injected `.so`
+is not dynamically linked, so PLT/symbol interposition is unavailable — only
+body-patching or syscall-site scanning can hook the target's own calls), then
+**`PTRACE_DETACH`** so there is no persistent tracer. Its appeal: no per-syscall
+tracer overhead, and — by patching more sites — the in-process file-syscall /
+`connect` / sudo interposition the exec-supervisor lacks (full parity with the
+LD_PRELOAD path).
+
+**Findings (proven on a static-pie musl fixture == grok's exact ELF class):** the
+mechanism works end-to-end — body-patch (`movabs r11,hook; jmp r11`, 13 bytes) +
+detach redirected `execve` in-process with no tracer attached. **But the real grok
+binary is stripped** (Rust/musl static-pie, no `.symtab`), so the clean
+symbol-locate path is unavailable; grok is patchable only via **signature /
+syscall-site scanning** (its musl `execve` stub `b8 3b 00 00 00 0f 05` is globally
+unique — 1 hit at `0x6bb84a0`, safe 13-byte window). That uniqueness is a fragile
+property (breaks under future inlining / LTO / a second execve site), and full
+file/`connect` parity would mean patching **hundreds** of inlined musl syscall sites
+(1553 `0f 05` in `.text`) versus the supervisor's single kernel-boundary choke point.
+
+**Decision:** keep the external ptrace exec-supervisor (mechanism (a)) as grok's
+shipped, linkage-agnostic mechanism. The inject+body-patch path is a proven,
+viable **augmentation** — pursue it **only if in-process interposition
+(agentfs/`connect`/sudo) for static agents becomes a hard requirement**, budgeting
+for the inline-site-scanning fragility on stripped musl binaries.
+
 ## macOS
 
 **No transparent parity exists**, and none of the reference projects ship one.
