@@ -330,7 +330,14 @@ mod tests {
     fn resolves_wrapper_chain_to_terminal_elf() {
         // bin/grok (#!bash → bwrap … -- launcher) → grok-launcher (#!bash → exec
         // -a grok STATIC) → static ELF. Synthesize the chain in a tempdir.
+        //
+        // Embed paths using forward-slash separators — on Windows the tempdir
+        // display form uses `\`, which the shim's `shell_split` treats as a
+        // backslash-escape inside double-quotes (matching bash semantics),
+        // mangling `C:\Users\…` into `C:Users…` and breaking the parse.
+        // Forward slashes work identically on both hosts for filesystem I/O.
         let dir = tempfile::tempdir().unwrap();
+        let bash_path = |p: &Path| p.to_string_lossy().replace('\\', "/");
         let static_bin = dir.path().join("grok-static");
         std::fs::write(&static_bin, synth_elf(&[1, 2, 7])).unwrap(); // no PT_INTERP
         let launcher = dir.path().join("grok-launcher");
@@ -338,7 +345,7 @@ mod tests {
             &launcher,
             format!(
                 "#!/bin/bash -e\nexec -a \"grok\" \"{}\" --no-auto-update \"$@\"\n",
-                static_bin.display()
+                bash_path(&static_bin)
             ),
         )
         .unwrap();
@@ -347,13 +354,13 @@ mod tests {
             &top,
             format!(
                 "#!/bin/bash\nexec /usr/bin/bwrap --dev-bind / / -- {} \"$@\"\n",
-                launcher.display()
+                bash_path(&launcher)
             ),
         )
         .unwrap();
 
         let terminal = resolve_wrapper_chain(&top, 8).unwrap();
-        assert_eq!(terminal, static_bin);
+        assert_eq!(terminal, PathBuf::from(bash_path(&static_bin)));
         assert!(is_ld_preload_immune_resolving_wrappers(&top));
         // Sniffing the top script WITHOUT wrapper resolution sees a #!bash script
         // (non-ELF) → not immune → keep dynamic path.
