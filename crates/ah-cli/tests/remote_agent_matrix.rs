@@ -4335,64 +4335,40 @@ async fn assert_native_real_agent_lands_marker_on_remote(agent: AgentType) {
 }
 
 /// `remote_agent_matrix_grok_native_tui_lands_on_real_remote_fs` (M12 / M19 / M20
-/// native path): the REAL grok (xAI Grok Build) agent driven through its OWN native
-/// TUI (`ah agent start --agent grok`, NO `--acp-agent-cmd`).
+/// / SBI-M4b native path): the REAL grok (xAI Grok Build) agent driven through
+/// its OWN native TUI (`ah agent start --agent grok`, NO `--acp-agent-cmd`).
 ///
-/// M20 step 5 attached the PROXY-SOURCED per-command allowlist to grok-native
-/// (`ah agent start --agent grok` now emits `--populate-command-allowlist`). This
-/// RETIRES the old route-everything hang: verified via the shim allowlist debug log
-/// that grok's launcher/relaunch (`bwrap … grok-launcher`, `grok-launcher -p …`,
-/// `grok --no-auto-update -p …`) now correctly run LOCAL (`allowed:false`), so
-/// grok's static-pie HTTP(S)_PROXY/HTTP-1.1 provider redirect reaches the LOCAL
-/// MITM directly — grok completes its turn in ~9s instead of hanging to the 600s
-/// timeout, and its provider sockets stay loopback-only. So the allowlist DID green
-/// grok's LLM leg + launch. But the marker still leaks LOCALLY and never reaches
-/// the remote FS — a GENUINE residual ORTHOGONAL to the allowlist:
+/// GREENED by SBI (Static-Binary-Command-Interception). grok is `static-pie
+/// linked` (verified: `file …/libexec/grok/grok` → "static-pie linked"), so on
+/// Linux the LD_PRELOAD command-trace shim CANNOT load into grok and cannot
+/// interpose grok's OWN exec of its shell tool — historically the marker leaked
+/// LOCALLY. SBI-M4b closes this: when the native launcher detects that the agent
+/// binary is LD_PRELOAD-immune (no `PT_INTERP`, resolving the Nix `#!`-wrapper
+/// chain `bin/grok → bwrap … grok-launcher → libexec/grok/grok`) AND remote
+/// command routing + the proxy-sourced allowlist are active, it wraps the launch
+/// in `ah agent static-supervise` — the SBI-M4a external ptrace
+/// execve-supervisor. `ah` stays attached as the tracer and, at grok's OWN
+/// `execve` of its `run_terminal_command` shell, rewrites the exec into the SAME
+/// `ah agent record --passthrough --headless … -- <shell> -c '<compound>'` the
+/// LD_PRELOAD shim would have produced, so the WHOLE `sh -c '<compound>'` (the
+/// `printf … > marker` builtin write INCLUDED) is routed to the remote
+/// command-exec daemon and the marker + daemon nonce land on the REAL remote FS.
 ///
-/// grok is `static-pie linked` (verified: `file …/libexec/grok/grok` →
-/// "static-pie linked"), so on Linux the LD_PRELOAD command-trace shim CANNOT load
-/// into grok itself — it can intercept grok's dynamically-linked CHILDREN but NOT
-/// grok's OWN exec of its shell tool. grok's `run_terminal_command` tool spawns a
-/// shell to run the canonical compound `printf … > 'm12_marker.txt'; …; cat
-/// 'm12_marker.txt'; …`. That shell (grok's child) IS shimmed, but by then it is
-/// already running the compound: the FS-mutating `printf > file` is a shell BUILTIN
-/// (no exec → the shim has nothing to intercept → the write lands on the LOCAL FS),
-/// and the only interceptable child exec is `cat m12_marker.txt`, which (a) does not
-/// mutate the FS and (b) does not match the full-compound allowlist entry. Routing
-/// the WHOLE `sh -c '<compound>'` (as gemini/cursor-dynamic agents do, where the
-/// shim IS in the agent and intercepts its exec of the shell) is impossible here
-/// because grok's exec of the shell is un-interposable. This is the same conclusion
-/// the M19 investigation reached ("a static-pie native-TUI agent has no channel
-/// that satisfies BOTH the local-MITM LLM leg AND the remote-FS tool command"); the
-/// allowlist realizes the "keep grok local" half but cannot cure the un-interposable
-/// builtin write. grok IS greened over ACP, where it delegates its tool command via
-/// ACP terminal/create (see `remote_agent_matrix_grok_real_agent_over_ssh`).
-/// Un-gate only if grok ships a dynamically-linked build (so the shim can interpose
-/// its shell-tool exec) or the native path gains a non-exec tool-command delegation
-/// channel.
+/// Verified (2026-07-10) the supervisor follows grok's full launch chain through
+/// bubblewrap and catches the static grok's execve:
+///   execve(bwrap … -- grok-launcher --version)
+///   execve(grok-launcher --version)
+///   execve(/nix/…/libexec/grok/grok, argv=["grok","--no-auto-update","--version"])
+/// i.e. `event.path` is the real static binary while argv[0] is the spoofed
+/// "grok" — the policy renders from `event.path` (real program), exactly as the
+/// shim does. Dynamically-linked agents never enter this path (the ELF gate
+/// requires no `PT_INTERP`), so their byte-identical LD_PRELOAD launch is
+/// unchanged. grok also remains green over ACP
+/// (`remote_agent_matrix_grok_real_agent_over_ssh`).
 ///
-/// @tag ah-cli ssh-remote-sessions m12 m19 m20 native-tui loopback layer3
-/// @spec specs/Public/Proxy-Driven-Command-Routing.md
+/// @tag ah-cli ssh-remote-sessions m12 m19 m20 sbi native-tui loopback layer3
+/// @spec specs/Public/Static-Binary-Command-Interception.md
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "M20 step 5 attached the proxy-sourced allowlist to grok-native and RETIRED the old \
-            route-everything hang (shim log: grok's `bwrap … grok-launcher` / `grok-launcher -p …` \
-            / `grok --no-auto-update -p …` now run LOCAL, so grok's static-pie HTTP(S)_PROXY reaches \
-            the local MITM directly — grok completes its turn in ~9s, provider sockets loopback-only). \
-            But a GENUINE residual ORTHOGONAL to the allowlist keeps this red: grok is static-pie \
-            linked (verified `file …/libexec/grok/grok` → 'static-pie linked'), so the LD_PRELOAD \
-            command-trace shim CANNOT load into grok — it can interpose grok's dynamic CHILDREN but \
-            NOT grok's OWN exec of its shell tool. grok's `run_terminal_command` spawns a shell that \
-            runs the canonical compound `printf … > 'm12_marker.txt'; …; cat 'm12_marker.txt'; …`; \
-            that child shell IS shimmed but the FS-mutating `printf > file` is a shell BUILTIN (no \
-            exec to intercept → the write lands LOCALLY, verified by the local-leak assertion firing), \
-            and the only interceptable child exec (`cat m12_marker.txt`) neither mutates the FS nor \
-            matches the full-compound allowlist entry. Routing the whole `sh -c '<compound>'` (as \
-            gemini/cursor-dynamic agents do, where the shim is IN the agent and intercepts its exec of \
-            the shell) is impossible because grok's exec of the shell is un-interposable — the same \
-            conclusion the M19 investigation reached. grok IS greened over ACP \
-            (`remote_agent_matrix_grok_real_agent_over_ssh`). Un-gate only if grok ships a \
-            dynamically-linked build or the native path gains a non-exec tool-command delegation \
-            channel."]
 async fn remote_agent_matrix_grok_native_tui_lands_on_real_remote_fs() {
     assert_native_real_agent_lands_marker_on_remote(AgentType::Grok).await;
 }

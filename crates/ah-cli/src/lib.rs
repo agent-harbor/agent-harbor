@@ -460,6 +460,13 @@ CONFIGURATION:
     /// and per-host execution results. Supports JSON output and live
     /// event streaming.
     Status(agent::status::AgentStatusArgs),
+    /// (Hidden, internal — SBI-M4b) ptrace execve-supervisor for a static
+    /// (LD_PRELOAD-immune) agent. Not for direct use: `ah`'s native launch
+    /// invokes it as the PTY child when it detects a static-pie agent binary
+    /// under remote command routing, so the agent's tool-command `execve`s are
+    /// caught and routed to the remote command-exec daemon.
+    #[command(hide = true)]
+    StaticSupervise(agent::static_supervise::StaticSuperviseArgs),
 }
 
 impl ToJsonOverrides for Cli {

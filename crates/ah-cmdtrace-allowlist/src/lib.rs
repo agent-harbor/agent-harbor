@@ -204,6 +204,60 @@ impl FromIterator<AllowlistEntry> for Allowlist {
     }
 }
 
+/// Render a command (program + args, as raw byte vectors) into the single
+/// canonical shell-command string used BOTH as the allowlist match key and as
+/// the `--cmd` telemetry payload of the rewritten `ah agent record
+/// --passthrough` invocation.
+///
+/// This is the SHARED renderer for the two interception mechanisms so their
+/// rendered form can never drift:
+///
+/// * the `LD_PRELOAD` command-trace shim
+///   (`ah-command-trace-shim`), which renders the intercepted `execve` argv
+///   here before its allowlist RPC + Route rewrite; and
+/// * the SBI-M4 external ptrace execve-supervisor (`ah agent static-supervise`),
+///   which renders a caught static agent's `execve` argv identically before the
+///   same allowlist RPC + the same mirrored Route argv.
+///
+/// Each argument is shell-escaped (single-quoted unless it is composed solely of
+/// the "safe" set `[A-Za-z0-9_\-./]`, with embedded single quotes rendered as
+/// `'\''`) and the results are space-joined. An empty arg list renders the
+/// sentinel `<unknown>`.
+#[must_use]
+pub fn render_cmd_string(args: &[Vec<u8>]) -> String {
+    if args.is_empty() {
+        return "<unknown>".to_string();
+    }
+    args.iter().map(|a| shell_escape_bytes(a)).collect::<Vec<String>>().join(" ")
+}
+
+/// Shell-escape one argument (byte slice) for [`render_cmd_string`]. Bytes are
+/// interpreted lossily as UTF-8; the "safe" character set is left bare, anything
+/// else is wrapped in single quotes with `'` rendered as `'\''`.
+fn shell_escape_bytes(bytes: &[u8]) -> String {
+    let s = String::from_utf8_lossy(bytes);
+    if s.is_empty() {
+        "''".to_string()
+    } else if s
+        .bytes()
+        .all(|b| matches!(b, b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'_' | b'-' | b'.' | b'/'))
+    {
+        s.into_owned()
+    } else {
+        let mut escaped = String::with_capacity(s.len() + 2);
+        escaped.push('\'');
+        for ch in s.chars() {
+            if ch == '\'' {
+                escaped.push_str("'\\''");
+            } else {
+                escaped.push(ch);
+            }
+        }
+        escaped.push('\'');
+        escaped
+    }
+}
+
 /// Normalize a command string for allowlist matching by dropping shell quoting
 /// (`'`, `"`, backslash) and all ASCII whitespace. See
 /// [`Allowlist::command_is_allowed`] for why this is required: the agent

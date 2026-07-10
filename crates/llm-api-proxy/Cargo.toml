@@ -28,6 +28,9 @@ ah-domain-types = { workspace = true }
 ah-ipc = { workspace = true }
 ah-rest-api-contract = { workspace = true }
 ah-scenario-format = { workspace = true }
+# SBI-M4b: LD_PRELOAD-immunity ELF sniff to gate the ptrace execve-supervisor
+# for static-pie agents (grok) launched under this wrapper.
+ah-static-inject = { workspace = true }
 
 # Multi-pattern exact-match tokenization for outbound secret shielding.
 aho-corasick = "1.1"

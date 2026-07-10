@@ -220,13 +220,43 @@ impl PtyRunningAgent {
         // is closed once the child holds its own dup'd copies (after fork/exec).
         let slave_for_child = ah_recorder::dup_fd(&pair.slave)?;
 
-        let mut cmd = std::process::Command::new(command.as_ref());
-        cmd.args(args);
+        // Attach the PTY slave as the child's controlling terminal + stdio.
+        let child_slave_raw = std::os::fd::IntoRawFd::into_raw_fd(slave_for_child);
+
+        // SBI-M4b gate: when the agent binary is LD_PRELOAD-immune (static /
+        // static-pie / Go — no `PT_INTERP`, so the command-trace shim never
+        // loads into it and cannot interpose its OWN tool-command `execve`) AND
+        // remote command routing is active (`CommandRedirect::Remote`) AND
+        // allowlist mode is on (`AH_CMDTRACE_ALLOWLIST_SOCKET` present), route
+        // the launch through the `ah agent static-supervise` ptrace
+        // execve-supervisor instead of spawning the agent directly. The
+        // supervisor becomes THIS spawn's PTY child (session leader) and forks
+        // the agent as a traced child inheriting fds 0/1/2; it does the SAME
+        // controlling-terminal setup via `--pty-slave-fd`. Dynamically-linked
+        // agents (the overwhelming majority) skip this entirely and keep the
+        // byte-identical direct-spawn + `pre_exec` path below.
+        // @spec specs/Public/Static-Binary-Command-Interception.md (SBI-M4b)
+        let supervise = static_supervise_wrap(command.as_ref(), args, &redirect, child_slave_raw);
+
+        let mut cmd = match &supervise {
+            Some((ah_bin, supervise_args)) => {
+                let mut c = std::process::Command::new(ah_bin);
+                c.args(supervise_args);
+                c
+            }
+            None => {
+                let mut c = std::process::Command::new(command.as_ref());
+                c.args(args);
+                c
+            }
+        };
 
         // Base env: extra per-agent vars, then the single-sourced redirect env
         // (redirect socket + passthrough marker + shim `LD_PRELOAD` merge). The
         // shim preload is merged against whatever preload the parent process
         // already carries so an FS-interpose shim (if present) is preserved.
+        // (For the static-supervise path the `LD_PRELOAD` shim is harmless: the
+        // static agent ignores it; the routing comes from the supervisor.)
         for (k, v) in extra_env {
             cmd.env(k, v);
         }
@@ -235,14 +265,18 @@ impl PtyRunningAgent {
             cmd.env(k, v);
         }
 
-        // Attach the PTY slave as the child's controlling terminal + stdio.
-        let child_slave_raw = std::os::fd::IntoRawFd::into_raw_fd(slave_for_child);
-        unsafe {
-            cmd.pre_exec(move || {
-                // Establishes a new session, makes the slave the controlling
-                // terminal, and dup2's it onto stdin/stdout/stderr.
-                ah_recorder::setup_controlling_terminal(child_slave_raw)
-            });
+        if supervise.is_none() {
+            // Direct path: the AGENT is the PTY child and does the
+            // controlling-terminal setup in its `pre_exec`. For the supervised
+            // path the `ah agent static-supervise` process does the identical
+            // setup itself (via `--pty-slave-fd`), so no `pre_exec` here.
+            unsafe {
+                cmd.pre_exec(move || {
+                    // Establishes a new session, makes the slave the controlling
+                    // terminal, and dup2's it onto stdin/stdout/stderr.
+                    ah_recorder::setup_controlling_terminal(child_slave_raw)
+                });
+            }
         }
 
         let child = cmd.spawn().map_err(|e| {
@@ -839,6 +873,58 @@ pub fn command_redirect_agent_env(
         }
     }
     env
+}
+
+/// SBI-M4b: decide whether the PTY-spawned agent must be routed through the `ah
+/// agent static-supervise` ptrace execve-supervisor, and if so build the wrapped
+/// `(ah_bin, args)`.
+///
+/// Returns `Some((ah, ["agent","static-supervise","--pty-slave-fd",<fd>,"--",
+/// <agent>,<args…>]))` IFF ALL hold:
+///   * `redirect` is [`CommandRedirect::Remote`] (remote command routing active);
+///   * `AH_CMDTRACE_ALLOWLIST_SOCKET` is set (allowlist mode on);
+///   * `program` is LD_PRELOAD-immune — no `PT_INTERP` (static / static-pie / Go).
+///
+/// Otherwise `None`: dynamically-linked agents keep the byte-identical direct
+/// spawn. `slave_fd` is the already-open PTY slave the supervisor must adopt as
+/// its controlling terminal / stdio (mirrors the direct path's `pre_exec`); it
+/// is inherited across exec because the fd is not `CLOEXEC`.
+#[cfg(unix)]
+fn static_supervise_wrap(
+    program: &std::ffi::OsStr,
+    args: &[String],
+    redirect: &CommandRedirect,
+    slave_fd: std::os::fd::RawFd,
+) -> Option<(String, Vec<String>)> {
+    // Gate: remote routing must be active.
+    if !matches!(redirect, CommandRedirect::Remote { .. }) {
+        return None;
+    }
+    // Gate: allowlist mode must be on.
+    std::env::var_os("AH_CMDTRACE_ALLOWLIST_SOCKET").filter(|v| !v.is_empty())?;
+    // Gate: the agent binary must be LD_PRELOAD-immune (no PT_INTERP), resolving
+    // shell-wrapper launch chains (grok ships behind Nix `#!`-script wrappers).
+    let program_path = std::path::Path::new(program);
+    if !ah_static_inject::is_ld_preload_immune_resolving_wrappers(program_path) {
+        return None; // dynamic agent → UNCHANGED direct spawn
+    }
+
+    let ah_bin = std::env::var("AH_CMDTRACE_AH_PATH")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .or_else(|| std::env::current_exe().ok().map(|p| p.to_string_lossy().into_owned()))
+        .unwrap_or_else(|| "ah".to_string());
+
+    let mut supervise_args = vec![
+        "agent".to_string(),
+        "static-supervise".to_string(),
+        "--pty-slave-fd".to_string(),
+        slave_fd.to_string(),
+        "--".to_string(),
+        program.to_string_lossy().into_owned(),
+    ];
+    supervise_args.extend(args.iter().cloned());
+    Some((ah_bin, supervise_args))
 }
 
 /// Prepend `entry` to a `:`-separated path-list value (LD_PRELOAD style),

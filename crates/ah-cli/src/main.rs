@@ -102,6 +102,7 @@ async fn main() -> Result<()> {
             subcommand.as_ref(),
             AgentCommands::Record(_)
                 | AgentCommands::Start(_)
+                | AgentCommands::StaticSupervise(_)
                 | AgentCommands::Replay(_)
                 | AgentCommands::BranchPoints(_)
                 | AgentCommands::Workspace(_)
@@ -378,6 +379,7 @@ async fn main() -> Result<()> {
                 ah_cli::agent::command::CommandCommands::SwitchOs(args) => args.clone().run().await,
             },
             AgentCommands::Status(ref args) => args.clone().run().await,
+            AgentCommands::StaticSupervise(ref args) => args.clone().run(),
         },
         Some(Commands::Ask(args)) => args.run(&config_result.config).await,
         Some(Commands::Research(args)) => args.run(&config_result.config, &ah_lib).await,

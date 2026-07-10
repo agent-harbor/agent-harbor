@@ -219,6 +219,9 @@ ah-bot-manager = { workspace = true }
 ah-cloud-bootstrap = { workspace = true }
 # SC13 — cloud VM adapters (AWS, GCP, Azure, OCI, Hetzner, DO, OVH, OpenStack).
 ah-cloud-vm = { workspace = true }
+# SBI-M4b: shared cmd-string renderer + allowlist matcher for the ptrace
+# execve-supervisor's routing policy (mirrors the command-trace shim).
+ah-cmdtrace-allowlist = { workspace = true }
 # SC21 A2: in-VM CommandTraceServer + shim event conversion.
 ah-command-trace-proto = { workspace = true }
 ah-command-trace-server = { workspace = true }
@@ -274,6 +277,9 @@ ah-semantic-index = { path = "../ah-semantic-index", default-features = false }
 ah-snapshot-service = { workspace = true }
 ah-ssh-bridge = { workspace = true, features = ["real-ssh"] }
 ah-starting-point = { workspace = true }
+# SBI-M4b: ptrace execve-supervisor + LD_PRELOAD-immunity ELF sniff for the
+# `ah agent static-supervise` internal subcommand.
+ah-static-inject = { workspace = true }
 ah-sudo-broker = { workspace = true }
 ah-tui = { workspace = true }
 ah-tui-multiplexer = { workspace = true }

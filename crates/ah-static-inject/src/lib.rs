@@ -43,6 +43,13 @@ mod error;
 
 pub use error::StaticInjectError;
 
+/// LD_PRELOAD-immunity ELF sniff (no `PT_INTERP` ⇒ static / static-pie / Go).
+/// Pure byte-level parse, so it compiles on every host even though the
+/// supervisor path it gates is Linux/x86_64-only.
+pub mod elf_sniff;
+
+pub use elf_sniff::{has_pt_interp, is_ld_preload_immune, is_ld_preload_immune_resolving_wrappers};
+
 /// Result alias for this crate.
 pub type Result<T> = std::result::Result<T, StaticInjectError>;
 

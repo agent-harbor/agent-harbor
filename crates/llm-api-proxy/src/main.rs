@@ -1221,7 +1221,29 @@ async fn run_raw_tls_mitm_launch(
         }
     }
 
-    let mut child = tokio::process::Command::new(&command[0]);
+    // SBI-M4b gate: if the agent binary is LD_PRELOAD-immune (static /
+    // static-pie / Go — no `PT_INTERP`, so the command-trace shim `.so` never
+    // loads into it and cannot interpose its OWN `execve` of its shell tool)
+    // AND remote command routing is active (`AH_REMOTE_COMMAND_EXEC_SOCKET`) AND
+    // allowlist mode is on (this proxy owns/exports `AH_CMDTRACE_ALLOWLIST_SOCKET`),
+    // route the agent through the `ah agent static-supervise` ptrace
+    // execve-supervisor instead of launching it directly. The supervisor becomes
+    // the PTY child, forks the agent as a traced child (inheriting THIS process's
+    // stdio, which is already the recorder PTY — so NO `--pty-slave-fd`/setsid),
+    // and rewrites the agent's tool-command `execve` into the SAME `ah agent
+    // record --passthrough … -- realprog args` the shim would have produced.
+    //
+    // Otherwise (dynamic agent, or no remote/allowlist context) the launch is
+    // UNCHANGED — dynamically-linked agents keep the byte-identical LD_PRELOAD
+    // path and never enter the supervisor. @spec
+    // specs/Public/Static-Binary-Command-Interception.md (SBI-M4b)
+    // Retain the ORIGINAL agent program for the LD_PRELOAD skip-count heuristic
+    // below: even when we wrap the launch in `ah agent static-supervise`, that
+    // count must describe the REAL agent binary, not `ah`.
+    let original_agent_program = command[0].clone();
+    let effective_command = maybe_wrap_static_supervise(command, allowlist_service.is_some());
+    let mut child = tokio::process::Command::new(&effective_command[0]);
+    let command = &effective_command;
     let stdout = if inherit_child_stdio {
         Stdio::inherit()
     } else {
@@ -1298,7 +1320,7 @@ async fn run_raw_tls_mitm_launch(
         child.env(
             HIDE_PRELOAD_SKIP_COUNT_ENV,
             native_hide_preload_skip_count_override
-                .unwrap_or_else(|| native_hide_preload_skip_count(&command[0]))
+                .unwrap_or_else(|| native_hide_preload_skip_count(&original_agent_program))
                 .to_string(),
         );
     }
@@ -1635,6 +1657,75 @@ fn append_ca_bundle_if_readable(
     }
     appended_paths.push(canonical);
     Ok(())
+}
+
+/// SBI-M4b: decide whether to wrap the agent launch in the `ah agent
+/// static-supervise` ptrace execve-supervisor and, if so, produce the wrapped
+/// command.
+///
+/// Wraps IFF ALL hold:
+///   * the agent binary (`command[0]`, resolved on `PATH` if bare) is
+///     LD_PRELOAD-immune — no `PT_INTERP` (static / static-pie / Go);
+///   * remote command routing is active (`AH_REMOTE_COMMAND_EXEC_SOCKET` set in
+///     this wrapper's env — the agent would otherwise inherit it);
+///   * allowlist mode is on (`allowlist_mode`, i.e. this proxy owns/exports
+///     `AH_CMDTRACE_ALLOWLIST_SOCKET`), OR the socket is already in the env.
+///
+/// When wrapped, the result is
+/// `[<ah>, agent, static-supervise, --, <orig command…>]`, where `<ah>` is
+/// resolved from `AH_CMDTRACE_AH_PATH` (the recorder threads the launcher's own
+/// `ah` path here) or `AH_CLI_BIN`, falling back to a bare `ah`. NO
+/// `--pty-slave-fd`: this wrapper already inherited the recorder PTY as its
+/// stdio, so the supervisor inherits it too and must NOT `setsid` (job control).
+///
+/// Otherwise the command is returned UNCHANGED — dynamically-linked agents keep
+/// the byte-identical `LD_PRELOAD` path and never enter the supervisor.
+fn maybe_wrap_static_supervise(command: Vec<String>, allowlist_mode: bool) -> Vec<String> {
+    if command.is_empty() {
+        return command;
+    }
+
+    // Gate 2: remote command routing must be active.
+    let remote_routing =
+        std::env::var_os("AH_REMOTE_COMMAND_EXEC_SOCKET").is_some_and(|v| !v.is_empty());
+    // Gate 3: allowlist mode (owned this run, or already present in the env).
+    let allowlist = allowlist_mode
+        || std::env::var_os("AH_CMDTRACE_ALLOWLIST_SOCKET").is_some_and(|v| !v.is_empty());
+    if !remote_routing || !allowlist {
+        return command;
+    }
+
+    // Gate 1: the agent binary must be LD_PRELOAD-immune (no PT_INTERP). Resolve
+    // a bare program name on PATH so the ELF sniff reads the real file.
+    let program_path = std::env::var_os("PATH")
+        .and_then(|path_var| resolve_program_on_path_var(&command[0], &path_var))
+        .unwrap_or_else(|| command[0].clone());
+    if !ah_static_inject::is_ld_preload_immune_resolving_wrappers(std::path::Path::new(
+        &program_path,
+    )) {
+        return command; // dynamic agent → UNCHANGED direct launch
+    }
+
+    let ah_bin = std::env::var("AH_CMDTRACE_AH_PATH")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .or_else(|| std::env::var("AH_CLI_BIN").ok().filter(|v| !v.trim().is_empty()))
+        .unwrap_or_else(|| "ah".to_string());
+
+    tracing::info!(
+        agent = %command[0],
+        ah = %ah_bin,
+        "SBI-M4b: agent is LD_PRELOAD-immune under remote+allowlist routing — \
+         wrapping launch in `ah agent static-supervise` (ptrace execve-supervisor)"
+    );
+
+    let mut wrapped = Vec::with_capacity(command.len() + 4);
+    wrapped.push(ah_bin);
+    wrapped.push("agent".to_string());
+    wrapped.push("static-supervise".to_string());
+    wrapped.push("--".to_string());
+    wrapped.extend(command);
+    wrapped
 }
 
 fn native_hide_preload_skip_count(program: &str) -> usize {
