@@ -1114,9 +1114,16 @@ waitForRelease();
         argv.windows(2)
             .any(|pair| pair == ["--parent-session-id", startup_session_id.as_str()])
     );
-    let expected_dump = workspace.join(".ah").join("loop-state");
-    let expected_dump = expected_dump.to_string_lossy();
-    assert!(argv.windows(2).any(|pair| pair == ["--dump", expected_dump.as_ref()]));
+    // The loop driver's `--dump` argument is built by `task_executor` as
+    // `format!("{workspace}/.ah/loop-state")` with forward slashes so the
+    // shape is stable across platforms (see the block around
+    // `--dump` in `crates/ah-core/src/task_executor.rs`). Build the
+    // expected value the same way here — `PathBuf::join` would emit
+    // backslashes on Windows and mismatch the spec-pinned shape.
+    let ws_str = workspace.to_string_lossy();
+    let ws_str = ws_str.trim_end_matches(['/', '\\']);
+    let expected_dump = format!("{ws_str}/.ah/loop-state");
+    assert!(argv.windows(2).any(|pair| pair == ["--dump", expected_dump.as_str()]));
 
     let task_sessions = Client::new()
         .get(format!(
