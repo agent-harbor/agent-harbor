@@ -96,7 +96,25 @@ round, the coordinator must have read (not skimmed):
     technical evaluator and a forwarding-to-decision-maker buyer,
     split it into separate artifacts, each blind-tested with its own
     persona.
-15. **Objection migration is the convergence signal.** Rounds converge
+15. **The flagship-persona bias is systematic — audit for it.**
+    Whoever writes the offering map will reverse-engineer its
+    differentiators into the primary buyer's evaluation criteria
+    (observed as an identical BLOCKER across three consecutive
+    product portfolios). A persona whose rubric mirrors the pitch
+    cannot fail the page — the round measures the offering map's
+    internal consistency, not buyer reality. Rules: criteria must be
+    outcome-shaped ("time-to-understanding on an incident in code
+    nobody wrote"), never mechanism-shaped ("runtime context",
+    "MCP"); every primary persona carries at least two axes the
+    product might genuinely fail; the persona-review gate explicitly
+    diffs criteria against the offering map's differentiator list.
+16. **Persona bios rot like market anchors do.** A bio that embeds a
+    competitor-capability claim ("X can't do Y") is one persona web
+    search away from arguing from a false world — and a win against
+    a false world is invalid. The persona-review gate verifies
+    embedded market facts against live sources, same as rule 13
+    does for pagers.
+17. **Objection migration is the convergence signal.** Rounds converge
     when objections shift from copy defects → claim defects →
     artifact/product-fact demands. Once a page's remaining objections
     all require artifacts or product decisions, further copy-only
